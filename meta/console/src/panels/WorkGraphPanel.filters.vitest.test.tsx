@@ -853,3 +853,63 @@ describe("WorkGraph panel navigation", () => {
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
   });
 });
+
+describe("WorkGraph panel at colony scale", () => {
+  const snapshot = () => data({
+    items: Array.from({ length: 520 }, (_, i) => item("task-" + (i + 1), i, {
+      title: "Manifest " + (i + 1),
+      owner: owner("member-" + i, "Transfer worker " + (i + 1)),
+      labels: ["Release " + (i + 1)],
+    })),
+    edges: [], readyItemIds: [],
+  });
+
+  it("offers a direct jump to the last page, searches the full snapshot and keeps the selected item in the outline", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    const pager = () => view.getByLabelText("Select range of outline rows") as HTMLSelectElement;
+    expect(outlineIds(view)).toHaveLength(48);
+    fireEvent.change(pager(), { target: { value: "10" } });
+    expect(outlineIds(view)).toHaveLength(40);
+    expect(outlineIds(view).at(-1)).toBe("task-520");
+    fireEvent.click(view.getByTestId("workgraph-panel-item:task-520"));
+    expect(view.getByTestId("workgraph-graph-detail").textContent).toContain("Manifest 520");
+    fireEvent.click(view.getByLabelText("Previous outline rows"));
+    expect(view.queryByTestId("workgraph-graph-detail")).toBeNull();
+    fireEvent.change(view.getByTestId("workgraph-search"), { target: { value: "transfer manifest 128" } });
+    expect(outlineIds(view)).toEqual(["task-128"]);
+    rest(view);
+    expect(pager().value).toBe("0");
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    fireEvent.click(view.getByTestId("workgraph-graph-overflow"));
+    expect(pager().value).toBe("0");
+    expect(view.getByTestId("workgraph-view-toggle:tree")).toBe(document.activeElement);
+  });
+
+  it("finds holders and labels beyond the mounted options and toggles several without closing", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-filter-holder"));
+    const input = view.getByRole("combobox", { name: "Search holders" });
+    expect(view.getAllByRole("option").length).toBeLessThan(80);
+    for (const id of ["520", "414"]) {
+      fireEvent.change(input, { target: { value: "transfer " + id } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(view.getByRole("option", { selected: true }).textContent).toContain("Transfer worker " + id);
+    }
+    expect(outlineIds(view)).toEqual(["task-414", "task-520"]);
+    const menu = within(view.getByRole("dialog", { name: "Filter by holder" }));
+    fireEvent.click(menu.getByText("Clear"));
+    fireEvent.click(menu.getByText("Done"));
+    expect(view.getByTestId("workgraph-filter-holder")).toBe(document.activeElement);
+    fireEvent.click(view.getByTestId("workgraph-filter-label"));
+    const labels = view.getByRole("combobox", { name: "Search labels" });
+    fireEvent.change(labels, { target: { value: "520" } });
+    fireEvent.click(view.getByRole("option", { name: /Release 520/ }));
+    expect(outlineIds(view)).toEqual(["task-520"]);
+    fireEvent.click(within(view.getByRole("dialog", { name: "Filter by label" })).getByText("Done"));
+    rest(view);
+  });
+});

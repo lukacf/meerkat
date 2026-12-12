@@ -22,6 +22,25 @@ export function clampScale(scale: number, min: number = ZOOM.min, max: number = 
   return Math.min(max, Math.max(min, scale));
 }
 
+/** Allow some space beside a scrollable document, but keep the work
+ * reachable when a trackpad coasts far past its first or last row. */
+export function constrainDocument(
+  viewport: VizViewport,
+  bounds: LayoutBounds,
+  width: number,
+  height: number,
+): VizViewport {
+  const { scale } = viewport;
+  const axis = (shift: number, start: number, length: number, extent: number) => {
+    if (extent <= 0 || length <= 0) return shift;
+    const visible = Math.min(length * scale / 2, extent * 0.75);
+    return Math.max(visible - (start + length) * scale, Math.min(shift, extent - visible - start * scale));
+  };
+  const tx = axis(viewport.tx, bounds.x, bounds.w, width);
+  const ty = axis(viewport.ty, bounds.y, bounds.h, height);
+  return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
+}
+
 /** Zoom by `factor` keeping the screen point (px, py) over the same world point. */
 export function zoomAt(viewport: VizViewport, factor: number, px: number, py: number): VizViewport {
   const scale = clampScale(viewport.scale * factor);

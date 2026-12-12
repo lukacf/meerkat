@@ -15,20 +15,23 @@ interface Choice {
   count?: number;
 }
 
-interface Props {
-  noun: "agent" | "group" | "gateway";
+type Props = {
+  noun: "agent" | "group" | "gateway" | "holder" | "label";
   label: string;
   caption: string;
   /** Omit for a finder that opens a result without filtering. */
   reset?: Choice;
   /** Build the directory only when someone opens the picker. */
   choices: () => readonly Choice[];
-  value: string;
   onChange: (key: string) => void;
   className: string;
   testId: string;
   searchIcon?: boolean;
-}
+} & (
+  | { value: string; onClear?: never }
+  /** Multi-select remains open while the caller toggles individual choices. */
+  | { value: readonly string[]; onClear: () => void }
+);
 
 const estimate = () => 44;
 
@@ -38,6 +41,11 @@ export function SearchPicker(props: Props) {
   const [open, setOpen] = React.useState(false);
   const anchor = React.useRef<HTMLButtonElement>(null);
   const popupId = React.useId();
+  const active = typeof value === "string" ? reset && value !== reset.key : value.length > 0;
+  const finish = () => {
+    setOpen(false);
+    anchor.current?.focus({ preventScroll: true });
+  };
   return (
     <>
       <Button
@@ -46,8 +54,8 @@ export function SearchPicker(props: Props) {
         size="sm"
         className={className}
         data-testid={testId}
-        aria-label={reset && value !== reset.key ? `${label}, ${caption}` : label}
-        title={reset && value !== reset.key ? `${label} · ${caption}` : label}
+        aria-label={active ? `${label}, ${caption}` : label}
+        title={active ? `${label} · ${caption}` : label}
         aria-expanded={open}
         aria-controls={open ? popupId : undefined}
         aria-haspopup="dialog"
@@ -61,19 +69,17 @@ export function SearchPicker(props: Props) {
         id={popupId} open={open} anchorRef={anchor} role="dialog" ariaLabel={label}
         onClose={() => setOpen(false)} width={330} className="cc-search-picker"
       >
-        {open && <Choices {...props} onChange={key => {
-          props.onChange(key);
-          setOpen(false);
-          anchor.current?.focus({ preventScroll: true });
-        }} />}
+        {open && <Choices {...props} onDone={finish} />}
       </Popover>
     </>
   );
 }
 
-function Choices({ choices, reset, noun, value, onChange }: Props) {
+function Choices({ choices, reset, noun, value, onChange, onClear, onDone }: Props & { onDone: () => void }) {
+  const multiple = typeof value !== "string";
+  const selected = React.useMemo(() => new Set(typeof value === "string" ? [value] : value), [value]);
   const [query, setQuery] = React.useState("");
-  const [highlighted, setHighlighted] = React.useState<string | null>(value);
+  const [highlighted, setHighlighted] = React.useState<string | null>(multiple ? value[0] ?? null : value);
   const listId = React.useId();
   const api = React.useRef<VirtualRowsApi>(null);
   const scroll = React.useRef<HTMLDivElement>(null);
@@ -87,7 +93,10 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
   const index = Math.max(0, matches.findIndex(option => option.key === highlighted));
   const choose = (position: number) => {
     const key = matches[position]?.key;
-    if (key !== undefined) onChange(key);
+    if (key === undefined) return;
+    if (multiple) setHighlighted(key);
+    onChange(key);
+    if (!multiple) onDone();
   };
   React.useLayoutEffect(() => {
     api.current?.scrollToIndex(index, "center");
@@ -123,7 +132,7 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
         aria-controls={listId} aria-activedescendant={matches.length ? `${listId}-${index}` : undefined}
         onKeyDown={keyDown}
       />
-      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
+      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-multiselectable={multiple || undefined} aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
         <VirtualRows items={matches} estimate={estimate} density="picker" scrollRef={scroll} apiRef={api} overscanPx={180}>
           {({ start, end, padTop, padBottom, measureRef }) => (
             <>
@@ -131,14 +140,14 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
               {matches.slice(start, end).map(({ label, key, detail, count }, i) => (
                 <div
                   role="option" key={key} ref={measureRef(key)} id={`${listId}-${i + start}`}
-                  aria-selected={value === key} aria-posinset={i + start + 1} aria-setsize={matches.length}
+                  aria-selected={selected.has(key)} aria-posinset={i + start + 1} aria-setsize={matches.length}
                   className={i + start === index ? "is-active" : undefined}
                   onMouseDown={event => event.preventDefault()} onClick={() => choose(i + start)}
                   title={detail ? `${label} · ${detail}` : label}
                 >
                   <span>{label}{detail && <small>{detail}</small>}</span>
                   {count !== undefined && <small>{count.toLocaleString()}</small>}
-                  {value === key && <KitGlyph name="check" />}
+                  {selected.has(key) && <KitGlyph name="check" />}
                 </div>
               ))}
               <div aria-hidden="true" style={{ height: padBottom }} />
@@ -146,8 +155,15 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
           )}
         </VirtualRows>
       </div>
-      <div role="status" className="cc-search-picker__count">
-        {matches.length ? plural(query.trim() ? matches.length : options.length, noun) : `No matching ${noun}s`}
+      <div className="cc-search-picker__count">
+        <span role="status">
+          {matches.length ? plural(query.trim() ? matches.length : options.length, noun) : `No matching ${noun}s`}
+          {multiple && selected.size ? ` · ${selected.size} selected` : null}
+        </span>
+        {multiple && <>
+          <Button size="sm" variant="ghost" disabled={!selected.size} onClick={onClear}>Clear</Button>
+          <Button size="sm" onClick={onDone}>Done</Button>
+        </>}
       </div>
     </>
   );

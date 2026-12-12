@@ -104,6 +104,31 @@ describe("WorkGraphGraphView focus", () => {
 });
 
 describe("WorkGraphGraphView movement", () => {
+  it("keeps offscreen items reachable and resets a long scroll on a new filter only", () => {
+    sizeTheCanvas(840, 420);
+    const many = [item("goal", 0), ...Array.from({ length: 170 }, (_, i) => item("task-" + (i + 1), i + 1))];
+    const under = many.slice(1).map(entry => parent(entry.id!, "goal"));
+    const props = { items: many, edges: under, attention: [] };
+    const view = render(<WorkGraphGraphView {...props} filterKey="open" />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    expect(nodeIds(view.container)).toHaveLength(171);
+    expect(view.container.querySelectorAll(".cc-viz-glyph--card").length).toBeLessThan(80);
+    const last = node(view.container, "task-170");
+    expect(last.getAttribute("aria-label")).toContain("task-170");
+    expect(last.querySelector(".cc-viz-card")).toBeNull();
+    fireEvent.focus(last);
+    expect(last.querySelector(".cc-viz-card")).not.toBeNull();
+    fireEvent.wheel(frame, { deltaY: 200000, clientX: 300, clientY: 200 });
+    const far = transformOf(view);
+    expect(shiftOf(far)[1]).toBeLessThan(-500);
+    expect(shiftOf(far)[1]).toBeGreaterThan(-20000);
+    view.rerender(<WorkGraphGraphView {...props} items={[...many]} filterKey="open" />);
+    expect(transformOf(view)).toBe(far);
+    view.rerender(<WorkGraphGraphView items={many.slice(0, 3)} edges={under.slice(0, 2)} attention={[]} filterKey="task" />);
+    expect(Math.abs(shiftOf(transformOf(view))[1])).toBeLessThan(100);
+    expect(view.container.querySelectorAll(".cc-viz-glyph--card")).toHaveLength(3);
+  });
+
   it("scrolls on a plain wheel and zooms with Ctrl held", () => {
     sizeTheCanvas();
     const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} />);

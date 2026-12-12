@@ -36,8 +36,8 @@ export const WORKGRAPH_LARGE_ITEM_COUNT = 300;
 /// Most nodes the Graph draws (the kit's SVG budget); the rest is
 /// reported as "+N more items not drawn", never silently cut.
 export const WORKGRAPH_GRAPH_NODE_CAP = 300;
-/// Rows the Outline renders before "+N more items not shown".
-export const WORKGRAPH_OUTLINE_ROW_CAP = 200;
+/// Maximum rows on each page of the Outline, including its goal headings.
+export const WORKGRAPH_OUTLINE_ROW_CAP = 48;
 /// Edge words stay on every labelled edge up to this many, then on hover.
 export const WORKGRAPH_EDGE_LABEL_LIMIT = 40;
 /// The frame for items that belong to no goal.
@@ -1199,7 +1199,6 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     });
   }
   let drawn = candidates;
-  let capped = 0;
   // Items folded into a collapsed frame are passed to the kit (it routes
   // their edges to the frame's header) but are not drawn; only drawn cards
   // count toward the cap.
@@ -1210,7 +1209,8 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     for (const entry of candidates) {
       const hidden = inCollapsed(entry);
       if (!hidden && visible >= cap && entry.id !== selectedId) {
-        capped += 1;
+        const frame = entry.frameId ?? "";
+        lodHidden.set(frame, (lodHidden.get(frame) ?? 0) + 1);
         continue;
       }
       if (!hidden) visible += 1;
@@ -1300,7 +1300,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
         label: frame.label,
         meta: joinMeta(
           workGraphProgressText(frame.progress, model.finishedHeld),
-          hidden > 0 ? `+${hidden} ${hidden === 1 ? "item" : "items"}` : "",
+          hidden > 0 ? `${hidden} not drawn` : "",
           // A folded goal says so: double-click its header to open it.
           collapsedFrames.has(frame.id) ? "collapsed" : "",
         ),
@@ -1317,7 +1317,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   const accentPath = options.highlightCriticalPath && pathNodes.length > 0
     ? { nodes: pathNodes, edges: pathEdges }
     : null;
-  let notDrawn = capped + model.invalidCount;
+  let notDrawn = model.invalidCount;
   for (const count of lodHidden.values()) notDrawn += count;
 
   return {
@@ -1326,7 +1326,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     frames,
     accentPath,
     // With filters, the level of detail is the cap: it says when it cut.
-    lod: filtered ? capped > 0 : lod,
+    lod: filtered ? lodHidden.size > 0 : lod,
     notDrawn,
     hiddenCancelled,
     edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",

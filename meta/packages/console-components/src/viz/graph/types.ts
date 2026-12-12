@@ -339,7 +339,7 @@ export interface GraphViewProps {
   cacheKey?: string;
 
   /** Extra SVG drawn inside a node's group, in node-local coordinates (origin at the centre). */
-  renderNodeDecor?: (node: VizNode, box: VizNodeBox) => ReactNode;
+  renderNodeDecor?: (node: VizNode, box: VizNodeBox, twoLines?: boolean) => ReactNode;
   classNames?: GraphClassNames;
 
   /** The graph's accessible name: its summary ("7 agents, 6 connections"). */

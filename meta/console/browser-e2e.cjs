@@ -550,6 +550,7 @@ function startMockConsoleServer(options = {}) {
               }] : []),
             ],
           },
+          ...(options.workGraphSnapshot ? { workgraph: { available: true, can_view: true, can_manage: false } } : {}),
           ...(options.healthSnapshot ? { health_overview: { live_snapshot: options.healthSnapshot } } : {}),
           ...(topologySnapshot ? {
             topology: {
@@ -598,6 +599,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/audit",
                 "meta/gating/decide",
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
+                ...(options.workGraphSnapshot ? ["meta/workgraph/snapshot", "meta/workgraph/events"] : []),
                 ...(options.schedules ? ["list", "create", "pause", "resume", "update", "delete"].map(name => `meta/schedule/${name}`) : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
                 ...(identityFamily ? identityFamily.methods : []),
@@ -734,6 +736,14 @@ function startMockConsoleServer(options = {}) {
               identity: payload.params?.identity,
               method: payload.method,
             },
+          }));
+          return;
+        }
+        if (options.workGraphSnapshot && ["meta/workgraph/snapshot", "meta/workgraph/events"].includes(payload.method)) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0", id: rpcId,
+            result: payload.method === "meta/workgraph/snapshot" ? options.workGraphSnapshot : { events: [] },
           }));
           return;
         }
@@ -1731,9 +1741,8 @@ async function runToolDisclosureProof() {
 
 // A colony of 100 persistent agents plus a burst of 420 short-lived
 // workers. A selected worker can be outside the initial history budget.
-async function runLargeColonyProof() {
-  const now = Date.now();
-  const agents = Array.from({ length: 520 }, (_, i) => {
+function largeColonyAgents(now) {
+  return Array.from({ length: 520 }, (_, i) => {
     const identity = "operator-" + (i + 1);
     const worker = i >= 100;
     return {
@@ -1748,6 +1757,80 @@ async function runLargeColonyProof() {
       addressable: true, affordances: { can_send_message: true },
     };
   });
+}
+
+async function runLargeWorkGraphProof() {
+  const now = Date.now();
+  const agents = largeColonyAgents(now);
+  const items = agents.map((agent, i) => ({
+    id: "task-" + (i + 1),
+    title: (i % 13 === 0 ? "Release " : "Check the transfer manifest ") + (i + 1),
+    status: i % 13 === 1 ? "in_progress" : "open",
+    owner: { key: { kind: "identity", id: agent.identity }, display_name: agent.label },
+    revision: 1, created_at: new Date(now - i * 60000).toISOString(),
+  }));
+  const edges = items.flatMap((item, i) => i % 13 === 0 ? [] : [
+    { kind: "parent", from_id: item.id, to_id: items[i - i % 13].id },
+  ]);
+  await withWorkbench({ width: 1620, height: 940 }, {
+    sidebarAgents: agents,
+    holdTimelineStream: true,
+    workGraphSnapshot: { items, edges, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 0 },
+  }, async page => {
+    const id = name => page.getByTestId(name);
+    await id("nav:workgraph").click();
+    const ranges = page.getByLabel("Select range of outline rows");
+    await ranges.selectOption("13");
+    await id("workgraph-panel-item:task-1").waitFor();
+    assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 13);
+    await id("workgraph-filter-holder").click();
+    const picker = page.getByRole("combobox", { name: "Search holders" });
+    await picker.fill("worker 520");
+    await picker.press("Enter");
+    await picker.press("Escape");
+    await id("workgraph-panel-item:task-520").waitFor();
+    assert.equal(await page.locator(".workgraph-row").count(), 1);
+    await id("workgraph-filters-clear").click();
+    await id("workgraph-view-toggle:graph").click();
+    await id("workgraph-graph-overflow").waitFor();
+    const frame = id("workgraph-graph-frame");
+    await frame.locator(".cc-viz-glyph--card").first().waitFor();
+    assert.ok(await frame.locator(".cc-viz-glyph--card").count() < 80);
+    // Searching after a long scroll has to reveal the results, even if the
+    // old viewport was thousands of pixels below this much smaller graph.
+    await frame.dispatchEvent("wheel", { deltaY: 14000, bubbles: true, cancelable: true });
+    const translation = () => id("workgraph-graph-viewport").getAttribute("transform");
+    await page.waitForFunction(() => {
+      const t = document.querySelector(".cc-viz-world")?.getAttribute("transform");
+      return t && Number(/translate\([-.0-9]+[ ,]+([-.0-9]+)/.exec(t)?.[1]) < -1000;
+    });
+    const scrolled = await translation();
+    await id("workgraph-search").fill("manifest 520");
+    const result = frame.locator('[data-node-id="task-520"]');
+    await result.locator(".cc-viz-card").waitFor();
+    await page.waitForFunction(() => {
+      const card = document.querySelector('[data-node-id="task-520"]')?.getBoundingClientRect();
+      const bounds = document.querySelector(".workgraph-graph__canvas")?.getBoundingClientRect();
+      return card && bounds && card.top >= bounds.top && card.bottom <= bounds.bottom;
+    });
+    assert.notEqual(await translation(), scrolled);
+    await id("workgraph-search").fill("");
+    await page.setViewportSize({ width: 390, height: 810 });
+    await id("workgraph-graph-overflow").tap();
+    await ranges.waitFor();
+    assert.ok(await id("workgraph-view-toggle:tree").evaluate(el => document.activeElement === el));
+    await id("workgraph-refine").tap();
+    await id("workgraph-filter-holder").tap();
+    await picker.fill("worker 518");
+    await page.getByRole("option", { name: /Transfer worker 518/ }).tap();
+    await page.locator(".cc-search-picker").getByRole("button", { name: "Done" }).tap();
+    await id("workgraph-panel-item:task-518").waitFor();
+  }, { hasTouch: true });
+}
+
+async function runLargeColonyProof() {
+  const now = Date.now();
+  const agents = largeColonyAgents(now);
   const timelineFramesByIdentity = {};
   let ordinal = 0;
   const live = [];
@@ -7462,6 +7545,7 @@ const allScenarios = [
     { id: "workspace-keyboard", family: "console", backend: "mock", run: runWorkspaceKeyboardProof },
     { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
     { id: "large-colony", family: "console", backend: "mock", run: runLargeColonyProof },
+    { id: "large-workgraph", family: "console", backend: "mock", run: runLargeWorkGraphProof },
     { id: "activity-window", family: "console", backend: "mock", run: runActivityWindowProof },
     { id: "tool-disclosure", family: "console", backend: "mock", run: runToolDisclosureProof },
     { id: "quote-context", family: "console", backend: "mock", run: runQuoteContextProof },

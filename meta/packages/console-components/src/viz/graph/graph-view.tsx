@@ -17,7 +17,7 @@ import { GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
 import { edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
 import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
-import { LABEL_GAP, LABEL_HEIGHT, fitText, labelAt, outwardSides, placeLabels } from "./labels";
+import { LABEL_GAP, LABEL_HEIGHT, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
 import type { LabelInput, LabelPlacement, LabelSide } from "./labels";
 import { buildGraphModel, highlightFor } from "./model";
 import type { GraphModel, Highlight } from "./model";
@@ -45,6 +45,7 @@ import {
   IDENTITY_VIEWPORT,
   ZOOM,
   centreOn,
+  constrainDocument,
   fitViewport,
   needsMinimap,
   pinchAt,
@@ -68,6 +69,8 @@ const LEGEND_NARROW = 560;
 const CARD_FIT_PAD = 24;
 /** Item cards never fit below this: their titles stay at 10 px or more. */
 const CARD_MIN_SCALE = 0.85;
+const CARD_WINDOW_THRESHOLD = 64;
+const CARD_OVERSCAN = 88;
 const EXIT_MS = 200;
 /** How long a hover highlight outlives the pointer leaving its mark for empty space. */
 const HOVER_CLEAR_MS = 90;
@@ -462,7 +465,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const firstLayout = dataKeyRef.current === null;
     dataKeyRef.current = dataKey;
     if (boxesEqual(previous, target)) return undefined;
-    if (reduced || resizedOnly || firstLayout || previous.size === 0 || typeof requestAnimationFrame !== "function") {
+    // Animating a bulk filter change rebuilds every intervening card on
+    // every frame, and the old rows can cover the new search results.
+    const bulkChange = cards && Math.max(target.size, previous.size) >= CARD_WINDOW_THRESHOLD;
+    if (bulkChange || reduced || resizedOnly || firstLayout || previous.size === 0 || typeof requestAnimationFrame !== "function") {
       setBoxes(target);
       return undefined;
     }
@@ -492,7 +498,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       cancelAnimationFrame(frame);
       setBoxes(target);
     };
-  }, [layout, dataKey, kind, reduced]);
+  }, [layout, dataKey, kind, reduced, cards]);
 
   // Nodes that leave fade out for 200 ms; nodes that arrive later fade in.
   const previousNodesRef = React.useRef<Map<string, VizNode> | null>(null);
@@ -502,6 +508,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const previous = previousNodesRef.current;
     previousNodesRef.current = model.byId;
     if (!previous) return undefined;
+    const bulkChange = cards && Math.max(model.byId.size, previous.size) >= CARD_WINDOW_THRESHOLD;
+    // A second update may have cancelled the removal timer.
+    setExiting(current => current.size ? new Map() : current);
+    if (bulkChange) {
+      setEntering(current => current.size ? new Set() : current);
+      return undefined;
+    }
     const added = new Set<string>();
     for (const id of model.byId.keys()) if (!previous.has(id)) added.add(id);
     setEntering(added);
@@ -515,7 +528,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     setExiting(gone);
     const timer = setTimeout(() => setExiting(new Map()), EXIT_MS);
     return () => clearTimeout(timer);
-  }, [model.byId, reduced]);
+  }, [model.byId, reduced, cards]);
 
   // Viewport: fit until the person moves the view; a refresh never resets their pan and zoom.
   const [viewport, setViewportState] = React.useState<VizViewport>(IDENTITY_VIEWPORT);
@@ -524,10 +537,17 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const userMovedRef = React.useRef(false);
   const onViewportChangeRef = React.useRef(props.onViewportChange);
   onViewportChangeRef.current = props.onViewportChange;
+  const scrollBounds = React.useRef({ size, enabled: false });
+  scrollBounds.current = { size, enabled: cards && wheelZoom === "scroll" };
   const setViewport = React.useCallback((next: VizViewport | ((current: VizViewport) => VizViewport), byUser: boolean) => {
     setViewportState((current) => {
-      const value = typeof next === "function" ? next(current) : next;
+      const requested = typeof next === "function" ? next(current) : next;
+      const { enabled, size } = scrollBounds.current;
+      const value = enabled && byUser
+        ? constrainDocument(requested, layoutRef.current.bounds, size.width, size.height)
+        : requested;
       if (value === current) return current;
+      if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
       if (byUser) userMovedRef.current = true;
       onViewportChangeRef.current?.(value);
       return value;
@@ -580,6 +600,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   fitRef.current = fit;
   React.useLayoutEffect(() => {
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
+    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport(current => current, true);
   }, [fit, size.width, setViewport]);
   const doFit = React.useCallback(() => {
     userMovedRef.current = false;
@@ -1364,17 +1385,30 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const renderNode = (node: VizNode, box: VizNodeBox, exitingNode: boolean) => {
     const card = isCardKind(node.kind);
+    // Keep an accessible, focusable SVG hit area for every card. Text,
+    // status and decorations only need layout close to the visible area.
+    const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD
+      && size.width > 0 && size.height > 0 && node.id !== focusedId && !selectedSet.has(node.id)
+      && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN
+        || (box.y + box.h / 2) * viewport.scale + viewport.ty < -CARD_OVERSCAN
+        || (box.x - box.w / 2) * viewport.scale + viewport.tx > size.width + CARD_OVERSCAN
+        || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
+    // A fitted graph can be a quarter of full size. Keep the title and
+    // status legible instead of reducing two lines to a few pixels each.
+    const overview = !offscreen && card && labelScale < 0.72;
+    const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node.kind === "goal" ? 14 : 19))) : 1;
+    const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node.label;
     let meta = node.sublabel ?? "";
     let goal: GoalHeaderLayout | undefined;
-    if (node.kind === "item") {
-      title = fitText(node.label, box.w - 28 - 10, measures.title);
-      meta = node.sublabel ? fitText(node.sublabel, box.w - (node.avatar ? 28 : 10) - 10, measures.meta) : "";
-    } else if (node.kind === "goal") {
+    if (!offscreen && node.kind === "item") {
+      title = fitGroupLabel(node.label, glyphBox.w - (overview && glyphBox.w < 200 ? 25 : 38), measures.title);
+      meta = node.sublabel && !overview ? fitText(node.sublabel, box.w - (node.avatar ? 28 : 10) - 10, measures.meta) : "";
+    } else if (!offscreen && node.kind === "goal") {
       const frame = frameById.get(node.id);
       const placed = layout.frames.find((candidate) => candidate.id === node.id);
       goal = layoutGoalHeader(
-        box.w,
+        glyphBox.w,
         {
           title: node.label,
           meta: frame?.meta ?? node.sublabel,
@@ -1389,7 +1423,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       <NodeView
         key={exitingNode ? `exit:${node.id}` : node.id}
         node={node}
-        box={box}
+        box={glyphBox}
+        glyphScale={glyphScale}
         testId={exitingNode ? undefined : nodeTestId(node)}
         ariaName={nodeAccessibleName(node, model.degree.get(node.id) ?? 0)}
         tabStop={node.id === tabStopId}
@@ -1409,7 +1444,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         title={card ? title : node.label}
         meta={meta}
         goal={goal}
-        decor={props.renderNodeDecor && !exitingNode ? props.renderNodeDecor(node, box) : undefined}
+        offscreen={offscreen}
+        decor={props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node, glyphBox, Boolean(meta)) : undefined}
       />
     );
   };

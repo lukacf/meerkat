@@ -48,6 +48,8 @@ import type { WorkGraphFacet, WorkGraphFilter, WorkGraphStatusChip } from "../li
 import { workGraphEventsParams, workGraphLedgerNotice } from "../lib/workgraph-read";
 import type { WorkGraphFinishedCounts } from "../lib/workgraph-read";
 import { formatWorkGraphTimestamp } from "../lib/workgraph-time";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
+import { RangePager, groupedPageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { useNavigationFocus } from "../lib/navigation-focus";
 import {
   Button,
@@ -378,6 +380,8 @@ export interface WorkGraphGoalGroup {
   root: WorkGraphPanelTreeRow;
   /// The rendered descendants, in tree order.
   children: WorkGraphPanelTreeRow[];
+  /// A goal too large for one page repeats its heading over each slice.
+  part?: { start: number; total: number };
   /// Over every descendant, rendered or not.
   progress: WorkGraphGoalProgress;
 }
@@ -440,8 +444,37 @@ export function workGraphBlockersOf(
   return blockers;
 }
 
-function moreItemsText(count: number, verb: string): string {
-  return `+${count} more ${count === 1 ? "item" : "items"} not ${verb}`;
+interface OutlinePage {
+  start: number;
+  end: number;
+  groups: WorkGraphGoalGroup[];
+}
+
+/// Pack whole goals together. If even one goal needs several pages, keep
+/// its heading on each one, counting that heading just once in the ranges.
+export function workGraphOutlinePages(groups: WorkGraphGoalGroup[]): OutlinePage[] {
+  const pages: OutlinePage[] = [];
+  let used = 0;
+  let end = 0;
+  for (const group of groups) {
+    const total = group.children.length;
+    const capacity = WORKGRAPH_OUTLINE_ROW_CAP - 1;
+    for (let start = 0; start < Math.max(1, total); start += capacity) {
+      const shown = Math.min(capacity, total - start);
+      if (!pages.length || used + shown + 1 > WORKGRAPH_OUTLINE_ROW_CAP) {
+        pages.push({ start: end, end, groups: [] });
+        used = 0;
+      }
+      const page = pages[pages.length - 1];
+      page.groups.push(total > capacity
+        ? { ...group, part: { start, total }, children: group.children.slice(start, start + shown) }
+        : group);
+      used += 1 + shown;
+      end += shown + (start === 0 ? 1 : 0);
+      page.end = end;
+    }
+  }
+  return pages;
 }
 
 export const __workGraphPanelTest = {
@@ -679,6 +712,11 @@ function GoalCard({
             {model.finishedHeld
               ? `${progress.completed} of ${progress.total} done`
               : `${workGraphProgressOpen(progress)} open`}
+          </span>
+        ) : null}
+        {group.part ? (
+          <span className="workgraph-goal__part">
+            Items {group.part.start + 1}–{group.part.start + group.children.length} of {group.part.total}
           </span>
         ) : null}
         <span className="workgraph-goal__chips">
@@ -973,7 +1011,19 @@ export function WorkGraphPanel({
   // What is shown: open work unless the person asks for finished items too,
   // narrowed by their filters. Both views draw from the same set.
   const [filter, setFilterState] = React.useState<WorkGraphFilter>(workGraphFilterMemory);
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const filterCount = filter.statuses.length + filter.holders.length + filter.labels.length;
+  const [outlinePage, setOutlinePage] = React.useState(0);
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const firstRow = () => {
+    const list = listRef.current?.parentElement;
+    if (list) list.scrollTop = 0;
+  };
   const setFilter = (next: WorkGraphFilter) => {
+    if (next.openedGoals === filter.openedGoals) {
+      setOutlinePage(0);
+      firstRow();
+    }
     workGraphFilterMemory = next;
     setFilterState(next);
   };
@@ -996,7 +1046,8 @@ export function WorkGraphPanel({
     () => outline.map((row) => ({ item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth })),
     [outline, model],
   );
-  const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.shown.size);
+  // Filtering should not swap views as the match count crosses 3 or 300.
+  const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
@@ -1024,7 +1075,6 @@ export function WorkGraphPanel({
     setAllLinksState(on);
   };
   const [activityOpen, setActivityOpen] = React.useState(false);
-  const [allRows, setAllRows] = React.useState(false);
   // The Graph focused on one item's dependencies; an item that left the
   // snapshot ends the focus.
   const [focusChoice, setFocusChoice] = React.useState<string | null>(null);
@@ -1125,6 +1175,36 @@ export function WorkGraphPanel({
     [narrowed, model, openedGoals],
   );
 
+  const frameById = React.useMemo(() => new Map(model.frames.map(frame => [frame.id, frame])), [model]);
+  const pages = React.useMemo(() => {
+    const groups = groupWorkGraphTree(rows);
+    if (filter.showFinished) {
+      for (const group of groups) {
+        const id = group.root.itemId;
+        if (frameById.get(id)?.state === "done" && !unfoldedGoals.has(id)) group.children = [];
+      }
+    }
+    return workGraphOutlinePages(groups);
+  }, [rows, filter.showFinished, frameById, unfoldedGoals]);
+  const range = groupedPageRange(pages, outlinePage);
+  const currentPage = pages[range.index];
+  const groups = currentPage?.groups ?? [];
+  const changeOutlinePage = (page: number) => {
+    select(null);
+    setOutlinePage(page);
+    firstRow();
+  };
+  // Follow links from another item's drawer or a Graph selection, including
+  // on refresh if an item's new status moved it to another page.
+  React.useLayoutEffect(() => {
+    if (!selected || viewMode !== "tree") return;
+    const contains = (page: OutlinePage) => page.groups.some(group =>
+      group.root.itemId === selected || group.children.some(row => row.itemId === selected));
+    if (currentPage && contains(currentPage)) return;
+    const destination = pages.findIndex(contains);
+    if (destination >= 0) setOutlinePage(destination);
+  }, [pages, selected, currentPage, viewMode]);
+
   const shellProps = {
     className: "workgraph",
     testId: "workgraph-panel",
@@ -1193,9 +1273,6 @@ export function WorkGraphPanel({
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
 
   // ── Outline: goals as cards, plain roots in Other work ────────────────
-  const visibleCount = allRows ? rows.length : Math.min(rows.length, WORKGRAPH_OUTLINE_ROW_CAP);
-  const treeOverflowCount = rows.length - visibleCount;
-  const groups = groupWorkGraphTree(rows, visibleCount);
   const bindingsByItem = new Map<string, WorkGraphWireBinding[]>();
   for (const binding of data.attention) {
     const itemId = binding.work_ref?.item_id;
@@ -1203,14 +1280,11 @@ export function WorkGraphPanel({
     bindingsByItem.set(itemId, [...(bindingsByItem.get(itemId) || []), binding]);
   }
   const bindingsOf = (itemId: string) => bindingsByItem.get(itemId) || [];
-  const renderedIds = new Set(rows.slice(0, visibleCount).map((row) => row.itemId));
-  // Agents on goals the Outline has no card for: a goal outside the read, or
-  // one past the row cap. The agents of a goal the filters hide are not
-  // listed here: they are on its card when the goal is shown.
-  const otherAttention = data.attention.filter((binding) => {
+  // Every loaded goal now has a page of its own. Only bindings to missing
+  // goals belong here, never hundreds of bindings from other pages.
+  const otherAttention = data.attention.filter(binding => {
     const itemId = binding.work_ref?.item_id;
-    if (!itemId || !model.items.has(itemId)) return true;
-    return visibleSet.has(itemId) && !renderedIds.has(itemId);
+    return !itemId || !model.items.has(itemId);
   });
   // A root with descendants or attention is a goal and gets a card; other
   // roots are plain work items in one list.
@@ -1220,12 +1294,7 @@ export function WorkGraphPanel({
     || bindingsByItem.has(group.root.itemId);
   const goals = groups.filter(isGoal);
   const looseItems = groups.filter((group) => !isGoal(group));
-  const frameById = new Map(model.frames.map((frame) => [frame.id, frame]));
   const isContext = (itemId: string) => contextSet.has(itemId);
-  /// A finished goal is listed by its card alone, also once finished items
-  /// are shown, until the person opens it or a filter narrows the list.
-  const goalFolded = (goalId: string) =>
-    filter.showFinished && frameById.get(goalId)?.state === "done" && !unfoldedGoals.has(goalId);
   /// What a goal's card offers for the finished items under it: nothing
   /// while a filter narrows the list (they would not match it anyway).
   /// `hidden` is null while the finished rows are not held: the card then
@@ -1365,6 +1434,11 @@ export function WorkGraphPanel({
         model={model}
         selectedId={selected ?? undefined}
         onSelect={select}
+        onShowOutline={() => {
+          setViewMode("tree");
+          measureRef.current?.closest(".workgraph")?.querySelector<HTMLElement>('[data-testid="workgraph-view-toggle:tree"]')?.focus();
+        }}
+        filterKey={JSON.stringify([filter.text, filter.statuses, filter.holders, filter.labels, filter.showFinished])}
         visible={visibleSet}
         context={contextSet}
         openedGoals={unfoldedGoals}
@@ -1405,17 +1479,15 @@ export function WorkGraphPanel({
   } else {
     const openItem = (itemId: string) => select(selected === itemId ? null : itemId);
     const outlineList = (
-      <div className="workgraph__outline">
+      <div className="workgraph__outline" ref={listRef}>
         {goals.length ? (
           <div className="workgraph__goals">
             {goals.map((group) => {
               const goalId = group.root.itemId;
-              // A finished goal keeps its items folded until it is opened.
-              const listed = goalFolded(goalId) ? { ...group, children: [] } : group;
               return (
                 <GoalCard
                   key={goalId}
-                  group={listed}
+                  group={group}
                   model={model}
                   context={isContext(goalId)}
                   isContext={isContext}
@@ -1455,13 +1527,6 @@ export function WorkGraphPanel({
               ))}
             </RowList>
           </PanelSection>
-        ) : null}
-        {treeOverflowCount > 0 ? (
-          <p className="workgraph__overflow" data-testid="workgraph-panel-overflow">
-            {moreItemsText(treeOverflowCount, "shown")}
-            {" "}
-            <Button size="sm" variant="ghost" onClick={() => setAllRows(true)}>Show all</Button>
-          </p>
         ) : null}
         {otherAttention.length ? (
           <PanelSection label={<span title="Attention bindings">Agents on other goals</span>} count={otherAttention.length}>
@@ -1599,14 +1664,43 @@ export function WorkGraphPanel({
   ): React.ReactNode => {
     // A chosen value the ledger no longer offers stays in the menu, so it
     // can be unticked.
-    const listed = [...facets, ...chosen.filter((id) => !facets.some((facet) => facet.id === id)).map((id) => ({
-      id,
-      label: id === WORKGRAPH_NOBODY ? "Unassigned" : id,
-      count: 0,
-    }))];
-    if (listed.length === 0) return null;
-    const names = chosen.map((id) => listed.find((facet) => facet.id === id)?.label ?? id);
+    const options = new Map(facets.map(facet => [facet.id, facet]));
+    for (const id of chosen) {
+      if (!options.has(id)) options.set(id, { id, label: id === WORKGRAPH_NOBODY ? "Unassigned" : id, count: 0 });
+    }
+    if (!options.size) return null;
+    const listed = [...options.values()];
     const key = kind === "holder" ? "holders" : "labels";
+    const caption = !chosen.length
+      ? word
+      : `${word}: ${options.get(chosen[0])?.label ?? chosen[0]}${chosen.length > 1 ? ` +${chosen.length - 1}` : ""}`;
+    const trigger = cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed");
+    if (listed.length > 12) {
+      return (
+        <SearchPicker
+          noun={kind}
+          className={trigger}
+          label={`Filter by ${kind}`}
+          caption={caption}
+          value={chosen}
+          testId={`workgraph-filter-${kind}`}
+          choices={() => {
+            const names = new Set<string>();
+            const duplicates = new Set<string>();
+            for (const facet of listed) {
+              if (names.has(facet.label)) duplicates.add(facet.label);
+              names.add(facet.label);
+            }
+            return listed.map(({ id, label, count }) => ({
+              key: id, label, count, detail: duplicates.has(label) ? id : undefined,
+              search: `${label} ${id}`.toLowerCase(),
+            }));
+          }}
+          onChange={id => setFilter(workGraphFilterToggle(filter, key, id, !chosen.includes(id)))}
+          onClear={() => setFilter({ ...filter, [key]: [] })}
+        />
+      );
+    }
     return (
       <OverflowMenu
         label={`Filter by ${word.toLowerCase()}`}
@@ -1630,12 +1724,10 @@ export function WorkGraphPanel({
           <button
             type="button"
             {...props}
-            className={cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed")}
+            className={trigger}
             data-testid={`workgraph-filter-${kind}`}
           >
-            <span className="cc-filter-chip__label">
-              {chosen.length === 0 ? word : `${word}: ${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ""}`}
-            </span>
+            <span className="cc-filter-chip__label">{caption}</span>
             <KitGlyph name="chevron" className="cc-filter-chip__glyph" />
           </button>
         )}
@@ -1821,7 +1913,20 @@ export function WorkGraphPanel({
           <FilterBar
             testId="workgraph-filters"
             ariaLabel="Filter work items"
-            className="workgraph__filterbar"
+            className={cx("workgraph__filterbar", filtersOpen && "is-expanded")}
+            afterSearch={
+              <Button
+                size="sm"
+                className={cx("workgraph__refine", filterCount > 0 && "is-active")}
+                aria-expanded={filtersOpen}
+                data-testid="workgraph-refine"
+                onClick={() => setFiltersOpen(open => !open)}
+              >
+                <KitGlyph name="filter" />
+                Filters
+                {filterCount ? <span className="cc-count">{filterCount}</span> : null}
+              </Button>
+            }
             search={{
               label: "Search work items",
               value: filter.text,
@@ -1845,7 +1950,12 @@ export function WorkGraphPanel({
             {facetMenu("holder", "Holder", shownView.holders, filter.holders)}
             {facetMenu("label", "Label", shownView.labels, filter.labels)}
           </FilterBar>
-          <div className="workgraph__scope">
+          <div className={cx("workgraph__scope", narrowed && "is-filtered")}>
+            {viewMode === "tree" && range.total > 1 ? (
+              <div className="workgraph__pages" data-testid="workgraph-outline-pages">
+                <RangePager label="outline rows" range={range} onChange={changeOutlinePage} />
+              </div>
+            ) : null}
             <span className="workgraph__scope-text" data-testid="workgraph-scope" aria-live="polite">
               {/* Finished items asked for, their rows not here yet: no
                   count of them stands until the read answers. */}

@@ -1848,7 +1848,9 @@ a reader meets has no frame.
 
 The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
 WorkGraph service) shows the shared work ledger in two views, switched by the
-Graph | Outline toggle in the panel head. Both views show the same items.
+Graph | Outline toggle in the panel head. Both views use the same filters.
+Large ledgers open in Outline. Use **Filters** on a narrow screen or in
+a short pane to show the status, holder and label controls.
 
 **What is shown.** The panel opens on open work: items that are open, in
 progress or blocked. Completed, cancelled and failed items are hidden, and
@@ -1887,11 +1889,15 @@ a person has open is the exception: it stays in its drawer when it finishes,
 and a link from another panel to a finished item opens it, because the panel
 reads that one item by its ID.
 
-**Filters.** The filter row narrows both views: a search over title,
-description, label, holder name and item ID; status chips with counts (In
-progress, Blocked and Ready, and Completed, Cancelled and Failed once
-finished items are shown); a Holder menu by name, with Unassigned; and a
-Label menu. Filters combine, and Clear removes them. When an item matches and
+**Filters.** Enter words from an item's title, description, labels, holder
+name or item ID in Search. A search such as “manifest Ada” can match the
+title and the holder together. Use the status chips to choose In progress,
+Blocked or Ready. Showing finished work adds Completed, Cancelled and
+Failed. **Holder** includes Unassigned and **Label** lists tags. Long menus
+have a search box. Press Enter or tap an option to toggle it, then choose
+**Done** to return to the list. Filters combine and **Clear** removes them.
+
+When an item matches and
 its goal does not, the goal stays in view as a quiet context row. While
 finished items are shown, a goal whose every item is finished is listed by
 its card alone (the Graph draws its header) until it is opened; while a
@@ -1907,8 +1913,10 @@ who holds it (or Unassigned), its status and its age. A row, or a goal's
 title, opens the item's drawer beside the list: its description, what blocks
 it and what it unblocks, its holder and timing, evidence, activity and
 actions. Claim and Done are on the rows too; the agents on a goal and the
-activity have their own sections. The Outline lists 200 rows and
-offers the rest with "Show all".
+activity have their own sections. Use the arrows to page through the
+outline or select a range to jump to it. Pages hold up to 48 rows. A goal
+stays with its items when they fit on a page. Larger goals repeat the
+heading with the range of items on that page. Search covers all pages.
 
 **Graph.** Each goal is a frame holding its items. Items that depend on one
 another read left to right along their `blocks` links; items with no
@@ -1932,10 +1940,15 @@ where one opens with the picture. A click on a card, or Enter on it, opens
 that item's drawer again. The wheel scrolls the picture, Ctrl
 or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
 whole picture down to a quarter of full size (of a picture taller than that,
-its top). The Graph draws at most 300 cards: when more are shown it
-draws the most pressing first (in progress, blocked, the critical path,
-ready) and says how many it left out, and the filters bring the rest within
-reach.
+its top). When zoomed far out, cards show one title line. Zoom in to
+see the holder and other details. After a search, the graph refits to its
+matches. A background refresh preserves the zoom.
+
+Large graphs prioritize goal headers, work in progress, blocked items and
+the critical path. At the 300-card limit the graph says how many items
+it left out, both overall and under each affected goal. Choose the
+**Outline** button beside that count to browse the list, or narrow the
+graph with filters.
 
 **Activity.** The ledger's events are read on request, never with the items.
 **Show activity** (under the Graph, and in the Outline's Activity section)

@@ -3134,7 +3134,7 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   }
 }
 
-/* The agent and group filters share a searchable, virtual list. */
+/* Searchable filters share a virtual list. */
 .cc-search-picker.cc-popover {
   display: flex;
   flex-direction: column;
@@ -3187,7 +3187,15 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   background: var(--_cc-surface-soft);
   box-shadow: inset 2px 0 var(--_cc-member-accent);
 }
-.cc-search-picker__count { padding: 6px 6px 0; border-top: 1px solid var(--_cc-border-soft); }
+.cc-search-picker__count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.cc-search-picker__count > span { flex: 1; min-width: 0; }
+.cc-search-picker__choices[aria-multiselectable] [aria-selected="true"] > span { color: var(--_cc-accent-ink); }
 @media (forced-colors: active) {
   .cc-search-picker__choices [role="option"].is-active { outline: 2px solid Highlight; outline-offset: -2px; }
 }

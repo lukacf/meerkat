@@ -156,7 +156,7 @@ export function applyWorkGraphFilter(
     unheld?: { total: number; failed: number } | null;
   } = {},
 ): WorkGraphFilterView {
-  const text = filter.text.trim().toLowerCase();
+  const words = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
   const holderFilter = new Set(filter.holders);
   const labelFilter = new Set(filter.labels);
   const opened = new Set(filter.openedGoals);
@@ -214,8 +214,10 @@ export function applyWorkGraphFilter(
     const passesStatus = !narrowsStatus || statusFilter.some((chip) => chipMatches(chip, entry));
     const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
     const passesLabel = labelFilter.size === 0 || labels.some((label) => labelFilter.has(label));
-    const passesText = text === "" || [entry.title, entry.item.description ?? "", holder.name, entry.id, ...labels]
-      .some((value) => value.toLowerCase().includes(text));
+    const searchable = words.length
+      ? [entry.title, entry.item.description, holder.name, entry.id, ...labels].join(" ").toLowerCase()
+      : "";
+    const passesText = words.every(word => searchable.includes(word));
     // Each facet's counts stand under the other filters, never under itself.
     if (passesHolder && passesLabel && passesText) {
       for (const chip of offered) {

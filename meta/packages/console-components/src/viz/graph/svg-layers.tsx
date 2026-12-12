@@ -54,6 +54,8 @@ export interface NodeViewProps {
   /** Goal nodes: the header's parts, laid out (x from the header's left edge). */
   goal?: GoalHeaderLayout;
   decor?: React.ReactNode;
+  offscreen?: boolean;
+  glyphScale?: number;
 }
 
 /** A goal header, laid out: title, progress ring, meta, and the right-aligned trailer. */
@@ -107,12 +109,13 @@ export function itemCardGeometry(w: number, h: number, twoLines: boolean): {
   const left = -w / 2;
   const top = -h / 2;
   const comfortable = h >= 44;
+  const overview = !twoLines && w < 200;
   const titleY = twoLines ? top + (comfortable ? 19.5 : 15) : 4.5;
   return {
     left,
     top,
-    square: { x: left + 15, y: twoLines ? titleY - 4.5 : 0 },
-    titleX: left + 28,
+    square: { x: left + (overview ? 11 : 15), y: twoLines ? titleY - 4.5 : 0 },
+    titleX: left + (overview ? 21 : 28),
     titleY,
     metaY: top + (comfortable ? 37 : 29.5),
   };
@@ -124,7 +127,7 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
   const h = box.h;
   const status = itemStatusOf(node.status);
   const twoLines = Boolean(props.meta);
-  const { left, top, square, titleY, metaY } = itemCardGeometry(w, h, twoLines);
+  const { left, top, square, titleX, titleY, metaY } = itemCardGeometry(w, h, twoLines);
   return (
     <>
       <rect className="cc-viz-card" x={left} y={top} width={w} height={h} rx={4} />
@@ -132,7 +135,7 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
       <g transform={`translate(${square.x} ${square.y})`}>
         <StatusSquareShape status={status} live={props.live} />
       </g>
-      <text className={cx("cc-viz-card__title", props.classNames?.itemTitle)} x={left + 28} y={titleY}>
+      <text className={cx("cc-viz-card__title", props.classNames?.itemTitle)} x={titleX} y={titleY}>
         {props.title}
       </text>
       {twoLines ? (
@@ -220,8 +223,10 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
       aria-hidden={interactive ? undefined : true}
       {...attributesOf(node.attributes)}
     >
-      {card ? (
-        <g className="cc-viz-glyph cc-viz-glyph--card">
+      {props.offscreen ? (
+        <rect className="cc-viz-hit" x={-box.w / 2} y={-box.h / 2} width={box.w} height={box.h} />
+      ) : card ? (
+        <g className="cc-viz-glyph cc-viz-glyph--card" transform={props.glyphScale && props.glyphScale !== 1 ? `scale(${props.glyphScale})` : undefined}>
           {node.kind === "item" ? <ItemCardBody props={props} /> : <GoalHeaderBody props={props} />}
           {props.decor}
         </g>

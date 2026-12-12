@@ -452,8 +452,16 @@ test("very large graphs draw only what decides the finish, and say how much they
   assert.equal(graph.frames.find((frame) => frame.id === "done-goal")!.collapsed, true, "done goals fold even when shown");
   const goalFrame = graph.frames.find((frame) => frame.id === "goal")!;
   const hidden = WORKGRAPH_LARGE_ITEM_COUNT + 20 - expected.length;
-  assert.equal(goalFrame.meta, `0 of ${WORKGRAPH_LARGE_ITEM_COUNT + 20} done · +${hidden} items`);
+  assert.equal(goalFrame.meta, `0 of ${WORKGRAPH_LARGE_ITEM_COUNT + 20} done · ${hidden} not drawn`);
   assert.equal(graph.notDrawn, hidden);
+
+  // The Console supplies a filtered view. Count the cards omitted by
+  // the hard cap under their own goal as well as in the graph total.
+  const limited = buildWorkGraphGraph(model, {
+    now: NOW, visible: new Set(["goal", ...items.slice(1, 21).map(row => row.id!)]), cap: 12,
+  });
+  assert.equal(limited.notDrawn, 9);
+  assert.match(limited.frames.find(frame => frame.id === "goal")!.meta!, /9 not drawn/);
 
   // The selected item is drawn whatever the level of detail.
   const selected = buildWorkGraphGraph(model, { now: NOW, selectedId: "i7" });

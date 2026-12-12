@@ -64,12 +64,15 @@ export function FilterBar({
   clearLabel = "Clear",
   clearTestId,
   modified: modifiedProp,
+  afterSearch,
   ariaLabel = "Filters",
   className,
   testId,
   children,
 }: {
   search?: FilterBarSearch;
+  /** Keep a disclosure alongside Search and before the filters it opens. */
+  afterSearch?: ReactNode;
   chips?: ReadonlyArray<FilterChipProps & { key?: string }>;
   /** Restores the defaults; Clear shows while anything differs. */
   onClear?: () => void;
@@ -136,6 +139,7 @@ export function FilterBar({
           }}
         />
       ) : null}
+      {afterSearch}
       {chips?.length ? (
         <span className="cc-filterbar__chips" {...chipStrip}>
           {chips.map(({ key, ...chip }, index) => (

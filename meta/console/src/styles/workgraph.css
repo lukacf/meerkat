@@ -115,10 +115,55 @@
   color: var(--_cc-foreground-muted);
   font-variant-numeric: tabular-nums;
 }
-.workgraph__scope-text { min-width: 0; }
+.workgraph__scope-text { min-width: 0; overflow-wrap: anywhere; }
+.workgraph__pages { margin-right: 4px; }
+.workgraph .workgraph__refine { display: none; }
+@container cc-pane (max-width: 719px) or (max-height: 430px) {
+  .workgraph .workgraph__refine { display: inline-flex; flex: none; }
+  .workgraph__refine.is-active {
+    background: var(--_cc-surface-soft);
+    border-color: var(--_cc-member-accent);
+  }
+  .workgraph__filterbar.cc-filterbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    padding-block: 6px 3px;
+  }
+  .workgraph__filterbar.cc-filterbar .cc-filterbar__search {
+    min-width: 0;
+    padding-right: 0;
+    max-width: 340px;
+  }
+  .workgraph__filterbar .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+  .workgraph__filterbar:not(.is-expanded) > :is(.cc-filterbar__chips, .workgraph__facet, .cc-filterbar__clear) { display: none; }
+  .workgraph__filterbar.is-expanded { display: flex; }
+  .workgraph__filterbar.is-expanded .cc-filterbar__search { flex: 1 1 calc(100% - 112px); }
+  .workgraph__filterbar .cc-filterbar__chips { flex-basis: 100%; }
+  .workgraph__filterbar .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; }
+  .workgraph__scope { gap: 2px 6px; justify-content: space-between; }
+  .workgraph__scope .workgraph__pages { margin-right: 0; }
+}
+@container cc-panel (max-width: 479px) {
+  .workgraph__filterbar .cc-search__key { display: none; }
+  .workgraph__filterbar .cc-search__input:placeholder-shown { padding-right: 3px; }
+  .workgraph__scope:has(.workgraph__pages) .workgraph__scope-text { order: 1; flex-basis: 100%; }
+  .workgraph__scope:not(.is-filtered):has(.workgraph__pages) .workgraph__scope-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+@container cc-panel (max-width: 350px) {
+  .workgraph__filterbar.cc-filterbar, .workgraph__scope { padding-inline: 8px; }
+  .workgraph__scope > .cc-btn { padding-inline: 3px; }
+}
 .workgraph__scope .cc-btn[aria-pressed="true"] { color: var(--_cc-foreground); }
 /* A holder or label menu's trigger is a filter chip with a caret. */
-.workgraph__facet .cc-filter-chip__label {
+.workgraph__facet { max-width: 100%; min-width: 0; }
+.workgraph__facet :is(.cc-filter-chip__label, .cc-search-picker__caption) {
   max-width: 220px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -153,6 +198,7 @@
   min-height: 0;
 }
 .workgraph-graph__main {
+  container: work-canvas / size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -162,7 +208,7 @@
 .workgraph-graph__canvas {
   position: relative;
   flex: 1 1 auto;
-  min-height: 300px;
+  min-height: 144px;
   background: var(--_cc-surface-raised);
 }
 .workgraph-graph__view {
@@ -231,6 +277,24 @@
   .workgraph-graph__hint > :last-child { display: inline; }
 }
 .workgraph-graph__links-note { cursor: help; }
+/* Make zoom and the way into Outline reachable alongside a drawer and
+   on a phone. Keep the area outside the draggable canvas scrollable. */
+@container work-canvas (max-width: 650px) {
+  .workgraph-graph__bar { gap: 4px; padding-inline: 5px; }
+  .workgraph-graph__hint { display: none; }
+  .workgraph-graph__overflow.cc-btn { padding-inline: 6px; }
+  .workgraph-graph__links-note { order: 2; }
+}
+@container work-canvas (max-width: 420px) or (max-height: 410px) {
+  .workgraph-strip { padding-block: 6px; gap: 4px 12px; }
+  .workgraph-strip.is-unread { display: flex; flex-wrap: wrap; }
+  .workgraph-strip.is-unread .workgraph-strip__latest { flex-flow: row wrap; gap: 4px; }
+  .workgraph-strip__chart { grid-template-columns: auto auto; grid-template-areas: "label bars" "legend bars"; justify-content: start; gap: 2px 6px; }
+}
+@container work-canvas (max-height: 340px) {
+  .workgraph-strip__latest { flex-flow: row wrap; gap: 4px; }
+  .workgraph-strip__latest .workgraph-strip__event { display: none; }
+}
 /* The focus on one item's dependencies: what is drawn, and the way back. */
 .workgraph-graph__focus {
   display: flex;
@@ -561,7 +625,7 @@ button.workgraph-drawer__link-title:focus-visible {
 
 /* === Outline: goal cards, rows and agents ============================ */
 
-.workgraph__outline { padding-top: 12px; }
+.workgraph__outline { container: work-outline / inline-size; padding-top: 12px; }
 .workgraph__goals {
   display: flex;
   flex-direction: column;
@@ -796,13 +860,10 @@ button.workgraph-drawer__link-title:focus-visible {
   padding: 0 0 4px 26px;
 }
 
-.workgraph__overflow {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 10px var(--_cc-panel-pad-x) 0;
+.workgraph-goal__part {
+  color: var(--_cc-foreground-muted);
   font-size: var(--_cc-panel-fs-meta);
-  color: var(--_cc-foreground-meta);
+  font-variant-numeric: tabular-nums;
 }
 .workgraph__attention {
   display: flex;
@@ -830,10 +891,18 @@ button.workgraph-drawer__link-title:focus-visible {
 @media (hover: none) {
   .workgraph-goal__actions { opacity: 1; }
 }
-/* Below the single-pane width a goal's actions wrap under its title: they
-   stay shown there, or the wrapped row would read as an empty gap. */
-@container cc-panel (max-width: 719px) {
-  .workgraph-goal__actions { opacity: 1; }
+@container cc-pane (max-width: 470px) or (max-height: 620px) {
+  .workgraph .cc-glance-toggle { display: flex; }
+  .workgraph .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
+@container cc-pane (max-height: 320px) {
+  .workgraph:has(.cc-glance-toggle[aria-expanded="false"]) .workgraph__head .cc-panel-head__sub {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
 }
 @container cc-panel (max-width: 640px) {
   .workgraph-strip {
@@ -841,33 +910,55 @@ button.workgraph-drawer__link-title:focus-visible {
     gap: 8px;
   }
 }
-/* A 330 px pane: the strip's label, bars and key stack. */
-@container cc-panel (max-width: 359px) {
-  .workgraph-strip__chart {
-    grid-template-columns: auto;
-    grid-template-areas: "label" "bars" "legend";
+/* The outline's own width can be much smaller than the panel's while
+   a drawer is open. Keep the actions recognizable next to status text. */
+@container work-outline (max-width: 719px) {
+  .workgraph-goal__actions, .workgraph-row .cc-row__actions { opacity: 1; }
+  :is(.workgraph-goal__actions, .workgraph-row .cc-row__actions) .cc-btn {
+    border-color: var(--_cc-border-strong);
+    color: var(--_cc-foreground);
   }
-}
-@container cc-panel (max-width: 479px) {
-  .workgraph-goal__actions { opacity: 1; }
+  .workgraph-goal__head { gap: 6px 8px; padding-block: 9px; }
+  .workgraph-goal__name { flex-basis: 100%; }
+  .workgraph-goal__actions { order: 1; margin-left: auto; }
   .workgraph-goal__owner { max-width: 100%; }
-  /* Actions, always shown here, move under the title instead of pushing
-     the row past the pane's edge. */
   .workgraph-row {
-    grid-template-columns: 18px minmax(12ch, 1fr) auto;
-    grid-template-areas: "lead main meta" ". actions actions";
+    --_wg-indent: min(var(--workgraph-indent), 12cqw);
+    padding-left: calc(var(--_cc-panel-pad-x) + var(--_wg-indent));
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    grid-template-areas: "lead main main" ". meta actions";
+    gap: 2px 6px;
   }
-  .workgraph-row .cc-row__actions { margin-top: 2px; }
-  .workgraph-row__status { min-width: 0; }
-  .workgraph-graph { min-height: 320px; }
+  .workgraph-row:not([data-depth="0"]):not([data-depth="1"]) {
+    background-position: calc(var(--_cc-panel-pad-x) + var(--_wg-indent) - 7px) 0;
+  }
+  .workgraph-row .cc-row__meta { justify-content: flex-start; flex-wrap: wrap; gap: 4px 10px; }
+  .workgraph-row .cc-row__actions { flex-wrap: wrap; justify-content: flex-end; }
+  .workgraph-row__status { order: 0; min-width: 0; }
+  .workgraph-row__owner { max-width: min(100%, 164px); }
+  .workgraph-row .cc-row__sub, .workgraph-row .cc-row__title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
 }
-@container cc-panel (max-width: 359px) {
-  /* Very narrow: the status and the actions stack under the title. */
-  .workgraph-row {
-    grid-template-columns: 18px minmax(0, 1fr);
-    grid-template-areas: "lead main" ". meta" ". actions";
+@container work-outline (min-width: 352px) and (max-width: 479px) {
+  .workgraph-row .cc-row__meta > .workgraph-row__owner.cc-agent:not(:first-child) {
+    display: inline-flex;
+    max-width: min(100%, 148px);
   }
-  .workgraph-row .cc-row__meta { justify-content: flex-start; flex-wrap: wrap; }
+}
+@container work-outline (max-width: 400px) {
+  .workgraph-goal__head, .workgraph-goal .workgraph-row { --_cc-panel-pad-x: 9px; }
+  .workgraph-goal__head { padding-inline: 9px; }
+  .workgraph-goal__owner { max-width: 144px; }
+  .workgraph-goal__actions + .workgraph-goal__owner { order: 2; flex-basis: 100%; max-width: 100%; }
+}
+@container work-outline (max-width: 299px) {
+  .workgraph__goals { padding-inline: 6px; }
+  .workgraph-row .cc-row__actions { max-width: 112px; }
   .workgraph-goal__title { min-width: 0; }
   .workgraph-goal__blocked { margin-left: 14px; }
   .workgraph-goal__tech.cc-tech { padding-left: 14px; }

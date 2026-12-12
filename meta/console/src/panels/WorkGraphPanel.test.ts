@@ -4,11 +4,11 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { WorkGraphPanel, __workGraphPanelTest } from "./WorkGraphPanel";
+import { WorkGraphPanel, workGraphOutlinePages, __workGraphPanelTest } from "./WorkGraphPanel";
 import { WorkGraphGraphView } from "./WorkGraphGraphView";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 import type { WorkGraphWireBinding, WorkGraphWireEdge, WorkGraphWireItem } from "../types";
-import { WORKGRAPH_LARGE_ITEM_COUNT, WORKGRAPH_SNAPSHOT_LIMIT, workGraphItemOwner, workGraphStatusWord } from "../lib/workgraph-layout";
+import { WORKGRAPH_OUTLINE_ROW_CAP, WORKGRAPH_LARGE_ITEM_COUNT, WORKGRAPH_SNAPSHOT_LIMIT, workGraphItemOwner, workGraphStatusWord } from "../lib/workgraph-layout";
 import { createAgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { formatClockTime } from "../../../packages/console-components/src/panel-kit/format";
 import { statusTone } from "../../../packages/console-components/src/panel-kit/tone";
@@ -313,9 +313,37 @@ test("workgraph tree view caps rendered rows with the graph's overflow honesty",
       onRefresh: () => {},
     }),
   );
-  assert.equal(count(html, 'data-testid="workgraph-panel-item:'), 200);
-  assert.ok(html.includes('data-testid="workgraph-panel-overflow"'));
-  assert.ok(html.includes("+5 more items not shown"));
+  assert.equal(count(html, 'data-testid="workgraph-panel-item:'), WORKGRAPH_OUTLINE_ROW_CAP);
+  assert.ok(html.includes('aria-label="Select range of outline rows"'));
+  assert.ok(html.includes("1–48 of 205"));
+  assert.ok(html.includes("193–205"));
+});
+
+test("outline pages keep goals together and repeat the heading across very large goals", () => {
+  const groupSizes = [4, 17, 31, 1, 142, 48, 47, 49, 2, 1];
+  const rows = groupSizes.flatMap((size, goal) => Array.from({ length: size }, (_, i) => ({
+    itemId: `${goal}.${i}`, item: { status: "open" }, depth: i ? 1 : 0,
+  })));
+  const pages = workGraphOutlinePages(groupWorkGraphTree(rows));
+  assert.deepEqual(pages.map(page => [page.start, page.end]).slice(0, 3), [[0, 21], [21, 53], [53, 101]]);
+  const ids = [];
+  for (const page of pages) {
+    assert.equal(page.start, ids.length);
+    let rendered = 0;
+    for (const { root, children, part, progress } of page.groups) {
+      rendered += children.length + 1;
+      if (!part?.start) ids.push(root.itemId);
+      assert.equal(progress.total, groupSizes[Number(root.itemId.split(".")[0])] - 1);
+      if (part) {
+        assert.equal(part.total, progress.total);
+        assert.equal(Number(children[0].itemId.split(".")[1]), part.start + 1);
+      }
+      ids.push(...children.map(row => row.itemId));
+    }
+    assert.ok(rendered <= WORKGRAPH_OUTLINE_ROW_CAP);
+    assert.equal(page.end, ids.length);
+  }
+  assert.deepEqual(ids, rows.map(row => row.itemId));
 });
 
 test("very large graphs draw the work that decides the finish and say how many items are not drawn", () => {

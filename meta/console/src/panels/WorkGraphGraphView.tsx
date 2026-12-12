@@ -1,4 +1,5 @@
 import React from "react";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import { CopyGlyph } from "../../../packages/console-components/src/copy-glyph";
 import {
@@ -106,7 +107,7 @@ export function WorkGraphPerson({
   return (
     <span className={className ? `cc-agent ${className}` : "cc-agent"} title={person.key || undefined}>
       {avatar ? <AgentAvatar name={person.name} size={avatar} /> : null}
-      <span className="cc-agent__name">{person.name}</span>
+      <span className="cc-agent__name"><NumberedName>{person.name}</NumberedName></span>
     </span>
   );
 }
@@ -138,6 +139,7 @@ export function workGraphItemActions(
         <Button
           size="sm"
           variant={variant}
+          aria-label={`Release ${title}`}
           title={`Hand ${title} back so someone else can take it`}
           data-testid={`workgraph-panel-action:${itemId}:release`}
           onClick={() => onRelease?.({ itemId, revision })}
@@ -149,6 +151,7 @@ export function workGraphItemActions(
         <Button
           size="sm"
           variant={variant}
+          aria-label={`Claim ${title}`}
           title={`Claim ${title}`}
           data-testid={`workgraph-panel-action:${itemId}:claim`}
           onClick={() => onClaim?.({ itemId, revision })}
@@ -160,6 +163,7 @@ export function workGraphItemActions(
         <Button
           size="sm"
           variant={variant}
+          aria-label={`Done · Mark ${title} as done`}
           title={`Mark ${title} as done`}
           data-testid={`workgraph-panel-action:${itemId}:close`}
           onClick={() => onClose?.({ itemId, revision })}
@@ -793,6 +797,9 @@ export interface WorkGraphGraphViewProps {
   /// Asked to open or fold a finished goal (double-click or Enter on its
   /// folded header).
   onToggleGoal?: (goalId: string) => void;
+  onShowOutline?: () => void;
+  /** Reset the view on explicit filter changes, retaining zoom on a refresh. */
+  filterKey?: string;
   /// Draw this item alone with all that blocks it and all it blocks.
   focusId?: string | null;
   /// Asked to focus on an item, or (null) to go back to all work.
@@ -815,11 +822,13 @@ function WorkGraphZoomBar({
   graphRef,
   listen,
   notDrawn,
+  onShowOutline,
   crossFrameHidden,
 }: {
   graphRef: React.RefObject<GraphViewHandle | null>;
   listen: (onScale: (scale: number) => void) => () => void;
   notDrawn: number;
+  onShowOutline?: () => void;
   crossFrameHidden: number;
 }): React.JSX.Element {
   const [scale, setScale] = React.useState(() => graphRef.current?.viewport().scale ?? 1);
@@ -876,7 +885,18 @@ function WorkGraphZoomBar({
           {`${plural(crossFrameHidden, "link")} between goals`}
         </span>
       ) : null}
-      {notDrawn > 0 ? (
+      {notDrawn > 0 && onShowOutline ? (
+        <Button
+          size="sm"
+          className="workgraph-graph__overflow"
+          data-testid="workgraph-graph-overflow"
+          onClick={onShowOutline}
+          title="The most pressing items are drawn first. See the list in the outline."
+          aria-label={`+${notDrawn} more · Outline. ${plural(notDrawn, "item")} not drawn.`}
+        >
+          +{notDrawn} more · Outline
+        </Button>
+      ) : notDrawn > 0 ? (
         <span
           className="workgraph-graph__overflow"
           data-testid="workgraph-graph-overflow"
@@ -893,7 +913,7 @@ function WorkGraphZoomBar({
 /// around an attention-bound node's mark (the item's status square, or the
 /// goal header's flag), and the count of the card's links to other goals
 /// that are not drawn (they are drawn while the item is selected).
-function renderNodeDecor(node: VizNode, box: VizNodeBox): React.ReactNode {
+function renderNodeDecor(node: VizNode, box: VizNodeBox, twoLines = Boolean(node.sublabel)): React.ReactNode {
   const data = node.data as WorkGraphNodeData | undefined;
   if (!data) return null;
   let ring: React.ReactNode = null;
@@ -902,7 +922,7 @@ function renderNodeDecor(node: VizNode, box: VizNodeBox): React.ReactNode {
       ring = <circle className="workgraph-graph__node-goal-ring" cx={-box.w / 2 + 14} cy={0} r={10} />;
     } else {
       // Around the card's status square, wherever the kit's card puts it.
-      const { square } = itemCardGeometry(box.w, box.h, Boolean(node.sublabel));
+      const { square } = itemCardGeometry(box.w, box.h, twoLines);
       ring = <circle className="workgraph-graph__node-goal-ring" cx={square.x} cy={square.y} r={10} />;
     }
   }
@@ -949,6 +969,8 @@ export function WorkGraphGraphView({
   context,
   openedGoals,
   onToggleGoal,
+  onShowOutline,
+  filterKey,
   focusId = null,
   onFocus,
   crossFrameLinks = "selected",
@@ -1032,6 +1054,11 @@ export function WorkGraphGraphView({
   // all work the picture opens from its start, and the item the person came
   // from is brought into view.
   const focusKey = graph.focus?.id ?? null;
+  const previousFilter = React.useRef(filterKey);
+  React.useLayoutEffect(() => {
+    if (filterKey !== previousFilter.current && !focusKey) graphRef.current?.fit();
+    previousFilter.current = filterKey;
+  }, [filterKey, focusKey]);
   // Nothing was shown before the first render: a view that is built on one
   // item's dependencies (they were asked for in the Outline) opens them
   // whole as well.
@@ -1251,7 +1278,13 @@ export function WorkGraphGraphView({
           className="workgraph-graph__view"
         />
       </div>
-      <WorkGraphZoomBar graphRef={graphRef} listen={listenToScale} notDrawn={graph.notDrawn} crossFrameHidden={graph.crossFrameHidden} />
+      <WorkGraphZoomBar
+        graphRef={graphRef}
+        listen={listenToScale}
+        notDrawn={graph.notDrawn}
+        onShowOutline={onShowOutline}
+        crossFrameHidden={graph.crossFrameHidden}
+      />
       {footer}
     </div>
   );

@@ -1844,6 +1844,9 @@ async function runLargeWorkGraphProof() {
   }, async page => {
     const id = name => page.getByTestId(name);
     await id("nav:workgraph").click();
+    await id("workgraph-overview").waitFor();
+    assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
+    await id("workgraph-view-toggle:tree").click();
     const ranges = page.getByLabel("Select range of outline rows");
     await ranges.selectOption("13");
     await id("workgraph-panel-item:task-1").waitFor();

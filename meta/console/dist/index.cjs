@@ -63172,9 +63172,7 @@ function buildWorkGraphGraph(model, options = {}) {
   };
 }
 function workGraphDefaultView(width, itemCount) {
-  if (!width || width <= 0) return "tree";
-  if (itemCount >= WORKGRAPH_LARGE_ITEM_COUNT) return "tree";
-  return width >= 720 && itemCount >= 3 ? "graph" : "tree";
+  return width && width >= 720 && itemCount >= 3 ? "graph" : "tree";
 }
 function workGraphActivityDays(events, now3, days = 7) {
   const today = new Date(now3);
@@ -100227,11 +100225,6 @@ function WorkGraphPanel({
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld]
   );
-  const outline = import_react115.default.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
-  const rows2 = import_react115.default.useMemo(
-    () => outline.map((row) => ({ item: model.items.get(row.id).item, itemId: row.id, depth: row.depth })),
-    [outline, model]
-  );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const setViewMode = (mode) => {
     workGraphViewModeMemory = mode;
@@ -100336,6 +100329,12 @@ function WorkGraphPanel({
   );
   const frameById = import_react115.default.useMemo(() => new Map(model.frames.map((frame2) => [frame2.id, frame2])), [model]);
   const pages = import_react115.default.useMemo(() => {
+    if (viewMode !== "tree") return [];
+    const rows2 = workGraphOutlineRows(model, shownView).map((row) => ({
+      item: model.items.get(row.id).item,
+      itemId: row.id,
+      depth: row.depth
+    }));
     const groups2 = groupWorkGraphTree(rows2);
     if (filter.showFinished) {
       for (const group of groups2) {
@@ -100344,7 +100343,7 @@ function WorkGraphPanel({
       }
     }
     return workGraphOutlinePages(groups2);
-  }, [rows2, filter.showFinished, frameById, unfoldedGoals]);
+  }, [viewMode, model, shownView, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const groups = currentPage?.groups ?? [];
@@ -112472,7 +112471,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "28913dc136ae".trim() : "";
+  const named = true ? "569512d5adee".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

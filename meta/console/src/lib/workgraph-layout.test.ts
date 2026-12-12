@@ -517,14 +517,16 @@ test("more than 40 labelled edges show their words on hover only", () => {
 
 // ── Views, figures and activity ──────────────────────────────────────────
 
-test("the default view: Graph from 720 px and 3 items, Outline otherwise, unmeasured or very large", () => {
+test("the default view is Graph from 720 px and 3 items, even above the canvas limit", () => {
   assert.equal(workGraphDefaultView(null, 50), "tree");
   assert.equal(workGraphDefaultView(0, 50), "tree");
   assert.equal(workGraphDefaultView(719, 50), "tree");
   assert.equal(workGraphDefaultView(720, 3), "graph");
   assert.equal(workGraphDefaultView(1020, 2), "tree");
   assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT - 1), "graph");
-  assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT), "tree");
+  assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT), "graph");
+  assert.equal(workGraphDefaultView(1020, 1738), "graph");
+  assert.equal(workGraphDefaultView(390, 1738), "tree");
 });
 
 test("the blocked figure names the one blocker the blocked items wait on", () => {

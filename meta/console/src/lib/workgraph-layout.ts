@@ -1366,14 +1366,10 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   };
 }
 
-/// The view a WorkGraph panel opens in: the Graph when the pane is at
-/// least 720 px wide and shows 3 or more items (and fewer than the large
-/// threshold), else the Outline. Without a measured width (server render,
-/// jsdom) it is the Outline. `itemCount` is the count of the items shown.
+/// The graph overview keeps large ledgers legible. Showing finished work
+/// or crossing the canvas limit must not change the active view.
 export function workGraphDefaultView(width: number | null | undefined, itemCount: number): "graph" | "tree" {
-  if (!width || width <= 0) return "tree";
-  if (itemCount >= WORKGRAPH_LARGE_ITEM_COUNT) return "tree";
-  return width >= 720 && itemCount >= 3 ? "graph" : "tree";
+  return width && width >= 720 && itemCount >= 3 ? "graph" : "tree";
 }
 
 // ── Activity ─────────────────────────────────────────────────────────────

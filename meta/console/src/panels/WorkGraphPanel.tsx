@@ -1071,12 +1071,7 @@ export function WorkGraphPanel({
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld],
   );
-  const outline = React.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
-  const rows = React.useMemo<WorkGraphPanelTreeRow[]>(
-    () => outline.map((row) => ({ item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth })),
-    [outline, model],
-  );
-  // Filtering should not swap views as the match count crosses 3 or 300.
+  // Filtering to a single match should not change the active view.
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
@@ -1219,6 +1214,10 @@ export function WorkGraphPanel({
 
   const frameById = React.useMemo(() => new Map(model.frames.map(frame => [frame.id, frame])), [model]);
   const pages = React.useMemo(() => {
+    if (viewMode !== "tree") return [];
+    const rows = workGraphOutlineRows(model, shownView).map(row => ({
+      item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth,
+    }));
     const groups = groupWorkGraphTree(rows);
     if (filter.showFinished) {
       for (const group of groups) {
@@ -1227,7 +1226,7 @@ export function WorkGraphPanel({
       }
     }
     return workGraphOutlinePages(groups);
-  }, [rows, filter.showFinished, frameById, unfoldedGoals]);
+  }, [viewMode, model, shownView, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const groups = currentPage?.groups ?? [];

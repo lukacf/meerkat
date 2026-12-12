@@ -301,3 +301,40 @@ fn skills_crate_registers_skills_capability_for_composed_runtime() {
         CapabilityStatus::DisabledByPolicy { .. }
     ));
 }
+
+/// The stock texts that tell a session to use comms tools (the three comms
+/// skills and the comms tool usage text) say one and the same thing about a
+/// tool its list does not show and a call its policy refuses. Each owning
+/// crate holds its own text to the sentence; this row holds the texts to
+/// each other.
+#[cfg(feature = "comms")]
+#[tokio::test]
+async fn the_texts_that_name_comms_tools_share_one_rule_for_a_missing_tool() {
+    const RULE: &str = "A tool named here that your tool list does not show is not available \
+         to you: do not call it. A call your policy refuses stays refused: do not retry it; \
+         say in your reply what you could not do.";
+    let _ = meerkat::SESSION_VERSION;
+
+    for slug in [
+        "mob-communication",
+        "mob-communication-core",
+        "multi-agent-comms",
+    ] {
+        let text = EmbeddedSkillSource::new()
+            .load(&builtin_skill_key(slug))
+            .await
+            .expect("a comms skill should load from the builtin source")
+            .body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text.matches(RULE).count(), 1, "{slug} states the rule once");
+    }
+    assert_eq!(
+        meerkat::CommsToolSurface::usage_instructions()
+            .matches(RULE)
+            .count(),
+        1,
+        "the comms tool usage text states the rule once"
+    );
+}

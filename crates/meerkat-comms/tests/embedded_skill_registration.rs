@@ -117,8 +117,9 @@ const NAMED_COMMS_TOOLS: [&str; 5] = [
     "send_response",
 ];
 
-/// The words `mob-communication` puts in backticks that are no tool: the
-/// arguments and values of the comms tools it describes.
+/// The words `mob-communication` and `mob-communication-core` put in
+/// backticks that are no tool: the arguments and values of the comms tools
+/// they describe.
 const MOB_COMMUNICATION_ARGUMENT_WORDS: [&str; 9] = [
     "peer_id",
     "reply_to",
@@ -177,12 +178,23 @@ async fn assert_held_against_the_comms_tools(slug: &str, argument_words: &[&str]
     );
 }
 
-/// A mob member is given this text whatever its allow and deny lists leave
-/// it.
+/// A mob member that holds a WorkGraph tool is given this text, whatever its
+/// allow and deny lists leave it of the comms tools.
 #[tokio::test]
 async fn mob_communication_names_comms_tools_only_and_says_what_a_missing_one_means() {
     assert_held_against_the_comms_tools("mob-communication", &MOB_COMMUNICATION_ARGUMENT_WORDS)
         .await;
+}
+
+/// Any other mob member is given this text, the same without the WorkGraph
+/// passages, whatever its allow and deny lists leave it of the comms tools.
+#[tokio::test]
+async fn mob_communication_core_names_comms_tools_only_and_says_what_a_missing_one_means() {
+    assert_held_against_the_comms_tools(
+        "mob-communication-core",
+        &MOB_COMMUNICATION_ARGUMENT_WORDS,
+    )
+    .await;
 }
 
 /// A session with comms is listed this text and handed it by key, whatever

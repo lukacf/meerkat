@@ -414,8 +414,9 @@ mod tests {
 
     /// What a stock text that names comms tools tells a session whose tool
     /// list does not show one of them, or whose policy refuses a call. The
-    /// two comms skills of `meerkat-comms` (`mob-communication` and
-    /// `multi-agent-comms`) carry the same sentence.
+    /// three comms skills of `meerkat-comms` (`mob-communication`,
+    /// `mob-communication-core` and `multi-agent-comms`) carry the same
+    /// sentence.
     const MISSING_TOOL_RULE: &str = "A tool named here that your tool list does not show is not \
          available to you: do not call it. A call your policy refuses stays refused: do not \
          retry it; say in your reply what you could not do.";

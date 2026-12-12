@@ -302,7 +302,7 @@ fn skills_crate_registers_skills_capability_for_composed_runtime() {
     ));
 }
 
-/// The stock texts that tell a session to use comms tools (the two comms
+/// The stock texts that tell a session to use comms tools (the three comms
 /// skills and the comms tool usage text) say one and the same thing about a
 /// tool its list does not show and a call its policy refuses. Each owning
 /// crate holds its own text to the sentence; this row holds the texts to
@@ -315,7 +315,11 @@ async fn the_texts_that_name_comms_tools_share_one_rule_for_a_missing_tool() {
          say in your reply what you could not do.";
     let _ = meerkat::SESSION_VERSION;
 
-    for slug in ["mob-communication", "multi-agent-comms"] {
+    for slug in [
+        "mob-communication",
+        "mob-communication-core",
+        "multi-agent-comms",
+    ] {
         let text = EmbeddedSkillSource::new()
             .load(&builtin_skill_key(slug))
             .await

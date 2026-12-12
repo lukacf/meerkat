@@ -301,8 +301,9 @@ A mob member is given `mob-communication` when it holds a WorkGraph tool
 WorkGraph tool), and otherwise `mob-communication-core`: the same text without
 the passages about WorkGraph. A resumed member keeps the one it was built with.
 A tool grant gate is not read: a member whose WorkGraph switch is off is given
-`mob-communication-core` even where its gate mounts WorkGraph tools closed, and
-a later grant opens tools its text does not mention.
+`mob-communication-core` even where a later grant opens WorkGraph tools to it,
+and a member whose switch is on is given `mob-communication` although its gate
+keeps those tools closed until a grant.
 `work-orders` is product guidance: the agent factory gives it to a session
 whose tools include the work order tools, without a preload or a reference
 from the caller. See

@@ -1930,7 +1930,9 @@ by `deny`, the spawn's policy and an inherited tool filter), otherwise
 `mob-communication-core`, the same text without its passages about WorkGraph
 (a resumed member keeps the one it was built with). A tool grant gate is not
 read: a member whose `workgraph` switch is off is given the core text even
-where its gate mounts WorkGraph tools closed. Agent-side spawns that inherit the parent's tool filter open every
+where a later grant opens WorkGraph tools to it, and a member whose switch is
+on is given the full text although its gate keeps those tools closed until a
+grant. Agent-side spawns that inherit the parent's tool filter open every
 category, including `comms`, before the inherited allow-list is applied, so the
 `comms` refusal is a host-spawn (`meta/ensure_member`) behaviour; an agent
 spawn of a `comms = false` profile silently runs with comms on.

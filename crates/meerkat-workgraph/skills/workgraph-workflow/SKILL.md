@@ -207,7 +207,8 @@ scratch space and not semantic memory.
 
 ## Boundaries
 
-- Use builtin `task_*` tools for private, local, lightweight scratch tracking.
+- If your tools include the builtin `task_*` tools, use them for private, local,
+  lightweight scratch tracking.
 - Use WorkGraph for shared durable commitments, dependencies, readiness, claims,
   and evidence.
 - Use Schedule for time-based wakeups and recurrence. A schedule can wake an

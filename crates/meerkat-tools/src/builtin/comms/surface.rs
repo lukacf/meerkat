@@ -123,7 +123,9 @@ You can communicate with other agents using these tools:
 - **acknowledge_arrival**: Record that you have seen an arrival, by the `Delivery ID` its notice shows, when no reply is needed. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
 - **send_status**: Read what became of something you sent, by the `envelope_id` its send returned: still queued at the peer (and for how long), taken by a run, finished, failed, or ended without a run. It is a read of your own send and sends the peer nothing.
 
-Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message."#
+Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message.
+
+A tool named here that your tool list does not show is not available to you: do not call it. A call your policy refuses stays refused: do not retry it; say in your reply what you could not do."#
     }
 }
 

@@ -893,13 +893,16 @@ row_jobs_defect() {
   rows="$(job_lines "$file" catalog-rows)"
   requests="$(job_lines "$file" catalog-row-requests)"
 
-  # What starts the workflow and what its token may do, by the two blocks at
-  # the workflow's top level: a pull request's four events, and
-  # `contents: read` alone.
+  # What starts the workflow and what its token may do. The block `on` at
+  # the workflow's top level is a pull request's four events. The word
+  # `permissions` stands on one line of the file, comment lines aside, the
+  # one at the top level, and the block under it is `contents: read` alone:
+  # no job has a block of its own.
   [[ "$(top_block "$file" on)" == $'on:\n  pull_request:\n    types:\n      - opened\n      - synchronize\n      - reopened\n      - ready_for_review' ]] \
     || { echo "the workflow is not started by pull_request with the four types the self-test holds"; return; }
-  [[ "$(top_block "$file" permissions)" == $'permissions:\n  contents: read' ]] \
-    || { echo "the workflow's permissions are not contents: read alone"; return; }
+  lines="$(grep -F -- 'permissions' "$file" | grep -v -E '^[[:space:]]*#' || true)"
+  [[ "$lines" == 'permissions:' && "$(top_block "$file" permissions)" == $'permissions:\n  contents: read' ]] \
+    || { echo "the workflow's permissions are not contents: read alone, in one block at its top level"; return; }
 
   # The word `secrets`, in any case and in any form of an expression, stands
   # on these lines of the file and on no other, comment lines aside: a key
@@ -1069,6 +1072,8 @@ refused "starts the workflow on another event" \
   sed -e 's/^  pull_request:$/  pull_request_target:/'
 refused "gives the workflow's token one more permission" \
   add_after '  contents: read' '  id-token: write'
+refused "gives the scenarios job a permissions block of its own" \
+  add_after '    name: Live gate' "    permissions:\n      contents: write"
 
 # The word `secrets` in every place of the file and in every form an
 # expression can take.

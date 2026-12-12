@@ -1843,7 +1843,14 @@ credential_account = "github_copilot"
         let helper_use = [wrapper, "_for_runtime", "("].concat();
         let helper_definition = ["fn ", wrapper, "_for_runtime", "("].concat();
 
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
         let mut sources = Vec::new();
         visit(&source, &mut sources);
         let mut found = BTreeMap::new();

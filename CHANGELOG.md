@@ -131,10 +131,11 @@ them.
   memory and answered `Ok`. Its reads are unchanged.
   `meerkat::JobAwaitCoordinator::apply_terminal` answers the new
   `JobCompositionError::RegistryNotLive` when its registry is sealed or
-  retired and holds no wait on the job, where it answered `Ok`. A
-  `JobAwaitDeliverySink` built with the released constructor `new` answers
-  `JobDeliveryApplyError::Infrastructure` for that, so it now leaves
-  pending a delivery it used to acknowledge. The commonest case is a
+  retired and holds no wait on the job, and when its registry is sealed and
+  holds the wait, whose end the registry now refuses: it answered `Ok` in
+  both cases. A `JobAwaitDeliverySink` built with the released constructor
+  `new` answers `JobDeliveryApplyError::Infrastructure` for that, so it now
+  leaves pending a delivery it used to acknowledge. The commonest case is a
   delivery routed before its session was unregistered, for a job the
   session does not await: the unregistered registry holds no wait on it.
   A host that builds its sink for each route sees one pending pass, and
@@ -158,14 +159,18 @@ them.
   REST `TURN_ABANDONED` (HTTP 500), the CLI's failure document
   `PROVIDER_ERROR` with exit status 1, and the MCP server `-32603` with its
   text, as before. The MCP server's answer now also carries the turn error
-  as `data.error`, and `rkat run` prints one more line on stderr that names
-  the binding and the command to sign in. The reason names the binding
+  as `data.error`, and every `rkat` command that reports such a failed turn
+  (`rkat run`, `rkat help`) prints one more line on stderr that names the
+  binding and the command to sign in. The reason names the binding
   alone: it holds no provider text, no auth profile and no account. A
   credential the provider refuses while that record still holds it as
   usable (a rejected API key, for one) keeps `llm_auth_error`, and so does a
   session whose host keeps no such record. A session that runs on a model
-  fallback target answers the reason for the target's binding; a turn that
-  starts on such a target while its credential is not usable is held with
+  fallback target answers the reason for the target's binding, and so does
+  a turn that starts on such a target while its sign-in requires a new one:
+  that turn now ends before any request with this reason, where it was held
+  with `model_fallback_resume_held` (see Changed). A turn that starts on a
+  target the host holds no credential for is held with
   `model_fallback_resume_held`, as before. The run's failed event is
   unchanged and does not carry the requirement: its report names the turn's
   terminal cause, a failed turn whose cause is an LLM failure, as for every
@@ -516,8 +521,9 @@ them.
   with the `aspect_ratio` and `image_size` values (`1K`, `2K`, `4K`) the
   other Gemini image models take. The model is used only when a request
   names it: the Gemini image default stays `gemini-nano-banana-2.1`, a
-  request that names no model is sent as before, and no configuration value
-  selects the new model. Google offers it on the paid tier of the Gemini API
+  request that names no model goes to the default as before, and no
+  configuration value selects the new model. Google offers it on the paid
+  tier of the Gemini API
   only. Not offered through `generate_image`: the model's 8K output, its
   editing additions (transparent backgrounds, layers, masks, upscaling) and
   the Interactions API. No wire type, schema or SDK changes; the image
@@ -752,8 +758,9 @@ them.
   `exchange_refresh_token` and returns the same error inside a
   `TokenRequestFailure`, beside a `TokenRequestProgress`: no connection, no
   response status, or the status the endpoint answered. Both types are open
-  (`#[non_exhaustive]`). The existing functions and `OAuthError` are
-  unchanged.
+  (`#[non_exhaustive]`). The existing functions keep their signatures and
+  `OAuthError` is unchanged; what they answer for a refusal under a success
+  status is under Fixed.
 
 - A mob says which of its members' wakes ended retryable and have not come
   up since. `IdentityEntryView` (`MobHandle::identity_entry`,
@@ -786,7 +793,7 @@ them.
   `SessionToolVisibilityState` and `SessionToolVisibilityDelta` use complete
   records and object-shaped serde. The existing `generated::meerkat` types
   keep their String tuple constructors, `.0`, `From<String>`, `From<&str>`,
-  `Display` and string-shaped serde; their 33 affected carrier APIs remain
+  `Display` and string-shaped serde; their affected carrier APIs remain
   intact. Both projections use the same transition definitions. Opting in
   requires constructing the record fields: no opaque-string conversion or
   automatic stored-data migration is provided. The feature avoids compiling
@@ -946,8 +953,8 @@ them.
     request that sent `"session_events": false`, REST `POST /sessions` and
     `POST /sessions/{id}/messages`, MCP `meerkat_run` and `meerkat_resume`
     unless the call asked for `stream` on a transport that can deliver
-    notifications, and `rkat run` and `rkat resume` with `--output json`,
-    with or without `--stream`.
+    notifications, and `rkat run`, with or without `--resume`, with
+    `--output json`, with or without `--stream`.
     It is written only when a skill was left out, and only on the answers of
     one turn, the first turn after the build that ends with a run result, so
     every other answer is byte for byte what it was. Every request that turn
@@ -956,10 +963,10 @@ them.
     not use it up. A JSON-RPC `keep_alive` create reads it in the answer it
     writes when the build is done, and that answer stands in the turn's
     place: no later answer names the skills again.
-  - `rkat run` and `rkat resume` say it on stderr in the text and HTML
-    outputs, one line for each skill, and still exit 0: a run that streams
-    shows the stream's own `skill failed` line, and a run that does not
-    prints `Warning: preloaded skill <key> was left out, the run went on
+  - `rkat run`, with or without `--resume`, says it on stderr in the text and
+    HTML outputs, one line for each skill, and still exits 0: a run that
+    streams shows the stream's own `skill failed` line, and a run that does
+    not prints `Warning: preloaded skill <key> was left out, the run went on
     without it: <reason>`.
   - Python `RunResult.skill_resolution_failures` and TypeScript
     `RunResult.skillResolutionFailures` hold the list whichever way the call
@@ -1173,9 +1180,9 @@ them.
 - The `skill_resolution_failed` events of a session's build are published
   when the build ends, and the first turn that starts after the build hands
   them to its own caller once, before its other events. Two readers receive
-  events they did not receive before: `rkat run --stream` and
-  `rkat resume --stream` print the stream's `skill failed` line for a
-  `--skill` that does not resolve, and a reader of REST
+  events they did not receive before: `rkat run --stream`, with or without
+  `--resume`, prints the stream's `skill failed` line for a `--skill` that
+  does not resolve, and a reader of REST
   `GET /sessions/{id}/events` receives the event of a build that a
   `POST /sessions/{id}/messages` ran (the server builds a session it does
   not hold live again there). The same holds for any caller of the session
@@ -1474,11 +1481,10 @@ them.
   of the log had built the index before it (a terminal that a start
   publishes from an outbox is one such).
 
-- `meerkat-runtime`: mark the recovery fault-injection types
-  `RecoveryCandidateObservation` and `RecoveryCandidateHook` with `#[doc(hidden)]`.
-  These internal test-support helpers were introduced on main by #3526 and are
-  absent from published 0.9.22. Rust accessibility, fields, method signatures
-  and callback behavior are unchanged.
+- `meerkat-runtime`: the recovery fault-injection types
+  `RecoveryCandidateObservation` and `RecoveryCandidateHook` are marked
+  `#[doc(hidden)]`. They are internal test-support helpers, new in this
+  release: published 0.9.22 has neither.
 
 - A WorkGraph attention target that names a stored session of a mob member
   is classified by the labels the session's document holds, as a live
@@ -1546,8 +1552,10 @@ them.
   What these reads report is the last committed state, so it can be one
   save behind the session. Still waiting for saves in flight: `list(query)`
   and every other read that answers for every session of the realm, a read
-  with an argument of its own (one input's state, one receipt), and every
-  call that changes the session. In memory this costs about 1.3 KB for the
+  with an argument of its own (one input's state, one receipt), the run's
+  candidate document, the session's input states as a whole, the lifecycle
+  of its background operations, and every call that changes the session. In
+  memory this costs about 1.3 KB for the
   status of each session a read or a call has named since the open, nothing
   for a session nothing has asked about, about 0.8 KB for an id that names
   no session once a read or a call names it, and about 4 KB in the status's
@@ -1593,9 +1601,11 @@ them.
   keeps serving until it expires, and the renewal is tried again 30 seconds
   later. Such a turn used to fail on authentication and was not retried.
   Once no valid token is left, the turn fails with a retryable error
-  (network timeout, connection reset, rate limited or server error), which
-  the agent loop retries. A refused renewal still requires a new sign-in
-  and keeps no token serving, and a session build during the outage still
+  (network timeout, connection reset, rate limited, server error, or, for a
+  request that failed another way before any answer, the failure's own
+  words), which the agent loop retries. A refused renewal still requires a
+  new sign-in and keeps no token serving, and a session build during the
+  outage still
   fails as `source_unavailable`. This holds for a session whose own binding
   is the sign-in and for a session that runs on it as a model fallback
   target: a turn that starts on the target while the renewal is pending is
@@ -1642,7 +1652,6 @@ them.
   abandoned. The public generated authority returns a typed refusal without
   changing state, including after recovery from the generated state. Valid
   non-abandoned starts after channel close remain accepted.
-
 
 - The Python and TypeScript SDKs read history rows that hold the system
   notices Core writes after a restart and at a fork. Their history validators
@@ -1693,8 +1702,9 @@ them.
   dropping samples; Rust kernels and stored formats are unchanged.
 
 - A model fallback to a GPT-5.6 or GPT-6 model is committed. A fallback
-  whose target was an OpenAI catalog model that gives its requests a
-  prompt-cache key naming the model (the eleven GPT-5.6 and GPT-6 rows) was
+  whose target was an OpenAI catalog model that gives
+  its requests a prompt-cache key naming the model (the
+  eleven GPT-5.6 and GPT-6 rows of 0.9.22) was
   staged and then skipped with the reason `request_unsupported`, whatever
   the failing model: the retries ran on the failing model, the target was
   never asked, and the turn ended with the failing model's failure. Before
@@ -1817,6 +1827,9 @@ them.
   released then, the wake's build would end under no hold with its names
   judged by nobody, or find no hold and judge its own gate before its
   host's tools exist. The host releases again once the member is live. A
+  release whose read of the member's tools fails, or is not answered within
+  10 seconds, is refused with `MobError::Internal` as well and keeps the
+  hold; the next release judges again. A
   member the mob holds Dormant is released as before, and so is one whose
   waking build has read its hold and left no name (its own gate names no
   tool). A host that
@@ -1884,7 +1897,8 @@ them.
   session it reports to, where the operation stands untouched. The reload
   builds the member again on the same session, and its work reports to that
   session as before. A member bound under its own session is reloaded and
-  retired as before. 0.9.22 has this defect.
+  retired as before. By source 0.9.22 has this defect, and it is older than
+  that release; it was run on the development tree only.
 
 - A mob's start no longer ends `Stopped`, or with a broken member, when one
   member's runtime stops while the start restores the members' bindings. A
@@ -1908,8 +1922,9 @@ them.
   live owner, a stop cleanup that failed and one still running at the bound
   are answered as before. `meerkat-runtime` gains
   `MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`
-  and its answer type `LocalBindingsOrStoppedResidue` for this. 0.9.22 has
-  this defect.
+  and its answer type `LocalBindingsOrStoppedResidue` for this. By source
+  0.9.22 has this defect, and it is older than that release; it was run on
+  the development tree only.
 
 - A respawn whose retirement fails before it starts no longer stops the mob.
   A respawn (`MobHandle::respawn`, `mob/respawn`, the `mob_respawn` tool)
@@ -1970,9 +1985,10 @@ them.
   also when nothing had changed. A send from the member to the controlling
   host between the two steps found no route: the forwarded tool call of the
   entry on the forwarder's re-send. A reply of the controlling host that
-  arrived between the two steps was dropped as from an unknown sender, and
-  the call it answered was sent again only when its attempt's time ran
-  out. The publish now adds first. The trust store answers an add of the
+  arrived between the two steps was dropped as from an untrusted sender, and
+  the call it answered waited out its attempt, at most 45 seconds: after the
+  first attempt it was sent again, after the second it ended as a timeout.
+  The publish now adds first. The trust store answers an add of the
   row it already holds, with the same key, address and privacy, without
   touching it, so a route that did not change is never removed. The row is
   removed and added again only when the store refuses the add, as it does
@@ -2019,8 +2035,9 @@ them.
   authority, and that refusal failed the run (`failed to record requested
   deferred tool authorities`, the generated authority rejecting
   `RequestDeferredTools`; over JSON-RPC the turn was abandoned with
-  `runtime_apply_failure`). 0.9.22 has this defect. The
-  load now asks the session's visibility owner which deferred names it backs
+  `runtime_apply_failure`). By source 0.9.22 has this defect, and it is
+  older than that release; it was run on the development tree only. The load
+  now asks the session's visibility owner which deferred names it backs
   and answers such a name with the released reason `temporarily_unavailable`:
   the other names of the same load are judged as before, the run goes on,
   and the same load in the model's next step is accepted, because the
@@ -2035,7 +2052,7 @@ them.
 
 - The public `meerkat-machine-kernels` `test-oracle` feature now evaluates
   `MobMachine::RevokeHost` instead of reporting an unknown helper, as it did
-  in 0.9.22. The oracle follows the existing production guard: pending or
+  through 0.9.22. The oracle follows the existing production guard: pending or
   resolved kickoff custody for the host blocks revocation, regardless of
   binding generation.
 
@@ -2188,13 +2205,13 @@ them.
     persistence bundle they were opened with, as `rkat` and `rkat-rpc` do,
     so the service of each of the four states the realm of its bundle.
 
-- WorkGraph attention reads what a listed session was built as: when a
-  session service lists more than one session under a mob member's `mob_id`
-  and `agent_identity` labels, a listed session counts as the member's by
-  its typed member binding (the new provided
-  `SessionService::read_mob_member_binding`), no longer by the labels. A
-  session the service does not list yet, one that is still being created,
-  is bound by the labels its creator passed, as before.
+- WorkGraph attention reads what a listed session was built as: a session that
+  a session service lists under a mob member's `mob_id` and `agent_identity`
+  labels counts as the member's by its typed member binding (the new provided
+  `SessionService::read_mob_member_binding`), no longer by the labels, whether
+  it is the only session listed under them or one of several. A session the
+  service does not list yet, one that is still being created, is bound by the
+  labels its creator passed, as before.
 
 - On a GPT Live voice channel, a typed message no longer makes the previous
   spoken request run again when the voice model then hands off with nothing
@@ -2332,7 +2349,7 @@ them.
   through a route built then (see Changed). A registration the session has
   by then is told the job's end. If the session still has none, the
   delivery is acknowledged as any delivery for a session without a
-  registration is. The two removals are in the source since 0.9.0 (the
+  registration is. The two removals are in the source since 0.8.0 (the
   archive's) and 0.9.6 (the settlement's).
 
 - JSON-RPC: an occurrence of a schedule under `skip_if_running` is skipped
@@ -2357,19 +2374,21 @@ them.
   policy. The state says what this process runs: a session that another
   process runs still probes ready here. Not changed: for a mob member
   target and for an identity target no host's probe answers busy, so
-  `skip_if_running` skips nothing there. By source the probe and the
-  state it reads have had this form since 0.8.42; the defect was run on
-  the development tree only. No wire, schema or SDK type changes.
+  `skip_if_running` skips nothing there. By source the probe has had this
+  form since 0.5.1 and the state it reads since before 0.8.42; the defect
+  was run on the development tree only. No wire, schema or SDK type changes.
 
 - A stop and resume of a mob in one process no longer answers an internal
   error when the mob has an owner and an external member. An external
   member is bound to a peer process and to no local session; it is spawned
   under a session its host supplies, and that session owns the member's
-  operation. A mob has an owner when it was created for a session. After a
-  stop, a resume on the same handle bound the member's operation a second
-  time, under the mob's owner. A peer has one live operation binding, and
-  the one the member's spawn had reserved was still live, so the second
-  binding was refused and the resume answered
+  operation. A mob has an owner when it was created for a session, or, from
+  this release, when its host gave it one
+  (`MobHandle::ensure_owner_bridge_session`, which the shared host bind
+  calls; see Added). After a stop, a resume on the same handle bound the
+  member's operation a second time, under the mob's owner. A peer has one
+  live operation binding, and the one the member's spawn had reserved was
+  still live, so the second binding was refused and the resume answered
   `internal error: member peer '<id>' is already bound to a different or
   exact placed lifecycle operation`. The member stayed on the roster,
   MobMachine held no restore failure for it, and a retirement after the
@@ -2501,7 +2520,8 @@ them.
 - JSON-RPC: a `turn/start` for a session created with
   `"initial_turn": "deferred"` is no longer answered `-32001` (`session not
   found`) when it arrives while the session's first `turn/start` is still
-  building the session. 0.9.22 has this defect: the first turn takes the
+  building the session. 0.9.22 has this defect, and by source it is older
+  than that release (not run on an earlier one): the first turn takes the
   staged session's capacity, and until its build has made the session live
   a second request found neither, although the session existed and was
   listed, so a caller read the answer as a lost session. Such a request now
@@ -2575,10 +2595,11 @@ them.
   the session list took `is_active` from the session's stored runtime state,
   and no stored state says that a run is under way: a run is a fact of the
   live session alone. So `session/list`, `GET /sessions`, the MCP server's
-  session list and the Rust `list` and `session_summary` answered `is_active:
-  false` for a session in the middle of a run, while `session/read` of that
-  session answered `true`. The list and the summary now take the flag from the
-  session's live actor, as a read does that the live session answers: `true`
+  session list and the Rust `list` answered `is_active: false` for a session
+  in the middle of a run, while `session/read` of that session answered
+  `true`. The list, and the `session_summary` this release adds (see Added),
+  take the flag from the session's live actor, as a read does that the live
+  session answers: `true`
   while this process runs a turn of the session and `false` otherwise, also
   for a session that another process runs. The flag costs no read of the store
   and waits for no save, so a summary still answers at once while the
@@ -2692,7 +2713,7 @@ them.
   recovery paths leave such a registration (a session task that ended by a
   fault, a failed hot-swap rollback, a restore over a registration without
   an owner), and the build step and the guard are in the source since
-  0.9.0. Three refusals of this kind remain. A registration kept after its
+  0.7.0. Three refusals of this kind remain. A registration kept after its
   session's task ended by a fault inside a turn that carried an allow list
   of tools (`allowed_tools`), or after a turn that could not clear its
   list, still holds that list, and a build whose tools lack one of its
@@ -2710,7 +2731,8 @@ them.
   name, on a kept registration and at a cold start, as before.
 
 - A run no longer fails when the model asks `tool_catalog_load` for a name
-  the session holds a load of from another source. 0.9.22 has this defect:
+  the session holds a load of from another source. 0.9.22 has this defect,
+  and by source it is older than that release (not run on an earlier one):
   after a live change of the mounted tools that put a same-name tool of
   another source behind the catalog in place of one the session had
   loaded, the load accepted the name and the run failed (`failed to record
@@ -2727,6 +2749,19 @@ them.
   as the entry above says), and on `held_by_another_source` the model
   should not retry the name. A session that had not loaded the name loads
   the other source's tool as usual.
+
+- Rust hosts that call `Session::externalize_media` themselves: a media scan
+  whose future the caller dropped between two rows is resolved before the next
+  scan begins, as a change from the lowest row it could have changed. Until
+  now the next scan's report decided for both: a report of no change restored
+  what the transcript buffer knew of the rows before the dropped scan although
+  that scan had changed rows, and a report of a change at a later row kept a
+  committed boundary the dropped scan may have rewritten. A host with its own
+  calls and its own dropped futures could meet either outcome. A stock host is
+  not exposed by an interrupt, a run stop or a requeue stop: each discards the
+  buffer whose scan it dropped, and a wait for the store's fence drops no scan
+  (run on 0.9.22 and on this release, on a SQLite realm, on the in-memory
+  store and on a host store realm).
 
 ### Upgrade notes
 
@@ -2846,8 +2881,8 @@ them.
   written by this release is read by 0.9.22 as before.
 
 - A configuration that defines `gpt-6.3-astra` itself (a
-  `[models."gpt-6.3-astra"]` entry in a realm or project configuration or
-  in a mob definition, for example because you ran the model before the
+  `[models."gpt-6.3-astra"]` entry in a realm, project or user configuration
+  or in a mob definition, for example because you ran the model before the
   catalog listed it) must drop that entry when upgrading. Model ids are
   unique across the catalog, `[models.<id>]` entries and self-hosted
   models, and the catalog now has the id (see Added): a registry with a
@@ -2859,9 +2894,10 @@ them.
   built) and the two ways to take an entry out. Without the entry the
   catalog row serves the model with its own limits and effort levels, and
   the request changes form. Through an entry of your own, which cannot
-  declare reasoning, a request carried no `reasoning` member and no
-  `include` member. Through the catalog row it states a reasoning effort
-  (`medium` when none is named), asks for a reasoning summary
+  declare reasoning, a request to OpenAI's API that set no reasoning override
+  of its own carried no `reasoning` member and did not ask for
+  `reasoning.encrypted_content`. Through the catalog row it states a
+  reasoning effort (`medium` when none is named), asks for a reasoning summary
   (`summary: "auto"`) and asks for `reasoning.encrypted_content`. After
   going back to 0.9.22 the catalog has no such row again, and the model
   needs the entry back. (The refusal is pinned by a row for this id, and

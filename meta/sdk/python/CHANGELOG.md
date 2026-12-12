@@ -38,11 +38,13 @@ All notable changes to the Python SDK are documented here.
   limit. `MemoryEventLogConfig` has the three fields after its two
   existing ones, and the keyword form
   `event_log(storage="memory", max_events=...)` sends them too.
-  - The declaration sends only what was named: `unbounded=False` sends
+  - The typed declaration sends only what was named: `unbounded=False` sends
     nothing, as leaving it out does.
-  - A limit that is not a positive integer, an `unbounded` that is not a
-    bool, and `unbounded=True` beside a limit raise `ValueError` when the
+  - A limit that is not a positive integer, an `unbounded` that is not a bool,
+    and `unbounded=True` beside a limit raise `ValueError` when the typed
     declaration is made.
+  - The keyword form sends its keys as they are written, and the SDK checks
+    none of them: `unbounded=False` is sent there, and names the key.
   - A gateway reads the three keys when it lists the `event_log_retention`
     feature capability (`EVENT_LOG_RETENTION`,
     `supports_event_log_retention`). An earlier gateway ignores them and
@@ -84,7 +86,10 @@ All notable changes to the Python SDK are documented here.
   that keeps its state directory on storage that moves between machines can
   now keep the key pairs with it: a restored member's comms endpoint must
   match the one its state recorded, and a start that does not find the key
-  pairs brings every restored member up broken. An empty path is a
+  pairs brings every restored member up broken. Turning it on, or changing it,
+  for members whose key pairs are elsewhere brings each of them up broken at
+  the next start: copy their per-session directories into
+  `<path>/.rkat/session_comms_identity` first. An empty path is a
   `ValueError`. The TypeScript builder has the same method,
   `sessionIdentityConfigRoot(path)`.
 - `AgentSpec.display_group` and `AgentSet.display_group`: an agent's display
@@ -182,6 +187,18 @@ All notable changes to the Python SDK are documented here.
     value that is no function before it starts a gateway.
   - An older gateway that answers `meta/init` once sends no phases, so the
     handler is never called.
+- `StatusResult.retrying_members`, with `RetryingMember` (`member_id`,
+  `kind`): the members whose last wake ended for a cause that clears on its
+  own and that have not come up since, as `meta/status` names them. Such a
+  member is not broken; it serves nothing until a wake of it ends live. The
+  list is empty when the gateway names none, and for a gateway that predates
+  the field. `kind` is the kind of the failure, never its text
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved), and a later gateway may name another
+  kind. `StatusResult.retrying_members_error` is the gateway's text when it
+  could not list them, and `None` otherwise: an error text beside an empty
+  list means the list is unknown, not empty. The TypeScript SDK has the same
+  two members as `retryingMembers` and `retryingMembersError`.
 
 ### Changed
 
@@ -208,13 +225,13 @@ All notable changes to the Python SDK are documented here.
   is read as a member id. The change is the gateway's; the SDK sends what
   it sent.
 - `init_deadline(seconds)` no longer fails an init that the gateway settled
-  while the event loop that runs `connect()` was busy. The deadline is
-  noticed on that loop. Held by other work (blocking code in a task of the
-  host, or an `on_init_progress` handler), the loop noticed it late, after
-  the settlement had arrived, and `connect()` still raised
-  `InitOutcomeUnknownError` and asked the gateway to shut down. An init that
-  has settled by the time the deadline is noticed is now reported as it
-  settled, `ready` or `failed`.
+  while the event loop that runs `connect()` was busy. The deadline is noticed
+  on that loop. Held by other work (blocking code in a task of the host), the
+  loop noticed it late, after the settlement had arrived, and `connect()`
+  still raised `InitOutcomeUnknownError` and asked the gateway to shut down.
+  An init that has settled by the time the deadline is noticed is now reported
+  as it settled, `ready` or `failed`, also when an `on_init_progress` handler
+  holds the loop.
 
 ## 0.9.22
 

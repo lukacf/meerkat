@@ -743,7 +743,7 @@ function startMockConsoleServer(options = {}) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
             jsonrpc: "2.0", id: rpcId,
-            result: payload.method === "meta/workgraph/snapshot" ? options.workGraphSnapshot : { events: [] },
+            result: payload.method === "meta/workgraph/snapshot" ? options.workGraphSnapshot : { events: options.workGraphEvents ?? [], truncated: false },
           }));
           return;
         }
@@ -1940,7 +1940,11 @@ async function runLargeWorkGraphProof() {
   ]);
   await withWorkbench({ width: 1620, height: 940 }, {
     sidebarAgents: agents, holdTimelineStream: true,
-    workGraphSnapshot: { items, edges: dense, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 0 },
+    workGraphSnapshot: { items, edges: dense, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 200 },
+    workGraphEvents: Array.from({ length: 200 }, (_, i) => ({
+      kind: i % 2 ? "item_updated" : "item_created", seq: i + 1,
+      item_id: items[i % 20].id, at: new Date(now - (200 - i) * 1000).toISOString(),
+    })),
   }, async page => {
     const id = name => page.getByTestId(name);
     await id("nav:workgraph").click();
@@ -1951,6 +1955,34 @@ async function runLargeWorkGraphProof() {
     await map.waitFor();
     assert.equal(await active(), "task-1");
     assert.ok(await map.locator("*").count() < 700, "DOM must not grow with all the edges or pages");
+    await id("workgraph-activity-read").click();
+    const activity = id("workgraph-activity");
+    await activity.waitFor();
+    assert.equal(await activity.locator(".workgraph-event").count(), 20);
+    const events = id("workgraph-activity-drawer");
+    const find = events.getByLabel("Search work events", { exact: true });
+    await find.fill("updated");
+    await events.getByLabel("Next work events", { exact: true }).click();
+    const update = activity.locator("button.workgraph-event").nth(11);
+    assert.equal(await update.getAttribute("data-seq"), "138");
+    await update.press("Enter");
+    await id("workgraph-graph-detail").waitFor();
+    await page.keyboard.press("Escape");
+    await events.waitFor();
+    assert.equal(await find.inputValue(), "updated");
+    assert.equal(await update.getAttribute("data-seq"), "138");
+    await page.setViewportSize({ width: 560, height: 320 });
+    await page.waitForFunction(() => {
+      const row = document.activeElement;
+      const rect = row.getBoundingClientRect();
+      return row.dataset.seq === "138" && row.contains(document.elementFromPoint(
+        rect.x + rect.width / 2, rect.y + rect.height / 2,
+      ));
+    });
+    await page.keyboard.press("Escape");
+    await events.waitFor({ state: "hidden" });
+    assert.ok(await id("workgraph-activity-all").evaluate(button => document.activeElement === button));
+    await page.setViewportSize({ width: 1620, height: 940 });
     await map.getByRole("button", { name: "Impact", exact: true }).click();
     const impact = id("workgraph-impact");
     const sources = impact.locator(".work-impact__trace");

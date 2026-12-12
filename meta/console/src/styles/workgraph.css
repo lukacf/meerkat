@@ -522,7 +522,7 @@
 
 /* === Drawer (selected item or goal, or the activity) ================= */
 
-.workgraph-drawer { display: contents; }
+.workgraph-drawer, .workgraph-activity-host:not([hidden]) { display: contents; }
 .workgraph-drawer .cc-drawer__body { container: work-details / inline-size; }
 .workgraph-drawer .record-pages .record-pages__filters { top: var(--_cc-drawer-offset, 0px); }
 .workgraph-drawer .record-pages .record-pages__filters,
@@ -922,14 +922,23 @@ button.workgraph-drawer__link-title:focus-visible {
   padding: 2px var(--_cc-panel-pad-x) 4px;
 }
 .workgraph-event .cc-row__title {
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: 12.5px;
+  line-height: 1.4;
   font-weight: 400;
 }
-/* Activity rows have no lead mark: no empty lead column either. */
 .workgraph-event.cc-row {
-  grid-template-columns: minmax(12ch, 1fr) auto auto;
-  grid-template-areas: "main meta actions";
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "main meta";
+  gap: 8px;
+  padding-block: 8px;
 }
+.workgraph-event .cc-row__meta { align-self: start; }
+.workgraph-event__time { display: flex; align-items: center; gap: 3px; line-height: 17px; }
+.workgraph-event .workgraph-event__open { width: 14px; height: 14px; transform: rotate(-90deg); }
+.workgraph-history__warning { margin: 0; color: var(--_cc-warning-ink); font-size: 12px; }
+.workgraph-history .record-pages__filters { padding-inline: 0; }
 .workgraph-drawer .workgraph-event.cc-row {
   padding-left: 0;
   padding-right: 0;

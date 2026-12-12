@@ -39,7 +39,7 @@ describe("DetailDrawer", () => {
       disconnect = disconnect;
     });
     try {
-      const view = render(<DetailDrawer title="Delivery terms" testId="drawer">Work</DetailDrawer>);
+      const view = render(<DetailDrawer title="Delivery terms" testId="drawer"><button>Review</button></DetailDrawer>);
       const root = view.getByTestId("drawer");
       const heading = root.querySelector(".cc-drawer__head")!;
       const resize = (target: Element, blockSize: number) => ({
@@ -48,9 +48,14 @@ describe("DetailDrawer", () => {
       report([resize(root, 520), resize(heading, 74.4)]);
       expect(root.hasAttribute("data-pinned-heading")).toBe(true);
       expect(root.style.getPropertyValue("--_cc-drawer-offset")).toBe("75px");
+      const action = view.getByRole("button", { name: "Review" });
+      action.scrollIntoView = vi.fn();
+      action.focus();
       report([resize(heading, 230)]);
+      expect(action.scrollIntoView).not.toHaveBeenCalled();
       expect(root.hasAttribute("data-pinned-heading")).toBe(false);
       report([resize(root, 156), resize(heading, 48)]);
+      expect(action.scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
       expect(root.style.getPropertyValue("--_cc-drawer-offset")).toBe("0px");
       report([resize(root, 440)]);
       expect(root.hasAttribute("data-pinned-heading")).toBe(true);

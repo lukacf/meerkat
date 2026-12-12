@@ -838,7 +838,7 @@ function activityOffer(activity: WorkGraphActivityState, onRead: (() => void) | 
         {activity.state === "failed" ? "Activity could not be read." : "Not read yet."}
       </span>
       {onRead ? (
-        <Button size="sm" variant="ghost" data-testid="workgraph-activity-read" onClick={onRead}>
+        <Button size="sm" variant="ghost" className="workgraph-strip__read" data-testid="workgraph-activity-read" onClick={onRead}>
           {activity.state === "failed" ? "Try again" : "Show activity"}
         </Button>
       ) : null}
@@ -880,14 +880,23 @@ function ActivityStrip({
   const minute = Math.floor(now / 60_000);
   const days = React.useMemo(() => workGraphActivityDays(events, minute * 60_000, 7), [events, minute]);
   const latest = events.slice(0, 2);
-  const offer = activityOffer(activity, onRead);
+  const offer = activityOffer(activity, onRead && (() => {
+    onShowAll();
+    onRead();
+  }));
   if (offer) {
     return (
       <div className="workgraph-strip is-unread" data-testid="workgraph-activity-strip">
         <div className="workgraph-strip__chart">
           <span className="workgraph-strip__label">Activity</span>
         </div>
-        <div className="workgraph-strip__latest">{offer}</div>
+        <div className="workgraph-strip__latest">
+          {showingAll ? (
+            <Button size="sm" variant="ghost" className="workgraph-strip__all" aria-pressed onClick={onShowAll}>
+              Hide activity
+            </Button>
+          ) : offer}
+        </div>
       </div>
     );
   }
@@ -902,6 +911,9 @@ function ActivityStrip({
         </span>
       </div>
       <div className="workgraph-strip__latest">
+        {activity.state === "failed" ? (
+          <span className="workgraph-history__warning" role="status">Refresh failed</span>
+        ) : null}
         {latest.length === 0 ? <span className="workgraph-strip__none">{noActivityText(activity)}</span> : latest.map((event, index) => (
           <span key={`${event.seq ?? index}`} className="workgraph-strip__event">
             <span className="workgraph-strip__sentence">{workGraphEventSentence(event, { titleOf, directory })}</span>
@@ -1029,6 +1041,7 @@ export function WorkGraphPanel({
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const returnRow = React.useRef<HTMLButtonElement | null>(null);
+  const eventRow = React.useRef<HTMLButtonElement | null>(null);
   // A dependency link can move us to a different outline page. Return
   // to the current item, even if the original opener is still mounted
   // (a goal heading repeats on every page of a large goal).
@@ -1037,9 +1050,11 @@ export function WorkGraphPanel({
     setSelectedId(null);
   };
   React.useLayoutEffect(() => {
-    const button = returnRow.current;
+    if (selectedId) return;
+    const button = eventRow.current?.isConnected ? eventRow.current : returnRow.current;
+    eventRow.current = null;
     returnRow.current = null;
-    if (!selectedId && button?.isConnected) {
+    if (button?.isConnected) {
       button.focus({ preventScroll: true });
       button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
@@ -1101,7 +1116,10 @@ export function WorkGraphPanel({
   const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId: string | null) => {
     setSelectedId(itemId);
-    if (itemId) setActivityOpen(false);
+    if (itemId) {
+      eventRow.current = null;
+      setActivityOpen(false);
+    }
   };
   // An item's dependencies, opened from its drawer. They are a picture, so
   // the drawer gives way where it does not sit beside the picture: on a pane
@@ -1109,6 +1127,10 @@ export function WorkGraphPanel({
   // all of it. Where there is room the drawer stays beside it. A card of the
   // picture opens its item's drawer again.
   const showDependencies = (itemId: string | null) => {
+    if (itemId) {
+      setActivityOpen(false);
+      eventRow.current = null;
+    }
     if (itemId !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
     setFocusChoice(itemId);
   };
@@ -1349,7 +1371,10 @@ export function WorkGraphPanel({
     <WorkGraphActivityList
       events={data.events}
       titleOf={titleOf}
-      onSelectItem={(itemId) => select(itemId)}
+      onSelectItem={(itemId, row) => {
+        eventRow.current = row;
+        setSelectedId(itemId);
+      }}
       testId="workgraph-activity"
     />
   );
@@ -1360,10 +1385,16 @@ export function WorkGraphPanel({
     ? <p className="workgraph__activity-offer">{activityUnread}</p>
     : (
       <>
-        {data.events.length ? activityList : <EmptyState inline title={noActivityText(activity)} />}
-        {data.events.length && activity.cut ? (
-          <p className="workgraph__activity-note">Newer activity may exist than was read.</p>
+        {activity.state === "failed" ? (
+          <p className="workgraph-history__warning" role="status">
+            Refresh failed. Showing activity from the last successful read
+            {activity.readAt !== null ? <> · <RelativeTime value={new Date(activity.readAt).toISOString()} /></> : null}
+          </p>
         ) : null}
+        {data.events.length && activity.cut ? (
+          <p className="workgraph__activity-note">The most recent events may be missing.</p>
+        ) : null}
+        {data.events.length ? activityList : <EmptyState inline title={noActivityText(activity)} />}
       </>
     );
 
@@ -1471,10 +1502,11 @@ export function WorkGraphPanel({
             activity={activity}
             onRead={readActivity}
             titleOf={titleOf}
-            showingAll={activityOpen && !selected}
+            showingAll={activityOpen}
             onShowAll={() => {
+              eventRow.current = null;
               setSelectedId(null);
-              setActivityOpen((open) => !(open && !selected));
+              setActivityOpen(open => !open);
             }}
           />
         )}

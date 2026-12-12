@@ -243,14 +243,25 @@ export function DetailDrawer({
     let height = 0;
     let head = 0;
     const observer = new ResizeObserver(entries => {
+      let resized = false;
       for (const entry of entries) {
         const size = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
         if (entry.target === header) head = size;
-        if (entry.target === drawer) height = size;
+        if (entry.target === drawer) {
+          resized = height > 0 && size > 0;
+          height = size;
+        }
       }
       const pin = head > 0 && head <= height / 3 && height - head >= 220;
       drawer.toggleAttribute("data-pinned-heading", pin);
       drawer.style.setProperty("--_cc-drawer-offset", pin ? `${Math.ceil(head)}px` : "0px");
+      // A focused field or result can leave the viewport after rotation,
+      // a pane resize, or the on-screen keyboard opening. The initial
+      // heading focus must never pull a manually scrolled drawer back up.
+      const active = drawer.ownerDocument.activeElement;
+      if (resized && active && active !== headingRef.current && drawer.contains(active)) {
+        active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
     });
     observer.observe(drawer);
     observer.observe(header);

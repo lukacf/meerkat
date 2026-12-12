@@ -387,29 +387,52 @@ export function WorkGraphActivityList({
   events: readonly WorkGraphWireEvent[];
   titleOf: (itemId: string) => string | undefined;
   limit?: number;
-  onSelectItem?: (itemId: string) => void;
+  onSelectItem?: (itemId: string, row: HTMLButtonElement | null) => void;
   testId?: string;
 }): React.JSX.Element {
   const directory = useAgentDirectory();
-  const shown = typeof limit === "number" ? events.slice(0, limit) : events;
+  const describe = React.useCallback((event: WorkGraphWireEvent) =>
+    workGraphEventSentence(event, { titleOf, directory }), [titleOf, directory]);
+  const shown = React.useMemo(() => typeof limit === "number" ? events.slice(0, limit) : events, [events, limit]);
+  const { section, filters, visible, range } = useRecordPages(shown, describe, {
+    size: 20,
+    label: onSelectItem ? "work events" : "item events",
+    testId: onSelectItem ? "workgraph-activity-search" : "workgraph-item-events-search",
+    placeholder: "Search activity",
+  });
+
   return (
-    <RowList className="workgraph-activity" testId={testId}>
-      {shown.map((event, index) => {
-        const sentence = workGraphEventSentence(event, { titleOf, directory });
-        const itemId = workGraphEventItemId(event);
-        return (
-          <ListRow
-            key={`${event.seq ?? index}`}
-            dense
-            className="workgraph-event"
-            title={sentence}
-            titleAttr={sentence}
-            onActivate={onSelectItem && itemId && titleOf(itemId) ? () => onSelectItem(itemId) : undefined}
-            meta={<RelativeTime value={event.at} />}
-          />
-        );
-      })}
-    </RowList>
+    <div className="workgraph-history record-pages" ref={section}>
+      {filters}
+      <RowList className="workgraph-activity" testId={testId}>
+        {visible.map((event, index) => {
+          const sentence = describe(event);
+          const itemId = workGraphEventItemId(event);
+          const open = onSelectItem && itemId && titleOf(itemId) ? () => {
+            const row = section.current?.querySelectorAll<HTMLButtonElement>(".workgraph-event")[index];
+            onSelectItem(itemId, row ?? null);
+          } : undefined;
+          return (
+            <ListRow
+              key={event.seq ?? range.start + index}
+              dense
+              className="workgraph-event"
+              title={sentence}
+              titleAttr={sentence}
+              onActivate={open}
+              dataAttributes={{ "data-seq": event.seq?.toString() }}
+              meta={(
+                <span className="workgraph-event__time">
+                  <RelativeTime value={event.at} title={formatAbsoluteTime(event.at)} />
+                  {open ? <KitGlyph name="chevron" className="workgraph-event__open" /> : null}
+                </span>
+              )}
+            />
+          );
+        })}
+      </RowList>
+      {!visible.length && shown.length ? <EmptyState inline title="No matching activity" /> : null}
+    </div>
   );
 }
 
@@ -602,24 +625,26 @@ function ItemActivity({ events, activity, itemId, titleOf }: {
       </p>
     );
   }
-  if (own.length === 0) {
-    return (
-      <p className="workgraph-drawer__empty">
-        {activity?.cut
-          ? "No activity for this item in what was read; the read did not reach the newest events."
-          : "No activity in the recent window."}
-      </p>
-    );
-  }
   return (
     <>
-      <WorkGraphActivityList events={own} titleOf={titleOf} limit={all ? undefined : 5} />
+      {activity?.state === "failed" ? (
+        <p className="workgraph-history__warning" role="status">
+          Refresh failed. Showing activity from the last successful read.
+        </p>
+      ) : null}
+      {activity?.cut ? <p className="workgraph-drawer__empty">The most recent events may be missing.</p> : null}
+      {own.length ? (
+        <WorkGraphActivityList key={all ? "all" : "latest"} events={own} titleOf={titleOf} limit={all ? undefined : 5} />
+      ) : (
+        <p className="workgraph-drawer__empty">
+          {activity?.cut ? "No activity for this item in the events shown." : "No activity in the recent window."}
+        </p>
+      )}
       {own.length > 5 ? (
         <Button size="sm" variant="ghost" className="workgraph-drawer__more" onClick={() => setAll((value) => !value)}>
           {all ? "Show fewer" : `Show all ${own.length}`}
         </Button>
       ) : null}
-      {activity?.cut ? <p className="workgraph-drawer__empty">Newer activity may exist than was read.</p> : null}
     </>
   );
 }
@@ -1324,9 +1349,24 @@ export function WorkGraphGraphView({
     return <EmptyState inline title="No work items yet" />;
   }
 
-  const drawer = selectedId ? (
+  // An item opened from Activity sits above it. Keep the event list
+  // mounted so Back preserves the search, page and reading position.
+  const drawer = selectedId || aside ? (
     <div className="workgraph-drawer" data-testid="workgraph-drawer">
-      <WorkItemDrawer
+      {aside ? (
+        <div className="workgraph-activity-host" hidden={Boolean(selectedId)}>
+          <DetailDrawer
+            testId={aside.testId}
+            title={aside.title}
+            headingLevel={4}
+            mark={<KitGlyph name="clock" />}
+            onClose={aside.onClose}
+          >
+            {aside.content}
+          </DetailDrawer>
+        </div>
+      ) : null}
+      {selectedId ? <WorkItemDrawer
         model={model}
         itemId={selectedId}
         events={events}
@@ -1339,6 +1379,7 @@ export function WorkGraphGraphView({
         onFollow={onSelect ? follow : undefined}
         onFocus={onFocus && graph.focus?.id !== selectedId ? onFocus : undefined}
         returnFocus={() => {
+          if (aside) return;
           if (trace) {
             const button = detailTarget.current;
             if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
@@ -1349,19 +1390,7 @@ export function WorkGraphGraphView({
             else mainRef.current?.querySelector<HTMLElement>(".work-map")?.focus();
           } else graphRef.current?.focusNode(selectedId);
         }}
-      />
-    </div>
-  ) : aside ? (
-    <div className="workgraph-drawer" data-testid="workgraph-drawer">
-      <DetailDrawer
-        testId={aside.testId}
-        title={aside.title}
-        headingLevel={4}
-        mark={<KitGlyph name="clock" />}
-        onClose={aside.onClose}
-      >
-        {aside.content}
-      </DetailDrawer>
+      /> : null}
     </div>
   ) : null;
 
@@ -1522,7 +1551,7 @@ export function WorkGraphGraphView({
           else aside?.onClose();
         }}
         persistKey="workgraph"
-        backLabel="Back to the graph"
+        backLabel={selectedId && aside ? "Back to activity" : "Back to the graph"}
         testId="workgraph-graph-layout"
       />
     </div>
@@ -1533,19 +1562,26 @@ export function WorkGraphGraphView({
  * while the drawer takes over. Restore the opening position once the map
  * is visible again. On resize track keyboard focus across both layouts. */
 function useMapPosition(main: React.RefObject<HTMLDivElement | null>, active: boolean, drawer: boolean) {
-  const saved = React.useRef<{ target: HTMLElement; top: number } | null>(null);
+  const saved = React.useRef<{ target: HTMLElement; top: number; activity: boolean } | null>(null);
   React.useLayoutEffect(() => {
-    if (!active || drawer) return;
+    if (drawer) return;
     const root = main.current;
     const panel = root?.closest<HTMLElement>(".workgraph");
     if (!root || !panel) return;
     const position = saved.current;
     saved.current = null;
-    if (position && root.contains(position.target) && !position.target.closest("[hidden]")) {
-      panel.scrollTop = position.top;
-      position.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (position) {
+      // The first read replaces "Show activity" with the loaded count.
+      const target = position.activity
+        ? root.querySelector<HTMLElement>(".workgraph-strip__all, .workgraph-strip button")
+        : position.target;
+      if (target && root.contains(target) && !target.closest("[hidden]")) {
+        panel.scrollTop = position.top;
+        if (position.activity) target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
     }
-    if (typeof ResizeObserver === "undefined") return;
+    if (!active || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       const focused = root.ownerDocument.activeElement;
       if (focused && root.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
@@ -1557,9 +1593,11 @@ function useMapPosition(main: React.RefObject<HTMLDivElement | null>, active: bo
   }, [active, drawer, main]);
 
   return (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!active || drawer || !(event.target instanceof Element)) return;
-    const target = event.target.closest<HTMLElement>(".work-map__item, .workgraph-strip__all");
-    const panel = target?.closest<HTMLElement>(".workgraph");
-    if (target && panel) saved.current = { target, top: panel.scrollTop };
+    if (drawer || !(event.target instanceof Element)) return;
+    const activity = event.target.closest<HTMLElement>(".workgraph-strip__all, .workgraph-strip__read");
+    const target = activity ?? (active && event.target.closest<HTMLElement>(".work-map__item"));
+    if (!target) return;
+    const panel = target.closest<HTMLElement>(".workgraph");
+    if (panel) saved.current = { target, top: panel.scrollTop, activity: Boolean(activity) };
   };
 }

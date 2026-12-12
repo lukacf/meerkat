@@ -410,6 +410,31 @@ describe("WorkGraph panel activity", () => {
     expect(view.getByTestId("workgraph-activity-reread")).toBeTruthy();
   });
 
+  it("keeps the previous page and marks it stale on a failed refresh", () => {
+    const events = Array.from({ length: 60 }, (_, i) => event(60 - i, i % 2 ? "tag" : "build"));
+    const activity = { state: "read", cut: false, readAt: Date.now() } as const;
+    const { view, update } = mount(workingSet({ events, activity }));
+    const rows = () => view.getByTestId("workgraph-activity").querySelectorAll(".workgraph-event");
+    expect(rows()).toHaveLength(20);
+    fireEvent.change(view.getByLabelText("Search work events"), { target: { value: "commit" } });
+    fireEvent.click(view.getByLabelText("Next work events"));
+    expect(rows()).toHaveLength(10);
+    expect(rows()[0].getAttribute("data-seq")).toBe("19");
+    update(workingSet({ events, activity: { ...activity, state: "failed" } }));
+    expect(view.container.textContent).toContain("Refresh failed");
+    expect(rows()[0].getAttribute("data-seq")).toBe("19");
+    fireEvent.click(rows()[0]);
+    const drawer = view.getByTestId("workgraph-drawer");
+    expect(drawer.textContent).toContain("Refresh failed");
+    fireEvent.click(view.getByText("Show all 30"));
+    fireEvent.change(view.getByLabelText("Search item events"), { target: { value: "absent" } });
+    expect(drawer.textContent).toContain("No matching activity");
+    fireEvent.click(view.getByText("Show fewer"));
+    expect(drawer.querySelectorAll(".workgraph-event")).toHaveLength(5);
+    update(workingSet({ events, activity }));
+    expect(view.container.textContent).not.toContain("Refresh failed");
+  });
+
   it("never says no activity for a read that was cut", () => {
     const { view } = mount(workingSet({ activity: { state: "read", cut: true, readAt: Date.now() } }));
     expect(view.container.textContent).toContain("Activity was not read in full.");

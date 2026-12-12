@@ -33695,14 +33695,22 @@ function DetailDrawer({
     let height = 0;
     let head = 0;
     const observer = new ResizeObserver((entries) => {
+      let resized = false;
       for (const entry of entries) {
         const size = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
         if (entry.target === header) head = size;
-        if (entry.target === drawer) height = size;
+        if (entry.target === drawer) {
+          resized = height > 0 && size > 0;
+          height = size;
+        }
       }
       const pin = head > 0 && head <= height / 3 && height - head >= 220;
       drawer.toggleAttribute("data-pinned-heading", pin);
       drawer.style.setProperty("--_cc-drawer-offset", pin ? "".concat(Math.ceil(head), "px") : "0px");
+      const active = drawer.ownerDocument.activeElement;
+      if (resized && active && active !== headingRef.current && drawer.contains(active)) {
+        active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
     });
     observer.observe(drawer);
     observer.observe(header);
@@ -98256,23 +98264,42 @@ function WorkGraphActivityList({
   testId
 }) {
   const directory = useAgentDirectory();
-  const shown = typeof limit === "number" ? events.slice(0, limit) : events;
-  return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RowList, { className: "workgraph-activity", testId, children: shown.map((event, index3) => {
-    const sentence3 = workGraphEventSentence(event, { titleOf, directory });
-    const itemId2 = workGraphEventItemId(event);
-    return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
-      ListRow,
-      {
-        dense: true,
-        className: "workgraph-event",
-        title: sentence3,
-        titleAttr: sentence3,
-        onActivate: onSelectItem && itemId2 && titleOf(itemId2) ? () => onSelectItem(itemId2) : void 0,
-        meta: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RelativeTime, { value: event.at })
-      },
-      "".concat(event.seq ?? index3)
-    );
-  }) });
+  const describe3 = import_react113.default.useCallback((event) => workGraphEventSentence(event, { titleOf, directory }), [titleOf, directory]);
+  const shown = import_react113.default.useMemo(() => typeof limit === "number" ? events.slice(0, limit) : events, [events, limit]);
+  const { section, filters, visible, range } = useRecordPages(shown, describe3, {
+    size: 20,
+    label: onSelectItem ? "work events" : "item events",
+    testId: onSelectItem ? "workgraph-activity-search" : "workgraph-item-events-search",
+    placeholder: "Search activity"
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "workgraph-history record-pages", ref: section, children: [
+    filters,
+    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RowList, { className: "workgraph-activity", testId, children: visible.map((event, index3) => {
+      const sentence3 = describe3(event);
+      const itemId2 = workGraphEventItemId(event);
+      const open = onSelectItem && itemId2 && titleOf(itemId2) ? () => {
+        const row = section.current?.querySelectorAll(".workgraph-event")[index3];
+        onSelectItem(itemId2, row ?? null);
+      } : void 0;
+      return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+        ListRow,
+        {
+          dense: true,
+          className: "workgraph-event",
+          title: sentence3,
+          titleAttr: sentence3,
+          onActivate: open,
+          dataAttributes: { "data-seq": event.seq?.toString() },
+          meta: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "workgraph-event__time", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RelativeTime, { value: event.at, title: formatAbsoluteTime(event.at) }),
+            open ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(KitGlyph, { name: "chevron", className: "workgraph-event__open" }) : null
+          ] })
+        },
+        event.seq ?? range.start + index3
+      );
+    }) }),
+    !visible.length && shown.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(EmptyState, { inline: true, title: "No matching activity" }) : null
+  ] });
 }
 function ItemCopyIcon({ name: name2 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(CopyGlyph, { state: name2 === "i-check" ? "copied" : "idle" });
@@ -98368,13 +98395,11 @@ function ItemActivity({ events, activity: activity2, itemId: itemId2, titleOf })
   if (activity2 && activity2.readAt === null && activity2.state !== "read") {
     return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity2.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
   }
-  if (own9.length === 0) {
-    return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-drawer__empty", children: activity2?.cut ? "No activity for this item in what was read; the read did not reach the newest events." : "No activity in the recent window." });
-  }
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(WorkGraphActivityList, { events: own9, titleOf, limit: all2 ? void 0 : 5 }),
-    own9.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own9.length) }) : null,
-    activity2?.cut ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-drawer__empty", children: "Newer activity may exist than was read." }) : null
+    activity2?.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-history__warning", role: "status", children: "Refresh failed. Showing activity from the last successful read." }) : null,
+    activity2?.cut ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-drawer__empty", children: "The most recent events may be missing." }) : null,
+    own9.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(WorkGraphActivityList, { events: own9, titleOf, limit: all2 ? void 0 : 5 }, all2 ? "all" : "latest") : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "workgraph-drawer__empty", children: activity2?.cut ? "No activity for this item in the events shown." : "No activity in the recent window." }),
+    own9.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own9.length) }) : null
   ] });
 }
 function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, items, doneBy, canManage, handlers: handlers2, onSelect, onFollow, onFocus, returnFocus }) {
@@ -98916,43 +98941,47 @@ function WorkGraphGraphView({
   if (model.items.size === 0) {
     return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(EmptyState, { inline: true, title: "No work items yet" });
   }
-  const drawer = selectedId ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
-    WorkItemDrawer,
-    {
-      model,
-      itemId: selectedId,
-      events,
-      activity: activity2,
-      items,
-      doneBy,
-      canManage,
-      handlers: handlers2,
-      onSelect,
-      onFollow: onSelect ? follow : void 0,
-      onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
-      returnFocus: () => {
-        if (trace) {
-          const button = detailTarget.current;
-          if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
-          else mainRef.current?.querySelector(".work-map--focus .work-links__center button")?.focus();
-        } else if (overview) {
-          const button = returnTarget.current;
-          if (button?.isConnected) button.focus({ preventScroll: true });
-          else mainRef.current?.querySelector(".work-map")?.focus();
-        } else graphRef.current?.focusNode(selectedId);
+  const drawer = selectedId || aside ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: [
+    aside ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "workgraph-activity-host", hidden: Boolean(selectedId), children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      DetailDrawer,
+      {
+        testId: aside.testId,
+        title: aside.title,
+        headingLevel: 4,
+        mark: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(KitGlyph, { name: "clock" }),
+        onClose: aside.onClose,
+        children: aside.content
       }
-    }
-  ) }) : aside ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
-    DetailDrawer,
-    {
-      testId: aside.testId,
-      title: aside.title,
-      headingLevel: 4,
-      mark: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(KitGlyph, { name: "clock" }),
-      onClose: aside.onClose,
-      children: aside.content
-    }
-  ) }) : null;
+    ) }) : null,
+    selectedId ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      WorkItemDrawer,
+      {
+        model,
+        itemId: selectedId,
+        events,
+        activity: activity2,
+        items,
+        doneBy,
+        canManage,
+        handlers: handlers2,
+        onSelect,
+        onFollow: onSelect ? follow : void 0,
+        onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
+        returnFocus: () => {
+          if (aside) return;
+          if (trace) {
+            const button = detailTarget.current;
+            if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
+            else mainRef.current?.querySelector(".work-map--focus .work-links__center button")?.focus();
+          } else if (overview) {
+            const button = returnTarget.current;
+            if (button?.isConnected) button.focus({ preventScroll: true });
+            else mainRef.current?.querySelector(".work-map")?.focus();
+          } else graphRef.current?.focusNode(selectedId);
+        }
+      }
+    ) : null
+  ] }) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onClickCapture: rememberPosition, onKeyDown: (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview) return;
     if (selectedId) onSelect?.(null);
@@ -99091,7 +99120,7 @@ function WorkGraphGraphView({
         else aside?.onClose();
       },
       persistKey: "workgraph",
-      backLabel: "Back to the graph",
+      backLabel: selectedId && aside ? "Back to activity" : "Back to the graph",
       testId: "workgraph-graph-layout"
     }
   ) });
@@ -99099,17 +99128,21 @@ function WorkGraphGraphView({
 function useMapPosition(main, active, drawer) {
   const saved = import_react113.default.useRef(null);
   import_react113.default.useLayoutEffect(() => {
-    if (!active || drawer) return;
+    if (drawer) return;
     const root4 = main.current;
     const panel = root4?.closest(".workgraph");
     if (!root4 || !panel) return;
     const position3 = saved.current;
     saved.current = null;
-    if (position3 && root4.contains(position3.target) && !position3.target.closest("[hidden]")) {
-      panel.scrollTop = position3.top;
-      position3.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (position3) {
+      const target = position3.activity ? root4.querySelector(".workgraph-strip__all, .workgraph-strip button") : position3.target;
+      if (target && root4.contains(target) && !target.closest("[hidden]")) {
+        panel.scrollTop = position3.top;
+        if (position3.activity) target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
     }
-    if (typeof ResizeObserver === "undefined") return;
+    if (!active || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       const focused = root4.ownerDocument.activeElement;
       if (focused && root4.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
@@ -99120,10 +99153,12 @@ function useMapPosition(main, active, drawer) {
     return () => observer.disconnect();
   }, [active, drawer, main]);
   return (event) => {
-    if (!active || drawer || !(event.target instanceof Element)) return;
-    const target = event.target.closest(".work-map__item, .workgraph-strip__all");
-    const panel = target?.closest(".workgraph");
-    if (target && panel) saved.current = { target, top: panel.scrollTop };
+    if (drawer || !(event.target instanceof Element)) return;
+    const activity2 = event.target.closest(".workgraph-strip__all, .workgraph-strip__read");
+    const target = activity2 ?? (active && event.target.closest(".work-map__item"));
+    if (!target) return;
+    const panel = target.closest(".workgraph");
+    if (panel) saved.current = { target, top: panel.scrollTop, activity: Boolean(activity2) };
   };
 }
 
@@ -99453,7 +99488,7 @@ function activityOffer(activity2, onRead) {
   }
   return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
-    onRead ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity2.state === "failed" ? "Try again" : "Show activity" }) : null
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__read", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity2.state === "failed" ? "Try again" : "Show activity" }) : null
   ] });
 }
 function noActivityText(activity2) {
@@ -99473,11 +99508,14 @@ function ActivityStrip({
   const minute = Math.floor(now3 / 6e4);
   const days = import_react114.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
   const latest = events.slice(0, 2);
-  const offer = activityOffer(activity2, onRead);
+  const offer = activityOffer(activity2, onRead && (() => {
+    onShowAll();
+    onRead();
+  }));
   if (offer) {
     return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
       /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "workgraph-strip__latest", children: offer })
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
     ] });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
@@ -99492,6 +99530,7 @@ function ActivityStrip({
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-strip__latest", children: [
+      activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-history__warning", role: "status", children: "Refresh failed" }) : null,
       latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity2) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "workgraph-strip__event", children: [
         /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
         " \xB7 ",
@@ -99609,14 +99648,17 @@ function WorkGraphPanel({
   const [viewChoice, setViewChoice] = import_react114.default.useState(workGraphViewModeMemory);
   const [selectedId, setSelectedId] = import_react114.default.useState(null);
   const returnRow = import_react114.default.useRef(null);
+  const eventRow2 = import_react114.default.useRef(null);
   const closeOutlineDrawer = () => {
     returnRow.current = listRef.current?.querySelector('button[aria-current="true"]') ?? null;
     setSelectedId(null);
   };
   import_react114.default.useLayoutEffect(() => {
-    const button = returnRow.current;
+    if (selectedId) return;
+    const button = eventRow2.current?.isConnected ? eventRow2.current : returnRow.current;
+    eventRow2.current = null;
     returnRow.current = null;
-    if (!selectedId && button?.isConnected) {
+    if (button?.isConnected) {
       button.focus({ preventScroll: true });
       button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
@@ -99666,9 +99708,16 @@ function WorkGraphPanel({
   const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId2) => {
     setSelectedId(itemId2);
-    if (itemId2) setActivityOpen(false);
+    if (itemId2) {
+      eventRow2.current = null;
+      setActivityOpen(false);
+    }
   };
   const showDependencies = (itemId2) => {
+    if (itemId2) {
+      setActivityOpen(false);
+      eventRow2.current = null;
+    }
     if (itemId2 !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
     setFocusChoice(itemId2);
   };
@@ -99845,14 +99894,24 @@ function WorkGraphPanel({
     {
       events: data.events,
       titleOf,
-      onSelectItem: (itemId2) => select(itemId2),
+      onSelectItem: (itemId2, row) => {
+        eventRow2.current = row;
+        setSelectedId(itemId2);
+      },
       testId: "workgraph-activity"
     }
   );
   const activityUnread = activityOffer(activity2, readActivity);
   const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
-    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) }),
-    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "workgraph__activity-note", children: "Newer activity may exist than was read." }) : null
+    activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("p", { className: "workgraph-history__warning", role: "status", children: [
+      "Refresh failed. Showing activity from the last successful read",
+      activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
+        " \xB7 ",
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() })
+      ] }) : null
+    ] }) : null,
+    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "workgraph__activity-note", children: "The most recent events may be missing." }) : null,
+    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) })
   ] });
   let content3;
   if (data.denied) {
@@ -99951,10 +100010,11 @@ function WorkGraphPanel({
             activity: activity2,
             onRead: readActivity,
             titleOf,
-            showingAll: activityOpen && !selected,
+            showingAll: activityOpen,
             onShowAll: () => {
+              eventRow2.current = null;
               setSelectedId(null);
-              setActivityOpen((open) => !(open && !selected));
+              setActivityOpen((open) => !open);
             }
           }
         ),
@@ -111856,7 +111916,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5b2fe1b8b577".trim() : "";
+  const named = true ? "4ce0ba4e497e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

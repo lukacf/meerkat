@@ -671,10 +671,9 @@ make release-dry-run
 With the repository prerequisites installed, the release hook regenerates the
 workspace per-crate BUILD files and stages all tracked `BUILD.bazel` files,
 including `crates/meta-store-conformance/BUILD.bazel`. Keep the generator `--check`
-command as verification. Tag
-the exact merged main commit only after the release PR and push-to-main CI on
-that exact commit are green, and the candidate has been accepted as described
-below.
+command as verification. Tag the exact merged main commit only after the
+release PR and push-to-main CI on that commit are green and the release owner
+has selected the core candidate as described below.
 
 In the repository that holds Meta beside the other products, the hook also
 runs the in-repo pin check on the bumped tree before it stages. When that check
@@ -703,7 +702,13 @@ run counts when its attestation shows every failure in rows Meta does not
 depend on, such as a Connect-only row), and emits
 an immutable run/attempt/tier/artifact/digest selection
 backed by signed provenance and outer/inner executable hashes. Save the
-selections outside the repo and obtain consumer acceptance against those bytes.
+selections unchanged outside the repo.
+
+**No external sign-off is required for any tier, platform or archive.**
+`accepted-candidate` identifies the release owner's selection of verified
+artifacts. If ahead of schedule, you may invite downstream users to check
+those artifacts in parallel. Never delay tagging, promotion, publication or
+asset recovery to find a tester or wait for a response.
 
 The release owner then tags the same source as `meta-vX.Y.Z` (Meta's own
 tag line, independent of Core's `vX.Y.Z`) and invokes

@@ -54,6 +54,140 @@ fn read_workflow(path: &Path) -> serde_json::Value {
         .unwrap_or_else(|e| panic!("cannot parse {} as YAML: {e}", path.display()))
 }
 
+fn check_live_gate_phase_budgets(job: &serde_json::Value) -> Result<(), String> {
+    let steps = job["steps"].as_array().ok_or("missing live gate steps")?;
+    let phase = |id: &str| {
+        steps
+            .iter()
+            .position(|step| step["id"] == id)
+            .ok_or_else(|| format!("missing live gate phase {id}"))
+    };
+    let build_index = phase("build")?;
+    let report_index = phase("build_report")?;
+    let scenario_index = phase("scenarios")?;
+    if !(build_index < report_index && report_index < scenario_index) {
+        return Err("build, unfinished-build report and scenarios must run in order".into());
+    }
+    let build = &steps[build_index];
+    let report = &steps[report_index];
+    let scenarios = &steps[scenario_index];
+    if job["timeout-minutes"] != 300
+        || build["timeout-minutes"] != 180
+        || scenarios["timeout-minutes"] != 90
+    {
+        return Err("reserve 180 build + 90 scenario + 30 setup/report minutes".into());
+    }
+    for step in [build, scenarios] {
+        if !step["continue-on-error"].is_null()
+            || step["env"]["BUILDBUDDY_OUTPUT_BASE"] != "${{ runner.temp }}/live-gate-bazel"
+            || !step["env"]["BUILDBUDDY_OUTPUT_LANE"].is_null()
+            || !step["env"]["BUILDBUDDY_BAZEL_CONFIG"].is_null()
+        {
+            return Err("a phase must not mask failure or override the shared action graph".into());
+        }
+    }
+    if !build["env"]["OPENAI_API_KEY"].is_null() || !job["env"]["OPENAI_API_KEY"].is_null() {
+        return Err("provider credentials belong only to the scenario phase".into());
+    }
+    if build["if"] != "steps.classify.outputs.live == 'true'"
+        || scenarios["if"]
+            != "steps.classify.outputs.live == 'true' && steps.build.outcome == 'success'"
+        || report["if"]
+            != "always() && steps.classify.outputs.live == 'true' && steps.build.outcome != 'success'"
+    {
+        return Err(
+            "only a successful build admits scenarios; all unfinished builds get a report".into(),
+        );
+    }
+    let build_run = build["run"].as_str().ok_or("missing build command")?;
+    let scenario_run = scenarios["run"]
+        .as_str()
+        .ok_or("missing scenario command")?;
+    let cohort = "for scenario in 97 98 99 100 101 102 103 104 105 106 107; do";
+    if !build_run.contains(cohort)
+        || !scenario_run.contains(cohort)
+        || !build_run.contains("scripts/buildbuddy-dev e2e-smoke-turbo-s-build \"${targets[@]}\"")
+        || !build_run.contains("exit \"$build_exit\"")
+        || build_run.contains("live-gate-verdict")
+    {
+        return Err(
+            "prebuild the exact scenario cohort and retain a separate build outcome".into(),
+        );
+    }
+    let invocation = scenario_run
+        .lines()
+        .find(|line| line.contains("scripts/buildbuddy-dev "))
+        .ok_or("missing scenario invocation")?;
+    if !invocation.contains("e2e-smoke-turbo-s \"${targets[@]}\" --check_up_to_date")
+        || invocation.contains("--nobuild")
+        || invocation.contains("--check_tests_up_to_date")
+    {
+        return Err(
+            "the scenario phase must execute tests while refusing non-test build actions".into(),
+        );
+    }
+    let report_run = report["run"].as_str().ok_or("missing build report")?;
+    if !report_run.contains("BUILD NOT FINISHED")
+        || !report_run.contains("scenarios NOT RUN; no scenario verdict")
+        || !report_run.contains("$GITHUB_STEP_SUMMARY")
+    {
+        return Err("an unfinished build must be reported without a scenario verdict".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn live_gate_has_separate_build_and_scenario_budgets() {
+    let workflow = read_workflow(&workflow_yml_path("live-gate.yml"));
+    check_live_gate_phase_budgets(&workflow["jobs"]["live-gate"])
+        .expect("Live gate must reserve its full scenario budget after the build");
+}
+
+#[test]
+fn live_gate_budget_contract_rejects_broken_handoffs() {
+    let workflow = read_workflow(&workflow_yml_path("live-gate.yml"));
+    let original = &workflow["jobs"]["live-gate"];
+    check_live_gate_phase_budgets(original).expect("valid baseline");
+    for (phase, field, value) in [
+        ("build", "timeout-minutes", serde_json::json!(90)),
+        ("scenarios", "timeout-minutes", serde_json::Value::Null),
+        ("build", "continue-on-error", serde_json::json!(true)),
+        ("scenarios", "if", serde_json::json!("always()")),
+        ("build_report", "if", serde_json::json!("success()")),
+        (
+            "build",
+            "env",
+            serde_json::json!({"OPENAI_API_KEY": "secret"}),
+        ),
+        (
+            "scenarios",
+            "env",
+            serde_json::json!({"BUILDBUDDY_OUTPUT_BASE": "other"}),
+        ),
+        (
+            "scenarios",
+            "run",
+            serde_json::json!("scripts/buildbuddy-dev e2e-smoke-turbo-s --nobuild"),
+        ),
+    ] {
+        let mut mutant = original.clone();
+        let step = mutant["steps"]
+            .as_array_mut()
+            .expect("steps")
+            .iter_mut()
+            .find(|step| step["id"] == phase)
+            .expect("phase");
+        step[field] = value;
+        assert!(
+            check_live_gate_phase_budgets(&mutant).is_err(),
+            "accepted broken {phase}.{field}"
+        );
+    }
+    let mut mutant = original.clone();
+    mutant["timeout-minutes"] = serde_json::json!(90);
+    assert!(check_live_gate_phase_budgets(&mutant).is_err());
+}
+
 fn check_exclusivity_step_environments(job: &serde_json::Value) -> Result<(), String> {
     let steps = job["steps"].as_array().ok_or("missing exclusivity steps")?;
     let expected = serde_json::json!({

@@ -21,6 +21,7 @@ Common lanes:
   e2e-fast, e2e-system      Run deterministic e2e lanes.
   e2e-live, e2e-smoke       Run live-provider lanes when keys are configured.
   e2e-smoke-turbo-s         Run sharded live smoke on BuildBuddy RBE.
+  e2e-smoke-turbo-s-build   Build that same cohort without running scenarios.
   e2e-auth                  Run release-grade auth smoke lane.
   workspace-fast            Run the Cargo-fast-equivalent Bazel suite.
   fmt-static                Run static formatting/source gates.
@@ -203,6 +204,9 @@ case "${lane}" in
   e2e-smoke)
     e2e_smoke_test_filter >/dev/null
     run_bazel_with_extra e2e-smoke-rbe
+    ;;
+  e2e-smoke-turbo-s-build)
+    run_bazel_with_extra e2e-smoke-turbo-s-build-rbe
     ;;
   e2e-smoke-turbo-s|smoke-turbo-s)
     # The Bazel command owns and prints this cohort's retry policy. Keep

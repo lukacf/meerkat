@@ -697,6 +697,12 @@ struct ScopePinnedWorkGraphTools {
     realm_id: String,
     namespace: String,
     plane: ToolPlane,
+    /// The mob of the member whose build carries these tools, where the
+    /// build names one: an offer of that member to an agent key that holds
+    /// a name alone names a member of this mob
+    /// ([`offer_with_the_acceptor_by_member_id`]). `None` for the factory
+    /// default, and for a build that names no mob.
+    mob_id: Option<meerkat_mob::MobId>,
 }
 
 /// Whose WorkGraph tools a [`ScopePinnedWorkGraphTools`] stands in front of.
@@ -746,6 +752,7 @@ impl ScopePinnedWorkGraphTools {
             realm_id: service.default_realm_id().to_string(),
             namespace: service.default_namespace().as_str().to_string(),
             plane: ToolPlane::FactoryDefault,
+            mob_id: None,
         }
     }
 
@@ -753,11 +760,13 @@ impl ScopePinnedWorkGraphTools {
     /// the admission of that mob's runtime. `service` is the mob's scoped
     /// service, which the occupancy check reads; the calls themselves go to
     /// `tools`, so whatever the member's own surface answers it still
-    /// answers.
+    /// answers. `mob_id` is the mob the build names for its member, where
+    /// it names one.
     fn over_member_tools(
         tools: Arc<dyn meerkat_core::AgentToolDispatcher>,
         service: &WorkGraphService,
         admission: WorkGraphAdmissionSlot,
+        mob_id: Option<meerkat_mob::MobId>,
     ) -> Self {
         Self {
             inner: tools,
@@ -766,6 +775,7 @@ impl ScopePinnedWorkGraphTools {
             realm_id: service.default_realm_id().to_string(),
             namespace: service.default_namespace().as_str().to_string(),
             plane: ToolPlane::Member,
+            mob_id,
         }
     }
 
@@ -840,7 +850,8 @@ impl ScopePinnedWorkGraphTools {
             // No admission is taken and nothing is judged here: the
             // acceptor is named by member id, and the inner surface decides
             // the offer as it decides one that named the member id.
-            return Ok((None, offer_with_the_acceptor_by_member_id(name, pinned)?));
+            let offer = offer_with_the_acceptor_by_member_id(self.mob_id.as_ref(), name, pinned)?;
+            return Ok((None, offer));
         }
         if name != "workgraph_attention_reassign" || !witnessed {
             return Ok((None, pinned));
@@ -1006,18 +1017,23 @@ const NO_BINDABLE_MEMBER_DENIAL: &str = "workgraph_member_not_bindable";
 const ORDER_OFFER_TOOL: &str = "workgraph_order_offer";
 
 /// The arguments of a member's `workgraph_order_offer` with the acceptor
-/// named by member id: where the acceptor is Core's local designation of a
-/// mob member, its key is written with the member id that the key's member
-/// part names
+/// named by member id: where the acceptor is Core's local designation of
+/// an owner by an agent key that names a member, its key is written with
+/// the member id
 /// ([`crate::rpc::work_order_methods::acceptor_by_member_id`]), so Core
 /// pins the order under the key the member acts by. An agent knows a
 /// colleague by its name, and a name that is no member id (`team:alice`)
-/// names the member seated under the id the name rule gives it.
+/// names the member seated under the id the name rule gives it. Two
+/// spellings of the key are read: a key of the mob's agent form, whose
+/// member part is the name, and an agent key that holds the name alone,
+/// which names a member of `mob`, the mob of the member that offers.
 ///
 /// Every other offer forwards with the bytes it was made with, and so do
 /// arguments this function cannot read: the inner surface answers them. It
-/// reads the acceptor's own words and nothing else, and refuses nothing.
+/// reads the acceptor's own words and the offering member's mob, and
+/// refuses nothing.
 fn offer_with_the_acceptor_by_member_id(
+    mob: Option<&meerkat_mob::MobId>,
     name: &str,
     pinned: Box<serde_json::value::RawValue>,
 ) -> Result<Box<serde_json::value::RawValue>, meerkat_core::ToolError> {
@@ -1026,7 +1042,7 @@ fn offer_with_the_acceptor_by_member_id(
     };
     let Some(acceptor) = args
         .get("acceptor")
-        .and_then(crate::rpc::work_order_methods::acceptor_by_member_id)
+        .and_then(|acceptor| crate::rpc::work_order_methods::acceptor_by_member_id(mob, acceptor))
     else {
         return Ok(pinned);
     };
@@ -1339,9 +1355,18 @@ impl MemberWorkGraphTools {
         let Some(build) = req.build.as_mut() else {
             return;
         };
+        // The mob the build names for its member: a member's offer to an
+        // agent key that holds a name alone names a member of that mob.
+        let mob_id = build
+            .mob_member_binding
+            .as_ref()
+            .map(|binding| meerkat_mob::MobId::from(binding.mob_id.as_str()));
         if self.of_a_hosted_mob(build) {
             if let Some(tools) = build.workgraph_tools.take() {
-                build.workgraph_tools = Some(Arc::new(HostedMemberWorkGraphTools { inner: tools }));
+                build.workgraph_tools = Some(Arc::new(HostedMemberWorkGraphTools {
+                    inner: tools,
+                    mob_id,
+                }));
             }
             return;
         }
@@ -1361,6 +1386,7 @@ impl MemberWorkGraphTools {
                 tools,
                 &service,
                 self.admission_slot(),
+                mob_id,
             )));
         }
     }
@@ -1391,11 +1417,14 @@ impl MemberWorkGraphTools {
 /// without a goal's attention in the turn: the host makes both changes for
 /// that mob with its own WorkGraph methods. A `workgraph_order_offer` has
 /// its acceptor named by member id, as on a member of the launch mob
-/// ([`offer_with_the_acceptor_by_member_id`]). Every other call reaches the
-/// member's own surface with the bytes it was made with, and the catalog
-/// is the member's own.
+/// ([`offer_with_the_acceptor_by_member_id`]): an agent key that holds a
+/// name alone names a member of this member's own mob (`mob_id`). Every
+/// other call reaches the member's own surface with the bytes it was made
+/// with, and the catalog is the member's own.
 struct HostedMemberWorkGraphTools {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
+    /// The mob the build names for its member.
+    mob_id: Option<meerkat_mob::MobId>,
 }
 
 impl HostedMemberWorkGraphTools {
@@ -1418,12 +1447,14 @@ impl HostedMemberWorkGraphTools {
     /// acceptor named by member id, and `None` for every other call, which
     /// forwards as it was made.
     fn forwarded_args(
+        &self,
         call: &meerkat_core::types::ToolCallView<'_>,
     ) -> Result<Option<Box<serde_json::value::RawValue>>, meerkat_core::ToolError> {
         if call.name != ORDER_OFFER_TOOL {
             return Ok(None);
         }
-        offer_with_the_acceptor_by_member_id(call.name, call.args.to_owned()).map(Some)
+        offer_with_the_acceptor_by_member_id(self.mob_id.as_ref(), call.name, call.args.to_owned())
+            .map(Some)
     }
 }
 
@@ -1448,7 +1479,7 @@ impl meerkat_core::AgentToolDispatcher for HostedMemberWorkGraphTools {
         if let Some(refusal) = Self::refusal(call.name) {
             return Err(refusal);
         }
-        let Some(forwarded) = Self::forwarded_args(&call)? else {
+        let Some(forwarded) = self.forwarded_args(&call)? else {
             return self.inner.dispatch(call).await;
         };
         self.inner
@@ -1468,7 +1499,7 @@ impl meerkat_core::AgentToolDispatcher for HostedMemberWorkGraphTools {
         if let Some(refusal) = Self::refusal(call.name) {
             return Err(refusal);
         }
-        let Some(forwarded) = Self::forwarded_args(&call)? else {
+        let Some(forwarded) = self.forwarded_args(&call)? else {
             return self.inner.dispatch_with_context(call, context).await;
         };
         self.inner

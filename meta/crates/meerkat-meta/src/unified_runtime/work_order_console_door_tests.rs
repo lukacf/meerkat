@@ -1545,6 +1545,105 @@ async fn an_offer_to_a_member_hidden_from_the_caller_is_answered_as_every_accept
     desk.host.shutdown().await;
 }
 
+/// An agent key that holds a name alone (Core's local designation, with no
+/// mob before the name) names the member of the door's mob that the name
+/// names, so an offer that spells its acceptor so meets the checks the
+/// member's own key meets. A member hidden from the caller is answered as a
+/// name no member holds is, in every byte, and nothing is written. A member
+/// the caller sees takes the offer under its own key, with its seat. A
+/// caller who sees a member private to a person is refused by what it is.
+#[tokio::test]
+async fn an_agent_key_that_holds_a_name_alone_meets_the_checks_the_members_own_key_meets() {
+    let desk = desk().await;
+    desk.seat("clerk").await;
+    desk.seat_private("confidant").await;
+    let by_a_bare_key =
+        |name: &str| json!({ "kind": "local", "key": { "kind": "agent", "id": name } });
+
+    // A member hidden from the caller.
+    let held = desk
+        .item_held_by(MANAGER, "an item the manager holds")
+        .await;
+    let to_nobody = desk
+        .ask(MANAGER, OFFER, offer_to("ghost", &held, "to-a-member"))
+        .await;
+    assert_eq!(
+        error(&to_nobody)["data"],
+        json!({"kind": "authority_not_live"}),
+        "{to_nobody}"
+    );
+    let mut hidden = offer_to("ghost", &held, "to-a-member");
+    hidden["acceptor"] = by_a_bare_key("confidant");
+    let answer = desk.ask(MANAGER, OFFER, hidden).await;
+    assert_eq!(
+        answer, to_nobody,
+        "a hidden member named by a bare agent key is answered as a name no member holds"
+    );
+    assert!(
+        desk.offered_by(MANAGER).await.is_empty(),
+        "no refused offer wrote an order"
+    );
+
+    // A member the caller sees: the same key commits, and the order is the
+    // member's.
+    let mut seen = offer_to("ghost", &held, "to-a-member");
+    seen["acceptor"] = by_a_bare_key("clerk");
+    let to_the_clerk = desk.ask(MANAGER, OFFER, seen).await;
+    assert_eq!(
+        result(&to_the_clerk)["outcome"],
+        "committed",
+        "{to_the_clerk}"
+    );
+    let offered = desk.offered_by(MANAGER).await;
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(
+        offered[0]["acceptor"]["key"],
+        serde_json::to_value(member_key(&desk.mob_id, "clerk")).expect("the member's key"),
+        "the order is stored under the member's own key: {offered:?}"
+    );
+    assert!(
+        offered[0]["acceptor"]["seat"].is_object(),
+        "the acceptor is pinned to the member's seat: {offered:?}"
+    );
+
+    // A member private to a person, to callers who see it.
+    let of_the_root = desk
+        .item_held_by(ROOT, "an item the administrator holds")
+        .await;
+    let mut private = offer_to("ghost", &of_the_root, "root-offers-by-a-bare-key");
+    private["acceptor"] = by_a_bare_key("confidant");
+    let seen = [
+        (
+            "the administrator",
+            desk.ask(ROOT, OFFER, private.clone()).await,
+        ),
+        (
+            "the host's own door",
+            stdio(&desk.host, OFFER, private).await,
+        ),
+    ];
+    for (who, refused) in &seen {
+        assert_eq!(
+            (
+                &error(refused)["code"],
+                &error(refused)["data"]["kind"],
+                &error(refused)["data"]["member"],
+            ),
+            (
+                &json!(-32602),
+                &json!("private_member_workgraph_target"),
+                &json!("confidant"),
+            ),
+            "{who} sees the private member and is refused an offer to it by what it is: {refused}"
+        );
+    }
+    assert!(
+        desk.offered_by(ROOT).await.is_empty(),
+        "no offer to the private member wrote an order"
+    );
+    desk.host.shutdown().await;
+}
+
 /// The owner key of the person `email` as a console caller.
 fn principal_of(email: &str) -> Value {
     json!({"kind": "principal", "id": email})

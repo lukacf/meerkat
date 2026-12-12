@@ -498,6 +498,7 @@ path-classifier-selftest-classifiers:
 	@bash scripts/tests/require_python_test.sh
 	@bash scripts/tests/require_bash_test.sh
 	@bash scripts/tests/live_gate_selftest.sh
+	@bash scripts/tests/catalog_rows_changed_selftest.sh
 	@node scripts/ci-action-pins-selftest.mjs
 	@node scripts/buildbuddy-edge-changes-selftest.mjs
 	@node scripts/rust-source-text-selftest.mjs

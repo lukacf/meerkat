@@ -784,21 +784,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   placeholder edge, where it was an empty report. In the default bootstrap
   mode the roster's reconcile and a gateway's start go on past a refused
   unwire of one kind of edge: a wire the topology no longer names between a
-  placed agent and an agent of the gateway itself, both still served (listed
+  placed agent and an agent that runs in the gateway's own process (not
+  placed, and not bound to an external runtime), both still served (listed
   in the roster, or served from their record in the mob's identity store).
   The identities' outcomes stand, the edge stays wired, and the failure is
   reported on the host's error hook (`reconcile_incomplete`) and in the
   gateway's log. The answer of `meta/reconcile_identity` does not list it;
   `meta/reconcile_edges` does. Not changed: what the mob refuses; a refused
-  unwire between two local agents, or between two placed agents, still
-  fails the roster's reconcile (`-32603`) and the start, since that wire
-  still delivers, also in a pass that meets a refused unwire of the first
-  kind as well; so does, for the roster's reconcile, a refused unwire of an
-  edge whose agent the roster stopped listing; an unwire that does not
-  answer within its bound still ends the reconcile with its error; a flow
-  run's start, which reconciles the edges when the topology names any, still
-  fails on a refused unwire; and the lazy bootstrap modes, which log any
-  failed edge reconcile and go on, still report nothing on the hook.
+  unwire between two local agents, between two placed agents (either wire
+  still delivers), or to an agent bound to an external runtime still fails
+  the roster's reconcile (`-32603`) and the start, also in a pass that
+  meets a refused unwire of the first kind as well; so does, for the
+  roster's reconcile, a refused unwire of an edge whose agent the roster
+  stopped listing; an unwire that does not answer within its bound still
+  ends the reconcile with its error; a flow run's start, which reconciles
+  the edges when the topology names any, still fails on a refused unwire;
+  and the lazy bootstrap modes, which log any failed edge reconcile and go
+  on, still report nothing on the hook.
 - A work order can be offered to a member by its name where the name is no
   member id. A member id starts with an ASCII letter or `_` and holds ASCII
   letters, digits, `-` and `_`. A member whose name has another shape (a

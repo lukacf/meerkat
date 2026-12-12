@@ -493,6 +493,9 @@ interface IdentityLog extends IdentityLogCore {
   /// runtime has an EventLogStore (we'll fetch backfill); `false`
   /// once we've observed `available: false` (SSE is the only source).
   hasServerLog: boolean | null;
+  /// A turn ended with this conversation closed. The live frames are
+  /// already in the log. Fetch any extra saved records when opened.
+  reconcileOnOpen?: boolean;
   oldestTimelineCursor?: string;
   latestTimelineCursor?: string;
   olderHistoryExhausted?: boolean;
@@ -2895,6 +2898,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setLoadingHistory((current) =>
       current[normalized] ? current : { ...current, [normalized]: true },
     );
+    const log = getOrCreateLog(normalized);
+    const deferred = log.reconcileOnOpen;
+    log.reconcileOnOpen = false;
     const request = (async () => {
       const { page } = await queryIdentityTimelinePage(normalized, {
         mode: "recent",
@@ -2902,9 +2908,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         automatic: options.automatic,
       });
       reconcileServerLog(normalized, page.frames, page.available);
-      if (options.clearPhase) recomputePhaseForIdentity(normalized);
       forceRender();
-    })().finally(() => {
+    })().catch(error => {
+      if (deferred) log.reconcileOnOpen = true;
+      throw error;
+    }).finally(() => {
       delete timelineFetchInFlightRef.current[normalized];
       setLoadingHistory((current) => {
         if (!current[normalized]) return current;
@@ -3653,6 +3661,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
 
   function recomputePhaseForIdentity(identity: string): boolean {
+    if (!findChatTargetFor(identity)) return false;
     const frames = framesAfterIdleWatermark(
       getSortedFrames(identity),
       identityLogRef.current[identity]?.idleSettledThrough,
@@ -5777,8 +5786,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const scheduleHistoryRefresh = React.useCallback(
     (identity: string) => {
       clearTimeout(refreshTimersRef.current[identity]);
+      const log = getOrCreateLog(identity);
+      // A colony-wide stream can carry hundreds of workers finishing
+      // together. Their events already feed the ledger and the live log.
+      // Only a docked chat or a pending send needs a fresh page now.
+      if (!findChatTargetFor(identity) && !pendingStackRef.current[identity]?.length) {
+        delete refreshTimersRef.current[identity];
+        if (log.hasServerLog !== false) log.reconcileOnOpen = true;
+        return;
+      }
       refreshTimersRef.current[identity] = window.setTimeout(async () => {
-        const log = getOrCreateLog(identity);
+        delete refreshTimersRef.current[identity];
+        if (identityLogRef.current[identity] !== log) return;
         // No event log on this runtime — SSE is the canonical source,
         // there's nothing to backfill.
         if (log.hasServerLog === false) {
@@ -5857,10 +5876,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (!target || target.kind !== "agent-chat") continue;
       const identity = target.identity || target.memberId;
       const log = getOrCreateLog(identity);
-      // Only fetch backfill once per identity — when we don't yet
-      // know whether the runtime has an event log. Subsequent panel
-      // re-opens reuse the existing log; we never wipe it.
-      if (log.hasServerLog !== null) {
+      // Reuse loaded history unless a terminal arrived while the chat
+      // was closed. Many such events owe just one read when it reopens.
+      if (log.hasServerLog !== null && !log.reconcileOnOpen) {
         void hydrateWorkGraphCardsForIdentity(identity);
         continue;
       }
@@ -6725,22 +6743,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // Resume persisted drafts after the authoritative initial history settles,
     // including when a terminal arrived before acceptance removed the prior head.
     for (const identity of Object.keys(pendingStackRef.current)) {
-      if (getOrCreateLog(identity).hasServerLog === null) continue;
+      if (!pendingStackRef.current[identity]?.length || getOrCreateLog(identity).hasServerLog === null) continue;
       maybeDrainHead(identity);
     }
   });
 
   function maybeDrainHead(identity: string) {
-    if (consoleReadOnlyRef.current || isIdentityBusy(identity)) return;
+    // Opening a conversation restores its saved queue. A worker becoming
+    // idle in the background should neither read storage nor enroll its
+    // empty queue in every subsequent render.
+    const head = pendingStackRef.current[identity]?.[0];
+    if (!head || consoleReadOnlyRef.current || isIdentityBusy(identity)) return;
     // The queue's own sending is the console's act, not the person's: a
     // message for an agent whose team is not loaded waits (the queue says
     // so) until the team is open.
     if (identityHeldBack(identity)) return;
     const ownerPhase = agentsRef.current.find((agent) => [agent.identity, agent.member_id, agent.agent_id].includes(identity))?.response_phase;
     if (ownerPhase) return;
-    const head = getPendingStack(identity)[0];
     // An unknown/in-flight head blocks automatic progress until explicit reconciliation.
-    if (head?.state === "draft" && !head.editing) {
+    if (head.state === "draft" && !head.editing) {
       const target = findChatTargetFor(identity);
       const key = `${sendScopeRef.current}:${head.id}`;
       if (pendingQuoteEditsRef.current.has(key)) return;

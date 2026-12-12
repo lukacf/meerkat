@@ -152,6 +152,7 @@ export interface TopologyCounts {
   longLived: number;
   helpers: number;
   working: number;
+  workingHelpers: number;
   otherTeams: number;
   /** Wired pairs (inside the team), connected or connecting. */
   wired: number;
@@ -421,6 +422,7 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
     longLived: 0,
     helpers: 0,
     working: 0,
+    workingHelpers: 0,
     otherTeams: 0,
     wired: 0,
     cross: 0,
@@ -438,8 +440,10 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
     }
     if (status.retired) continue;
     counts.agents += 1;
-    if (agent.kind === "helper") counts.helpers += 1;
-    else counts.longLived += 1;
+    if (agent.kind === "helper") {
+      counts.helpers += 1;
+      if (status.working) counts.workingHelpers += 1;
+    } else counts.longLived += 1;
     if (status.working) counts.working += 1;
   }
   for (const edge of graph.edges) {

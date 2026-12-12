@@ -7,6 +7,8 @@
 /* ── Frame ──────────────────────────────────────────────────── */
 .roster__measure { height: 0; flex: none; }
 .roster__filters { flex: none; }
+.roster__group-picker.cc-btn { max-width: min(100%, 260px); }
+.roster__group-picker svg { flex: none; }
 .roster__groups .cc-count { color: var(--_cc-foreground-meta); }
 /* Keep all groups visible without a second, hidden horizontal scroll area. */
 .roster__groups { max-width: 100%; }
@@ -31,13 +33,20 @@
 .roster__main > .cc-panel-empty { margin: auto 0; }
 
 /* ── Cards (720 px and up) ─────────────────────────────────── */
-.roster__cards {
-  display: flex;
-  flex-direction: column;
-  gap: var(--_cc-sp-7);
-  padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-8);
+/* The card grid and list share one measured window. Include vertical
+   gaps in each row's own height so the scroll range stays accurate. */
+.roster__cards,
+.roster__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
-.roster__group { display: flex; flex-direction: column; gap: var(--_cc-sp-4); min-width: 0; }
+.roster__cards { padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-5); }
+.roster__cards .roster__band { padding-bottom: var(--_cc-sp-5); }
+.roster__cards .roster__group-head { padding-block: 8px; margin: 0; }
+.roster__cards .roster__band:has([data-roster-index="0"]) > .roster__group-head { padding-top: 0; }
 .roster__group-head {
   display: flex;
   align-items: baseline;
@@ -51,7 +60,6 @@
 .roster__group-head .cc-count { letter-spacing: 0; text-transform: none; }
 .roster__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
@@ -70,19 +78,6 @@
 .roster__row.is-retired { opacity: 0.62; }
 .roster__card.is-retired:hover,
 .roster__card.is-retired:focus-within { opacity: 1; }
-.roster__more {
-  align-self: flex-start;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--_cc-link-ink, var(--_cc-link));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.roster__more:hover { text-decoration: underline; }
-.roster__more:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; border-radius: var(--_cc-radius-xs); }
-
 /* Wired peers on a card: names that open the agent, then "+N". */
 .roster__relations { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .roster__relations-mark { width: 12px; height: 12px; color: var(--_cc-foreground-meta); }
@@ -95,8 +90,7 @@
 .roster__attention-foot > span { display: inline-flex; align-items: center; gap: 5px; }
 
 /* ── List (under 720 px, or chosen) ────────────────────────── */
-.roster__list { flex: 1 1 auto; min-height: 0; overflow: auto; }
-.roster__list[data-windowed="true"] .roster__row { height: 48px; }
+.roster__row { min-height: 48px; }
 .roster__id {
   font-family: var(--_cc-font-mono);
   font-size: var(--_cc-panel-fs-mono);

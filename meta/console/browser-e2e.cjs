@@ -1767,11 +1767,11 @@ async function runLargeColonyProof() {
       const input = page.getByRole("combobox", { name: "Search agents" });
       await input.press("End");
       await page.waitForFunction(() => {
-        const node = document.querySelector(".activity-agent input");
+        const node = document.querySelector(".search-picker input");
         const selected = document.getElementById(node.getAttribute("aria-activedescendant"));
         return selected?.getAttribute("aria-posinset") === selected?.getAttribute("aria-setsize") && !!selected;
       });
-      assert.ok(await page.locator(".activity-agent [role=option]").count() < 50);
+      assert.ok(await page.locator(".search-picker [role=option]").count() < 50);
       await input.fill("transfer " + worker);
       await input.press("Enter");
       assert.ok(await control.evaluate(node => node === document.activeElement));
@@ -1797,6 +1797,41 @@ async function runLargeColonyProof() {
     await pick(id("logs-agent-filter"), 518);
     await page.locator(".logs__list").getByText(/Check manifest 518/).first().waitFor();
     assert.equal(await page.locator(".logs__list").getByText(/Check manifest 519/).count(), 0);
+
+    // Exercise both ends of a live roster. The drawer can change the
+    // column count twice, moving the focused card between DOM parents.
+    await id("sidebar-search").fill("transfer 519");
+    await id("sidebar-agent:operator-519").waitFor();
+    assert.match(await id("sidebar-agent-count").textContent(), /1 of 520 agents/);
+    await id("sidebar-search").fill("");
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("nav:roster").click();
+    await id("roster-view:cards").click();
+    const cell = index => page.locator(`[data-roster-index="${index}"]`);
+    const focusAt = index => page.waitForFunction(expected =>
+      document.activeElement?.closest("[data-roster-index]")?.dataset.rosterIndex === String(expected), index);
+    await cell(0).locator(".cc-entity__hit").focus();
+    await page.keyboard.press("End");
+    await focusAt(519);
+    assert.ok(await page.locator(".roster__card").count() < 60);
+    await page.keyboard.press("ArrowLeft");
+    await focusAt(518);
+    const chosen = await cell(518).locator(".cc-entity__hit").getAttribute("aria-label");
+    await page.keyboard.press("Enter");
+    await id("roster-layout").locator(".cc-drawer__title").filter({ hasText: chosen }).waitFor();
+    await page.keyboard.press("Escape");
+    await focusAt(518);
+    await page.setViewportSize({ width: 390, height: 812 });
+    await focusAt(518);
+    assert.ok(await cell(518).evaluate(node => {
+      const status = node.querySelector(".cc-entity__status").getBoundingClientRect();
+      const actions = node.querySelector(".cc-entity__actions").getBoundingClientRect();
+      return status.bottom <= actions.top;
+    }));
+    await id("roster-view:list").click();
+    await id("roster-search").fill("transfer 519");
+    await id("roster-row:operator-519").waitFor();
+    assert.equal(await id("roster-summary:matches").textContent(), "1 match");
   });
 }
 

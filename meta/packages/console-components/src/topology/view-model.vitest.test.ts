@@ -209,6 +209,7 @@ describe("topology view model", () => {
       longLived: 6,
       helpers: 1,
       working: 1,
+      workingHelpers: 0,
       otherTeams: 1,
       wired: 3,
       cross: 1,

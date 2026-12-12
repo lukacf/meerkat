@@ -842,7 +842,7 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
     const walk = inputs.lattice;
     const violations = [...walk.llmCeilingViolations, ...walk.chainViolations];
     const count = violations.length;
-    const coverage = walk.complete ? "" : ` in the first ${walk.checked}`;
+    const coverage = walk.complete ? "" : ` in the first ${walk.checked.toLocaleString()}`;
     tiles.push({
       id: "lattice",
       label: "Trust rules",
@@ -855,8 +855,8 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
         latticeScope,
         plural(count, "violation"),
         walk.complete
-          ? `Checked ${walk.checked} of ${plural(walk.checked, "record")}.`
-          : `Checked the first ${plural(walk.checked, "record")}; the check stops at ${LATTICE_WALK_MAX_RECORDS}.`,
+          ? `Checked ${walk.checked.toLocaleString()} of ${plural(walk.checked, "record")}.`
+          : `Checked the first ${plural(walk.checked, "record")}. The limit is ${LATTICE_WALK_MAX_RECORDS.toLocaleString()}.`,
         ...(count > VERDICT_EVIDENCE_MAX
           ? [`+${count - VERDICT_EVIDENCE_MAX} more violations`]
           : []),

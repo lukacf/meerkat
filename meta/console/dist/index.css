@@ -11467,6 +11467,9 @@ button.cc-figure:focus-visible {
   stroke: var(--_cc-viz-ink);
   stroke-width: 1;
 }
+.cc-barcode__seg[data-kind=outlined][data-live] {
+  stroke: var(--_cc-viz-live);
+}
 .cc-barcode__seg[data-kind=unlit] {
   fill: var(--_cc-viz-faint);
   fill-opacity: 0.55;
@@ -11996,14 +11999,15 @@ button.cc-figure:focus-visible {
   gap: 2px;
   flex: none;
 }
-.cc-entity--card .cc-entity__actions {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  padding: 2px;
-  border-radius: var(--_cc-radius-sm);
-  background: var(--_cc-surface-card);
-  box-shadow: -8px 0 8px -4px var(--_cc-surface-card);
+.cc-entity__activity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cc-entity__activity .cc-entity__actions {
+  margin-left: auto;
+  margin-block: -3px;
 }
 .cc-entity__now {
   display: flex;
@@ -19405,6 +19409,12 @@ button.signal__event:hover .signal__event-label {
 .roster__filters {
   flex: none;
 }
+.roster__group-picker.cc-btn {
+  max-width: min(100%, 260px);
+}
+.roster__group-picker svg {
+  flex: none;
+}
 .roster__groups .cc-count {
   color: var(--_cc-foreground-meta);
 }
@@ -19445,17 +19455,26 @@ button.signal__event:hover .signal__event-label {
 .roster__main > .cc-panel-empty {
   margin: auto 0;
 }
-.roster__cards {
-  display: flex;
-  flex-direction: column;
-  gap: var(--_cc-sp-7);
-  padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-8);
+.roster__cards,
+.roster__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
-.roster__group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--_cc-sp-4);
-  min-width: 0;
+.roster__cards {
+  padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-5);
+}
+.roster__cards .roster__band {
+  padding-bottom: var(--_cc-sp-5);
+}
+.roster__cards .roster__group-head {
+  padding-block: 8px;
+  margin: 0;
+}
+.roster__cards .roster__band:has([data-roster-index="0"]) > .roster__group-head {
+  padding-top: 0;
 }
 .roster__group-head {
   display: flex;
@@ -19473,7 +19492,6 @@ button.signal__event:hover .signal__event-label {
 }
 .roster__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
@@ -19502,24 +19520,6 @@ button.signal__event:hover .signal__event-label {
 .roster__card.is-retired:hover,
 .roster__card.is-retired:focus-within {
   opacity: 1;
-}
-.roster__more {
-  align-self: flex-start;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--_cc-link-ink, var(--_cc-link));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.roster__more:hover {
-  text-decoration: underline;
-}
-.roster__more:focus-visible {
-  outline: 2px solid var(--_cc-focus-ring);
-  outline-offset: 2px;
-  border-radius: var(--_cc-radius-xs);
 }
 .roster__relations {
   display: inline-flex;
@@ -19553,13 +19553,8 @@ button.signal__event:hover .signal__event-label {
   align-items: center;
   gap: 5px;
 }
-.roster__list {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: auto;
-}
-.roster__list[data-windowed=true] .roster__row {
-  height: 48px;
+.roster__row {
+  min-height: 48px;
 }
 .roster__id {
   font-family: var(--_cc-font-mono);
@@ -21322,33 +21317,33 @@ button.signal__event:hover .signal__event-label {
     display: none;
   }
 }
-.activity-agent.cc-popover {
+.search-picker.cc-popover {
   display: flex;
   flex-direction: column;
   gap: 6px;
   padding: 8px;
   font-size: 13px;
 }
-.activity-agent :is(.cc-search, .cc-search__box, .cc-search__input) {
+.search-picker :is(.cc-search, .cc-search__box, .cc-search__input) {
   flex: none;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
 }
-.activity-agent__caption {
+.search-picker__caption {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.activity-agent__choices {
+.search-picker__choices {
   overflow-y: auto;
   min-height: 44px;
   max-height: min(36dvh, 286px);
   overscroll-behavior: contain;
   scroll-padding: 4px;
 }
-.activity-agent__choices [role=option] {
+.search-picker__choices [role=option] {
   display: flex;
   gap: 8px;
   align-items: center;
@@ -21359,35 +21354,35 @@ button.signal__event:hover .signal__event-label {
   line-height: 1.35;
   cursor: pointer;
 }
-.activity-agent__choices [role=option] > span {
+.search-picker__choices [role=option] > span {
   flex: 1;
   min-width: 0;
   font-weight: 500;
   overflow-wrap: anywhere;
 }
-.activity-agent__choices small,
-.activity-agent__count {
+.search-picker__choices small,
+.search-picker__count {
   color: var(--_cc-foreground-meta);
   font-size: 11px;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
-.activity-agent__choices span small {
+.search-picker__choices span small {
   display: block;
 }
-.activity-agent__choices svg {
+.search-picker__choices svg {
   width: 16px;
   height: 16px;
   color: var(--_cc-member-accent);
 }
-.activity-agent__choices [role=option]:hover {
+.search-picker__choices [role=option]:hover {
   background: var(--_cc-surface-hover);
 }
-.activity-agent__choices [role=option].is-active {
+.search-picker__choices [role=option].is-active {
   background: var(--_cc-surface-soft);
   box-shadow: inset 2px 0 var(--_cc-member-accent);
 }
-.activity-agent__count {
+.search-picker__count {
   padding: 6px 6px 0;
   border-top: 1px solid var(--_cc-border-soft);
 }
@@ -21408,7 +21403,7 @@ button.signal__event:hover .signal__event-label {
     width: 28px;
     padding: 0;
   }
-  .today__find-agent .activity-agent__caption {
+  .today__find-agent .search-picker__caption {
     display: none;
   }
   .today__lane-controls {
@@ -21419,7 +21414,7 @@ button.signal__event:hover .signal__event-label {
   }
 }
 @media (forced-colors: active) {
-  .activity-agent__choices [role=option].is-active {
+  .search-picker__choices [role=option].is-active {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }

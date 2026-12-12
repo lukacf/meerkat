@@ -67,7 +67,9 @@ export function TopologyGlance({
           <BarcodeMeter
             filled={counts.longLived}
             outlined={counts.helpers}
-            live={counts.working}
+            live={counts.working - counts.workingHelpers}
+            liveOutlined={counts.workingHelpers}
+            segments={Math.min(150, width) / 4}
             width={Math.min(150, width)}
             label={`${counts.agents} agents: ${meterLegend}`}
             legend

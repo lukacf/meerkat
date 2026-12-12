@@ -13,11 +13,13 @@ interface VirtualRowsInput<T extends { key: string }> {
   /** The list inside the scroller when content sits above it. */
   listRef?: React.RefObject<HTMLElement | null>;
   overscanPx?: number;
+  initialRows?: number;
   apiRef?: React.Ref<VirtualRowsApi>;
   children: (window: RowWindow) => React.ReactNode;
 }
 
 export interface VirtualRowsApi {
+  indexAt: (offset: number) => number;
   scrollToIndex: (index: number, align?: "start" | "center") => void;
 }
 
@@ -46,7 +48,7 @@ function listOffset(scroller: HTMLElement, list?: HTMLElement | null) {
 }
 
 export function VirtualRows<T extends { key: string }>({
-  items, estimate, density, scrollRef, listRef, overscanPx = 600, apiRef, children,
+  items, estimate, density, scrollRef, listRef, overscanPx = 600, apiRef, initialRows = INITIAL_ROWS, children,
 }: VirtualRowsInput<T>) {
   const elements = React.useRef(new Map<string, HTMLElement>());
   const observer = React.useRef<ResizeObserver | null>(null);
@@ -161,6 +163,7 @@ export function VirtualRows<T extends { key: string }>({
   }, [total, scrollRef]);
 
   React.useImperativeHandle(apiRef, () => ({
+    indexAt: offset => firstAfter(offsets, Math.max(0, offset)),
     scrollToIndex(index, align = "start") {
       const scroller = scrollRef.current;
       if (!scroller || !count) return;
@@ -176,6 +179,6 @@ export function VirtualRows<T extends { key: string }>({
   const start = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
   const end = viewport.height > 0
     ? Math.min(count, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1)
-    : Math.min(count, INITIAL_ROWS);
+    : Math.min(count, initialRows);
   return children({ start, end, padTop: offsets[start], padBottom: Math.max(0, total - offsets[end]), measureRef });
 }

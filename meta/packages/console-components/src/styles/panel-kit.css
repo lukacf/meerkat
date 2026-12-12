@@ -2238,6 +2238,7 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-barcode__seg[data-kind="filled"] { fill: var(--_cc-viz-ink); }
 .cc-barcode__seg[data-kind="live"] { fill: var(--_cc-viz-live); }
 .cc-barcode__seg[data-kind="outlined"] { fill: var(--_cc-viz-plate); stroke: var(--_cc-viz-ink); stroke-width: 1; }
+.cc-barcode__seg[data-kind="outlined"][data-live] { stroke: var(--_cc-viz-live); }
 .cc-barcode__seg[data-kind="unlit"] { fill: var(--_cc-viz-faint); fill-opacity: 0.55; }
 .cc-barcode__peak { stroke: var(--_cc-viz-ink); stroke-opacity: 0.55; stroke-width: 1.5; }
 .cc-barcode-legend {
@@ -2621,14 +2622,17 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   gap: 2px;
   flex: none;
 }
-.cc-entity--card .cc-entity__actions {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  padding: 2px;
-  border-radius: var(--_cc-radius-sm);
-  background: var(--_cc-surface-card);
-  box-shadow: -8px 0 8px -4px var(--_cc-surface-card);
+/* Keep status and quick actions in separate rows. Both stay readable
+   on touch screens and as the keyboard moves through a card. */
+.cc-entity__activity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cc-entity__activity .cc-entity__actions {
+  margin-left: auto;
+  margin-block: -3px;
 }
 .cc-entity__now {
   display: flex;

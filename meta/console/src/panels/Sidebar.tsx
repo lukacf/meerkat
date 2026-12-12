@@ -12,6 +12,7 @@ import { Sparkline } from "../../../packages/console-components/src/viz/charts/s
 import { approvalAudience, type ApprovalViewer, type PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
 import { countedQuestionSets } from "../../../packages/console-core/src/pending-questions";
 import React from "react";
+import { findSpawnHost, isCommanderLike, isSpawnedDelegateLike } from "../lib/agent-hosts";
 import { lowerBound } from "../lib/virtual-rows";
 import {
   DEFAULT_CONSOLE_SIDEBAR_VIEW,
@@ -24,7 +25,6 @@ import {
   SUBGROUP_COLLAPSE_STORAGE_PREFIX,
   applyConsoleNavigationReorderIntent,
   applyConsoleSidebarOrder as applySidebarOrder,
-  memberReferenceKeys,
   nestedMobIdsOfMembers,
   capConsoleSidebarAgentOrder,
   consoleMobTree,
@@ -481,148 +481,6 @@ export function readSidebarPins(
   return earlier;
 }
 
-function isWorkerish(a: ConsoleAgent): boolean {
-  const haystack = [a.label, a.identity, a.member_id, a.role].filter(Boolean).join(" ").toLowerCase();
-  return (
-    haystack.includes("worker")
-    || haystack.includes("delegate")
-    || haystack.includes("helper")
-  );
-}
-
-function isCommanderLike(a: ConsoleAgent): boolean {
-  if (isWorkerish(a)) return false;
-  const haystack = [a.label, a.identity, a.member_id, a.role].filter(Boolean).join(" ").toLowerCase();
-  return haystack.includes("commander") || haystack.includes("coordinator");
-}
-
-function agentKeys(a: ConsoleAgent | null): string[] {
-  return [a?.identity, a?.member_id, a?.agent_id]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => value.toLowerCase());
-}
-
-function referenceMatchesAgentKey(reference: string, key: string): boolean {
-  const normalizedReference = reference.toLowerCase();
-  const normalizedKey = key.toLowerCase();
-  if (normalizedReference === normalizedKey) return true;
-  const compactReference = normalizedReference.replace(/[^a-z0-9]+/g, "");
-  const compactKey = normalizedKey.replace(/[^a-z0-9]+/g, "");
-  if (compactKey && compactReference === compactKey) return true;
-  const tokens = normalizedReference
-    .split(/[/:#\s]+/)
-    .filter(Boolean);
-  if (tokens.includes(normalizedKey)) return true;
-  if (!compactKey) return false;
-  for (let start = 0; start < tokens.length; start++) {
-    let compactSlice = "";
-    for (let end = start; end < tokens.length; end++) {
-      compactSlice += tokens[end].replace(/[^a-z0-9]+/g, "");
-      if (compactSlice === compactKey) return true;
-      if (compactSlice.length > compactKey.length) break;
-    }
-  }
-  return false;
-}
-
-const NESTED_MOBS_OF_ROSTER = new WeakMap<readonly ConsoleAgent[], Set<string>>();
-
-/** The listed mobs other than the console's own, read from the roster once per roster array. */
-function rosterNestedMobs(agents: readonly ConsoleAgent[]): Set<string> {
-  let nested = NESTED_MOBS_OF_ROSTER.get(agents);
-  if (!nested) {
-    nested = nestedMobIdsOfMembers(agents);
-    NESTED_MOBS_OF_ROSTER.set(agents, nested);
-  }
-  return nested;
-}
-
-/**
- * Whether a reference (a wired peer, a spawner, a side chat's source) names
- * the agent. A reference that starts with a listed nested mob names that
- * mob's member by its identity alone: `alpha/reviewer` is never the
- * `reviewer` of another mob. Any other reference matches the way the
- * sidebar always matched ({@link referenceMatchesAgentKey}).
- */
-function referenceNamesAgent(reference: string, agent: ConsoleAgent, nested?: ReadonlySet<string>): boolean {
-  const lookup = memberReferenceKeys(reference, nested);
-  if (lookup.nested) {
-    return [agent.identity, agent.member_id, agent.agent_id].some((key) => Boolean(key) && lookup.keys.includes(key!));
-  }
-  return agentKeys(agent).some((key) => referenceMatchesAgentKey(reference, key));
-}
-
-function isWiredTo(a: ConsoleAgent, host: ConsoleAgent | null, nested?: ReadonlySet<string>): boolean {
-  if (!host) return false;
-  return (a.wired_to || []).some((peer) => referenceNamesAgent(peer, host, nested));
-}
-
-function isSpawnedDelegateLike(a: ConsoleAgent, host: ConsoleAgent | null, nested?: ReadonlySet<string>): boolean {
-  if (!isWorkerish(a)) return false;
-  if (isWiredTo(a, host, nested)) return true;
-  if (a.labels?.group?.trim() || a.labels?.console_group?.trim()) return false;
-
-  const role = (a.role || "").toLowerCase();
-  const group = (a.group || "").toLowerCase();
-  return (
-    !group
-    || group === role
-    || group === "worker"
-    || group === "delegate"
-    || group.includes("helper")
-  );
-}
-
-function explicitHostId(a: ConsoleAgent): string | null {
-  return a.labels?.delegate_host_identity
-    || a.labels?.host_identity
-    || a.labels?.parent_identity
-    || a.labels?.spawned_by
-    || null;
-}
-
-function findSpawnHost(a: ConsoleAgent, agents: ConsoleAgent[], commander: ConsoleAgent | null): ConsoleAgent | null {
-  const nested = rosterNestedMobs(agents);
-  const named = (reference: string) => agents.find((candidate) =>
-    candidate.member_id !== a.member_id && referenceNamesAgent(reference, candidate, nested));
-  // A side chat lists under the agent it branched from, as the runtime's
-  // roster records the fork.
-  const sideChatOf = a.side_chat_of;
-  if (sideChatOf) {
-    const match = named(sideChatOf);
-    if (match) return match;
-  }
-  const spawnedBy = a.labels?.spawned_by;
-  if (spawnedBy) {
-    const match = named(spawnedBy);
-    if (match) return match;
-  }
-  if (!isWorkerish(a)) return null;
-  const explicitHost = explicitHostId(a);
-  if (explicitHost) {
-    const match = named(explicitHost);
-    if (match) return match;
-  }
-
-  const commanderHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && isCommanderLike(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (commanderHost) return commanderHost;
-
-  const wiredNonWorkerHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && !isWorkerish(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (wiredNonWorkerHost) return wiredNonWorkerHost;
-
-  const workerHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && isWorkerish(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (workerHost) return workerHost;
-
-  if (commander && commander.member_id !== a.member_id && isSpawnedDelegateLike(a, commander, nested)) return commander;
-  return null;
-}
-
 export const __sidebarTest = {
   isCommanderLike,
   isSpawnedDelegateLike,
@@ -1039,10 +897,11 @@ function agentDetailText(agent: ConsoleAgent, openRun = false): string {
   return [kind, status].filter(Boolean).join(" · ");
 }
 
-/** Whether a roster search (lower case) finds the agent: by its name, label, identity, member id or role. */
-function agentMatchesSearch(agent: ConsoleAgent, needle: string): boolean {
-  return [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id, agent.role]
-    .some((value) => value?.toLowerCase().includes(needle));
+/** Each search term can match a different field, e.g. "transfer 519". */
+function agentMatchesSearch(agent: ConsoleAgent, words: readonly string[]): boolean {
+  const values = [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id,
+    agent.role, agent.group, agent.labels?.console_group, agent.labels?.group].join(" ").toLowerCase();
+  return words.every(word => values.includes(word));
 }
 
 /** The roster's Show filter: every agent, or one activity. Session state. */
@@ -1078,7 +937,7 @@ function sidebarViewSummary(
 
 /** "1 agent", "17 agents": the roster mast's count. */
 function agentCountText(count: number): string {
-  return `${count} ${count === 1 ? "agent" : "agents"}`;
+  return `${count.toLocaleString()} ${count === 1 ? "agent" : "agents"}`;
 }
 
 /** Failures the console saw after `sinceMs` (crit and not plumbing): the Logs entry's badge. */
@@ -2601,26 +2460,23 @@ export const Sidebar = React.memo(function Sidebar({
       : mobShown.filter((agent) => sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)),
     [mobShown, activityFilter, filterLedger],
   );
+  const searchWords = React.useMemo(() => q.toLowerCase().split(/\s+/).filter(Boolean), [q]);
   const filtered = React.useMemo(() => {
-    const needle = q.toLowerCase();
-    if (!needle) return shown;
-    return shown.filter((agent) => agentMatchesSearch(agent, needle));
-  }, [shown, q]);
+    if (!searchWords.length) return shown;
+    return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
+  }, [shown, searchWords]);
   // With a mob chosen and nothing matching in it: how many agents of the
   // other mobs match, so the empty roster can say where the matches are.
   const matchesInOtherMobs = React.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
-    const needle = q.toLowerCase();
     return agents.filter((agent) =>
       !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")
       && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)
-      && (!needle || agentMatchesSearch(agent, needle))).length;
-  }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, q, searchActive]);
-  // The mast's count: "17 agents", and "1 of 17 agents" while the Show
-  // filter or the mob choice hides some (grouping and sorting hide nothing).
-  const mastCount = activityFilter === "all" && !chosenMobIds
+      && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
+  }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
+  const mastCount = !searchActive && !chosenMobIds
     ? agentCountText(agents.length)
-    : `${shown.length} of ${agentCountText(agents.length)}`;
+    : `${filtered.length.toLocaleString()} of ${agentCountText(agents.length)}`;
 
   const sectionOrderStorageKey = React.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),

@@ -347,6 +347,12 @@ describe("micro charts", () => {
     expect(big.getByTestId("big").querySelector("svg")?.getAttribute("aria-label")).toBe("300 agents (1 segment = 10 agents)");
   });
 
+  it("keeps live helpers visible even when the last ink segment is partial", () => {
+    const view = render(<BarcodeMeter filled={399} outlined={1} live={20} liveOutlined={1} label="400 agents" segments={40} legend />);
+    expect(view.container.querySelectorAll('[data-kind="outlined"][data-live]').length).toBe(1);
+    expect(view.container.querySelector(".cc-barcode-legend")?.textContent).toContain("21 active now");
+  });
+
   it("agrees the legend's helper word with its number unless the caller names it", () => {
     const one = render(<BarcodeMeter filled={7} live={1} outlined={1} label="8 agents" segments={24} legend testId="one" />);
     expect(one.getByTestId("one").querySelector(".cc-barcode-legend")?.textContent).toBe("7 long-lived1 helper1 active now");

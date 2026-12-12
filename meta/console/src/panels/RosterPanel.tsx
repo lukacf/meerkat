@@ -1,4 +1,7 @@
 import React from "react";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
+import { RosterWindow } from "./roster-window";
+import { SearchPicker } from "./SearchPicker";
 import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
 import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
@@ -40,7 +43,6 @@ import {
   BarcodeLegend,
   BarcodeMeter,
   Button,
-  Count,
   DetailDrawer,
   DrawerLayout,
   DrawerSection,
@@ -143,11 +145,6 @@ const ROSTER_VIEW_CHOICES: readonly RosterViewChoice[] = ["auto", "cards", "list
 
 /** From this pane width the roster shows cards unless someone chose. */
 export const ROSTER_CARDS_MIN_WIDTH = 720;
-/** Cards shown per group before "Show all". */
-const CARDS_PER_GROUP = 48;
-/** Rows rendered at once in a long list. */
-const LIST_WINDOW_THRESHOLD = 200;
-
 /** A health problem worth a chip: degraded or stalled (wedged), or broken. */
 export function rosterHealthChip(agent: ConsoleAgent): { label: string; tone: Tone } | null {
   if (isRetired(agent)) return null;
@@ -245,15 +242,32 @@ function peerKey(peer: unknown): string {
  * mob names that mob's member only, never a member of the same name in
  * another mob.
  */
-function findAgent(agents: ConsoleAgent[], key: string): ConsoleAgent | undefined {
-  const exact = agents.find((agent) => agent.identity === key || agent.member_id === key || agent.agent_id === key);
-  if (exact) return exact;
-  for (const candidate of memberReferenceKeys(key, nestedMobIdsOfMembers(agents)).keys) {
-    const found = agents.find((agent) => agent.identity === candidate || agent.member_id === candidate);
-    if (found) return found;
+function peerDirectory(agents: ConsoleAgent[]) {
+  const members = new Map<string, ConsoleAgent>();
+  const exact = new Map<string, ConsoleAgent>();
+  const nested = nestedMobIdsOfMembers(agents);
+  // Preserve roster order when aliases collide. agent_id is an exact
+  // match only and must never leak across a nested mob boundary.
+  for (const agent of agents) {
+    for (const reference of [agent.identity, agent.member_id]) {
+      if (!reference) continue;
+      if (!members.has(reference)) members.set(reference, agent);
+      if (!exact.has(reference)) exact.set(reference, agent);
+    }
+    if (agent.agent_id && !exact.has(agent.agent_id)) exact.set(agent.agent_id, agent);
   }
-  return undefined;
+  return (key: string) => {
+    const direct = exact.get(key);
+    if (direct) return direct;
+    for (const candidate of memberReferenceKeys(key, nested).keys) {
+      const match = members.get(candidate);
+      if (match) return match;
+    }
+    return undefined;
+  };
 }
+
+type FindPeer = ReturnType<typeof peerDirectory>;
 
 /** Who started a helper: the topology's lineage, else the agent's own label. */
 function spawnedByOf(agent: ConsoleAgent, lineage?: Readonly<Record<string, string>>): string {
@@ -355,8 +369,6 @@ export function RosterPanel({
   const [stateFilter, setStateFilter] = React.useState<StateFilter | null>(null);
   const [sel, setSel] = React.useState<string>(defaultOpenMemberId || selectedMemberId || "");
   const [detailOpen, setDetailOpen] = React.useState(Boolean(defaultOpenMemberId));
-  const [expanded, setExpanded] = React.useState<ReadonlySet<string>>(() => new Set());
-
   React.useEffect(() => {
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
@@ -365,6 +377,7 @@ export function RosterPanel({
   // section comes from the one section rule the sidebar and the topology use,
   // over its spawn chain (a helper is listed with the agent that started it).
   const sectionRule = agentSectionRuleFor(agentListConfig);
+  const findPeer = React.useMemo(() => peerDirectory(agents), [agents]);
   const entries = React.useMemo(() => {
     const byReference = new Map<string, ConsoleAgent>();
     for (const agent of agents) {
@@ -390,14 +403,14 @@ export function RosterPanel({
   }, [entries, sectionRule]);
 
   const rows = React.useMemo(() => {
-    const needle = query.trim().toLowerCase();
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter((entry) => {
       if (filter !== "all" && entry.bucket !== filter) return false;
       if (!matchesState(entry, stateFilter)) return false;
-      if (!needle) return true;
+      if (!words.length) return true;
       const agent = entry.agent;
-      const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
-      return hay.includes(needle);
+      const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${entry.bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
+      return words.every(word => hay.includes(word));
     });
   }, [entries, query, filter, stateFilter]);
 
@@ -415,6 +428,7 @@ export function RosterPanel({
   const helpers = members.filter((entry) => entry.helper).length;
   const longLived = members.length - helpers;
   const workingLongLived = working.filter((entry) => !entry.helper).length;
+  const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = React.useMemo(
     () => ledger.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
@@ -451,6 +465,12 @@ export function RosterPanel({
     { id: "all", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
     ...buckets.map(({ bucket, count }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count, testId: `roster-group:${bucket.toLowerCase()}` })),
   ];
+  const groupPicker = filters.length > 8 || filters.some(option => String(option.label).length > 24)
+    || (width > 0 && width < 660 && filters.length > 4);
+  const groupChoices = React.useCallback(() => buckets.map(({ bucket, count }) => ({
+    key: bucket, label: bucket, count,
+  })), [buckets]);
+  const filtered = Boolean(query.trim() || filter !== "all" || stateFilter);
   const stateChips: FilterChipProps[] = stateFilter
     ? [{
         label: STATE_FILTER_WORDS[stateFilter].label,
@@ -462,6 +482,7 @@ export function RosterPanel({
     : [];
 
   const summary: Array<SummaryFact | null> = [
+    filtered ? { key: "matches", text: plural(rows.length, "match", "matches"), testId: "roster-summary:matches" } : null,
     { key: "agents", text: plural(members.length, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
     working.length ? { key: "working", text: `${working.length} working`, tone: "live", testId: "roster-summary:working" } : null,
     problems.length
@@ -508,7 +529,7 @@ export function RosterPanel({
     <RosterCard
       key={entry.agent.member_id}
       entry={entry}
-      agents={agents}
+      findPeer={findPeer}
       selected={detailOpen && active?.agent.member_id === entry.agent.member_id}
       onSelect={() => select(entry.agent)}
       onChat={actionVisibility?.chat !== false ? () => onChat(entry.agent) : undefined}
@@ -519,65 +540,41 @@ export function RosterPanel({
     />
   );
 
-  let main: React.ReactNode;
-  if (empty) {
-    main = empty;
-  } else if (view === "cards") {
-    const groups: Array<{ id: string; label: string; entries: RosterEntry[] }> = [];
-    for (const { bucket } of buckets) {
-      const list = rows.filter((entry) => entry.bucket === bucket && !entry.retired);
-      if (list.length) groups.push({ id: bucket, label: bucket, entries: list });
-    }
-    const retired = rows.filter((entry) => entry.retired);
-    if (retired.length) groups.push({ id: "retired", label: "Retired", entries: retired });
-    main = (
-      <div className="roster__cards" data-testid="roster-cards">
-        {groups.map((group) => {
-          const open = expanded.has(group.id);
-          const shown = open ? group.entries : group.entries.slice(0, CARDS_PER_GROUP);
-          const headId = `roster-group-${group.id.toLowerCase()}`;
-          return (
-            <section key={group.id} className="roster__group" aria-labelledby={headId} data-group={group.id.toLowerCase()}>
-              <div className="roster__group-head" id={headId}>
-                {group.label} <Count value={group.entries.length} />
-              </div>
-              <ul className="roster__grid">
-                {shown.map((entry) => (
-                  <li key={entry.agent.member_id} className="roster__cell">
-                    {cardFor(entry)}
-                  </li>
-                ))}
-              </ul>
-              {group.entries.length > shown.length ? (
-                <button
-                  type="button"
-                  className="roster__more"
-                  onClick={() => setExpanded((current) => new Set(current).add(group.id))}
-                >
-                  Show all {group.entries.length} {group.label.toLowerCase()}
-                </button>
-              ) : null}
-            </section>
-          );
-        })}
-      </div>
-    );
-  } else {
-    main = (
-      <RosterList
-        rows={rows}
-        selectedId={detailOpen ? active?.agent.member_id ?? null : null}
-        onSelect={(entry) => select(entry.agent)}
-        showIds={showIds}
+  const rowFor = (entry: RosterEntry) => {
+    const { agent, activity } = entry;
+    const identity = agent.identity || agent.member_id;
+    return (
+      <EntityRow
+        key={agent.member_id}
+        kind="agent"
+        testId={`roster-row:${agent.member_id}`}
+        className={entry.retired ? "roster__row is-retired" : "roster__row"}
+        dataAttributes={{ "data-state": stateWord(agent) || "unknown", "data-health": agent.progress?.health || undefined, "data-status": entry.health.kind }}
+        mark={<AgentAvatar name={entry.name} size={22} live={entry.working} />}
+        title={<span title={identity}><NumberedName>{entry.name}</NumberedName></span>}
+        activateLabel={entry.name}
+        subtitle={joinMeta(roleWords(agent), rosterActivity(agent)) || undefined}
+        trend={{
+          values: activity.hourly,
+          label: seriesWords(activity.hourly, activity.endMs, "event"),
+          live: entry.working,
+          kind: "bars",
+        }}
+        figures={showIds ? [<span className="roster__id" key="id">{identity}</span>] : undefined}
+        status={<StatusPill tone={entry.status.tone} variant="quiet">{entry.status.word}</StatusPill>}
+        time={activity.lastActivityMs ? <RelativeTime value={activity.lastActivityMs} /> : undefined}
+        selected={detailOpen && active?.agent.member_id === agent.member_id}
+        live={entry.working}
+        onActivate={() => select(agent)}
       />
     );
-  }
+  };
 
   const agentDrawer = active ? (
     <RosterDrawer
       key={active.agent.member_id}
       entry={active}
-      agents={agents}
+      findPeer={findPeer}
       nowMs={nowMs}
       canResetLifecycle={canResetLifecycle}
       actionLabels={actionLabels}
@@ -642,6 +639,18 @@ export function RosterPanel({
     else setDetailOpen(false);
   };
 
+  const main = empty ?? (
+    <RosterWindow
+      buckets={buckets}
+      rows={rows}
+      cards={view === "cards"}
+      filterKey={JSON.stringify([query.trim(), filter, stateFilter])}
+      display={`${density}/${showIds}`}
+      selected={detailOpen ? active?.agent.member_id ?? null : null}
+      drawer={Boolean(drawer)}
+      render={view === "cards" ? cardFor : rowFor}
+    />
+  );
   return (
     <PanelShell className="roster" testId="roster-panel" density={density} showTechnicalIds={showIds}>
       <div ref={measureRef} className="roster__measure" aria-hidden="true" />
@@ -686,11 +695,13 @@ export function RosterPanel({
                 filled={longLived}
                 outlined={helpers}
                 live={workingLongLived}
-                width={width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132}
+                liveOutlined={working.length - workingLongLived}
+                width={meterWidth}
+                segments={meterWidth / 4}
                 label={`${plural(members.length, "agent")}: ${longLived} long-lived, ${plural(helpers, "helper")}, ${working.length} working now`}
               />
             }
-            foot={<BarcodeLegend filled={longLived} outlined={helpers} live={workingLongLived} labels={{ live: "working" }} />}
+            foot={<BarcodeLegend filled={longLived} outlined={helpers} live={working.length} labels={{ live: "working" }} />}
             testId="roster-glance:agents"
           />
           <FigureTile
@@ -739,11 +750,23 @@ export function RosterPanel({
           className="roster__filters"
           search={{ label: "Search agents", value: query, onChange: setQuery, placeholder: "Search agents", testId: "roster-search" }}
           chips={stateChips}
-          modified={Boolean(query.trim() || filter !== "all" || stateFilter)}
+          modified={filtered}
           onClear={clearFilters}
           testId="roster-filters"
         >
-          {filters.length > 2 ? (
+          {filters.length > 2 && groupPicker ? (
+            <SearchPicker
+              noun="group"
+              label="Filter agents by group"
+              caption={filter === "all" ? "All groups" : filter}
+              reset={{ key: "all", label: "All groups", count: entries.length }}
+              choices={groupChoices}
+              value={filter}
+              onChange={setFilter}
+              className="roster__group-picker"
+              testId="roster-group-picker"
+            />
+          ) : filters.length > 2 ? (
             <SegmentedControl ariaLabel="Agent groups" value={filter} onChange={setFilter} options={filters} className="roster__groups" />
           ) : null}
         </FilterBar>
@@ -783,14 +806,14 @@ export function RosterPanel({
 }
 
 /** Wired peers by name, the first few, then "+N". */
-function PeerNames({ peers, agents, max = 3 }: { peers: string[]; agents: ConsoleAgent[]; max?: number }) {
+function PeerNames({ peers, findPeer, max = 3 }: { peers: string[]; findPeer: FindPeer; max?: number }) {
   if (!peers.length) return null;
   const shown = peers.slice(0, max);
   return (
     <span className="roster__relations" aria-label={`Connected to ${plural(peers.length, "agent")}`}>
       <KitConnections />
       {shown.map((peer) => {
-        const target = findAgent(agents, peer);
+        const target = findPeer(peer);
         return <AgentName key={peer} id={target?.identity || target?.member_id || peer} link className="roster__relation" />;
       })}
       {peers.length > shown.length ? <span className="roster__relation-more">+{peers.length - shown.length}</span> : null}
@@ -804,7 +827,7 @@ function KitConnections() {
 
 function RosterCard({
   entry,
-  agents,
+  findPeer,
   selected,
   onSelect,
   onChat,
@@ -814,7 +837,7 @@ function RosterCard({
   showIds,
 }: {
   entry: RosterEntry;
-  agents: ConsoleAgent[];
+  findPeer: FindPeer;
   selected: boolean;
   onSelect: () => void;
   onChat?: () => void;
@@ -834,7 +857,7 @@ function RosterCard({
       className={entry.retired ? "roster__card is-retired" : "roster__card"}
       dataAttributes={{ "data-state": stateWord(agent) || "unknown", "data-health": agent.progress?.health || undefined, "data-status": entry.health.kind }}
       mark={<AgentAvatar name={entry.name} size={28} live={entry.working} />}
-      title={<span title={identity}>{entry.name}</span>}
+      title={<span title={identity}><NumberedName>{entry.name}</NumberedName></span>}
       activateLabel={entry.name}
       subtitle={joinMeta(roleAndGroup(agent, entry.bucket), sideChatOf ? "side chat" : entry.spawnedBy ? "helper" : "") || undefined}
       status={<StatusPill tone={entry.status.tone}>{entry.status.word}</StatusPill>}
@@ -847,7 +870,7 @@ function RosterCard({
       }}
       figures={[countWords(turns, "turn") + " today"]}
       // The live line already says since when; no second time on the card.
-      relations={entry.peers.length ? <PeerNames peers={entry.peers} agents={agents} /> : undefined}
+      relations={entry.peers.length ? <PeerNames peers={entry.peers} findPeer={findPeer} /> : undefined}
       technical={showIds ? [{ label: "Identity", value: identity }] : undefined}
       actions={
         onChat || onDetails ? (
@@ -864,76 +887,6 @@ function RosterCard({
   );
 }
 
-/** The list view: one row per agent; a long list renders only the rows in view. */
-function RosterList({
-  rows,
-  selectedId,
-  onSelect,
-  showIds,
-}: {
-  rows: RosterEntry[];
-  selectedId: string | null;
-  onSelect: (entry: RosterEntry) => void;
-  showIds: boolean;
-}) {
-  const scrollRef = React.useRef<HTMLDivElement | null>(null);
-  const windowed = rows.length > LIST_WINDOW_THRESHOLD;
-  const rowHeight = 48;
-  const [range, setRange] = React.useState({ start: 0, end: Math.min(rows.length, 60) });
-  React.useLayoutEffect(() => {
-    if (!windowed) return undefined;
-    const element = scrollRef.current;
-    if (!element) return undefined;
-    const update = () => {
-      const top = element.scrollTop;
-      const height = element.clientHeight || 800;
-      const start = Math.max(0, Math.floor(top / rowHeight) - 10);
-      const end = Math.min(rows.length, Math.ceil((top + height) / rowHeight) + 10);
-      setRange((current) => (current.start === start && current.end === end ? current : { start, end }));
-    };
-    update();
-    element.addEventListener("scroll", update, { passive: true });
-    return () => element.removeEventListener("scroll", update);
-  }, [windowed, rows.length]);
-  const start = windowed ? range.start : 0;
-  const end = windowed ? Math.min(range.end, rows.length) : rows.length;
-  return (
-    <div ref={scrollRef} className="roster__list" data-testid="roster-list" data-windowed={windowed ? "true" : undefined}>
-      {start > 0 ? <div style={{ height: start * rowHeight }} aria-hidden="true" /> : null}
-      {rows.slice(start, end).map((entry) => {
-        const { agent, activity } = entry;
-        const identity = agent.identity || agent.member_id;
-        return (
-          <EntityRow
-            key={agent.member_id}
-            kind="agent"
-            testId={`roster-row:${agent.member_id}`}
-            className={entry.retired ? "roster__row is-retired" : "roster__row"}
-            dataAttributes={{ "data-state": stateWord(agent) || "unknown", "data-health": agent.progress?.health || undefined, "data-status": entry.health.kind }}
-            mark={<AgentAvatar name={entry.name} size={22} live={entry.working} />}
-            title={<span title={identity}>{entry.name}</span>}
-            activateLabel={entry.name}
-            subtitle={joinMeta(roleWords(agent), rosterActivity(agent)) || undefined}
-            trend={{
-              values: activity.hourly,
-              label: seriesWords(activity.hourly, activity.endMs, "event"),
-              live: entry.working,
-              kind: "bars",
-            }}
-            figures={showIds ? [<span className="roster__id" key="id">{identity}</span>] : undefined}
-            status={<StatusPill tone={entry.status.tone} variant="quiet">{entry.status.word}</StatusPill>}
-            time={activity.lastActivityMs ? <RelativeTime value={activity.lastActivityMs} /> : undefined}
-            selected={selectedId === agent.member_id}
-            live={entry.working}
-            onActivate={() => onSelect(entry)}
-          />
-        );
-      })}
-      {end < rows.length ? <div style={{ height: (rows.length - end) * rowHeight }} aria-hidden="true" /> : null}
-    </div>
-  );
-}
-
 const HEAT_ROWS: Array<{ key: string; label: string; metric: "turnsStarted" | "toolCalls" | "messagesSent" | "failures" }> = [
   { key: "turns", label: "Turns", metric: "turnsStarted" },
   { key: "tools", label: "Tools", metric: "toolCalls" },
@@ -943,7 +896,7 @@ const HEAT_ROWS: Array<{ key: string; label: string; metric: "turnsStarted" | "t
 
 function RosterDrawer({
   entry,
-  agents,
+  findPeer,
   nowMs,
   canResetLifecycle,
   actionLabels,
@@ -957,7 +910,7 @@ function RosterDrawer({
   onIdentityChange,
 }: {
   entry: RosterEntry;
-  agents: ConsoleAgent[];
+  findPeer: FindPeer;
   nowMs: number;
   canResetLifecycle: boolean;
   actionLabels: RosterPanelProps["actionLabels"];
@@ -1138,7 +1091,7 @@ function RosterDrawer({
         <DrawerSection label="Connected to" count={entry.peers.length} testId="roster-detail-peers">
           <div className="cc-chips roster__peers">
             {entry.peers.map((peer) => {
-              const target = findAgent(agents, peer);
+              const target = findPeer(peer);
               return target ? (
                 <button
                   key={peer}

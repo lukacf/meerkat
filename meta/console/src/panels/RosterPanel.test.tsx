@@ -338,5 +338,33 @@ describe("RosterPanel", () => {
     expect(list.getAttribute("data-windowed")).toBe("true");
     expect(list.querySelectorAll('[data-testid^="roster-row:"]').length < 120).toBe(true);
     expect(view.getByTestId("roster-glance:agents").textContent?.includes("320")).toBe(true);
+    fireEvent.click(view.getByTestId("roster-view:cards"));
+    const cards = view.getByTestId("roster-cards");
+    expect(cards.getAttribute("data-windowed")).toBe("true");
+    expect(cards.querySelectorAll(".roster__card").length).toBeLessThan(60);
+    expect(view.getByTestId("roster-card:identity:a0").textContent).toContain("Agent 0");
+  });
+
+  it("finds a worker by group and number, counting live helpers in both figures", () => {
+    const many = Array.from({ length: 64 }, (_, index) => agent({
+      member_id: `identity:a${index + 1}`,
+      label: `Transfer worker ${index + 1}`,
+      labels: { console_group: `Customer success ${1 + (index % 32)}` },
+    }));
+    const helper = agent({
+      member_id: "identity:report", label: "Report helper",
+      labels: { spawned_by: "identity:a1" }, response_phase: "tool-executing",
+    });
+    const { view } = renderRoster([...many, helper]);
+    expect(view.getByTestId("roster-glance:agents").textContent).toContain("1 working");
+    expect(view.getByTestId("roster-summary:working").textContent).toBe("1 working");
+    fireEvent.click(view.getByTestId("roster-group-picker"));
+    const input = view.getByRole("combobox", { name: "Search groups" });
+    fireEvent.change(input, { target: { value: "success 32" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "transfer 64" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.getByTestId("roster-row:identity:a64").textContent).toContain("Transfer worker 64");
   });
 });

@@ -637,9 +637,10 @@ test("lattice tile reports violations and a partial walk honestly", () => {
     },
   }).find((tile) => tile.id === "lattice");
   assert.equal(capped?.status, "violated");
-  assert.equal(capped?.summary, "1 record breaks the trust rules in the first 2000");
+  const limit = (2_000).toLocaleString();
+  assert.equal(capped?.summary, `1 record breaks the trust rules in the first ${limit}`);
   assert.ok(
-    capped?.lines.includes("Checked the first 2000 records; the check stops at 2000."),
+    capped?.lines.includes(`Checked the first ${limit} records. The limit is ${limit}.`),
     JSON.stringify(capped?.lines),
   );
 });

@@ -1201,6 +1201,35 @@ describe("stock durable queue integration", () => {
     await waitFor(() => expect(screen.queryByTestId("pending-stack")).toBeNull());
   });
 
+  it("defers closed conversations to one fresh read on open after a burst of worker completions", async () => {
+    const fake = transport(vi.fn());
+    const reads: string[] = [];
+    let receive: ((frame: never) => void) | undefined;
+    fake.subscribeTimeline = (_input, onFrame) => { receive = onFrame; return () => {}; };
+    fake.queryTimeline = async input => {
+      if (input.identity) reads.push(input.identity);
+      return { available: true, frames: reads.length < 2 ? [] : [{
+        id: "saved", event: "interaction_complete", identity, timestampMs: 2000, interactionId: "saved",
+        data: { text: "Canonical result on reopen" },
+      }] };
+    };
+    render(<ConsoleApp baseUrl="" storageNamespace="runtime/realm/principal" transport={fake} />);
+    await screen.findByTestId(`chat-composer:${identity}`);
+    await waitFor(() => expect(reads).toEqual([identity]));
+    fireEvent.click(screen.getByTestId("pane-close:panel-1"));
+    await act(async () => {
+      for (let i = 0; i < 522; i++) {
+        receive?.({ identity: i < 2 ? identity : `worker-${i}`, id: `end-${i}`, event: "interaction_complete",
+          interactionId: `turn-${i}`, timestampMs: i + 10, data: { text: "Done" } } as never);
+      }
+      await new Promise(resolve => setTimeout(resolve, 320));
+    });
+    expect(reads).toEqual([identity]);
+    fireEvent.click(await screen.findByTestId(`sidebar-agent:${identity}`));
+    await screen.findByText("Canonical result on reopen");
+    expect(reads).toEqual([identity, identity]);
+  });
+
   it("reopens a queued target after it becomes idle while its pane is closed", async () => {
     const send = vi.fn(async (input) => ({ interaction_id: "reopened", identity: input.identity }));
     const fake = transport(send); let receive: ((frame: never) => void) | undefined;

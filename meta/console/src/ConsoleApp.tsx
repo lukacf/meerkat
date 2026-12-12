@@ -153,7 +153,7 @@ import {
 } from "./lib/workgraph-actions";
 import {
   WORKGRAPH_COUNT_AGE_MS, WORKGRAPH_INITIAL_PAGES,
-  readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
+  hasUnloadedFailures, readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
 import { createWorkGraphRefreshSchedule, type WorkGraphRefreshCause, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
@@ -1775,8 +1775,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // item each pane has open, the ids the last read held, the counts of
   // finished items with the working set they were read beside, and the
   // ledger's event mark of the last read.
-  const workGraphFinishedWishesRef = React.useRef(new Map<string, boolean>());
-  const workGraphFinishedAskedRef = React.useRef(false);
+  const workGraphFinishedWishesRef = React.useRef(new Map<string, "history" | "failed">());
+  // A new Failed filter needs a read only if a history omitted failures
+  // or is still being read without the targeted query.
+  const workGraphFinishedAskedRef = React.useRef<false | "history" | "failed" | "complete">(false);
   // A larger history is opt-in. Extending one scope must not make
   // every other ledger fetch more pages on each signal.
   const workGraphPages = React.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
@@ -5177,8 +5179,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const startedAt = Date.now();
     // Whether this read asks for the finished rows: while it stands, a pane
     // that wishes for them is not read for again.
-    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
-    workGraphFinishedAskedRef.current = finished;
+    const finished = workGraphFinishedWishesRef.current.size > 0;
+    const includeFailures = [...workGraphFinishedWishesRef.current.values()].includes("failed");
+    workGraphFinishedAskedRef.current = includeFailures ? "failed" : finished ? "history" : false;
     try {
       let read: WorkGraphPanelRead | null = null;
       let denied = false;
@@ -5196,6 +5199,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             maxPages: workGraphPages.current[finished ? "all" : "open"],
             finished,
+            includeFailures,
             counts: by === "owed" ? "changed" : "always",
             countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
@@ -5228,6 +5232,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       const ledger = read?.ledger ?? null;
+      if (ledger?.finishedHeld && !includeFailures
+        && (!ledger.more || ledger.moved || !hasUnloadedFailures(ledger, read?.finishedCounts ?? null))) {
+        workGraphFinishedAskedRef.current = "complete";
+      }
       workGraphReadMemoryRef.current = read?.memory ?? null;
       workGraphHeldIdsRef.current = new Set(
         (ledger?.items ?? []).map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""),
@@ -5309,14 +5317,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// dock built this pane anew. A wish that goes reads nothing: the next
   /// refresh asks for less by itself, and until then the rows that are held
   /// are hidden by the pane. A pane that closes says false.
-  const setWorkGraphWantsFinished = React.useCallback((want: boolean, pane: string) => {
+  const setWorkGraphWantsFinished = React.useCallback((want: boolean, pane: string, failures = false) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {
       wishes.delete(pane);
       return;
     }
-    wishes.set(pane, true);
-    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {});
+    wishes.set(pane, failures ? "failed" : "history");
+    const asked = workGraphFinishedAskedRef.current;
+    if (!asked || (failures && asked === "history")) void refreshWorkGraphData("owed").catch(() => {});
   }, [refreshWorkGraphData]);
   /// A pane says which item a person has open in it. The reads keep that
   /// item among the items; one they do not hold yet (a link named it) is

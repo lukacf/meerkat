@@ -2135,6 +2135,7 @@ async function runLargeWorkGraphProof() {
     revision: 1, created_at: new Date(now - (200 + index) * 60000).toISOString(),
   })));
   const cursors = [];
+  const statusReads = [];
   let moving = false;
   await withWorkbench({ width: 1620, height: 940 }, {
     sidebarAgents: agents, holdTimelineStream: true,
@@ -2143,6 +2144,7 @@ async function runLargeWorkGraphProof() {
       const start = cursor ? Number(cursor.slice("from-".length)) : 0;
       const end = start + limit;
       if (cursor) cursors.push(cursor);
+      if (statuses && limit) statusReads.push(statuses);
       const connections = start ? [{ kind: "related", from_id: rows[start].id, to_id: rows[0].id }] : [];
       return {
         items: rows.slice(start, end), edges: connections, attention: [],
@@ -2171,6 +2173,14 @@ async function runLargeWorkGraphProof() {
     assert.match(await id("workgraph-scope").textContent(), /2,338 finished items hidden \(2 failed\)/);
     await toggle.click();
     await more.waitFor();
+    // An explicit Failed filter can reach old work without bringing in
+    // all the intervening completions. A complete history needs no query.
+    assert.deepEqual(statusReads, []);
+    await id("workgraph-filter:failed").click();
+    await id("workgraph-summary").filter({ hasText: "2,002 of 2,538" }).waitFor();
+    assert.deepEqual(statusReads, [["failed"]]);
+    assert.doesNotMatch(await notice.textContent(), /failures are outside/);
+    await id("workgraph-filter:failed").click();
     await page.setViewportSize({ width: 320, height: 555 });
     assert.ok(await notice.evaluate(el => el.scrollWidth <= el.clientWidth));
     // If the ledger changes between reads, a stale page must not be
@@ -2193,6 +2203,7 @@ async function runLargeWorkGraphProof() {
     await id("workgraph-view-toggle:tree").click();
     await id("workgraph-panel-item:archive-2337").waitFor();
     assert.equal(await page.locator(".workgraph-row").count(), 1);
+    assert.deepEqual(statusReads, [["failed"]]);
   }, { hasTouch: true });
 }
 

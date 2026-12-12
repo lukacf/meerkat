@@ -70477,6 +70477,9 @@ function cutOf(snapshot, limit) {
   return (snapshot?.items?.length ?? 0) >= limit;
 }
 var WORKGRAPH_INITIAL_PAGES = 2;
+function sameScope(first, page) {
+  return first?.realm_id === page.realm_id && first?.namespace === page.namespace && Boolean(first?.all_namespaces) === Boolean(page.all_namespaces);
+}
 async function snapshotWindow(read, params, maxPages) {
   const first = await read(params);
   if (!first?.next_cursor || first.truncated === false || !params.limit) return { result: first };
@@ -70491,7 +70494,7 @@ async function snapshotWindow(read, params, maxPages) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
     const ids = new Set(page?.items?.map((item) => item.id));
-    if (!page || page.changed_since_anchor || anchor !== void 0 && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor || anchor !== void 0 && page.event_high_water_mark !== void 0 && page.event_high_water_mark !== anchor || first.total_items !== void 0 && page.total_items !== first.total_items || first.realm_id !== page.realm_id || first.namespace !== page.namespace || !page.items?.length || ids.size !== page.items.length || page.items.some((item) => !item.id || seen.has(item.id))) {
+    if (!page || page.changed_since_anchor || anchor !== void 0 && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor || anchor !== void 0 && page.event_high_water_mark !== void 0 && page.event_high_water_mark !== anchor || first.total_items !== void 0 && page.total_items !== first.total_items || !sameScope(first, page) || !page.items?.length || ids.size !== page.items.length || page.items.some((item) => !item.id || seen.has(item.id))) {
       moved = true;
       cursor = void 0;
       break;
@@ -70551,6 +70554,7 @@ async function readWorkGraphLedger(read, limit, maxPages = WORKGRAPH_INITIAL_PAG
   const base = {
     capturedAt: first?.captured_at ?? null,
     eventHighWaterMark: first?.event_high_water_mark,
+    scope: { realm_id: first?.realm_id, namespace: first?.namespace, all_namespaces: first?.all_namespaces },
     truncated,
     total,
     finishedHeld: true
@@ -70568,6 +70572,18 @@ async function readWorkGraphLedger(read, limit, maxPages = WORKGRAPH_INITIAL_PAG
   }
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
+  if (live && !sameScope(first ?? void 0, live)) {
+    return {
+      ...base,
+      items,
+      edges: first?.edges ?? [],
+      attention: first?.attention ?? [],
+      readyItemIds: first?.ready_item_ids ?? null,
+      liveTotal: null,
+      liveComplete: false,
+      moved: true
+    };
+  }
   const liveItems = live?.items ?? [];
   const liveIds = new Set(liveItems.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
   const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
@@ -70654,30 +70670,61 @@ async function keepItems(ledger, options) {
     keptItems
   };
 }
+async function readOlderFailures(read, ledger, options) {
+  const { total, liveTotal, more, moved, eventHighWaterMark } = ledger;
+  if (!more || moved || total == null || liveTotal == null || total <= liveTotal) {
+    return { ledger, finishedCounts: null };
+  }
+  const finished = total - liveTotal;
+  const previous3 = options.previous;
+  const known = eventHighWaterMark != null && previous3?.countedMark === eventHighWaterMark && previous3.finishedCounts?.total === finished ? previous3.finishedCounts : null;
+  if (known && (!options.includeFailures || !hasUnloadedFailures(ledger, known))) {
+    return { ledger, finishedCounts: known };
+  }
+  const params = { include_terminal: true, statuses: ["failed"], limit: options.includeFailures ? options.limit : 0 };
+  const page = await snapshotWindow(read, params, options.maxPages ?? WORKGRAPH_INITIAL_PAGES);
+  const failed = page.result;
+  if (!failed || !sameScope(ledger.scope, failed) || failed.event_high_water_mark !== eventHighWaterMark || page.moved || failed.changed_since_anchor) {
+    return { ledger: { ...ledger, moved: true }, finishedCounts: known };
+  }
+  const finishedCounts = typeof failed.total_items === "number" ? { total: finished, failed: Math.min(finished, failed.total_items) } : known;
+  if (!options.includeFailures || !failed.items?.length) return { ledger, finishedCounts };
+  const ids = idsOf(ledger.items);
+  const extra = /* @__PURE__ */ new Set();
+  const items = [...ledger.items];
+  for (const item of failed.items) {
+    if (!item.id || item.status !== "failed" || ids.has(item.id) || extra.has(item.id)) continue;
+    extra.add(item.id);
+    items.push(item);
+  }
+  if (!extra.size) return { ledger, finishedCounts };
+  const edges = (failed.edges ?? []).filter((edge) => extra.has(edge.from_id ?? "") || extra.has(edge.to_id ?? ""));
+  const attention2 = (failed.attention ?? []).filter((binding) => extra.has(binding.work_ref?.item_id ?? ""));
+  return {
+    ledger: { ...ledger, items, edges: [...ledger.edges, ...edges], attention: [...ledger.attention, ...attention2] },
+    finishedCounts
+  };
+}
+function hasUnloadedFailures(ledger, counts) {
+  if (!counts?.failed) return false;
+  let left = counts.failed;
+  for (const item of ledger.items) {
+    if (item.status === "failed" && --left <= 0) return false;
+  }
+  return true;
+}
 async function readWorkGraphPanel(read, options) {
   if (options.finished) {
-    const held2 = await keepItems(await readWorkGraphLedger(read, options.limit, options.maxPages), options);
-    const { total, liveTotal, more, moved, eventHighWaterMark } = held2.ledger;
-    const previous4 = options.previous;
-    let finishedCounts2 = null;
-    if (more && !moved && total != null && liveTotal != null && total > liveTotal) {
-      const finished = total - liveTotal;
-      if (eventHighWaterMark != null && eventHighWaterMark === previous4?.countedMark && previous4.finishedCounts?.total === finished) {
-        finishedCounts2 = previous4.finishedCounts;
-      } else {
-        const failed = await read({ include_terminal: true, statuses: ["failed"], limit: 0 });
-        if (typeof failed?.total_items === "number" && (failed.event_high_water_mark == null || failed.event_high_water_mark === eventHighWaterMark)) {
-          finishedCounts2 = { total: finished, failed: Math.min(finished, failed.total_items) };
-        }
-      }
-    }
+    const history = await readWorkGraphLedger(read, options.limit, options.maxPages);
+    const { ledger, finishedCounts: finishedCounts2 } = await readOlderFailures(read, history, options);
+    const held2 = await keepItems(ledger, options);
     return {
       ledger: held2.ledger,
       finishedCounts: finishedCounts2,
       memory: {
         countedIds: null,
         finishedCounts: finishedCounts2,
-        countedMark: eventHighWaterMark,
+        countedMark: ledger.eventHighWaterMark,
         countedAt: null,
         unreadable: held2.unreadable,
         keptItems: held2.keptItems
@@ -70711,6 +70758,9 @@ function workGraphLedgerNotice(ledger, held, finishedHeld, unseenFailures = 0) {
   const amount = (loaded2, total) => typeof total === "number" && total > loaded2 ? "".concat(loaded2.toLocaleString(), " of ").concat(total.toLocaleString()) : "the first ".concat(loaded2.toLocaleString());
   if (ledger.finishedHeld === false) {
     return "Showing ".concat(amount(held, ledger.liveTotal), " open items. ").concat(note);
+  }
+  if (ledger.total != null && held >= ledger.total) {
+    return "All items loaded. Some links between pages may be missing.";
   }
   if (ledger.liveComplete) {
     const total = typeof ledger.total === "number" ? ledger.total - (held - finishedHeld) : null;
@@ -100615,12 +100665,14 @@ function WorkGraphPanel({
     setFilter({ ...filter, openedGoals: openedHeld });
   }, [loadedOnce, openedHeld, filter]);
   const wantFinished = filter.showFinished || openedHeld.length > 0;
+  const wantFailures = filter.showFinished && filter.statuses.includes("failed");
   const toldWantFinished = import_react115.default.useRef(null);
   import_react115.default.useEffect(() => {
-    if (toldWantFinished.current === wantFinished) return;
-    toldWantFinished.current = wantFinished;
-    onWantFinished?.(wantFinished, pane);
-  }, [wantFinished, onWantFinished, pane]);
+    const wish = wantFailures ? "failed" : wantFinished;
+    if (toldWantFinished.current === wish) return;
+    toldWantFinished.current = wish;
+    onWantFinished?.(wantFinished, pane, wantFailures);
+  }, [wantFinished, wantFailures, onWantFinished, pane]);
   const hostCalls = import_react115.default.useRef({ onWantFinished, onKeepItem });
   hostCalls.current = { onWantFinished, onKeepItem };
   import_react115.default.useEffect(() => () => {
@@ -100885,7 +100937,7 @@ function WorkGraphPanel({
         kind: "filtered",
         illustration: "search",
         testId: "workgraph-nothing-shown",
-        title: "No work items match these filters",
+        title: ledgerNotice ? "No loaded items match these filters" : "No work items match these filters",
         action: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
       }
     ) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
@@ -112942,7 +112994,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "377d2e5757ce".trim() : "";
+  const named = true ? "1d3342adbdde".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -118258,8 +118310,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
     const startedAt = Date.now();
-    const finished = [...workGraphFinishedWishesRef.current.values()].some(Boolean);
-    workGraphFinishedAskedRef.current = finished;
+    const finished = workGraphFinishedWishesRef.current.size > 0;
+    const includeFailures = [...workGraphFinishedWishesRef.current.values()].includes("failed");
+    workGraphFinishedAskedRef.current = includeFailures ? "failed" : finished ? "history" : false;
     try {
       let read = null;
       let denied = false;
@@ -118274,6 +118327,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
             maxPages: workGraphPages.current[finished ? "all" : "open"],
             finished,
+            includeFailures,
             counts: by === "owed" ? "changed" : "always",
             countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
@@ -118300,6 +118354,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       const ledger = read?.ledger ?? null;
+      if (ledger?.finishedHeld && !includeFailures && (!ledger.more || ledger.moved || !hasUnloadedFailures(ledger, read?.finishedCounts ?? null))) {
+        workGraphFinishedAskedRef.current = "complete";
+      }
       workGraphReadMemoryRef.current = read?.memory ?? null;
       workGraphHeldIdsRef.current = new Set(
         (ledger?.items ?? []).map((item) => item.id).filter((id) => typeof id === "string" && id !== "")
@@ -118369,14 +118426,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkGraphData((current) => ({ ...current, readingMore: false }));
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphWantsFinished = import_react133.default.useCallback((want, pane) => {
+  const setWorkGraphWantsFinished = import_react133.default.useCallback((want, pane, failures = false) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {
       wishes.delete(pane);
       return;
     }
-    wishes.set(pane, true);
-    if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {
+    wishes.set(pane, failures ? "failed" : "history");
+    const asked = workGraphFinishedAskedRef.current;
+    if (!asked || failures && asked === "history") void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
   const setWorkGraphKeptItem = import_react133.default.useCallback((itemId2, pane) => {

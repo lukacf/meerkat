@@ -221,7 +221,7 @@ interface WorkGraphPanelProps extends WorkGraphActionHandlers {
    * them, or one goal's): the host reads their rows while it is true for
    * any pane. `pane` names the panel that asks; a pane that closes says
    * false. */
-  onWantFinished?: (want: boolean, pane: string) => void;
+  onWantFinished?: (want: boolean, pane: string, failures?: boolean) => void;
   /** Called with the item a person has open in this pane (null: none): the
    * host keeps that item among the items whatever its status, reading it
    * by its id when its read of the items does not hold it. */
@@ -1183,12 +1183,14 @@ export function WorkGraphPanel({
   // The host reads finished rows while a person asks for them: all of them,
   // or one goal's.
   const wantFinished = filter.showFinished || openedHeld.length > 0;
-  const toldWantFinished = React.useRef<boolean | null>(null);
+  const wantFailures = filter.showFinished && filter.statuses.includes("failed");
+  const toldWantFinished = React.useRef<boolean | "failed" | null>(null);
   React.useEffect(() => {
-    if (toldWantFinished.current === wantFinished) return;
-    toldWantFinished.current = wantFinished;
-    onWantFinished?.(wantFinished, pane);
-  }, [wantFinished, onWantFinished, pane]);
+    const wish = wantFailures ? "failed" : wantFinished;
+    if (toldWantFinished.current === wish) return;
+    toldWantFinished.current = wish;
+    onWantFinished?.(wantFinished, pane, wantFailures);
+  }, [wantFinished, wantFailures, onWantFinished, pane]);
   // A pane that closes takes its wishes with it.
   const hostCalls = React.useRef({ onWantFinished, onKeepItem });
   hostCalls.current = { onWantFinished, onKeepItem };
@@ -1519,7 +1521,7 @@ export function WorkGraphPanel({
         kind="filtered"
         illustration="search"
         testId="workgraph-nothing-shown"
-        title="No work items match these filters"
+        title={ledgerNotice ? "No loaded items match these filters" : "No work items match these filters"}
         action={<Button size="sm" onClick={() => setFilter(workGraphFilterCleared(filter))}>Clear filters</Button>}
       />
     ) : (

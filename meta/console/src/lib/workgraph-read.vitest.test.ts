@@ -723,6 +723,41 @@ describe("WorkGraph snapshot cursors", () => {
     expect(same.finishedCounts).toEqual(partial.finishedCounts);
   });
 
+  it("reads just missing failures on demand and keeps their links without counting overlaps twice", async () => {
+    const pages = [
+      { ...page, total_items: 10 },
+      { ...last, total_items: 10, truncated: true, next_cursor: "position-2" },
+      { items: [item("open")], total_items: 1, truncated: false, event_high_water_mark: 42 },
+    ];
+    const failurePage = {
+      total_items: 2, truncated: false, event_high_water_mark: 42,
+      items: [item("failed", "failed"), item("older", "failed")],
+      edges: [{ from_id: "older", to_id: "failed", kind: "related" }],
+    };
+    const options = { limit: 2, finished: true, includeFailures: true, counts: "changed" as const, previous: null };
+    const door = reader([...pages, failurePage]);
+    const partial = await readWorkGraphPanel(door.read, options);
+    expect(door.calls.at(-1)).toEqual({ include_terminal: true, statuses: ["failed"], limit: 2 });
+    expect(partial.ledger.items.map(item => item.id)).toEqual(["done", "failed", "open", "older"]);
+    expect(partial.ledger.edges).toContainEqual(failurePage.edges[0]);
+    expect(partial.finishedCounts).toEqual({ total: 9, failed: 2 });
+    expect(partial.ledger.truncated).toBe(true);
+    expect(partial.ledger.more).toBe(true);
+
+    const small = reader([page, last]);
+    const full = await readWorkGraphPanel(small.read, options);
+    expect(small.calls).toHaveLength(2);
+    expect(full.ledger.truncated).toBe(false);
+    const held = reader(pages);
+    await readWorkGraphPanel(held.read, { ...options, previous: { ...partial.memory, finishedCounts: { total: 9, failed: 1 } } });
+    expect(held.calls).toHaveLength(3);
+    for (const mismatch of [{ event_high_water_mark: 43 }, { realm_id: "another" }, { namespace: "other" }, { all_namespaces: true }]) {
+      const changed = await readWorkGraphPanel(reader([...pages, { ...failurePage, ...mismatch }]).read, options);
+      expect(changed.ledger.items.map(item => item.id)).not.toContain("older");
+      expect(changed.ledger.moved).toBe(true);
+    }
+  });
+
   it("stops a repeated cursor and propagates a refusal on a continuation", async () => {
     const { read, calls } = reader([page, { ...last, truncated: true, next_cursor: page.next_cursor }]);
     const result = await readWorkGraphWorkingSet(read, 2, 10);

@@ -149,11 +149,11 @@ function useMeasures(ref: React.RefObject<HTMLElement | null>): Measures {
     read();
     if (typeof MutationObserver === "undefined") return undefined;
     const observer = new MutationObserver(read);
-    observer.observe(element.ownerDocument.documentElement, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ["data-cc-theme", "data-cc-variant", "class"],
-    });
+    // A hover changes classes on hundreds of nodes. Only ancestors of
+    // this graph can change its inherited face.
+    for (let parent: Element | null = element; parent; parent = parent.parentElement) {
+      observer.observe(parent, { attributes: true, attributeFilter: ["data-cc-theme", "data-cc-variant", "class"] });
+    }
     return () => observer.disconnect();
   }, [ref]);
   React.useEffect(() => {
@@ -571,6 +571,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitTop, fitBottom],
   );
+  // The other layout uses a different coordinate space. A pan in
+  // Lanes must not strand Clusters outside the viewport (or vice versa).
+  React.useLayoutEffect(() => {
+    userMovedRef.current = false;
+  }, [kind]);
   const fitRef = React.useRef(fit);
   fitRef.current = fit;
   React.useLayoutEffect(() => {
@@ -727,9 +732,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     trimSeen(seenMemory.current);
   }, [props.memoryEvents, addMemory]);
 
-  // The one animation loop: particles (and the canvas pulse); paused off screen.
+  // Particles pause off screen. Keep the live rings steady on a large
+  // canvas: redrawing every edge for a pulse can monopolise the main thread.
+  // Cluster dots indicate activity with colour and never pulse.
   const liveIds = React.useMemo(() => new Set(model.nodes.filter((node) => node.live || node.tone === "live").map((node) => node.id)), [model.nodes]);
-  const canvasPulse = useCanvas && !reduced && liveIds.size > 0;
+  const canvasPulse = useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0
+    && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
   /** Repaints the canvas with a pulse phase, without a React render (set by the canvas effect). */
   const repaintRef = React.useRef<((phase: number | null) => void) | null>(null);
   React.useEffect(() => {
@@ -802,17 +810,17 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // A fitted map can place labels against its edges. Once the person pans,
   // keep labels attached to the marks without recomputing on every move.
   const fitted = viewport === fit || viewport === whole ? viewport : undefined;
+  const laneInset = kind === "lanes" ? Math.min(layout.gutter, size.width / 3) : 0;
   const labelFrame = React.useMemo(() => {
     if (!fitted || !size.width || !size.height || labelScale !== fitted.scale) return undefined;
-    // At overview scales the marks shrink toward the pinned lane headings.
-    const inset = labelScale < LANE_MIN_SCALE ? Math.min(layout.gutter, size.width / 3) : 0;
+    // Headings are pinned to the frame at every zoom, including 100%.
     return {
-      x0: inset - fitted.tx,
+      x0: laneInset - fitted.tx,
       x1: size.width - fitted.tx,
       y0: -fitted.ty,
       y1: size.height - fitted.ty - (chromeHeight ? chromeHeight + 12 : 0),
     };
-  }, [fitted, layout.gutter, size.width, size.height, labelScale, chromeHeight]);
+  }, [fitted, laneInset, size.width, size.height, labelScale, chromeHeight]);
 
   // The labels that stand at this zoom: the level of detail, then collision
   // placement. Hover does not reflow them (see hoverLabels).
@@ -823,6 +831,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const candidates: VizNode[] = [];
     for (const node of model.nodes) {
       if (isCardKind(node.kind)) continue;
+      // A dense cluster already has a name and a count. A coordinator
+      // label across its rings would cover the very dots it identifies.
+      if (kind === "clusters" && labels === "auto" && !always.has(node.id)) continue;
       if (dots.has(node.id) && !always.has(node.id)) continue;
       const hub = model.hubs.has(node.id);
       let show: boolean;
@@ -844,7 +855,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         y: (box?.y ?? 0) * labelScale,
         r: labelRadius(node, labelScale),
         priority: (selectedSet.has(node.id) ? 1e6 : 0) + (node.id === focusedId ? 5e5 : 0) + (model.hubs.has(node.id) ? 1e4 : 0) + (node.live ? 1e3 : 0) + (model.degree.get(node.id) ?? 0),
-        force: always.has(node.id) || (labelScale >= LANE_MIN_SCALE && model.hubs.has(node.id)),
+        force: always.has(node.id),
         sides: sidesFor(node),
       };
     });
@@ -855,13 +866,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       return { id: node.id, x: (box?.x ?? 0) * labelScale, y: (box?.y ?? 0) * labelScale, r: outer };
     });
     return placeLabels(inputs, obstacles, labelFrame);
-  }, [model, layout, dots, labels, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
+  }, [model, layout, kind, dots, labels, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
 
-  // A hover shows the dropped labels of the hovered node and its
-  // neighbours, on their first side (the rest dims, so overlap is fine).
+  // Keep the hovered name legible. Hundreds of neighbours cannot all
+  // share this space, especially in the rings of a cluster.
   const labelPlacements = React.useMemo(() => {
     if (!hover?.node) return baseLabels;
-    const ids = model.nodes.length <= 600 && highlight ? [...highlight.nodes] : [hover.node];
+    const ids = kind !== "clusters" && model.nodes.length <= 60 && highlight && highlight.nodes.size <= 6
+      ? [...highlight.nodes] : [hover.node];
     const missing = ids.filter((id) => !baseLabels.has(id));
     if (missing.length === 0) return baseLabels;
     const merged = new Map(baseLabels);
@@ -872,7 +884,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       merged.set(id, labelAt(side, { width: measures.label(node.label), r: labelRadius(node, viewport.scale) }).placement);
     }
     return merged;
-  }, [baseLabels, hover, highlight, model, sidesFor, labelRadius, measures.label, viewport.scale]);
+  }, [baseLabels, hover, highlight, kind, model, sidesFor, labelRadius, measures.label, viewport.scale]);
 
   // Edge geometry for the current positions.
   const edgeGeometry = React.useMemo(() => {
@@ -929,6 +941,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale),
     }, size.width, clearHeight), false);
   }, [setViewport, size.width, size.height, chromeHeight]);
+  // A finder can select a node while the drawer changes the frame.
+  // Wait for that size too, keeping the selected mark in the visible area.
+  const selectedNode = selection.length === 1 ? selection[0] : null;
+  React.useLayoutEffect(() => {
+    if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
+  }, [selectedNode, kind, reveal]);
   const nodeElement = React.useCallback((id: string): SVGGElement | null => {
     const svg = svgRef.current;
     if (!svg) return null;
@@ -1327,8 +1345,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     };
     const repaint = (phase: number | null) => drawCanvasScene(context, { ...scene, phase: reduced ? null : phase });
     repaintRef.current = repaint;
-    repaint(reduced ? null : (now() % 1600) / 1600);
-  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced]);
+    repaint(canvasPulse ? (now() % 1600) / 1600 : 0);
+  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced, canvasPulse]);
 
   // Chrome visibility.
   const showLegend = legend === "on" || legend === "collapsed" || (legend === "auto" && (model.relations.size >= 2 || model.kinds.size >= 2 || Boolean(props.legendNote)));
@@ -1514,7 +1532,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             <ClustersLayer
               clusters={layout.clusters}
               bundles={layout.bundles}
-              hot={new Set(hover?.node ? [layout.clusters.find((cluster) => cluster.lead === hover.node)?.id ?? ""] : [])}
+              scale={viewport.scale}
+              measure={measures.lane}
+              hot={new Set([hover?.node, focusedId, selectedNode].flatMap(id => {
+                const lane = id ? model.byId.get(id)?.lane : undefined;
+                return lane ? [lane] : [];
+              }))}
             />
           ) : null}
           {!useCanvas
@@ -1629,7 +1652,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           })}
         </g>
         {kind === "lanes" ? (
-          <LanesLayer part="labels" lanes={layout.lanes} viewport={viewport} width={size.width} compact={size.width > 0 && size.width < 600} />
+          <LanesLayer part="labels" inset={laneInset} measure={measures.lane} lanes={layout.lanes} viewport={viewport} width={size.width} compact={size.width > 0 && size.width < 600} />
         ) : null}
         </>
         ) : null}

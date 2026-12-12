@@ -1,6 +1,6 @@
 import React from "react";
 import { Count } from "../../../packages/console-components/src/panel-kit";
-import { VirtualRows, type VirtualRowsApi } from "./activity/use-virtual-rows";
+import { VirtualRows, type VirtualRowsApi } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 
 interface Member {
   agent: { member_id: string };
@@ -183,7 +183,10 @@ export function RosterWindow<T extends Member>({
         focused.current = cell ? positions[Number(cell.dataset.rosterIndex)]?.id ?? null : null;
       }}
       onBlurCapture={event => {
-        if (event.relatedTarget && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) focused.current = null;
+        const view = event.currentTarget.ownerDocument.defaultView;
+        if (event.relatedTarget && view && (!(event.relatedTarget instanceof view.Node) || !event.currentTarget.contains(event.relatedTarget))) {
+          focused.current = null;
+        }
       }}
       onScroll={event => {
         const top = event.currentTarget.scrollTop;

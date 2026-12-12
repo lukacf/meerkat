@@ -50,6 +50,37 @@
   .topo__view-option > span { display: none; }
 }
 
+.topo__find.cc-btn { min-width: 28px; }
+.topo .cc-panel-head__tools:has(.topo__find) { opacity: 1; }
+@container cc-panel (max-width: 899px) {
+  .topo__find.cc-btn { width: 28px; padding: 0; }
+  .topo__find .cc-search-picker__caption { display: none; }
+}
+
+/* The switch gets its own full row on a phone. Keep search, refresh
+   and the menu together beside the title, even at 320 px. */
+@container cc-panel (max-width: 479px) {
+  .topo .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 4px;
+    row-gap: 4px;
+  }
+  .topo .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) .cc-panel-head__actions { display: contents; }
+  .topo .cc-panel-head__tools { grid-area: 1 / 2; }
+  .topo .cc-panel-head__menu { grid-area: 1 / 3; }
+  .topo .cc-panel-head__sub { grid-row: 2; }
+  .topo .cc-panel-head__view {
+    grid-area: 3 / 1 / 4 / -1;
+    margin: 3px 0 0;
+    width: 100%;
+  }
+  .topo .cc-panel-head__view .cc-seg__btn { flex: 1; padding-inline: 5px; }
+  .topo .topo__view-option > span { display: inline; }
+}
+@container cc-panel (max-width: 359px) {
+  .topo .topo__view-option .cc-glyph { display: none; }
+}
+
 /* The mob choice in the More actions menu: what tells a mob apart from
    another of its name, muted after the name. A long list of mobs scrolls
    in its own group, so the menu's other actions stay in reach. */
@@ -598,6 +629,7 @@
 
 /* ── Role tree ──────────────────────────────────────────────── */
 .topo-roletree {
+  scroll-padding: 12px;
   position: absolute;
   inset: 0;
   overflow: auto;
@@ -652,6 +684,19 @@
   letter-spacing: 0.1em;
   text-transform: uppercase;
 }
+.topo-roletree__label { min-width: 0; overflow-wrap: anywhere; }
+.topo-roletree__busy { flex: none; }
+.topo-roletree__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--_cc-sp-3);
+  padding-inline: var(--_cc-sp-4);
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+.topo-roletree__pages [aria-disabled="true"] { opacity: 0.55; cursor: default; }
 .topo-roletree__count {
   color: var(--_cc-foreground-meta);
   font: 400 var(--_cc-panel-fs-meta, 11.5px)/1.4 var(--_cc-font-display);
@@ -674,6 +719,9 @@
 }
 .topo-roletree__agent {
   display: inline-flex;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   min-height: 28px;
   align-items: center;
   gap: var(--_cc-sp-4);
@@ -683,6 +731,10 @@
   background: var(--_cc-surface-card);
   color: var(--_cc-foreground);
   font: 500 12.5px/1.2 var(--_cc-font-display);
+}
+.topo-roletree__agent.is-found {
+  background: var(--_cc-surface-soft);
+  border-color: var(--_cc-member-accent);
 }
 .topo-roletree__agent.is-helper { border-style: dashed; }
 .topo-roletree__agent.is-busy { box-shadow: inset 2px 0 0 var(--_cc-member-accent); }

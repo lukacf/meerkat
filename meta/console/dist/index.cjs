@@ -26965,8 +26965,8 @@ function consoleMobTree(mobs, primaryMobId, options = {}) {
   const bySiblingOrder = (a2, b2) => {
     if (a2 === primary) return -1;
     if (b2 === primary) return 1;
-    const byName2 = MOB_NAME_COLLATOR.compare(names.get(a2), names.get(b2));
-    if (byName2 !== 0) return byName2;
+    const byName3 = MOB_NAME_COLLATOR.compare(names.get(a2), names.get(b2));
+    if (byName3 !== 0) return byName3;
     return byIdOrder(a2, b2);
   };
   const tree = [];
@@ -30061,7 +30061,8 @@ function fallbackCopyTextToClipboard(text18) {
   }
   const restoreFocus = document.activeElement === textarea;
   document.body.removeChild(textarea);
-  if (restoreFocus && previous3 instanceof HTMLElement && previous3.isConnected) {
+  const view = document.defaultView;
+  if (restoreFocus && view && (previous3 instanceof view.HTMLElement || previous3 instanceof view.SVGElement) && previous3.isConnected) {
     previous3.focus({ preventScroll: true });
   }
   if (selection) {
@@ -33390,7 +33391,7 @@ function DrawerLayout({
   (0, import_react22.useLayoutEffect)(() => {
     const main2 = list5.current;
     if (showDrawer) {
-      replacedList.current = !!main2 && getComputedStyle(main2).visibility === "hidden";
+      replacedList.current = !!main2 && main2.ownerDocument.defaultView?.getComputedStyle(main2).visibility === "hidden";
       return;
     }
     if (replacedList.current && main2) main2.scrollTop = listTop.current;
@@ -33408,8 +33409,9 @@ function DrawerLayout({
         className: "cc-drawer-layout__main",
         ref: list5,
         onScroll: (event) => {
-          if (!showDrawer || getComputedStyle(event.currentTarget).visibility !== "hidden") {
-            listTop.current = event.currentTarget.scrollTop;
+          const main2 = event.currentTarget;
+          if (!showDrawer || main2.ownerDocument.defaultView?.getComputedStyle(main2).visibility !== "hidden") {
+            listTop.current = main2.scrollTop;
           }
         },
         onClickCapture: (event) => {
@@ -33442,7 +33444,8 @@ function DrawerLayout({
           className: "cc-drawer-layout__drawer",
           onFocusCapture: (event) => {
             const from = event.relatedTarget;
-            if ((from instanceof HTMLElement || from instanceof SVGElement) && !event.currentTarget.contains(from)) {
+            const view = event.currentTarget.ownerDocument.defaultView;
+            if (view && (from instanceof view.HTMLElement || from instanceof view.SVGElement) && !event.currentTarget.contains(from)) {
               opener.current = from;
             }
           },
@@ -53256,10 +53259,312 @@ function ConnectionPicker({
 }
 
 // ../packages/console-components/src/topology/topology-panel.tsx
-var import_react56 = __toESM(require("react"));
+var import_react58 = __toESM(require("react"));
+
+// ../packages/console-components/src/panel-kit/search-picker.tsx
+var import_react50 = __toESM(require("react"));
+
+// ../packages/console-components/src/panel-kit/virtual-rows.ts
+var import_react49 = __toESM(require("react"));
+var INITIAL_ROWS = 48;
+function firstAfter(offsets, y4) {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = lo + hi >> 1;
+    if (offsets[mid + 1] > y4) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+function listOffset(scroller, list5) {
+  return list5 ? list5.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop : 0;
+}
+function VirtualRows({
+  items,
+  estimate: estimate2,
+  density,
+  scrollRef,
+  listRef,
+  overscanPx = 600,
+  apiRef,
+  initialRows = INITIAL_ROWS,
+  children
+}) {
+  const elements = import_react49.default.useRef(/* @__PURE__ */ new Map());
+  const observer = import_react49.default.useRef(null);
+  const callbacks = import_react49.default.useRef(/* @__PURE__ */ new Map());
+  const [version2, setVersion] = import_react49.default.useState(0);
+  const [viewport, setViewport] = import_react49.default.useState({ top: 0, height: 0, width: 0 });
+  const atEnd = import_react49.default.useRef(false);
+  import_react49.default.useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    let lastTop = NaN;
+    let lastWidth = 0;
+    let lastHeight = 0;
+    const read = () => {
+      const height = scroller.clientHeight;
+      const width = scroller.clientWidth;
+      if (!height || !width) return;
+      const top2 = scroller.scrollTop - listOffset(scroller, listRef?.current);
+      if (width === lastWidth && height === lastHeight && Math.abs(top2 - lastTop) < overscanPx / 3) return;
+      lastTop = top2;
+      lastHeight = height;
+      lastWidth = width;
+      setViewport({ top: top2, height, width });
+    };
+    const onScroll = () => {
+      atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+      read();
+    };
+    read();
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const resize2 = typeof ResizeObserver === "function" ? new ResizeObserver(read) : null;
+    resize2?.observe(scroller);
+    if (listRef?.current) resize2?.observe(listRef.current);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      resize2?.disconnect();
+    };
+  }, [scrollRef, listRef, overscanPx]);
+  const heights = import_react49.default.useMemo(() => /* @__PURE__ */ new Map(), [viewport.width, density]);
+  import_react49.default.useEffect(() => {
+    if (typeof ResizeObserver !== "function" || !viewport.width) return;
+    const rows2 = new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) {
+        const element2 = entry.target;
+        const key = element2.dataset.virtualKey;
+        if (!key || elements.current.get(key) !== element2) continue;
+        const height = entry.borderBoxSize?.[0]?.blockSize ?? element2.getBoundingClientRect().height;
+        if (height > 0 && heights.get(key) !== height) {
+          heights.set(key, height);
+          changed = true;
+        }
+      }
+      if (changed) setVersion((value) => value + 1);
+    });
+    observer.current = rows2;
+    for (const element2 of elements.current.values()) rows2.observe(element2);
+    return () => {
+      rows2.disconnect();
+      observer.current = null;
+    };
+  }, [heights, viewport.width]);
+  const measureRef = import_react49.default.useCallback((key) => {
+    const existing = callbacks.current.get(key);
+    if (existing) return existing;
+    const callback = (element2) => {
+      const previous3 = elements.current.get(key);
+      if (previous3) observer.current?.unobserve(previous3);
+      if (element2) {
+        element2.dataset.virtualKey = key;
+        elements.current.set(key, element2);
+        callbacks.current.set(key, callback);
+        observer.current?.observe(element2);
+      } else {
+        elements.current.delete(key);
+        callbacks.current.delete(key);
+      }
+    };
+    return callback;
+  }, []);
+  import_react49.default.useEffect(() => {
+    if (heights.size <= Math.max(256, items.length)) return;
+    const keys2 = new Set(items.map((item) => item.key));
+    for (const key of heights.keys()) if (!keys2.has(key)) heights.delete(key);
+  }, [items, heights]);
+  const offsets = import_react49.default.useMemo(() => {
+    const result = [0];
+    for (const item of items) {
+      result.push(result[result.length - 1] + (heights.get(item.key) ?? estimate2(item)));
+    }
+    return result;
+  }, [items, heights, estimate2, version2]);
+  const count3 = items.length;
+  const total = offsets[count3];
+  import_react49.default.useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    if (atEnd.current && scroller && scroller.scrollTop > 0) scroller.scrollTop = scroller.scrollHeight;
+  }, [total, scrollRef]);
+  import_react49.default.useImperativeHandle(apiRef, () => ({
+    indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
+    scrollToIndex(index3, align = "start") {
+      const scroller = scrollRef.current;
+      if (!scroller || !count3) return;
+      const clamped = Math.max(0, Math.min(count3 - 1, index3));
+      const height = offsets[clamped + 1] - offsets[clamped];
+      const top2 = offsets[clamped] + listOffset(scroller, listRef?.current);
+      const target = align === "center" ? top2 - Math.max(0, (scroller.clientHeight - height) / 2) : top2;
+      scroller.scrollTop = Math.max(0, target);
+    }
+  }), [count3, offsets, scrollRef, listRef]);
+  const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
+  const start2 = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
+  const end = viewport.height > 0 ? Math.min(count3, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1) : Math.min(count3, initialRows);
+  return children({ start: start2, end, padTop: offsets[start2], padBottom: Math.max(0, total - offsets[end]), measureRef });
+}
+
+// ../packages/console-components/src/panel-kit/search-picker.tsx
+var import_jsx_runtime77 = require("react/jsx-runtime");
+var estimate = () => 44;
+function SearchPicker(props) {
+  const { caption, label: label2, value, reset, className, testId, searchIcon } = props;
+  const [open, setOpen] = import_react50.default.useState(false);
+  const anchor = import_react50.default.useRef(null);
+  const popupId = import_react50.default.useId();
+  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
+      Button,
+      {
+        ref: anchor,
+        variant: searchIcon ? "ghost" : "default",
+        size: "sm",
+        className,
+        "data-testid": testId,
+        "aria-label": reset && value !== reset.key ? "".concat(label2, ", ").concat(caption) : label2,
+        title: reset && value !== reset.key ? "".concat(label2, " \xB7 ").concat(caption) : label2,
+        "aria-expanded": open,
+        "aria-controls": open ? popupId : void 0,
+        "aria-haspopup": "dialog",
+        onClick: () => setOpen((current) => !current),
+        children: [
+          searchIcon && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "search" }),
+          /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("span", { className: "cc-search-picker__caption", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(NumberedName, { children: caption }) }),
+          !searchIcon && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "chevron" })
+        ]
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+      Popover,
+      {
+        id: popupId,
+        open,
+        anchorRef: anchor,
+        role: "dialog",
+        ariaLabel: label2,
+        onClose: () => setOpen(false),
+        width: 330,
+        className: "cc-search-picker",
+        children: open && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(Choices, { ...props, onChange: (key) => {
+          props.onChange(key);
+          setOpen(false);
+          anchor.current?.focus({ preventScroll: true });
+        } })
+      }
+    )
+  ] });
+}
+function Choices({ choices, reset, noun, value, onChange }) {
+  const [query, setQuery] = import_react50.default.useState("");
+  const [highlighted, setHighlighted] = import_react50.default.useState(value);
+  const listId = import_react50.default.useId();
+  const api = import_react50.default.useRef(null);
+  const scroll = import_react50.default.useRef(null);
+  const options = import_react50.default.useMemo(choices, [choices]);
+  const matches = import_react50.default.useMemo(() => {
+    const words3 = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return words3.length ? options.filter((option) => words3.every((word) => (option.search ?? option.label.toLowerCase()).includes(word))) : reset ? [reset, ...options] : options;
+  }, [options, query, reset]);
+  const index3 = Math.max(0, matches.findIndex((option) => option.key === highlighted));
+  const choose = (position3) => {
+    const key = matches[position3]?.key;
+    if (key !== void 0) onChange(key);
+  };
+  import_react50.default.useLayoutEffect(() => {
+    api.current?.scrollToIndex(index3, "center");
+  }, [index3, query]);
+  const keyDown = (event) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey) return;
+    let next;
+    switch (event.key) {
+      case "ArrowUp":
+        next = index3 - 1;
+        break;
+      case "ArrowDown":
+        next = index3 + 1;
+        break;
+      case "PageUp":
+        next = index3 - 5;
+        break;
+      case "PageDown":
+        next = index3 + 5;
+        break;
+      case "Home":
+        if (query) return;
+        next = 0;
+        break;
+      case "End":
+        if (query) return;
+        next = matches.length - 1;
+        break;
+      case "Enter":
+        event.preventDefault();
+        if (!event.repeat) choose(index3);
+        return;
+      default:
+        return;
+    }
+    event.preventDefault();
+    const target = Math.min(matches.length - 1, Math.max(0, next));
+    setHighlighted(matches[target]?.key ?? null);
+    if (target === index3) api.current?.scrollToIndex(index3, "center");
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+      SearchField,
+      {
+        label: "Search ".concat(noun, "s"),
+        placeholder: noun === "agent" ? "Search by name, group or ID" : "Search groups",
+        autoComplete: "off",
+        value: query,
+        onChange: (text18) => {
+          setQuery(text18);
+          setHighlighted(null);
+        },
+        role: "combobox",
+        "aria-autocomplete": "list",
+        "aria-expanded": true,
+        "aria-controls": listId,
+        "aria-activedescendant": matches.length ? "".concat(listId, "-").concat(index3) : void 0,
+        onKeyDown: keyDown
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-label": noun === "agent" ? "Agents" : "Groups", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
+      matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
+        "div",
+        {
+          role: "option",
+          ref: measureRef(key),
+          id: "".concat(listId, "-").concat(i2 + start2),
+          "aria-selected": value === key,
+          "aria-posinset": i2 + start2 + 1,
+          "aria-setsize": matches.length,
+          className: i2 + start2 === index3 ? "is-active" : void 0,
+          onMouseDown: (event) => event.preventDefault(),
+          onClick: () => choose(i2 + start2),
+          title: detail ? "".concat(label2, " \xB7 ").concat(detail) : label2,
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("span", { children: [
+              label2,
+              detail && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: detail })
+            ] }),
+            count3 !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("small", { children: count3.toLocaleString() }),
+            value === key && /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(KitGlyph, { name: "check" })
+          ]
+        },
+        key
+      )),
+      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { "aria-hidden": "true", style: { height: padBottom } })
+    ] }) }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { role: "status", className: "cc-search-picker__count", children: matches.length ? plural(query.trim() ? matches.length : options.length, noun) : "No matching ".concat(noun, "s") })
+  ] });
+}
 
 // ../packages/console-components/src/viz/graph/graph-view.tsx
-var import_react52 = __toESM(require("react"));
+var import_react54 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/layout/geometry.ts
 var MARKS = {
@@ -54593,7 +54898,7 @@ function computeGraphLayout(input) {
 }
 
 // ../packages/console-components/src/viz/tokens.ts
-var import_react49 = __toESM(require("react"));
+var import_react51 = __toESM(require("react"));
 var VIZ_TOKEN_PROPERTIES = {
   ink: "--_cc-viz-ink",
   mid: "--_cc-viz-mid",
@@ -54697,8 +55002,8 @@ function vizTokensEqual(a2, b2) {
   return Object.keys(VIZ_TOKEN_PROPERTIES).every((name2) => a2[name2] === b2[name2]);
 }
 function useVizTokens(ref, enabled = true) {
-  const [tokens, setTokens] = import_react49.default.useState(VIZ_TOKEN_FALLBACKS);
-  import_react49.default.useLayoutEffect(() => {
+  const [tokens, setTokens] = import_react51.default.useState(VIZ_TOKEN_FALLBACKS);
+  import_react51.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!enabled || !element2) return void 0;
     const resolve = () => {
@@ -54724,8 +55029,8 @@ function prefersReducedMotion(element2) {
   return window.matchMedia(REDUCED_QUERY).matches;
 }
 function useReducedMotion(ref) {
-  const [reduced, setReduced] = import_react49.default.useState(() => prefersReducedMotion());
-  import_react49.default.useLayoutEffect(() => {
+  const [reduced, setReduced] = import_react51.default.useState(() => prefersReducedMotion());
+  import_react51.default.useLayoutEffect(() => {
     const element2 = ref.current;
     const query = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_QUERY) : null;
     const update = () => setReduced(Boolean(query?.matches || element2?.closest(".reduced-motion")));
@@ -54770,6 +55075,7 @@ function drawCanvasScene(ctx, scene) {
   const margin = 24;
   const inView = (x3, y4) => x3 > -margin && y4 > -margin && x3 < scene.width + margin && y4 < scene.height + margin;
   const hovering = scene.highlight !== null;
+  const inspecting = !hovering && scene.selected.size === 1;
   const lit = (id) => !hovering || scene.highlight.nodes.has(id);
   const batches = /* @__PURE__ */ new Map();
   const add2 = (key, colour, width, dash2, alpha, draw) => {
@@ -54781,7 +55087,7 @@ function drawCanvasScene(ctx, scene) {
     const a2 = scene.boxes.get(edge.from);
     const b2 = scene.boxes.get(edge.to);
     if (!a2 || !b2) continue;
-    const strong3 = scene.highlight?.edges.has(edge.id) ?? false;
+    const strong3 = inspecting ? scene.selected.has(edge.from) || scene.selected.has(edge.to) : scene.highlight?.edges.has(edge.id) ?? false;
     const downstream = scene.highlight?.downstreamEdges.has(edge.id) ?? false;
     if (scene.clusterMode && !strong3 && !downstream && !scene.accentEdges.has(edge.id)) continue;
     const x0 = sx(a2.x);
@@ -54820,7 +55126,7 @@ function drawCanvasScene(ctx, scene) {
       width = 2;
     }
     const dash2 = state !== "normal" ? DASHES[state] ?? [] : DASHES[edge.relation] ?? [];
-    const alpha = hovering && !strong3 && !downstream ? 0.22 : 1;
+    const alpha = (hovering || inspecting) && !strong3 && !downstream ? 0.18 : model.edges.length > 300 && !strong3 && state === "normal" ? 0.48 : 1;
     const route = scene.routes.get(edge.id);
     const key = "".concat(colour, "|").concat(width, "|").concat(dash2.join(","), "|").concat(alpha);
     add2(key, colour, width, dash2, alpha, () => {
@@ -55039,10 +55345,10 @@ function nodeAtPoint(boxes, viewport, px, py, radius, dots) {
 }
 
 // ../packages/console-components/src/viz/graph/controls.tsx
-var import_react50 = __toESM(require("react"));
+var import_react52 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/graph/marks.tsx
-var import_jsx_runtime77 = require("react/jsx-runtime");
+var import_jsx_runtime78 = require("react/jsx-runtime");
 var ITEM_STATUSES = /* @__PURE__ */ new Set(["open", "ready", "in_progress", "blocked", "completed", "failed", "cancelled"]);
 function itemStatusOf(status) {
   const word = (status ?? "open").toLowerCase().replace(/[\s-]+/g, "_");
@@ -55079,46 +55385,46 @@ function Badge({ kind, r: r3 }) {
   const cx6 = Math.round((r3 * 0.78 + 2.2) * 10) / 10;
   const cy = -cx6;
   if (kind === "warn") {
-    return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-badge cc-viz-badge--warn", d: "M".concat(cx6, " ").concat(cy - 3.6, "L").concat(cx6 + 3.6, " ").concat(cy + 2.6, "L").concat(cx6 - 3.6, " ").concat(cy + 2.6, "Z") });
+    return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-badge cc-viz-badge--warn", d: "M".concat(cx6, " ").concat(cy - 3.6, "L").concat(cx6 + 3.6, " ").concat(cy + 2.6, "L").concat(cx6 - 3.6, " ").concat(cy + 2.6, "Z") });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-badge cc-viz-badge--crit", d: "M".concat(cx6, " ").concat(cy - 3.8, "L").concat(cx6 + 3.8, " ").concat(cy, "L").concat(cx6, " ").concat(cy + 3.8, "L").concat(cx6 - 3.8, " ").concat(cy, "Z") });
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-badge cc-viz-badge--crit", d: "M".concat(cx6, " ").concat(cy - 3.8, "L").concat(cx6 + 3.8, " ").concat(cy, "L").concat(cx6, " ").concat(cy + 3.8, "L").concat(cx6 - 3.8, " ").concat(cy, "Z") });
 }
 function MarkShape({ kind, r: r3 }) {
   switch (kind) {
     case "coordinator":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark__ring", r: r3 + 3 })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__ring", r: r3 + 3 })
       ] });
     case "helper":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow", r: r3 });
     case "person":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--person", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark__dot", r: Math.max(1.6, r3 * 0.36) })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--person", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__dot", r: Math.max(1.6, r3 * 0.36) })
       ] });
     case "source": {
       const side = r3 * 2;
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-mark cc-viz-mark--source", x: -r3, y: -r3, width: side, height: side });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-mark cc-viz-mark--source", x: -r3, y: -r3, width: side, height: side });
     }
     case "store": {
       const paths = cylinderPaths(r3 / 7);
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-mark cc-viz-mark--store", d: paths.body }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-mark__rim", d: paths.rim }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-mark__band", d: paths.band })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark cc-viz-mark--store", d: paths.body }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark__rim", d: paths.rim }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-mark__band", d: paths.band })
       ] });
     }
     case "external":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--external", r: r3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark__dashed", r: r3 + 3 })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--external", r: r3 }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark__dashed", r: r3 + 3 })
       ] });
     case "unknown":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--unknown", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--unknown", r: r3 });
     case "agent":
     default:
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill", r: r3 });
   }
 }
 var PULSE_KINDS = /* @__PURE__ */ new Set(["agent", "coordinator", "helper", "external", "unknown"]);
@@ -55129,26 +55435,26 @@ function MarkGlyph({ node: node2, state, dot }) {
   const arc = !dot && state.memory !== "none" ? memoryArcRadius(node2.kind, r3) : 0;
   const pulses = state.live && !dot && PULSE_KINDS.has(node2.kind);
   const selectRing = geometry.outer + (dot ? 3 : pulses ? 13 : 5);
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-hit", r: dot ? Math.max(6, r3 + 3) : 12 }),
-    pulses ? /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-halo", r: r3 + 10 }),
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-pulse", r: r3 + 5 }),
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 4 }),
-      /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 6.5 })
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-hit", r: dot ? Math.max(6, r3 + 3) : 12 }),
+    pulses ? /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-halo", r: r3 + 10 }),
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse", r: r3 + 5 }),
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 4 }),
+      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-pulse cc-viz-pulse--still", r: r3 + 6.5 })
     ] }) : null,
-    arc > 0 ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+    arc > 0 ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
       "path",
       {
         className: "cc-viz-memory".concat(memoryOp2 ? " is-".concat(memoryOp2) : ""),
         d: memoryArcPath(arc)
       }
     ) : null,
-    arc > 0 && memoryOp2 === "write" ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-memory__tick", d: "M".concat(-arc + 1.5, " 0L").concat(-arc - 4.5, " 0") }) : null,
-    dot ? node2.kind === "helper" ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(MarkShape, { kind: node2.kind, r: r3 }),
-    state.badge && !dot ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(Badge, { kind: state.badge, r: geometry.outer }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: selectRing }),
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: selectRing + 3 })
+    arc > 0 && memoryOp2 === "write" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-memory__tick", d: "M".concat(-arc + 1.5, " 0L").concat(-arc - 4.5, " 0") }) : null,
+    dot ? node2.kind === "helper" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: r3 }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(MarkShape, { kind: node2.kind, r: r3 }),
+    state.badge && !dot ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(Badge, { kind: state.badge, r: geometry.outer }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: selectRing }),
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: selectRing + 3 })
   ] });
 }
 function StatusSquareShape({ status, size = 12, live = false }) {
@@ -55159,39 +55465,39 @@ function StatusSquareShape({ status, size = 12, live = false }) {
   const rx = 1.5 * k;
   switch (status) {
     case "ready":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-square is-ready", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-square__dot", r: 2 * k })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-ready", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-square__dot", r: 2 * k })
       ] });
     case "in_progress":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-square is-in_progress".concat(live ? " is-live" : ""), children: [
-        live ? /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__pulse", x: -half - 2.5, y: -half - 2.5, width: size + 5, height: size + 5, rx: rx + 2 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-in_progress".concat(live ? " is-live" : ""), children: [
+        live ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__pulse", x: -half - 2.5, y: -half - 2.5, width: size + 5, height: size + 5, rx: rx + 2 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx })
       ] });
     case "blocked":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-square is-blocked", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-half + 2.2 * k, " ").concat(half - 2.2 * k, "L").concat(half - 2.2 * k, " ").concat(-half + 2.2 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-blocked", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-half + 2.2 * k, " ").concat(half - 2.2 * k, "L").concat(half - 2.2 * k, " ").concat(-half + 2.2 * k) })
       ] });
     case "completed":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-square is-completed", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-3 * k, " ").concat(0.2 * k, "L").concat(-0.9 * k, " ").concat(2.3 * k, "L").concat(3.2 * k, " ").concat(-2.2 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-completed", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-3 * k, " ").concat(0.2 * k, "L").concat(-0.9 * k, " ").concat(2.3 * k, "L").concat(3.2 * k, " ").concat(-2.2 * k) })
       ] });
     case "failed":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-square is-failed", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
-        /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-2.4 * k, " ").concat(-2.4 * k, "L").concat(2.4 * k, " ").concat(2.4 * k, "M").concat(2.4 * k, " ").concat(-2.4 * k, "L").concat(-2.4 * k, " ").concat(2.4 * k) })
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-square is-failed", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }),
+        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-square__mark", d: "M".concat(-2.4 * k, " ").concat(-2.4 * k, "L").concat(2.4 * k, " ").concat(2.4 * k, "M").concat(2.4 * k, " ").concat(-2.4 * k, "L").concat(-2.4 * k, " ").concat(2.4 * k) })
       ] });
     case "cancelled":
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("g", { className: "cc-viz-square is-cancelled", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-square is-cancelled", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", x: -half, y: -half, width: size, height: size, rx }) });
     case "open":
     default:
-      return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("g", { className: "cc-viz-square is-open", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }) });
+      return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-square is-open", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-square__box", ...box, rx }) });
   }
 }
 function FlagGlyph() {
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("path", { className: "cc-viz-goal__flag", d: "M0 7V-7H10L8 -3.5L10 0H0" });
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-goal__flag", d: "M0 7V-7H10L8 -3.5L10 0H0" });
 }
 function ProgressRingShape({ done, inProgress = 0, blocked = 0, total, r: r3 = 6.5 }) {
   const circumference = 2 * Math.PI * r3;
@@ -55203,11 +55509,11 @@ function ProgressRingShape({ done, inProgress = 0, blocked = 0, total, r: r3 = 6
   const whole = Math.max(total, parts.reduce((sum, [count3]) => sum + count3, 0), 1);
   const gap = parts.length > 1 ? 1 : 0;
   let offset = 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)("g", { className: "cc-viz-ring-progress", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("circle", { className: "cc-viz-ring-progress__track", r: r3 }),
+  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-ring-progress", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: "cc-viz-ring-progress__track", r: r3 }),
     parts.map(([count3, tone]) => {
       const length = Math.max(0.5, count3 / whole * circumference - gap);
-      const arc = /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(
+      const arc = /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
         "circle",
         {
           className: "cc-viz-ring-progress__arc ".concat(tone),
@@ -55317,28 +55623,28 @@ function edgeTooltipLines(edge, from, to) {
 }
 
 // ../packages/console-components/src/viz/graph/controls.tsx
-var import_jsx_runtime78 = require("react/jsx-runtime");
+var import_jsx_runtime79 = require("react/jsx-runtime");
 function cx2(...parts) {
   return parts.filter(Boolean).join(" ");
 }
 function ControlGlyph({ name: name2 }) {
   const paths = {
-    minus: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { d: "M6 12h12" }),
-    plus: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { d: "M6 12h12M12 6v12" }),
-    fit: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { d: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }),
-    minimap: /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { x: "3.5", y: "5.5", width: "17", height: "13", rx: "1.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { x: "11", y: "10", width: "6.5", height: "5", rx: "0.5" })
+    minus: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M6 12h12" }),
+    plus: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M6 12h12M12 6v12" }),
+    fit: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" }),
+    minimap: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { x: "3.5", y: "5.5", width: "17", height: "13", rx: "1.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { x: "11", y: "10", width: "6.5", height: "5", rx: "0.5" })
     ] }),
-    collapse: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { d: "m7 10 5 5 5-5" })
+    collapse: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { d: "m7 10 5 5 5-5" })
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("svg", { className: "cc-viz-ctl__glyph", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", children: paths[name2] });
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-ctl__glyph", viewBox: "0 0 24 24", "aria-hidden": "true", focusable: "false", children: paths[name2] });
 }
 function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
   const percent = "".concat(Math.round(scale * 100), "%");
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("div", { className: "cc-viz-controls", role: "toolbar", "aria-label": "Zoom", "aria-orientation": "horizontal", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom out", title: "Zoom out (-)", "data-testid": testIdOf?.("out"), onClick: () => onZoom("out"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(ControlGlyph, { name: "minus" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "cc-viz-controls", role: "toolbar", "aria-label": "Zoom", "aria-orientation": "horizontal", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom out", title: "Zoom out (-)", "data-testid": testIdOf?.("out"), onClick: () => onZoom("out"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "minus" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
       "button",
       {
         type: "button",
@@ -55350,9 +55656,9 @@ function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
         children: percent
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom in", title: "Zoom in (+)", "data-testid": testIdOf?.("in"), onClick: () => onZoom("in"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(ControlGlyph, { name: "plus" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Fit to view", title: "Fit (0)", "data-testid": testIdOf?.("fit"), onClick: () => onZoom("fit"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(ControlGlyph, { name: "fit" }) }),
-    minimap?.available ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom in", title: "Zoom in (+)", "data-testid": testIdOf?.("in"), onClick: () => onZoom("in"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "plus" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Fit to view", title: "Fit (0)", "data-testid": testIdOf?.("fit"), onClick: () => onZoom("fit"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "fit" }) }),
+    minimap?.available ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
       "button",
       {
         type: "button",
@@ -55362,24 +55668,24 @@ function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
         title: minimap.shown ? "Hide the minimap" : "Show the minimap",
         "data-testid": testIdOf?.("minimap"),
         onClick: () => onZoom("minimap"),
-        children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(ControlGlyph, { name: "minimap" })
+        children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "minimap" })
       }
     ) : null
   ] });
 }
 function RelationSample({ relation }) {
   const directed = relation === "route" || relation === "lineage" || relation === "blocks";
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 10", width: "24", height: "10", style: { width: 24, height: 10 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("g", { className: "cc-viz-edge cc-viz-edge--".concat(relation), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-edge__line", d: directed ? "M1 5H20" : "M1 5H23" }),
-    relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-edge__gap", d: "M1 5H23" }) : null,
-    directed ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(4.5), transform: "translate(22.5 5)" }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 10", width: "24", height: "10", style: { width: 24, height: 10 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-edge cc-viz-edge--".concat(relation), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__line", d: directed ? "M1 5H20" : "M1 5H23" }),
+    relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__gap", d: "M1 5H23" }) : null,
+    directed ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(4.5), transform: "translate(22.5 5)" }) : null
   ] }) });
 }
 function KindSample({ kind }) {
   if (kind === "item" || kind === "goal") {
-    return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-card", x: "3", y: "2", width: "18", height: "10", rx: "2" }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("rect", { className: "cc-viz-frame__box", x: "2", y: "2", width: "20", height: "10", rx: "2" }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "0 0 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-card", x: "3", y: "2", width: "18", height: "10", rx: "2" }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-frame__box", x: "2", y: "2", width: "20", height: "10", rx: "2" }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(MarkShape, { kind, r: kind === "store" ? 5.5 : kind === "coordinator" ? 4 : 4.5 }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(MarkShape, { kind, r: kind === "store" ? 5.5 : kind === "coordinator" ? 4 : 4.5 }) }) });
 }
 var RELATION_DISPLAY_ORDER = ["wired", "traffic", "route", "lineage", "cross", "blocks", "parent", "related"];
 var KIND_DISPLAY_ORDER = ["person", "source", "coordinator", "agent", "helper", "external", "unknown", "store", "goal", "item"];
@@ -55387,15 +55693,15 @@ function Legend(props) {
   const relations = RELATION_DISPLAY_ORDER.filter((relation) => props.relations.has(relation));
   const kinds = KIND_DISPLAY_ORDER.filter((kind) => props.kinds.has(kind));
   if (props.collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-viz-legend is-collapsed", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("button", { type: "button", className: "cc-viz-legend__chip", "aria-expanded": "false", onClick: () => props.onCollapsedChange(false), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-legend is-collapsed", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-legend__chip", "aria-expanded": "false", onClick: () => props.onCollapsedChange(false), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("div", { className: cx2("cc-viz-legend", props.stacked && "is-stacked"), "data-testid": props.testId, role: "group", "aria-label": "Legend", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("ul", { className: "cc-viz-legend__list", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: cx2("cc-viz-legend", props.stacked && "is-stacked"), "data-testid": props.testId, role: "group", "aria-label": "Legend", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: cx2("cc-viz-legend__title", props.headingClassName), children: "Legend" }),
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("ul", { className: "cc-viz-legend__list", children: [
       relations.map((relation) => {
         const count3 = props.relations.get(relation) ?? 0;
         const shown = !props.hidden.has(relation);
-        return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
           "button",
           {
             type: "button",
@@ -55406,25 +55712,25 @@ function Legend(props) {
             "data-relation": relation,
             onClick: () => props.onToggle(relation),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(RelationSample, { relation }),
-              /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: "cc-viz-legend__word", children: vizRelationWord(relation, count3) }),
-              /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(RelationSample, { relation }),
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__word", children: vizRelationWord(relation, count3) }),
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
             ]
           }
         ) }, relation);
       }),
-      kinds.length > 0 && relations.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("li", { className: "cc-viz-legend__rule", "aria-hidden": "true" }) : null,
+      kinds.length > 0 && relations.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("li", { className: "cc-viz-legend__rule", "aria-hidden": "true" }) : null,
       kinds.map((kind) => {
         const count3 = props.kinds.get(kind) ?? 0;
-        return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)("li", { className: "cc-viz-legend__row is-static", "data-testid": props.itemTestId?.("kind:".concat(kind)), "data-kind": kind, children: [
-          props.dots && (kind === "agent" || kind === "helper") ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind, " is-dot"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("circle", { className: kind === "helper" ? "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot" : "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: kind === "helper" ? CLUSTER_DOT.hollow + 0.6 : CLUSTER_DOT.filled + 0.6 }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(KindSample, { kind }),
-          /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: "cc-viz-legend__word", children: vizKindWord(kind, count3) }),
-          /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
+        return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("li", { className: "cc-viz-legend__row is-static", "data-testid": props.itemTestId?.("kind:".concat(kind)), "data-kind": kind, children: [
+          props.dots && (kind === "agent" || kind === "helper") ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("svg", { className: "cc-viz-legend__sample", viewBox: "-12 -7 24 14", width: "24", height: "14", style: { width: 24, height: 14 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-node cc-viz-node--".concat(kind, " is-dot"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: kind === "helper" ? "cc-viz-mark cc-viz-mark--hollow cc-viz-mark--dot" : "cc-viz-mark cc-viz-mark--fill cc-viz-mark--dot", r: kind === "helper" ? CLUSTER_DOT.hollow + 0.6 : CLUSTER_DOT.filled + 0.6 }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(KindSample, { kind }),
+          /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__word", children: vizKindWord(kind, count3) }),
+          /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "cc-viz-legend__count", children: count3 })
         ] }, kind);
       })
     ] }),
-    props.note ? /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("p", { className: "cc-viz-legend__note", children: props.note }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("button", { type: "button", className: "cc-viz-legend__collapse", "aria-label": "Collapse legend", "aria-expanded": "true", onClick: () => props.onCollapsedChange(true), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(ControlGlyph, { name: "collapse" }) })
+    props.note ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("p", { className: "cc-viz-legend__note", children: props.note }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { type: "button", className: "cc-viz-legend__collapse", "aria-label": "Collapse legend", "aria-expanded": "true", onClick: () => props.onCollapsedChange(true), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ControlGlyph, { name: "collapse" }) })
   ] });
 }
 var MINIMAP = { width: 168, height: 112, pad: 6 };
@@ -55450,12 +55756,12 @@ function Minimap(props) {
     w: props.frameWidth / viewport.scale * k,
     h: props.frameHeight / viewport.scale * k
   };
-  const drag = import_react50.default.useRef(null);
+  const drag = import_react52.default.useRef(null);
   const local = (event) => {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-viz-minimap", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-minimap", "data-testid": props.testId, children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
     "svg",
     {
       width: MINIMAP.width,
@@ -55490,9 +55796,9 @@ function Minimap(props) {
         drag.current = null;
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-minimap__dots", d: dotPath(false) }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("path", { className: "cc-viz-minimap__live", d: dotPath(true) }),
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-minimap__dots", d: dotPath(false) }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-minimap__live", d: dotPath(true) }),
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
           "rect",
           {
             className: "cc-viz-minimap__view",
@@ -55510,7 +55816,7 @@ function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, tone }) {
   if (lines.length === 0) return null;
   const below = y4 < 72;
   const left = Math.max(8, Math.min(frameWidth - 8, x3));
-  return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
     "div",
     {
       className: cx2("cc-viz-tooltip", below && "is-below"),
@@ -55518,8 +55824,8 @@ function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, tone }) {
       style: { left, top: below ? y4 + gap : y4 - gap },
       "data-tone": tone,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-viz-tooltip__title", children: lines[0] }),
-        lines.slice(1).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-viz-tooltip__line", children: line }, index3))
+        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-tooltip__title", children: lines[0] }),
+        lines.slice(1).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "cc-viz-tooltip__line", children: line }, index3))
       ]
     }
   );
@@ -55730,6 +56036,13 @@ function placeLabels(inputs, obstacles, frame2) {
     placed.set(input.id, chosen.placement);
   }
   return placed;
+}
+function fitGroupLabel(text18, width, measure) {
+  if (measure(text18) <= width) return text18;
+  const suffix = /[ #_-]?\d{1,6}$/u.exec(text18);
+  if (!suffix || suffix.index < 2) return fitText(text18, width, measure);
+  const rest = width - measure(suffix[0]);
+  return rest >= measure("\u2026") ? fitText(text18.slice(0, suffix.index), rest, measure) + suffix[0] : fitText(suffix[0].trim(), width, measure);
 }
 function fitText(text18, maxWidth, measure) {
   if (maxWidth <= 0) return "";
@@ -55997,8 +56310,8 @@ function writeMinimapHidden(panel, hidden) {
 }
 
 // ../packages/console-components/src/viz/graph/svg-layers.tsx
-var import_react51 = __toESM(require("react"));
-var import_jsx_runtime79 = require("react/jsx-runtime");
+var import_react53 = __toESM(require("react"));
+var import_jsx_runtime80 = require("react/jsx-runtime");
 function cx3(...parts) {
   return parts.filter(Boolean).join(" ");
 }
@@ -56055,20 +56368,20 @@ function ItemCardBody({ props }) {
   const status = itemStatusOf(node2.status);
   const twoLines = Boolean(props.meta);
   const { left, top, square, titleY, metaY } = itemCardGeometry(w2, h2, twoLines);
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-card", x: left, y: top, width: w2, height: h2, rx: 4 }),
-    props.accent ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-card__rule", x: left, y: top, width: 2, height: h2 }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { transform: "translate(".concat(square.x, " ").concat(square.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(StatusSquareShape, { status, live: props.live }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: left + 28, y: titleY, children: props.title }),
-    twoLines ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
-      node2.avatar ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(left + 17, " ").concat(metaY - 3.6, ")"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { r: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { y: 3, children: node2.avatar.slice(0, 1).toUpperCase() })
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-card", x: left, y: top, width: w2, height: h2, rx: 4 }),
+    props.accent ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-card__rule", x: left, y: top, width: 2, height: h2 }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(square.x, " ").concat(square.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(StatusSquareShape, { status, live: props.live }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: left + 28, y: titleY, children: props.title }),
+    twoLines ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+      node2.avatar ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(left + 17, " ").concat(metaY - 3.6, ")"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { r: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3, children: node2.avatar.slice(0, 1).toUpperCase() })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: cx3("cc-viz-card__meta", props.classNames?.itemMeta), x: node2.avatar ? left + 28 : left + 10, y: metaY, children: props.meta })
+      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-card__meta", props.classNames?.itemMeta), x: node2.avatar ? left + 28 : left + 10, y: metaY, children: props.meta })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left - 3.5, y: top - 3.5, width: w2 + 7, height: h2 + 7, rx: 6 }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 6, y: top - 6, width: w2 + 12, height: h2 + 12, rx: 8 })
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left - 3.5, y: top - 3.5, width: w2 + 7, height: h2 + 7, rx: 6 }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 6, y: top - 6, width: w2 + 12, height: h2 + 12, rx: 8 })
   ] });
 }
 function GoalHeaderBody({ props }) {
@@ -56077,28 +56390,28 @@ function GoalHeaderBody({ props }) {
   const h2 = box.h;
   const left = -w2 / 2;
   const goal = props.goal;
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-goal__hit", x: left, y: -h2 / 2, width: w2, height: h2, rx: 6 }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { transform: "translate(".concat(left + 14, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(FlagGlyph, {}) }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: cx3("cc-viz-goal__title", props.classNames?.itemTitle), x: left + (goal?.titleX ?? 32), y: 4.5, children: goal?.title ?? props.title }),
-    goal?.ring ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { transform: "translate(".concat(Math.round((left + goal.ring.cx) * 10) / 10, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ProgressRingShape, { ...goal.ring.progress }) }) : null,
-    goal?.meta ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: cx3("cc-viz-goal__meta", props.classNames?.itemMeta), x: Math.round((left + goal.meta.x) * 10) / 10, y: 4, children: goal.meta.text }) : null,
-    goal?.trailing ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-goal__trailing", children: [
-      goal.trailing.avatar && goal.trailing.avatarCx !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(Math.round((left + goal.trailing.avatarCx) * 10) / 10, " 0)"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { r: 8 }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { y: 3.3, children: goal.trailing.avatar.slice(0, 1).toUpperCase() })
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-goal__hit", x: left, y: -h2 / 2, width: w2, height: h2, rx: 6 }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(left + 14, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(FlagGlyph, {}) }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-goal__title", props.classNames?.itemTitle), x: left + (goal?.titleX ?? 32), y: 4.5, children: goal?.title ?? props.title }),
+    goal?.ring ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round((left + goal.ring.cx) * 10) / 10, " 0)"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ProgressRingShape, { ...goal.ring.progress }) }) : null,
+    goal?.meta ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: cx3("cc-viz-goal__meta", props.classNames?.itemMeta), x: Math.round((left + goal.meta.x) * 10) / 10, y: 4, children: goal.meta.text }) : null,
+    goal?.trailing ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-goal__trailing", children: [
+      goal.trailing.avatar && goal.trailing.avatarCx !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(Math.round((left + goal.trailing.avatarCx) * 10) / 10, " 0)"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { r: 8 }),
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.3, children: goal.trailing.avatar.slice(0, 1).toUpperCase() })
       ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { x: Math.round((left + goal.trailing.right) * 10) / 10, y: 4, textAnchor: "end", children: goal.trailing.text })
+      /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { x: Math.round((left + goal.trailing.right) * 10) / 10, y: 4, textAnchor: "end", children: goal.trailing.text })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left + 2, y: -h2 / 2 + 2, width: w2 - 4, height: h2 - 4, rx: 5 }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 3, y: -h2 / 2 - 3, width: w2 + 6, height: h2 + 6, rx: 8 })
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--select", x: left + 2, y: -h2 / 2 + 2, width: w2 - 4, height: h2 - 4, rx: 5 }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-ring cc-viz-ring--focus", x: left - 3, y: -h2 / 2 - 3, width: w2 + 6, height: h2 + 6, rx: 8 })
   ] });
 }
-var NodeView = import_react51.default.memo(function NodeView2(props) {
+var NodeView = import_react53.default.memo(function NodeView2(props) {
   const { node: node2, box } = props;
   const card = node2.kind === "item" || node2.kind === "goal";
   const interactive = !props.exiting;
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
     "g",
     {
       className: nodeClass(props),
@@ -56115,11 +56428,11 @@ var NodeView = import_react51.default.memo(function NodeView2(props) {
       "aria-pressed": interactive ? props.selected : void 0,
       "aria-hidden": interactive ? void 0 : true,
       ...attributesOf(node2.attributes),
-      children: card ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", children: [
-        node2.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(ItemCardBody, { props }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(GoalHeaderBody, { props }),
+      children: card ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", children: [
+        node2.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ItemCardBody, { props }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(GoalHeaderBody, { props }),
         props.decor
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: props.dot > 0 ? "cc-viz-glyph" : "cc-viz-glyph cc-viz-k", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(MarkGlyph, { node: node2, state: { live: props.live, memory: props.memory, memoryLit: props.memoryLit, badge: props.badge }, dot: props.dot || void 0 }),
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: props.dot > 0 ? "cc-viz-glyph" : "cc-viz-glyph cc-viz-k", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(MarkGlyph, { node: node2, state: { live: props.live, memory: props.memory, memoryLit: props.memoryLit, badge: props.badge }, dot: props.dot || void 0 }),
         props.decor
       ] })
     }
@@ -56131,7 +56444,7 @@ function edgeMark(edge) {
   if (edge.state === "declared") return "warn";
   return null;
 }
-var EdgeView = import_react51.default.memo(function EdgeView2(props) {
+var EdgeView = import_react53.default.memo(function EdgeView2(props) {
   const { edge, geometry } = props;
   const state = edge.state ?? "normal";
   const style = {};
@@ -56146,7 +56459,7 @@ var EdgeView = import_react51.default.memo(function EdgeView2(props) {
   const chevron = edge.relation === "blocks" ? 8 : edge.relation === "lineage" ? 4.5 : 6;
   const mark2 = edgeMark(edge);
   const deg = (angle) => Math.round(angle * 180 / Math.PI * 10) / 10;
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
     "g",
     {
       className: cx3(
@@ -56169,41 +56482,41 @@ var EdgeView = import_react51.default.memo(function EdgeView2(props) {
       "data-testid": props.testId,
       ...attributesOf(edge.attributes),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__hit", d: geometry.d }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__line", d: geometry.d }),
-        edge.relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__gap", d: geometry.d }) : null,
-        props.directed ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { transform: "translate(".concat(Math.round(geometry.end.x * 10) / 10, " ").concat(Math.round(geometry.end.y * 10) / 10, ") rotate(").concat(deg(geometry.endAngle), ")"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(chevron), transform: geometry.backoff ? "translate(".concat(-geometry.backoff, " 0)") : void 0 }) }) }) : null,
-        mark2 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { transform: "translate(".concat(Math.round(geometry.mid.x * 10) / 10, " ").concat(Math.round(geometry.mid.y * 10) / 10, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-k", children: mark2 === "crit" ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__mark is-crit", d: "M0 -3.5L3.5 0L0 3.5L-3.5 0Z" }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-edge__mark is-warn", d: "M0 -3.6L3.6 2.6L-3.6 2.6Z" }) }) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__hit", d: geometry.d }),
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__line", d: geometry.d }),
+        edge.relation === "cross" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__gap", d: geometry.d }) : null,
+        props.directed ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round(geometry.end.x * 10) / 10, " ").concat(Math.round(geometry.end.y * 10) / 10, ") rotate(").concat(deg(geometry.endAngle), ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__chevron", d: chevronPath(chevron), transform: geometry.backoff ? "translate(".concat(-geometry.backoff, " 0)") : void 0 }) }) }) : null,
+        mark2 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { transform: "translate(".concat(Math.round(geometry.mid.x * 10) / 10, " ").concat(Math.round(geometry.mid.y * 10) / 10, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: mark2 === "crit" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__mark is-crit", d: "M0 -3.5L3.5 0L0 3.5L-3.5 0Z" }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-edge__mark is-warn", d: "M0 -3.6L3.6 2.6L-3.6 2.6Z" }) }) }) : null
       ]
     }
   );
 });
-var NodeLabel = import_react51.default.memo(function NodeLabel2(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+var NodeLabel = import_react53.default.memo(function NodeLabel2(props) {
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
     "g",
     {
       className: cx3("cc-viz-label", props.hot && "is-hot", props.secondary && "is-secondary", props.strong && "is-strong", props.lit && "is-lit", props.retired && "is-retired"),
       transform: "translate(".concat(Math.round(props.x * 10) / 10, " ").concat(Math.round(props.y * 10) / 10, ")"),
       "data-label-for": props.id,
       "aria-hidden": "true",
-      children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { x: props.placement.dx, y: props.placement.dy, textAnchor: props.placement.anchor, children: props.text }) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { x: props.placement.dx, y: props.placement.dy, textAnchor: props.placement.anchor, children: props.text }) })
     }
   );
 });
-var EdgeLabel = import_react51.default.memo(function EdgeLabel2(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+var EdgeLabel = import_react53.default.memo(function EdgeLabel2(props) {
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
     "g",
     {
       className: cx3("cc-viz-edge-label", props.className, props.hot && "is-hot"),
       transform: "translate(".concat(Math.round(props.x * 10) / 10, " ").concat(Math.round(props.y * 10) / 10, ")"),
       "data-edge-label-for": props.id,
       "data-testid": props.testId,
-      children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { y: 3.5 - props.lift, textAnchor: "middle", children: props.text }) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-k", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.5 - props.lift, textAnchor: "middle", children: props.text }) })
     }
   );
 });
-var FrameView = import_react51.default.memo(function FrameView2({ frame: frame2, hasHeaderNode, label: label2, testId, className, attributes }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
+var FrameView = import_react53.default.memo(function FrameView2({ frame: frame2, hasHeaderNode, label: label2, testId, className, attributes }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
     "g",
     {
       className: cx3("cc-viz-frame", frame2.collapsed && "is-collapsed", "is-depth-".concat(frame2.depth), className),
@@ -56211,23 +56524,23 @@ var FrameView = import_react51.default.memo(function FrameView2({ frame: frame2,
       "data-testid": testId,
       ...attributesOf(attributes),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-frame__box", x: frame2.x, y: frame2.y, width: frame2.w, height: frame2.h, rx: 6 }),
-        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: "cc-viz-frame__label", x: frame2.x + 14, y: frame2.y + frame2.header / 2 + 3.6, children: label2 })
+        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-frame__box", x: frame2.x, y: frame2.y, width: frame2.w, height: frame2.h, rx: 6 }),
+        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-frame__label", x: frame2.x + 14, y: frame2.y + frame2.header / 2 + 3.6, children: label2 })
       ]
     }
   );
 });
-function ClustersLayer({ clusters, bundles, hot }) {
+function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
   const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
   const at = (value) => Math.round(value * 10) / 10;
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-clusters", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus"), children: [
     bundles.map((bundle) => {
       const a2 = byId.get(bundle.from);
       const b2 = byId.get(bundle.to);
       if (!a2 || !b2) return null;
       if (Math.hypot(b2.cx - a2.cx, b2.cy - a2.cy) <= a2.r + b2.r + 8) return null;
       const { x0, y0, cx: qx, cy: qy, x1, y1, bowed } = bundle.route;
-      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
         "path",
         {
           className: cx3("cc-viz-bundle", (hot.has(bundle.from) || hot.has(bundle.to)) && "is-hot"),
@@ -56239,43 +56552,69 @@ function ClustersLayer({ clusters, bundles, hot }) {
         bundle.id
       );
     }),
-    clusters.map((cluster) => {
-      const label2 = cluster.label ? cluster.label.toUpperCase() : "";
-      const plate = Math.max(estimateLaneLabelWidth(label2), 8 * String(cluster.count).length) + 12;
-      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-cluster", transform: "translate(".concat(Math.round(cluster.cx), " ").concat(Math.round(cluster.cy + cluster.r + 14), ")"), children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-k", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { className: "cc-viz-cluster__plate", x: -plate / 2, y: -11, width: plate, height: 30, rx: 3 }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: "cc-viz-cluster__label", textAnchor: "middle", y: 0, children: label2 }),
-        /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: "cc-viz-cluster__count", textAnchor: "middle", y: 13, children: cluster.count })
-      ] }) }, cluster.id);
+    clusters.map((cluster, index3) => {
+      const prev = clusters[index3 - 1];
+      const next = clusters[index3 + 1];
+      const room = Math.min(
+        prev?.cy === cluster.cy ? cluster.cx - prev.cx : Infinity,
+        next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
+        2 * (cluster.r + 36)
+      ) * scale;
+      if (room < 22 || scale < 0.32) return null;
+      const full = cluster.label.toUpperCase();
+      const label2 = fitGroupLabel(full, Math.max(12, room - 16), measure);
+      const count3 = cluster.count.toLocaleString();
+      const twoLines = scale >= 0.56;
+      const plate = Math.max(measure(label2), twoLines ? 8 * count3.length : 0) + 10;
+      return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
+        "g",
+        {
+          className: cx3("cc-viz-cluster", hot.has(cluster.id) && "is-hot"),
+          transform: "translate(".concat(Math.round(cluster.cx), " ").concat(Math.round(cluster.cy + cluster.r + 12 / scale), ")"),
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("title", { children: [
+              cluster.label,
+              " \xB7 ",
+              count3
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-k", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { className: "cc-viz-cluster__plate", x: -plate / 2, y: -11, width: plate, height: twoLines ? 29 : 16, rx: 3 }),
+              /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-cluster__label", textAnchor: "middle", y: 0, children: label2 }),
+              twoLines && /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-cluster__count", textAnchor: "middle", y: 13, children: count3 })
+            ] })
+          ]
+        },
+        cluster.id
+      );
     })
   ] });
 }
-function LanesLayer({ part: part2, lanes, viewport, width, compact: compact3, testIdOf }) {
+function LanesLayer({ part: part2, lanes, viewport, width, compact: compact3, inset, measure = estimateLaneLabelWidth, testIdOf }) {
   if (part2 === "rules") {
-    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-lanes", "aria-hidden": "true", children: lanes.map((lane, index3) => {
+    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-lanes", "aria-hidden": "true", children: lanes.map((lane, index3) => {
       const top = lane.y * viewport.scale + viewport.ty;
-      return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-lane", "data-lane-id": lane.id, "data-testid": testIdOf?.(lane), children: index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("path", { className: "cc-viz-lane__rule", d: "M0 ".concat(Math.round(top) + 0.5, "H").concat(Math.max(0, Math.round(width))) }) : null }, lane.id);
+      return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-lane", "data-lane-id": lane.id, "data-testid": testIdOf?.(lane), children: index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { className: "cc-viz-lane__rule", d: "M0 ".concat(Math.round(top) + 0.5, "H").concat(Math.max(0, Math.round(width))) }) : null }, lane.id);
     }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: cx3("cc-viz-lane-labels", compact3 && "is-compact"), "aria-hidden": "true", children: lanes.map((lane) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: cx3("cc-viz-lane-labels", compact3 && "is-compact"), "aria-hidden": "true", children: lanes.map((lane) => {
     if (!lane.label) return null;
     const top = lane.y * viewport.scale + viewport.ty;
     const y4 = compact3 ? top + 14 : lane.labelY * viewport.scale + viewport.ty + 3.5;
-    return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { className: "cc-viz-lane__label", x: 16, y: Math.round(y4), children: lane.label.toUpperCase() }, lane.id);
+    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { className: "cc-viz-lane__label", x: 16, y: Math.round(y4), children: inset ? fitGroupLabel(lane.label.toUpperCase(), Math.max(28, inset - 22), measure) : lane.label.toUpperCase() }, lane.id);
   }) });
 }
-var ParticlePool = import_react51.default.forwardRef(function ParticlePool2({ size }, ref) {
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-particles", ref, "aria-hidden": "true", children: Array.from({ length: size }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-particle", style: { display: "none" }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("line", { className: "cc-viz-particle__trail" }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("circle", { className: "cc-viz-particle__dot", r: 2.3 })
+var ParticlePool = import_react53.default.forwardRef(function ParticlePool2({ size }, ref) {
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-particles", ref, "aria-hidden": "true", children: Array.from({ length: size }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-particle", style: { display: "none" }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("line", { className: "cc-viz-particle__trail" }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-particle__dot", r: 2.3 })
   ] }, index3)) });
 });
 function EdgeBadge({ x: x3, y: y4, count: count3 }) {
   const text18 = "+".concat(count3);
   const width = 8 + text18.length * 6;
-  return /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("g", { className: "cc-viz-edge-badge", transform: "translate(".concat(Math.round(x3 * 10) / 10, " ").concat(Math.round(y4 * 10) / 10, ")"), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("g", { className: "cc-viz-k", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("rect", { x: -width / 2, y: -7.5, width, height: 15, rx: 7.5 }),
-    /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("text", { y: 3.5, textAnchor: "middle", children: text18 })
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: "cc-viz-edge-badge", transform: "translate(".concat(Math.round(x3 * 10) / 10, " ").concat(Math.round(y4 * 10) / 10, ")"), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-k", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("rect", { x: -width / 2, y: -7.5, width, height: 15, rx: 7.5 }),
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("text", { y: 3.5, textAnchor: "middle", children: text18 })
   ] }) });
 }
 
@@ -56421,7 +56760,7 @@ function wheelZoomFactor(event) {
 }
 
 // ../packages/console-components/src/viz/graph/graph-view.tsx
-var import_jsx_runtime80 = require("react/jsx-runtime");
+var import_jsx_runtime81 = require("react/jsx-runtime");
 var SVG_LIMITS = { nodes: 300, edges: 800 };
 var MOVE_MS = 320;
 var LANE_MIN_SCALE = 0.6;
@@ -56439,11 +56778,11 @@ function now2() {
 }
 var subscribeNothing = () => () => void 0;
 function useClientRender() {
-  return import_react52.default.useSyncExternalStore(subscribeNothing, () => true, () => false);
+  return import_react54.default.useSyncExternalStore(subscribeNothing, () => true, () => false);
 }
 function useElementSize(ref) {
-  const [size, setSize] = import_react52.default.useState({ width: 0, height: 0, measured: false });
-  import_react52.default.useLayoutEffect(() => {
+  const [size, setSize] = import_react54.default.useState({ width: 0, height: 0, measured: false });
+  import_react54.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const apply = (width, height) => {
@@ -56471,9 +56810,9 @@ var ESTIMATES = {
   card: (text18) => Math.ceil(text18.length * 13 * 0.57)
 };
 function useMeasures(ref) {
-  const [family, setFamily] = import_react52.default.useState(null);
-  const [epoch2, setEpoch] = import_react52.default.useState(0);
-  import_react52.default.useLayoutEffect(() => {
+  const [family, setFamily] = import_react54.default.useState(null);
+  const [epoch2, setEpoch] = import_react54.default.useState(0);
+  import_react54.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2 || typeof getComputedStyle !== "function") return void 0;
     const read = () => {
@@ -56483,14 +56822,12 @@ function useMeasures(ref) {
     read();
     if (typeof MutationObserver === "undefined") return void 0;
     const observer = new MutationObserver(read);
-    observer.observe(element2.ownerDocument.documentElement, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ["data-cc-theme", "data-cc-variant", "class"]
-    });
+    for (let parent = element2; parent; parent = parent.parentElement) {
+      observer.observe(parent, { attributes: true, attributeFilter: ["data-cc-theme", "data-cc-variant", "class"] });
+    }
     return () => observer.disconnect();
   }, [ref]);
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     if (typeof document === "undefined" || !document.fonts?.ready || document.fonts.status === "loaded") return void 0;
     let live = true;
     void document.fonts.ready.then(() => {
@@ -56500,7 +56837,7 @@ function useMeasures(ref) {
       live = false;
     };
   }, []);
-  return import_react52.default.useMemo(() => {
+  return import_react54.default.useMemo(() => {
     if (!family) return ESTIMATES;
     const label2 = createTextMeasure("500 11px ".concat(family));
     if (label2 === estimateLabelWidth) return ESTIMATES;
@@ -56517,9 +56854,9 @@ function useMeasures(ref) {
   }, [family, epoch2]);
 }
 function useOnScreen(ref) {
-  const [intersecting, setIntersecting] = import_react52.default.useState(true);
-  const [pageVisible, setPageVisible] = import_react52.default.useState(() => typeof document === "undefined" || !document.hidden);
-  import_react52.default.useEffect(() => {
+  const [intersecting, setIntersecting] = import_react54.default.useState(true);
+  const [pageVisible, setPageVisible] = import_react54.default.useState(() => typeof document === "undefined" || !document.hidden);
+  import_react54.default.useEffect(() => {
     const element2 = ref.current;
     if (!element2 || typeof IntersectionObserver === "undefined") return void 0;
     const observer = new IntersectionObserver((entries) => {
@@ -56529,7 +56866,7 @@ function useOnScreen(ref) {
     observer.observe(element2);
     return () => observer.disconnect();
   }, [ref]);
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     if (typeof document === "undefined") return void 0;
     const update = () => setPageVisible(!document.hidden);
     document.addEventListener("visibilitychange", update);
@@ -56538,8 +56875,8 @@ function useOnScreen(ref) {
   return intersecting && pageVisible;
 }
 function useExpiring() {
-  const [entries, setEntries] = import_react52.default.useState(() => /* @__PURE__ */ new Map());
-  import_react52.default.useEffect(() => {
+  const [entries, setEntries] = import_react54.default.useState(() => /* @__PURE__ */ new Map());
+  import_react54.default.useEffect(() => {
     if (entries.size === 0) return void 0;
     let earliest = Infinity;
     for (const entry of entries.values()) earliest = Math.min(earliest, entry.until);
@@ -56552,10 +56889,10 @@ function useExpiring() {
     }, Math.max(0, earliest - now2()) + 4);
     return () => clearTimeout(timer3);
   }, [entries]);
-  const add2 = import_react52.default.useCallback((key, value, ms) => {
+  const add2 = import_react54.default.useCallback((key, value, ms) => {
     setEntries((current) => new Map(current).set(key, { ...value, until: now2() + ms }));
   }, []);
-  const clear = import_react52.default.useCallback(() => setEntries((current) => current.size === 0 ? current : /* @__PURE__ */ new Map()), []);
+  const clear = import_react54.default.useCallback(() => setEntries((current) => current.size === 0 ? current : /* @__PURE__ */ new Map()), []);
   return [entries, add2, clear];
 }
 function resolveTestId(value, item, fallback) {
@@ -56594,7 +56931,7 @@ function edgeGeometryFor(edge, from, to, layout, offset, targetNode, dots) {
   };
   return { geometry, shape };
 }
-var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref) {
+var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref) {
   const {
     nodes,
     edges,
@@ -56620,43 +56957,43 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     testIds = {},
     testIdPrefix
   } = props;
-  const mountedAt = import_react52.default.useRef(now2());
-  const rootRef = import_react52.default.useRef(null);
-  const svgRef = import_react52.default.useRef(null);
-  const canvasRef = import_react52.default.useRef(null);
-  const particleRef = import_react52.default.useRef(null);
+  const mountedAt = import_react54.default.useRef(now2());
+  const rootRef = import_react54.default.useRef(null);
+  const svgRef = import_react54.default.useRef(null);
+  const canvasRef = import_react54.default.useRef(null);
+  const particleRef = import_react54.default.useRef(null);
   const size = useElementSize(rootRef);
   const clientRender = useClientRender();
   const drawable = size.measured || !clientRender;
   const reduced = useReducedMotion(rootRef);
   const measures = useMeasures(rootRef);
   const onScreen = useOnScreen(rootRef);
-  const [ownSelection, setOwnSelection] = import_react52.default.useState([]);
+  const [ownSelection, setOwnSelection] = import_react54.default.useState([]);
   const selection = props.selection ?? ownSelection;
-  const selectedSet = import_react52.default.useMemo(() => new Set(selection), [selection]);
-  const onSelectRef = import_react52.default.useRef(props.onSelect);
+  const selectedSet = import_react54.default.useMemo(() => new Set(selection), [selection]);
+  const onSelectRef = import_react54.default.useRef(props.onSelect);
   onSelectRef.current = props.onSelect;
   const controlledSelection = props.selection !== void 0;
-  const select = import_react52.default.useCallback((ids) => {
+  const select = import_react54.default.useCallback((ids) => {
     if (!controlledSelection) setOwnSelection(ids);
     onSelectRef.current?.(ids);
   }, [controlledSelection]);
-  const [ownHidden, setOwnHidden] = import_react52.default.useState([]);
+  const [ownHidden, setOwnHidden] = import_react54.default.useState([]);
   const hiddenList = props.hiddenRelations ?? ownHidden;
-  const hiddenSet = import_react52.default.useMemo(() => new Set(hiddenList), [hiddenList]);
-  const [focusMode, setFocusMode] = import_react52.default.useState(false);
+  const hiddenSet = import_react54.default.useMemo(() => new Set(hiddenList), [hiddenList]);
+  const [focusMode, setFocusMode] = import_react54.default.useState(false);
   const focusTarget = focusMode ? selection[0] ?? null : null;
-  const [legendChoice, setLegendChoice] = import_react52.default.useState(null);
+  const [legendChoice, setLegendChoice] = import_react54.default.useState(null);
   const narrowFrame = size.width > 0 && size.width < LEGEND_NARROW;
   const shortFrame = size.height > 0 && size.height < 500;
   const legendCollapsed = legendChoice ?? (legend === "collapsed" || narrowFrame || shortFrame && legend === "auto");
   const panel = panelOfKey(cacheKey) || testIdPrefix || "";
-  const [minimapHidden, setMinimapHidden] = import_react52.default.useState(() => readMinimapHidden(panel));
-  const model = import_react52.default.useMemo(
+  const [minimapHidden, setMinimapHidden] = import_react54.default.useState(() => readMinimapHidden(panel));
+  const model = import_react54.default.useMemo(
     () => buildGraphModel({ nodes, edges, showRetired, hiddenRelations: hiddenSet, focus: focusTarget }),
     [nodes, edges, showRetired, hiddenSet, focusTarget]
   );
-  const modelRef = import_react52.default.useRef(model);
+  const modelRef = import_react54.default.useRef(model);
   modelRef.current = model;
   const kind = effectiveLayoutKind(layoutKind, model.nodes.length);
   const cards = kind === "layered";
@@ -56666,10 +57003,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
   const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
   const layoutWidth = size.width > 0 ? Math.max(320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
-  const chromeRef = import_react52.default.useRef(null);
-  const [chromeHeight, setChromeHeight] = import_react52.default.useState(0);
+  const chromeRef = import_react54.default.useRef(null);
+  const [chromeHeight, setChromeHeight] = import_react54.default.useState(0);
   const chromeKey = "".concat(legend, ":").concat(controls);
-  import_react52.default.useLayoutEffect(() => {
+  import_react54.default.useLayoutEffect(() => {
     const element2 = chromeRef.current;
     if (!element2) {
       setChromeHeight(0);
@@ -56683,11 +57020,11 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     return () => observer.disconnect();
   }, [chromeKey]);
   const fitBottom = chromeHeight > 0 ? Math.max(fitPad, chromeHeight + 20) : fitPad;
-  const cachedRef = import_react52.default.useRef(null);
+  const cachedRef = import_react54.default.useRef(null);
   if (cachedRef.current === null) cachedRef.current = cacheKey ? readPositionCache(cacheKey) : /* @__PURE__ */ new Map();
-  const [settled, setSettled] = import_react52.default.useState(null);
-  const nodeKey = import_react52.default.useMemo(() => model.nodes.map((node2) => node2.id).join("\0"), [model.nodes]);
-  const layout = import_react52.default.useMemo(() => {
+  const [settled, setSettled] = import_react54.default.useState(null);
+  const nodeKey = import_react54.default.useMemo(() => model.nodes.map((node2) => node2.id).join("\0"), [model.nodes]);
+  const layout = import_react54.default.useMemo(() => {
     if (kind === "force") {
       const known = settled ?? cachedRef.current ?? /* @__PURE__ */ new Map();
       const layoutNodes = toLayoutNodes(model.nodes, density, measures.label);
@@ -56720,9 +57057,9 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return first;
   }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, clearSkippedRows]);
-  const layoutRef = import_react52.default.useRef(layout);
+  const layoutRef = import_react54.default.useRef(layout);
   layoutRef.current = layout;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     if (kind !== "force" || model.nodes.length === 0) return void 0;
     const known = settled ?? cachedRef.current ?? /* @__PURE__ */ new Map();
     const pinned = new Set(model.nodes.filter((node2) => known.has(node2.id)).map((node2) => node2.id));
@@ -56742,12 +57079,12 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     });
     return () => run.cancel();
   }, [kind, nodeKey, model.edges, density]);
-  const [boxes, setBoxes] = import_react52.default.useState(layout.nodes);
-  const boxesRef = import_react52.default.useRef(boxes);
+  const [boxes, setBoxes] = import_react54.default.useState(layout.nodes);
+  const boxesRef = import_react54.default.useRef(boxes);
   boxesRef.current = boxes;
-  const dataKeyRef = import_react52.default.useRef(null);
+  const dataKeyRef = import_react54.default.useRef(null);
   const dataKey = "".concat(kind, "").concat(nodeKey, "").concat(density);
-  import_react52.default.useLayoutEffect(() => {
+  import_react54.default.useLayoutEffect(() => {
     const target = layout.nodes;
     const previous3 = boxesRef.current;
     const resizedOnly = dataKeyRef.current === dataKey && kind !== "force";
@@ -56784,10 +57121,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       setBoxes(target);
     };
   }, [layout, dataKey, kind, reduced]);
-  const previousNodesRef = import_react52.default.useRef(null);
-  const [exiting, setExiting] = import_react52.default.useState(() => /* @__PURE__ */ new Map());
-  const [entering, setEntering] = import_react52.default.useState(() => /* @__PURE__ */ new Set());
-  import_react52.default.useLayoutEffect(() => {
+  const previousNodesRef = import_react54.default.useRef(null);
+  const [exiting, setExiting] = import_react54.default.useState(() => /* @__PURE__ */ new Map());
+  const [entering, setEntering] = import_react54.default.useState(() => /* @__PURE__ */ new Set());
+  import_react54.default.useLayoutEffect(() => {
     const previous3 = previousNodesRef.current;
     previousNodesRef.current = model.byId;
     if (!previous3) return void 0;
@@ -56805,13 +57142,13 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     const timer3 = setTimeout(() => setExiting(/* @__PURE__ */ new Map()), EXIT_MS);
     return () => clearTimeout(timer3);
   }, [model.byId, reduced]);
-  const [viewport, setViewportState] = import_react52.default.useState(IDENTITY_VIEWPORT);
-  const viewportRef = import_react52.default.useRef(viewport);
+  const [viewport, setViewportState] = import_react54.default.useState(IDENTITY_VIEWPORT);
+  const viewportRef = import_react54.default.useRef(viewport);
   viewportRef.current = viewport;
-  const userMovedRef = import_react52.default.useRef(false);
-  const onViewportChangeRef = import_react52.default.useRef(props.onViewportChange);
+  const userMovedRef = import_react54.default.useRef(false);
+  const onViewportChangeRef = import_react54.default.useRef(props.onViewportChange);
   onViewportChangeRef.current = props.onViewportChange;
-  const setViewport = import_react52.default.useCallback((next, byUser) => {
+  const setViewport = import_react54.default.useCallback((next, byUser) => {
     setViewportState((current) => {
       const value = typeof next === "function" ? next(current) : next;
       if (value === current) return current;
@@ -56821,7 +57158,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     });
   }, []);
   const limits = cards ? { minScale: CARD_MIN_SCALE, maxScale: 1, alignTop: true } : kind === "lanes" ? { minScale: LANE_MIN_SCALE, maxScale: 1 } : kind === "clusters" ? { minScale: 0.3, maxScale: 1.6 } : { minScale: 0.45, maxScale: 1.5 };
-  const fitBounds = import_react52.default.useMemo(() => {
+  const fitBounds = import_react54.default.useMemo(() => {
     let { x: x0, y: y0 } = layout.bounds;
     let x1 = layout.bounds.x + layout.bounds.w;
     let y1 = layout.bounds.y + layout.bounds.h;
@@ -56845,21 +57182,24 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }, [layout, model.nodes, measures.label, kind]);
-  const fit = import_react52.default.useMemo(
+  const fit = import_react54.default.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitTop, fitBottom]
   );
-  const fitRef = import_react52.default.useRef(fit);
+  import_react54.default.useLayoutEffect(() => {
+    userMovedRef.current = false;
+  }, [kind]);
+  const fitRef = import_react54.default.useRef(fit);
   fitRef.current = fit;
-  import_react52.default.useLayoutEffect(() => {
+  import_react54.default.useLayoutEffect(() => {
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
   }, [fit, size.width, setViewport]);
-  const doFit = import_react52.default.useCallback(() => {
+  const doFit = import_react54.default.useCallback(() => {
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
   }, [setViewport]);
-  const whole = import_react52.default.useMemo(
+  const whole = import_react54.default.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, {
       top: fitTop,
       right: fitPad,
@@ -56869,29 +57209,29 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     [fitBounds, size.width, size.height, fitTop, fitPad, fitBottom]
   );
   const fitMinScale = limits.minScale;
-  const fitAll = import_react52.default.useCallback(() => {
+  const fitAll = import_react54.default.useCallback(() => {
     if (size.width <= 0) return;
     if (whole.scale >= fitMinScale) doFit();
     else setViewport(whole, true);
   }, [setViewport, doFit, size.width, whole, fitMinScale]);
   const fitMap = kind === "lanes" || kind === "clusters" ? fitAll : doFit;
-  const [labelScale, setLabelScale] = import_react52.default.useState(viewport.scale);
-  import_react52.default.useEffect(() => {
+  const [labelScale, setLabelScale] = import_react54.default.useState(viewport.scale);
+  import_react54.default.useEffect(() => {
     if (viewport.scale === labelScale) return void 0;
     const timer3 = setTimeout(() => setLabelScale(viewport.scale), LABEL_SETTLE_MS);
     return () => clearTimeout(timer3);
   }, [viewport.scale, labelScale]);
-  const dots = import_react52.default.useMemo(() => {
+  const dots = import_react54.default.useMemo(() => {
     const map4 = /* @__PURE__ */ new Map();
     if (kind !== "clusters") return map4;
     const leads = new Set(layout.clusters.map((cluster) => cluster.lead).filter((id) => Boolean(id)));
     for (const [id, box] of layout.nodes) if (!leads.has(id)) map4.set(id, box.w / 2);
     return map4;
   }, [kind, layout]);
-  const [hover, setHover] = import_react52.default.useState(null);
-  const [focusedId, setFocusedId] = import_react52.default.useState(null);
-  const [announcement, setAnnouncement] = import_react52.default.useState("");
-  const highlight = import_react52.default.useMemo(() => {
+  const [hover, setHover] = import_react54.default.useState(null);
+  const [focusedId, setFocusedId] = import_react54.default.useState(null);
+  const [announcement, setAnnouncement] = import_react54.default.useState("");
+  const highlight = import_react54.default.useMemo(() => {
     if (hover?.node && model.byId.has(hover.node)) return highlightFor(model, hover.node, hoverHighlight);
     if (hover?.edge) {
       const edge = model.edgeById.get(hover.edge);
@@ -56899,30 +57239,30 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return null;
   }, [hover, model, hoverHighlight]);
-  const selectedEdges = import_react52.default.useMemo(() => {
+  const selectedEdges = import_react54.default.useMemo(() => {
     const set3 = /* @__PURE__ */ new Set();
     if (props.selectedEdge) set3.add(props.selectedEdge);
     for (const id of selection) for (const edgeId of model.incident.get(id) ?? []) set3.add(edgeId);
     return set3;
   }, [props.selectedEdge, selection, model]);
-  const accentNodes = import_react52.default.useMemo(() => new Set(props.accentPath?.nodes ?? []), [props.accentPath]);
-  const accentEdges = import_react52.default.useMemo(() => new Set(props.accentPath?.edges ?? []), [props.accentPath]);
-  const order2 = import_react52.default.useMemo(() => readingOrder(layout.nodes.values(), cards), [layout.nodes, cards]);
+  const accentNodes = import_react54.default.useMemo(() => new Set(props.accentPath?.nodes ?? []), [props.accentPath]);
+  const accentEdges = import_react54.default.useMemo(() => new Set(props.accentPath?.edges ?? []), [props.accentPath]);
+  const order2 = import_react54.default.useMemo(() => readingOrder(layout.nodes.values(), cards), [layout.nodes, cards]);
   const tabStopId = focusedId && model.byId.has(focusedId) ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
   }, [props.focusId]);
   const [flashes, addFlash] = useExpiring();
   const [memoryLit, addMemory] = useExpiring();
   const [boosts, addBoost] = useExpiring();
   const [badges, addBadge] = useExpiring();
-  const seenMessages = import_react52.default.useRef(/* @__PURE__ */ new Set());
-  const seenMemory = import_react52.default.useRef(/* @__PURE__ */ new Set());
-  const flightsRef = import_react52.default.useRef([]);
-  const [loopToken, setLoopToken] = import_react52.default.useState(0);
-  const badgesRef = import_react52.default.useRef(badges);
+  const seenMessages = import_react54.default.useRef(/* @__PURE__ */ new Set());
+  const seenMemory = import_react54.default.useRef(/* @__PURE__ */ new Set());
+  const flightsRef = import_react54.default.useRef([]);
+  const [loopToken, setLoopToken] = import_react54.default.useState(0);
+  const badgesRef = import_react54.default.useRef(badges);
   badgesRef.current = badges;
-  const edgeBetween = import_react52.default.useCallback((from, to) => {
+  const edgeBetween = import_react54.default.useCallback((from, to) => {
     let best = null;
     for (const edgeId of model.incident.get(from) ?? []) {
       const edge = model.edgeById.get(edgeId);
@@ -56934,7 +57274,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return best;
   }, [model]);
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     const messages = props.messages ?? [];
     if (messages.length === 0) return;
     const { fly, overflow } = admitMessages(messages, seenMessages.current, flightsRef.current.length, Date.now());
@@ -56975,7 +57315,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     if (started) setLoopToken((token) => token + 1);
   }, [props.messages, reduced, edgeBetween, model, addBoost, addFlash, addBadge]);
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     const events = props.memoryEvents ?? [];
     const wall = Date.now();
     for (const event of events) {
@@ -56987,10 +57327,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     trimSeen(seenMemory.current);
   }, [props.memoryEvents, addMemory]);
-  const liveIds = import_react52.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.live || node2.tone === "live").map((node2) => node2.id)), [model.nodes]);
-  const canvasPulse = useCanvas && !reduced && liveIds.size > 0;
-  const repaintRef = import_react52.default.useRef(null);
-  import_react52.default.useEffect(() => {
+  const liveIds = import_react54.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.live || node2.tone === "live").map((node2) => node2.id)), [model.nodes]);
+  const canvasPulse = useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0 && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
+  const repaintRef = import_react54.default.useRef(null);
+  import_react54.default.useEffect(() => {
     if (!onScreen || typeof requestAnimationFrame !== "function") return void 0;
     if (flightsRef.current.length === 0 && !canvasPulse) return void 0;
     let frame2 = 0;
@@ -57044,34 +57384,35 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     frame2 = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame2);
   }, [loopToken, onScreen, canvasPulse, addFlash]);
-  const sidesFor = import_react52.default.useCallback((node2) => {
+  const sidesFor = import_react54.default.useCallback((node2) => {
     const angle = layout.angles.get(node2.id);
     if (angle !== void 0) return outwardSides(angle);
     if (kind === "layered" || node2.kind === "coordinator" && kind === "clusters") return ["right", "below", "left", "above"];
     return void 0;
   }, [layout, kind]);
-  const labelRadius = import_react52.default.useCallback((node2, scale) => {
+  const labelRadius = import_react54.default.useCallback((node2, scale) => {
     const dot = dots.get(node2.id);
     return (dot !== void 0 ? dot * scale : markGeometry(node2.kind, node2.size).outer) + (node2.memory && node2.memory !== "none" ? 2 : 0);
   }, [dots]);
   const fitted = viewport === fit || viewport === whole ? viewport : void 0;
-  const labelFrame = import_react52.default.useMemo(() => {
+  const laneInset = kind === "lanes" ? Math.min(layout.gutter, size.width / 3) : 0;
+  const labelFrame = import_react54.default.useMemo(() => {
     if (!fitted || !size.width || !size.height || labelScale !== fitted.scale) return void 0;
-    const inset = labelScale < LANE_MIN_SCALE ? Math.min(layout.gutter, size.width / 3) : 0;
     return {
-      x0: inset - fitted.tx,
+      x0: laneInset - fitted.tx,
       x1: size.width - fitted.tx,
       y0: -fitted.ty,
       y1: size.height - fitted.ty - (chromeHeight ? chromeHeight + 12 : 0)
     };
-  }, [fitted, layout.gutter, size.width, size.height, labelScale, chromeHeight]);
-  const baseLabels = import_react52.default.useMemo(() => {
+  }, [fitted, laneInset, size.width, size.height, labelScale, chromeHeight]);
+  const baseLabels = import_react54.default.useMemo(() => {
     const count3 = model.nodes.length;
     const always = new Set(selection);
     if (focusedId) always.add(focusedId);
     const candidates = [];
     for (const node2 of model.nodes) {
       if (isCardKind(node2.kind)) continue;
+      if (kind === "clusters" && labels2 === "auto" && !always.has(node2.id)) continue;
       if (dots.has(node2.id) && !always.has(node2.id)) continue;
       const hub = model.hubs.has(node2.id);
       let show;
@@ -57093,7 +57434,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
         y: (box?.y ?? 0) * labelScale,
         r: labelRadius(node2, labelScale),
         priority: (selectedSet.has(node2.id) ? 1e6 : 0) + (node2.id === focusedId ? 5e5 : 0) + (model.hubs.has(node2.id) ? 1e4 : 0) + (node2.live ? 1e3 : 0) + (model.degree.get(node2.id) ?? 0),
-        force: always.has(node2.id) || labelScale >= LANE_MIN_SCALE && model.hubs.has(node2.id),
+        force: always.has(node2.id),
         sides: sidesFor(node2)
       };
     });
@@ -57104,10 +57445,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       return { id: node2.id, x: (box?.x ?? 0) * labelScale, y: (box?.y ?? 0) * labelScale, r: outer };
     });
     return placeLabels(inputs, obstacles, labelFrame);
-  }, [model, layout, dots, labels2, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
-  const labelPlacements = import_react52.default.useMemo(() => {
+  }, [model, layout, kind, dots, labels2, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
+  const labelPlacements = import_react54.default.useMemo(() => {
     if (!hover?.node) return baseLabels;
-    const ids = model.nodes.length <= 600 && highlight ? [...highlight.nodes] : [hover.node];
+    const ids = kind !== "clusters" && model.nodes.length <= 60 && highlight && highlight.nodes.size <= 6 ? [...highlight.nodes] : [hover.node];
     const missing = ids.filter((id) => !baseLabels.has(id));
     if (missing.length === 0) return baseLabels;
     const merged = new Map(baseLabels);
@@ -57118,8 +57459,8 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       merged.set(id, labelAt(side, { width: measures.label(node2.label), r: labelRadius(node2, viewport.scale) }).placement);
     }
     return merged;
-  }, [baseLabels, hover, highlight, model, sidesFor, labelRadius, measures.label, viewport.scale]);
-  const edgeGeometry = import_react52.default.useMemo(() => {
+  }, [baseLabels, hover, highlight, kind, model, sidesFor, labelRadius, measures.label, viewport.scale]);
+  const edgeGeometry = import_react54.default.useMemo(() => {
     const map4 = /* @__PURE__ */ new Map();
     for (const edge of model.edges) {
       const from = boxes.get(edge.from);
@@ -57129,7 +57470,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return map4;
   }, [model, boxes, layout, dots]);
-  const visibleEdgeLabels = import_react52.default.useMemo(() => {
+  const visibleEdgeLabels = import_react54.default.useMemo(() => {
     const ids = [];
     for (const edge of model.edges) {
       if (!edge.label) continue;
@@ -57154,10 +57495,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
   const zoomTestId = (action) => testIds.zoom ? testIds.zoom(action) : prefixed("zoom:".concat(action));
   const legendItemTestId = (key) => testIds.legendItem ? testIds.legendItem(key) : prefixed("legend:".concat(key));
   const rootRect = () => rootRef.current?.getBoundingClientRect() ?? { left: 0, top: 0, width: size.width, height: size.height };
-  const zoomBy = import_react52.default.useCallback((factor) => {
+  const zoomBy = import_react54.default.useCallback((factor) => {
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
-  const reveal = import_react52.default.useCallback((id) => {
+  const reveal = import_react54.default.useCallback((id) => {
     const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     const clearHeight = chromeHeight ? Math.max(size.height / 2, size.height - chromeHeight - 12) : size.height;
@@ -57168,7 +57509,11 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       h: Math.max(box.h, 24 / current.scale)
     }, size.width, clearHeight), false);
   }, [setViewport, size.width, size.height, chromeHeight]);
-  const nodeElement = import_react52.default.useCallback((id) => {
+  const selectedNode = selection.length === 1 ? selection[0] : null;
+  import_react54.default.useLayoutEffect(() => {
+    if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
+  }, [selectedNode, kind, reveal]);
+  const nodeElement = import_react54.default.useCallback((id) => {
     const svg3 = svgRef.current;
     if (!svg3) return null;
     for (const element2 of svg3.querySelectorAll("[data-node-id]")) {
@@ -57176,11 +57521,11 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     }
     return null;
   }, []);
-  const announce = import_react52.default.useCallback((id) => {
+  const announce = import_react54.default.useCallback((id) => {
     const node2 = model.byId.get(id);
     if (node2) setAnnouncement(nodeAccessibleName(node2, model.degree.get(id) ?? 0));
   }, [model]);
-  const focusNode = import_react52.default.useCallback((id) => {
+  const focusNode = import_react54.default.useCallback((id) => {
     if (!model.byId.has(id)) return;
     setFocusedId(id);
     reveal(id);
@@ -57189,7 +57534,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     if (!useCanvas) element2?.focus({ preventScroll: true });
     else if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => svgRef.current?.querySelector(".cc-viz-proxy")?.focus({ preventScroll: true }));
   }, [model, reveal, announce, nodeElement, useCanvas]);
-  const fitTo = import_react52.default.useCallback((ids) => {
+  const fitTo = import_react54.default.useCallback((ids) => {
     let x0 = Infinity;
     let y0 = Infinity;
     let x1 = -Infinity;
@@ -57213,7 +57558,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     const target = fitViewport({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height, { minScale: ZOOM.min, maxScale: 1.6 }, { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad });
     setViewport(target, true);
   }, [setViewport, size.width, size.height, fitBottom]);
-  import_react52.default.useImperativeHandle(ref, () => ({
+  import_react54.default.useImperativeHandle(ref, () => ({
     fit: doFit,
     fitAll,
     fitTo,
@@ -57256,7 +57601,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     if (edgeEl) return { edge: edgeEl.getAttribute("data-edge-id") ?? void 0 };
     return {};
   };
-  const pressRef = import_react52.default.useRef(null);
+  const pressRef = import_react54.default.useRef(null);
   const onPointerDown = (event) => {
     if ((event.button ?? 0) !== 0) return;
     const target = targetOf(event);
@@ -57350,13 +57695,13 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     if (target.node) props.onOpen?.(target.node);
     else if (!target.edge) fitMap();
   };
-  const hoverClearRef = import_react52.default.useRef(null);
+  const hoverClearRef = import_react54.default.useRef(null);
   const cancelHoverClear = () => {
     if (hoverClearRef.current === null) return;
     clearTimeout(hoverClearRef.current);
     hoverClearRef.current = null;
   };
-  import_react52.default.useEffect(() => () => {
+  import_react54.default.useEffect(() => () => {
     if (hoverClearRef.current !== null) clearTimeout(hoverClearRef.current);
   }, []);
   const onPointerOver = (event) => {
@@ -57383,19 +57728,19 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     cancelHoverClear();
     setHover(null);
   };
-  const onHoverRef = import_react52.default.useRef(props.onHover);
+  const onHoverRef = import_react54.default.useRef(props.onHover);
   onHoverRef.current = props.onHover;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     onHoverRef.current?.(hover ? hover.node ? { node: hover.node } : { edge: hover.edge } : null);
   }, [hover?.node, hover?.edge]);
-  const onFocusChangeRef = import_react52.default.useRef(props.onFocusChange);
+  const onFocusChangeRef = import_react54.default.useRef(props.onFocusChange);
   onFocusChangeRef.current = props.onFocusChange;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     onFocusChangeRef.current?.(focusedId);
   }, [focusedId]);
-  const wheelZoomRef = import_react52.default.useRef(wheelZoom);
+  const wheelZoomRef = import_react54.default.useRef(wheelZoom);
   wheelZoomRef.current = wheelZoom;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     const element2 = rootRef.current;
     if (!element2) return void 0;
     const handler = (event) => {
@@ -57485,12 +57830,12 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       announce(id);
     }
   };
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     userMovedRef.current = false;
   }, [focusTarget]);
-  const firstRenderRef = import_react52.default.useRef(props.onFirstRender);
+  const firstRenderRef = import_react54.default.useRef(props.onFirstRender);
   firstRenderRef.current = props.onFirstRender;
-  import_react52.default.useEffect(() => {
+  import_react54.default.useEffect(() => {
     let frame2 = 0;
     if (typeof requestAnimationFrame === "function") {
       frame2 = requestAnimationFrame(() => firstRenderRef.current?.(now2() - mountedAt.current));
@@ -57501,7 +57846,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       if (frame2) cancelAnimationFrame(frame2);
     };
   }, []);
-  import_react52.default.useLayoutEffect(() => {
+  import_react54.default.useLayoutEffect(() => {
     if (!useCanvas) return;
     const canvas = canvasRef.current;
     if (!canvas || size.width <= 0 || size.height <= 0) return;
@@ -57533,16 +57878,16 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
     };
     const repaint = (phase2) => drawCanvasScene(context, { ...scene, phase: reduced ? null : phase2 });
     repaintRef.current = repaint;
-    repaint(reduced ? null : now2() % 1600 / 1600);
-  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced]);
+    repaint(canvasPulse ? now2() % 1600 / 1600 : 0);
+  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced, canvasPulse]);
   const showLegend = legend === "on" || legend === "collapsed" || legend === "auto" && (model.relations.size >= 2 || model.kinds.size >= 2 || Boolean(props.legendNote));
   const minimapWanted = minimap === "on" || minimap === "auto" && needsMinimap(layout.bounds, viewport, size.width, size.height);
   const minimapAvailable = minimapWanted && model.nodes.length > 0 && size.width >= 420 && size.height >= 280;
   const showMinimap = minimapAvailable && !minimapHidden;
   const hovering = highlight !== null;
-  const frameById = import_react52.default.useMemo(() => new Map((frames ?? []).map((frame2) => [frame2.id, frame2])), [frames]);
-  const goalNodes = import_react52.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.kind === "goal").map((node2) => node2.id)), [model.nodes]);
-  const laneById = import_react52.default.useMemo(() => new Map((lanes ?? []).map((lane) => [lane.id, lane])), [lanes]);
+  const frameById = import_react54.default.useMemo(() => new Map((frames ?? []).map((frame2) => [frame2.id, frame2])), [frames]);
+  const goalNodes = import_react54.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.kind === "goal").map((node2) => node2.id)), [model.nodes]);
+  const laneById = import_react54.default.useMemo(() => new Map((lanes ?? []).map((lane) => [lane.id, lane])), [lanes]);
   const renderNode = (node2, box, exitingNode) => {
     const card = isCardKind(node2.kind);
     let title = node2.label;
@@ -57566,7 +57911,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
         { title: measures.card, meta: measures.meta }
       );
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
       NodeView,
       {
         node: node2,
@@ -57607,7 +57952,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       const card = isCardKind(node2.kind);
       const dot = dots.get(node2.id);
       const gap = card ? box.h / 2 * viewport.scale + 8 : (dot !== void 0 ? dot * viewport.scale : markGeometry(node2.kind, node2.size).outer) + 10;
-      tooltip = /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+      tooltip = /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
         GraphTooltip,
         {
           lines: nodeTooltipLines(node2),
@@ -57622,7 +57967,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
   } else if (hover?.edge) {
     const edge = model.edgeById.get(hover.edge);
     if (edge) {
-      tooltip = /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+      tooltip = /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
         GraphTooltip,
         {
           lines: edgeTooltipLines(edge, model.byId.get(edge.from), model.byId.get(edge.to)),
@@ -57638,7 +57983,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
   const worldStyle = { "--_viz-k": Math.round(k * 1e4) / 1e4 };
   const rootTestId = testIds.root ?? prefixed("graph");
   const placedFrames = layout.frames;
-  return /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -57677,9 +58022,9 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
       onKeyDown,
       onFocus,
       children: [
-        useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("canvas", { ref: canvasRef, className: "cc-viz-graph__canvas", "aria-hidden": "true" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("svg", { ref: svgRef, className: "cc-viz-graph__svg", "data-testid": testIds.svg, width: "100%", height: "100%", children: drawable ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
-          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+        useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("canvas", { ref: canvasRef, className: "cc-viz-graph__canvas", "aria-hidden": "true" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("svg", { ref: svgRef, className: "cc-viz-graph__svg", "data-testid": testIds.svg, width: "100%", height: "100%", children: drawable ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
             LanesLayer,
             {
               part: "rules",
@@ -57690,10 +58035,10 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
               testIdOf: (lane) => laneTestId(laneById.get(lane.id) ?? { id: lane.id, label: lane.label })
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-world", "data-testid": testIds.viewport, transform: viewportTransform(viewport), style: worldStyle, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-world", "data-testid": testIds.viewport, transform: viewportTransform(viewport), style: worldStyle, children: [
             placedFrames.map((frame2) => {
               const source = frameById.get(frame2.id);
-              return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
                 FrameView,
                 {
                   frame: frame2,
@@ -57706,19 +58051,24 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
                 frame2.id
               );
             }),
-            kind === "clusters" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+            kind === "clusters" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
               ClustersLayer,
               {
                 clusters: layout.clusters,
                 bundles: layout.bundles,
-                hot: new Set(hover?.node ? [layout.clusters.find((cluster) => cluster.lead === hover.node)?.id ?? ""] : [])
+                scale: viewport.scale,
+                measure: measures.lane,
+                hot: new Set([hover?.node, focusedId, selectedNode].flatMap((id) => {
+                  const lane = id ? model.byId.get(id)?.lane : void 0;
+                  return lane ? [lane] : [];
+                }))
               }
             ) : null,
             !useCanvas ? model.edges.map((edge) => {
               const entry = edgeGeometry.get(edge.id);
               if (!entry) return null;
               if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
                 EdgeView,
                 {
                   edge,
@@ -57735,26 +58085,26 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
                 edge.id
               );
             }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ParticlePool, { ref: particleRef, size: PARTICLES.max }),
-            !useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ParticlePool, { ref: particleRef, size: PARTICLES.max }),
+            !useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
               model.nodes.map((node2) => {
                 const box = boxes.get(node2.id);
                 return box ? renderNode(node2, box, false) : null;
               }),
               [...exiting.values()].map(({ node: node2, box }) => renderNode(node2, box, true))
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
               overlayIds.map((id) => {
                 const box = boxes.get(id);
                 const node2 = model.byId.get(id);
                 if (!box) return null;
                 const dot = dots.get(id);
                 const outer = dot !== void 0 ? dot : markGeometry(node2.kind, node2.size).outer;
-                return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("g", { className: cx4("cc-viz-overlay-ring", selectedSet.has(id) && "is-selected", id === focusedId && "is-focused"), transform: "translate(".concat(box.x, " ").concat(box.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: dot !== void 0 ? void 0 : "cc-viz-k", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: outer + (dot !== void 0 ? 3 : 5) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: outer + (dot !== void 0 ? 5 : 8) })
+                return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: cx4("cc-viz-overlay-ring", selectedSet.has(id) && "is-selected", id === focusedId && "is-focused"), transform: "translate(".concat(box.x, " ").concat(box.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: dot !== void 0 ? void 0 : "cc-viz-k", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--select", r: outer + (dot !== void 0 ? 3 : 5) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: outer + (dot !== void 0 ? 5 : 8) })
                 ] }) }, "ring:".concat(id));
               }),
-              proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+              proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
                 "g",
                 {
                   className: "cc-viz-proxy",
@@ -57764,9 +58114,9 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
                   "aria-label": nodeAccessibleName(proxyNode, model.degree.get(proxyNode.id) ?? 0),
                   "aria-pressed": selectedSet.has(proxyNode.id),
                   "data-proxy-for": proxyNode.id,
-                  children: /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("g", { className: "cc-viz-k", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-hit", r: 12 }),
-                    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: (dots.get(proxyNode.id) ?? markGeometry(proxyNode.kind, proxyNode.size).outer) + 8 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-k", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-hit", r: 12 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { className: "cc-viz-ring cc-viz-ring--focus", r: (dots.get(proxyNode.id) ?? markGeometry(proxyNode.kind, proxyNode.size).outer) + 8 })
                   ] })
                 }
               ) : null
@@ -57776,7 +58126,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
               const box = boxes.get(id);
               if (!node2 || !box) return null;
               const secondary = node2.kind === "person" || node2.kind === "source" || node2.kind === "external" || node2.kind === "unknown";
-              return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
                 NodeLabel,
                 {
                   id,
@@ -57797,7 +58147,7 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
               const edge = model.edgeById.get(id);
               const entry = edgeGeometry.get(id);
               if (!entry) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
                 EdgeLabel,
                 {
                   id,
@@ -57815,15 +58165,15 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
             [...badges.entries()].map(([key, badge]) => {
               const entry = edgeGeometry.get(key);
               if (!entry) return null;
-              return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(EdgeBadge, { x: entry.geometry.mid.x, y: entry.geometry.mid.y, count: badge.count }, "badge:".concat(key));
+              return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(EdgeBadge, { x: entry.geometry.mid.x, y: entry.geometry.mid.y, count: badge.count }, "badge:".concat(key));
             })
           ] }),
-          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(LanesLayer, { part: "labels", lanes: layout.lanes, viewport, width: size.width, compact: size.width > 0 && size.width < 600 }) : null
+          kind === "lanes" ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(LanesLayer, { part: "labels", inset: laneInset, measure: measures.lane, lanes: layout.lanes, viewport, width: size.width, compact: size.width > 0 && size.width < 600 }) : null
         ] }) : null }),
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("div", { className: "cc-viz-chrome", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: "cc-viz-chrome", children: [
           tooltip,
-          showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
-            showLegend ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+          showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
+            showLegend ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
               Legend,
               {
                 relations: model.relations,
@@ -57844,9 +58194,9 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
                 note: props.legendNote
               }
             ) : null,
-            controls ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
+            controls ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
           ] }) : null,
-          showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+          showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
             Minimap,
             {
               bounds: layout.bounds,
@@ -57863,17 +58213,16 @@ var GraphView = import_react52.default.forwardRef(function GraphView2(props, ref
             }
           ) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-viz-sr", role: "status", "aria-live": "polite", "aria-atomic": "true", children: announcement })
+        /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("div", { className: "cc-viz-sr", role: "status", "aria-live": "polite", "aria-atomic": "true", children: announcement })
       ]
     }
   );
 });
 
 // ../packages/console-components/src/viz/graph/list-twin.tsx
-var import_react53 = __toESM(require("react"));
-var import_jsx_runtime81 = require("react/jsx-runtime");
-var LIST_WINDOW_THRESHOLD = 200;
-var OVERSCAN = 8;
+var import_react55 = __toESM(require("react"));
+var import_jsx_runtime82 = require("react/jsx-runtime");
+var LIST_WINDOW_THRESHOLD = 60;
 function cx5(...parts) {
   return parts.filter(Boolean).join(" ");
 }
@@ -57910,11 +58259,11 @@ function graphListRows(nodes, edges, options = {}) {
     selected: selected.has(node2.id),
     connections: connections.get(node2.id)
   }));
-  const byName2 = (a2, b2) => compareLabels(a2.node.label, b2.node.label) || (a2.node.id < b2.node.id ? -1 : 1);
+  const byName3 = (a2, b2) => compareLabels(a2.node.label, b2.node.label) || (a2.node.id < b2.node.id ? -1 : 1);
   const sort = options.sortBy ?? "group";
   rows2.sort((a2, b2) => {
-    if (sort === "degree") return b2.degree - a2.degree || byName2(a2, b2);
-    if (sort === "messages") return b2.messages - a2.messages || byName2(a2, b2);
+    if (sort === "degree") return b2.degree - a2.degree || byName3(a2, b2);
+    if (sort === "messages") return b2.messages - a2.messages || byName3(a2, b2);
     if (sort === "group") {
       const ga = a2.node.lane !== void 0 ? laneIndex.get(a2.node.lane) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
       const gb = b2.node.lane !== void 0 ? laneIndex.get(b2.node.lane) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
@@ -57923,7 +58272,7 @@ function graphListRows(nodes, edges, options = {}) {
       const ob = b2.node.order ?? Number.POSITIVE_INFINITY;
       if (oa !== ob) return oa < ob ? -1 : 1;
     }
-    return byName2(a2, b2);
+    return byName3(a2, b2);
   });
   return rows2;
 }
@@ -57942,39 +58291,82 @@ function connectionCount(degree) {
 }
 function RowMark({ node: node2 }) {
   if (isCardKind(node2.kind)) {
-    return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(StatusSquareShape, { status: itemStatusOf(node2.status), live: Boolean(node2.live) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(StatusSquareShape, { status: itemStatusOf(node2.status), live: Boolean(node2.live) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { className: cx5("cc-viz-node", "cc-viz-node--".concat(node2.kind), (node2.live || node2.tone === "live") && "is-live is-hot", node2.retired && "is-retired"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(MarkShape, { kind: node2.kind, r: node2.kind === "store" ? 6 : node2.kind === "coordinator" ? 4.5 : 5 }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("svg", { className: "cc-viz-list__mark", viewBox: "-9 -9 18 18", width: "18", height: "18", style: { width: 18, height: 18 }, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("g", { className: cx5("cc-viz-node", "cc-viz-node--".concat(node2.kind), (node2.live || node2.tone === "live") && "is-live is-hot", node2.retired && "is-retired"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(MarkShape, { kind: node2.kind, r: node2.kind === "store" ? 6 : node2.kind === "coordinator" ? 4.5 : 5 }) }) });
 }
 var SORT_LABELS = { name: "Name", group: "Group", degree: "Connections", messages: "Messages" };
+var NARROW_SORTS = [
+  { value: "group", label: "Group" },
+  { value: "name", label: "Name" },
+  { value: "degree", label: "Connections" }
+];
 function GraphList(props) {
-  const [ownSort, setOwnSort] = import_react53.default.useState("group");
+  const [ownSort, setOwnSort] = import_react55.default.useState("group");
   const sortBy = props.sortBy ?? ownSort;
-  const rows2 = import_react53.default.useMemo(
+  const [reverse, setReverse] = import_react55.default.useState(false);
+  const ordered = import_react55.default.useMemo(
     () => graphListRows(props.nodes, props.edges, { lanes: props.lanes, selection: props.selection, sortBy, showRetired: props.showRetired }),
     [props.nodes, props.edges, props.lanes, props.selection, sortBy, props.showRetired]
   );
+  const rows2 = import_react55.default.useMemo(() => reverse ? ordered.slice().reverse() : ordered, [ordered, reverse]);
+  const ascending = (sortBy === "name" || sortBy === "group") !== reverse;
   const rowHeight = props.rowHeight ?? 48;
   const windowed = rows2.length > LIST_WINDOW_THRESHOLD;
-  const scrollRef = import_react53.default.useRef(null);
-  const [range, setRange] = import_react53.default.useState({ start: 0, end: Math.min(rows2.length, 40) });
-  import_react53.default.useLayoutEffect(() => {
-    if (!windowed) return void 0;
+  const scrollRef = import_react55.default.useRef(null);
+  const bodyRef = import_react55.default.useRef(null);
+  const api = import_react55.default.useRef(null);
+  const pending = import_react55.default.useRef(null);
+  const items = import_react55.default.useMemo(() => rows2.map((row) => ({ key: row.node.id, row })), [rows2]);
+  const estimate2 = import_react55.default.useCallback(() => rowHeight, [rowHeight]);
+  const selected = props.selection?.[0];
+  const selectedIndex = selected ? rows2.findIndex((row) => row.node.id === selected) : -1;
+  import_react55.default.useLayoutEffect(() => {
+    if (selectedIndex < 0) return;
     const element2 = scrollRef.current;
-    if (!element2) return void 0;
-    const update = () => {
-      const top = element2.scrollTop;
-      const height = element2.clientHeight || 600;
-      const start3 = Math.max(0, Math.floor(top / rowHeight) - OVERSCAN);
-      const end2 = Math.min(rows2.length, Math.ceil((top + height) / rowHeight) + OVERSCAN);
-      setRange((current) => current.start === start3 && current.end === end2 ? current : { start: start3, end: end2 });
-    };
-    update();
-    element2.addEventListener("scroll", update, { passive: true });
-    return () => element2.removeEventListener("scroll", update);
-  }, [windowed, rows2.length, rowHeight]);
-  const start2 = windowed ? range.start : 0;
-  const end = windowed ? Math.min(range.end, rows2.length) : rows2.length;
+    const target = element2?.querySelector(".cc-viz-list__row.is-selected");
+    if (target && element2) {
+      const row = target.getBoundingClientRect();
+      const bounds = element2.getBoundingClientRect();
+      if (row.top >= (element2.querySelector("thead")?.getBoundingClientRect().bottom ?? bounds.top) && row.bottom <= bounds.bottom) return;
+    }
+    api.current?.scrollToIndex(selectedIndex, "center");
+  }, [selected, selectedIndex]);
+  const focusRow = (element2) => {
+    element2.focus({ preventScroll: true });
+    element2.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+  const navigate = (event) => {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
+    const button = event.target.closest(".cc-viz-list__select");
+    if (!button) return;
+    const index3 = Number(button.closest("tr")?.getAttribute("aria-rowindex")) - 2;
+    let next;
+    switch (event.key) {
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = rows2.length - 1;
+        break;
+      case "ArrowUp":
+        next = index3 - 1;
+        break;
+      case "ArrowDown":
+        next = index3 + 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    if (!rows2[next] || next === index3) return;
+    const target = event.currentTarget.querySelector('[aria-rowindex="'.concat(next + 2, '"] .cc-viz-list__select'));
+    if (target) focusRow(target);
+    else {
+      pending.current = rows2[next].node.id;
+      api.current?.scrollToIndex(next, "center");
+    }
+  };
   const prefixed = (suffix) => props.testIdPrefix ? "".concat(props.testIdPrefix, "-").concat(suffix) : void 0;
   const rowTestId = (node2) => {
     const value = props.testIds?.row;
@@ -57983,72 +58375,130 @@ function GraphList(props) {
     return prefixed("list-row:".concat(node2.id));
   };
   const setSort = (sort) => {
-    if (props.sortBy === void 0) setOwnSort(sort);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    if (props.sortBy === void 0) {
+      setReverse(sort === sortBy && !reverse);
+      setOwnSort(sort);
+    }
     props.onSortChange?.(sort);
   };
-  const header = (sort, className) => /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("th", { scope: "col", className, "aria-sort": sortBy === sort ? sort === "name" || sort === "group" ? "ascending" : "descending" : "none", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("button", { type: "button", className: cx5("cc-viz-list__sort", sortBy === sort && "is-active"), onClick: () => setSort(sort), children: SORT_LABELS[sort] }) });
-  return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("div", { ref: scrollRef, className: cx5("cc-viz-list", props.className), "data-testid": props.testIds?.root ?? prefixed("list"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("table", { className: "cc-viz-list__table", "aria-label": props.ariaLabel, "aria-rowcount": rows2.length + 1, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("tr", { "aria-rowindex": 1, children: [
+  const header = (sort, className) => /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("th", { scope: "col", className, "aria-sort": sortBy === sort ? ascending ? "ascending" : "descending" : "none", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("button", { type: "button", className: cx5("cc-viz-list__sort", sortBy === sort && "is-active"), onClick: () => setSort(sort), children: [
+      SORT_LABELS[sort],
+      sortBy === sort && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { "aria-hidden": "true", children: ascending ? " \u2191" : " \u2193" })
+    ] }),
+    sort === "name" && /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-list__mobile", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { children: "Name" }),
+      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+        SelectField,
+        {
+          label: "Sort by",
+          value: sortBy,
+          variant: "chip",
+          options: sortBy === "messages" ? [...NARROW_SORTS, { value: "messages", label: "Messages" }] : NARROW_SORTS,
+          onChange: (value) => setSort(value)
+        }
+      )
+    ] })
+  ] });
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("div", { ref: scrollRef, className: cx5("cc-viz-list", props.className), "data-testid": props.testIds?.root ?? prefixed("list"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("table", { className: "cc-viz-list__table", "aria-label": props.ariaLabel, "aria-rowcount": rows2.length + 1, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("tr", { "aria-rowindex": 1, children: [
       header("name", "cc-viz-list__name"),
       header("group", "cc-viz-list__group"),
-      /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("th", { scope: "col", className: "cc-viz-list__status", children: "Status" }),
+      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("th", { scope: "col", className: "cc-viz-list__status", children: "Status" }),
       header("degree", "cc-viz-list__connections")
     ] }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("tbody", { children: [
-      start2 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: start2 * rowHeight }, "aria-hidden": "true" }) : null,
-      rows2.slice(start2, end).map((row, offset) => {
-        const index3 = start2 + offset;
-        const { node: node2 } = row;
-        return /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
-          "tr",
-          {
-            className: cx5("cc-viz-list__row", row.selected && "is-selected", (node2.live || node2.tone === "live") && "is-live", node2.retired && "is-retired"),
-            "aria-rowindex": index3 + 2,
-            "aria-selected": row.selected,
-            "data-testid": rowTestId(node2),
-            "data-node-id": node2.id,
-            style: windowed ? { height: rowHeight } : void 0,
-            onDoubleClick: () => props.onOpen?.(node2.id),
-            children: props.renderRow ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("td", { colSpan: 4, children: props.renderRow(row) }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("td", { className: "cc-viz-list__name", children: /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: "cc-viz-list__cell", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(RowMark, { node: node2 }),
-                /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("span", { className: "cc-viz-list__titles", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("button", { type: "button", className: "cc-viz-list__select", "aria-pressed": row.selected, onClick: () => props.onSelect?.(row.selected ? [] : [node2.id]), children: node2.label }),
-                  /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("span", { className: "cc-viz-list__sub", children: [
-                    node2.sublabel,
-                    /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("span", { className: "cc-viz-list__fold", children: [
-                      node2.sublabel ? " \xB7 " : "",
-                      [nodeStatusWord(node2), connectionCount(row.degree)].filter(Boolean).join(" \xB7 ")
-                    ] })
+    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tbody", { ref: bodyRef, onKeyDown: navigate, children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+      VirtualRows,
+      {
+        items,
+        scrollRef,
+        listRef: bodyRef,
+        apiRef: api,
+        estimate: estimate2,
+        density: String(rowHeight),
+        overscanPx: windowed ? rowHeight * 8 : Infinity,
+        initialRows: windowed ? 28 : rows2.length,
+        children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
+          padTop > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padTop }, "aria-hidden": "true" }),
+          items.slice(start2, end).map(({ row }, offset) => {
+            const index3 = start2 + offset;
+            const { node: node2 } = row;
+            return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+              "tr",
+              {
+                ref: measureRef(node2.id),
+                className: cx5("cc-viz-list__row", props.onSelect && !props.renderRow && "is-interactive", row.selected && "is-selected", (node2.live || node2.tone === "live") && "is-live", node2.retired && "is-retired"),
+                "aria-rowindex": index3 + 2,
+                "aria-selected": row.selected,
+                "data-testid": rowTestId(node2),
+                "data-node-id": node2.id,
+                style: windowed ? { height: rowHeight } : void 0,
+                onClick: (event) => {
+                  if (!props.onSelect || props.renderRow || event.target.closest("button, a")) return;
+                  if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed !== false) props.onSelect(row.selected ? [] : [node2.id]);
+                },
+                onDoubleClick: () => {
+                  if (props.canOpen?.(node2.id) !== false) props.onOpen?.(node2.id);
+                },
+                children: props.renderRow ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { colSpan: 4, children: props.renderRow(row) }) : /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(import_jsx_runtime82.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { className: "cc-viz-list__name", children: /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-list__cell", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(RowMark, { node: node2 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__titles", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+                        "button",
+                        {
+                          type: "button",
+                          className: "cc-viz-list__select",
+                          ref: (button) => {
+                            if (button && pending.current === node2.id) {
+                              pending.current = null;
+                              focusRow(button);
+                            }
+                          },
+                          title: node2.label,
+                          "aria-pressed": row.selected,
+                          onClick: () => props.onSelect?.(row.selected ? [] : [node2.id]),
+                          children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(NumberedName, { children: node2.label })
+                        }
+                      ),
+                      /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__sub", children: [
+                        node2.sublabel && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__context", children: node2.sublabel }),
+                        /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("span", { className: "cc-viz-list__fold", children: [
+                          node2.sublabel ? " \xB7 " : "",
+                          [nodeStatusWord(node2), connectionCount(row.degree)].filter(Boolean).join(" \xB7 ")
+                        ] })
+                      ] })
+                    ] }),
+                    props.onOpen && props.canOpen?.(node2.id) !== false ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("button", { type: "button", className: "cc-viz-list__open", "aria-label": "Open ".concat(node2.label), onClick: () => props.onOpen?.(node2.id), children: "Open" }) : null
+                  ] }) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("td", { className: "cc-viz-list__group", children: row.laneLabel ?? "" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("td", { className: "cc-viz-list__status", children: [
+                    nodeStatusWord(node2) ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-tone", "data-tone": node2.live ? "live" : node2.tone ?? "neutral", "aria-hidden": "true" }) : null,
+                    nodeStatusWord(node2)
+                  ] }),
+                  /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("td", { className: "cc-viz-list__connections", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__count", children: row.degree.toLocaleString() }),
+                    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-list__peers", children: connectionsSummary(row) })
                   ] })
-                ] }),
-                props.onOpen ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("button", { type: "button", className: "cc-viz-list__open", "aria-label": "Open ".concat(node2.label), onClick: () => props.onOpen?.(node2.id), children: "Open" }) : null
-              ] }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("td", { className: "cc-viz-list__group", children: row.laneLabel ?? "" }),
-              /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("td", { className: "cc-viz-list__status", children: [
-                nodeStatusWord(node2) ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("span", { className: "cc-viz-tone", "data-tone": node2.live ? "live" : node2.tone ?? "neutral", "aria-hidden": "true" }) : null,
-                nodeStatusWord(node2)
-              ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("td", { className: "cc-viz-list__connections", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("span", { className: "cc-viz-list__count", children: row.degree }),
-                /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("span", { className: "cc-viz-list__peers", children: connectionsSummary(row) })
-              ] })
-            ] })
-          },
-          node2.id
-        );
-      }),
-      end < rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: (rows2.length - end) * rowHeight }, "aria-hidden": "true" }) : null
-    ] })
+                ] })
+              },
+              node2.id
+            );
+          }),
+          padBottom > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padBottom }, "aria-hidden": "true" })
+        ] })
+      }
+    ) })
   ] }) });
 }
 
 // ../packages/console-components/src/viz/graph/status-square.tsx
-var import_jsx_runtime82 = require("react/jsx-runtime");
+var import_jsx_runtime83 = require("react/jsx-runtime");
 function StatusSquare({ status, live = false, size = 12, label: label2, className, testId }) {
   const item = itemStatusOf(status);
   const box = size + 6;
-  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
     "svg",
     {
       className: className ? "cc-viz-status-square ".concat(className) : "cc-viz-status-square",
@@ -58062,13 +58512,13 @@ function StatusSquare({ status, live = false, size = 12, label: label2, classNam
       "aria-label": label2,
       "aria-hidden": label2 ? void 0 : true,
       focusable: "false",
-      children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(StatusSquareShape, { status: item, size, live })
+      children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(StatusSquareShape, { status: item, size, live })
     }
   );
 }
 
 // ../packages/console-components/src/topology/role-tree.tsx
-var import_react54 = __toESM(require("react"));
+var import_react56 = __toESM(require("react"));
 
 // ../packages/console-components/src/topology/view-model.ts
 var MINUTE5 = 6e4;
@@ -58486,53 +58936,87 @@ function topologyConnectionCount(counts) {
 }
 
 // ../packages/console-components/src/topology/role-tree.tsx
-var import_jsx_runtime83 = require("react/jsx-runtime");
+var import_jsx_runtime84 = require("react/jsx-runtime");
 var COLLAPSE_THRESHOLD = 12;
+var PAGE_SIZE = 48;
+var byName = new Intl.Collator(void 0, { numeric: true });
 function Chevron({ open }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "topo-roletree__chevron".concat(open ? " is-open" : ""), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("svg", { viewBox: "0 0 12 12", width: "10", height: "10", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("path", { d: "M4 2.5 7.5 6 4 9.5", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__chevron".concat(open ? " is-open" : ""), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("svg", { viewBox: "0 0 12 12", width: "10", height: "10", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("path", { d: "M4 2.5 7.5 6 4 9.5", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }) }) });
 }
 function RoleTree({
   graph,
+  locate,
   statusById,
   onSelectAgent,
   teamName: teamName2,
   teamKey
 }) {
-  const agents = import_react54.default.useMemo(
+  const agents = import_react56.default.useMemo(
     () => graph.agents.filter((agent) => agent.kind !== "external" && !statusById.get(agent.id)?.retired),
     [graph.agents, statusById]
   );
-  const grouped = import_react54.default.useMemo(() => {
+  const grouped = import_react56.default.useMemo(() => {
     const byRole = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       const list5 = byRole.get(agent.role);
       if (list5) list5.push(agent);
       else byRole.set(agent.role, [agent]);
     }
-    for (const list5 of byRole.values()) list5.sort((left, right) => left.label.localeCompare(right.label));
+    for (const list5 of byRole.values()) list5.sort((left, right) => byName.compare(left.label, right.label));
     return Array.from(byRole).sort(([left], [right]) => left.localeCompare(right));
   }, [agents]);
-  const [expanded, setExpanded] = import_react54.default.useState(() => {
-    const initial = { __root: true };
-    for (const [role, list5] of grouped) initial[role] = list5.length > 0 && list5.length <= COLLAPSE_THRESHOLD;
-    return initial;
+  const [rootOpen, setRootOpen] = import_react56.default.useState(true);
+  const [expanded, setExpanded] = import_react56.default.useState(() => /* @__PURE__ */ new Map());
+  const [pages, setPages] = import_react56.default.useState(() => /* @__PURE__ */ new Map());
+  const goTo = (role, page) => setPages((previous3) => new Map(previous3).set(role, page));
+  const pending = import_react56.default.useRef(null);
+  const located = import_react56.default.useRef(null);
+  const tree = import_react56.default.useRef(null);
+  import_react56.default.useLayoutEffect(() => {
+    if (!locate || located.current === locate) return;
+    for (const [role, list5] of grouped) {
+      const index3 = list5.findIndex((agent) => agent.id === locate.id);
+      if (index3 < 0) continue;
+      located.current = locate;
+      pending.current = locate.id;
+      setRootOpen(true);
+      setExpanded((previous3) => new Map(previous3).set(role, true));
+      goTo(role, Math.floor(index3 / PAGE_SIZE));
+      break;
+    }
+  }, [locate, grouped]);
+  import_react56.default.useLayoutEffect(() => {
+    if (!pending.current) return;
+    const match = tree.current?.querySelector(".topo-roletree__agent.is-found");
+    if (!match) return;
+    pending.current = null;
+    match.focus({ preventScroll: true });
+    match.scrollIntoView?.({ block: "center", inline: "nearest" });
   });
-  const toggle = (key) => setExpanded((state) => ({ ...state, [key]: !(state[key] ?? true) }));
-  const isOpen = (key) => expanded[key] ?? true;
+  import_react56.default.useEffect(() => {
+    const element2 = tree.current;
+    if (!element2 || typeof ResizeObserver === "undefined") return;
+    const resize2 = new ResizeObserver(() => {
+      const active = element2.ownerDocument.activeElement;
+      if (active && element2.contains(active)) active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    });
+    resize2.observe(element2);
+    return () => resize2.disconnect();
+  }, []);
   const working = (list5) => list5.filter((agent) => statusById.get(agent.id)?.working).length;
   const rootWorking = working(agents);
-  return /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("div", { className: "topo-roletree", "data-testid": "topology-roles", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("div", { className: "topo-roletree__row", children: /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { ref: tree, className: "topo-roletree", "data-testid": "topology-roles", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("div", { className: "topo-roletree__row", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
       "button",
       {
         type: "button",
         className: "topo-roletree__mob".concat(rootWorking ? " is-busy" : ""),
-        "aria-expanded": isOpen("__root"),
-        onClick: () => toggle("__root"),
+        "aria-expanded": rootOpen,
+        onClick: () => setRootOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(Chevron, { open: isOpen("__root") }),
-          /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "topo-roletree__label", title: teamKey?.trim() || void 0, children: teamName2?.trim() || "Team" }),
-          /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { className: "topo-roletree__count", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Chevron, { open: rootOpen }),
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__label", title: teamKey?.trim() || void 0, children: teamName2?.trim() || "Team" }),
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { className: "topo-roletree__count", children: [
             plural(agents.length, "agent"),
             " \xB7 ",
             plural(grouped.length, "role"),
@@ -58541,24 +59025,29 @@ function RoleTree({
         ]
       }
     ) }),
-    isOpen("__root") && grouped.map(([role, list5]) => {
-      const open = isOpen(role);
+    rootOpen && grouped.map(([role, list5]) => {
+      const open = expanded.get(role) ?? list5.length <= COLLAPSE_THRESHOLD;
+      const pageCount = Math.ceil(list5.length / PAGE_SIZE);
+      const page = Math.min(pageCount - 1, pages.get(role) ?? 0);
+      const first = page * PAGE_SIZE;
+      const last = Math.min(list5.length, first + PAGE_SIZE);
+      const roleName = humanizeEnum(role) || role;
       const busy = working(list5);
-      return /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("div", { className: "topo-roletree__section", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { className: "topo-roletree__section", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
           "button",
           {
             type: "button",
             className: "topo-roletree__role".concat(busy ? " is-busy" : ""),
             "aria-expanded": open,
-            onClick: () => toggle(role),
+            onClick: () => setExpanded((previous3) => new Map(previous3).set(role, !open)),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(Chevron, { open }),
-              /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "topo-roletree__label", title: role, children: humanizeEnum(role) || role }),
-              /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "topo-roletree__count", children: list5.length }),
-              busy ? /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { className: "topo-roletree__busy", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(StatusMark, { tone: "live" }),
-                /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Chevron, { open }),
+              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__label", title: role, children: roleName }),
+              /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__count", children: list5.length.toLocaleString() }),
+              busy ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { className: "topo-roletree__busy", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusMark, { tone: "live" }),
+                /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { children: [
                   busy,
                   " working"
                 ] })
@@ -58566,16 +59055,47 @@ function RoleTree({
             ]
           }
         ),
-        open && /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("div", { className: "topo-roletree__pod", children: list5.map((agent) => {
+        open && pageCount > 1 && /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("div", { className: "topo-roletree__pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+            Button,
+            {
+              size: "sm",
+              variant: "ghost",
+              "aria-label": "Previous ".concat(roleName, " agents"),
+              "aria-disabled": page === 0,
+              onClick: () => page > 0 && goTo(role, page - 1),
+              children: "Previous"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("span", { role: "status", children: [
+            (first + 1).toLocaleString(),
+            "\u2013",
+            last.toLocaleString(),
+            " of ",
+            list5.length.toLocaleString()
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+            Button,
+            {
+              size: "sm",
+              variant: "ghost",
+              "aria-label": "Next ".concat(roleName, " agents"),
+              "aria-disabled": page === pageCount - 1,
+              onClick: () => page < pageCount - 1 && goTo(role, page + 1),
+              children: "Next"
+            }
+          )
+        ] }),
+        open && /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("div", { className: "topo-roletree__pod", children: list5.slice(first, last).map((agent) => {
           const status = statusById.get(agent.id) || { working: false };
           const presentation = topologyStatusPresentation(status);
-          const chip = /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(import_jsx_runtime83.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(StatusMark, { tone: presentation.tone }),
-            /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("span", { className: "topo-roletree__agent-label", children: agent.label || agent.id })
+          const chip = /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(import_jsx_runtime84.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusMark, { tone: presentation.tone }),
+            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-roletree__agent-label", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(NumberedName, { children: agent.label || agent.id }) })
           ] });
-          const chipClass = "topo-roletree__agent".concat(status.working ? " is-busy" : "").concat(agent.kind === "helper" ? " is-helper" : "");
+          const chipClass = "topo-roletree__agent".concat(status.working ? " is-busy" : "").concat(agent.kind === "helper" ? " is-helper" : "").concat(locate?.id === agent.id ? " is-found" : "");
           const chipTitle = "".concat(agent.id, " \xB7 ").concat(presentation.word);
-          return onSelectAgent ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
+          return onSelectAgent ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
             "button",
             {
               type: "button",
@@ -58586,9 +59106,10 @@ function RoleTree({
               children: chip
             },
             agent.id
-          ) : /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
             "div",
             {
+              tabIndex: locate?.id === agent.id ? -1 : void 0,
               className: chipClass,
               "data-testid": "topology-node:".concat(agent.id),
               title: chipTitle,
@@ -58603,7 +59124,7 @@ function RoleTree({
 }
 
 // ../packages/console-components/src/topology/data.ts
-var import_react55 = __toESM(require("react"));
+var import_react57 = __toESM(require("react"));
 var LINEAGE_LABELS = [
   { key: "side_chat_of", kind: "side_chat" },
   { key: "spawned_by", kind: "spawn" },
@@ -59289,7 +59810,7 @@ function deriveTopologyActivity(frames, graph) {
 }
 
 // ../packages/console-components/src/topology/topology-drawer.tsx
-var import_jsx_runtime84 = require("react/jsx-runtime");
+var import_jsx_runtime85 = require("react/jsx-runtime");
 var PHASE_WORDS = {
   generating: "Writing a reply",
   "tool-executing": "Running a tool",
@@ -59394,33 +59915,33 @@ function AgentDrawer(props) {
     ...agent.memberId && agent.memberId !== agent.id ? [{ label: "Member", value: agent.memberId }] : [],
     ...agent.agent?.session_id ? [{ label: "Session", value: agent.agent.session_id }] : []
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: agent.label,
-      mark: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(AgentAvatar, { name: agent.label, size: 28, live: status?.working }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StatusPill, { tone: presentation.tone, children: presentation.word }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: agent.label, size: 28, live: status?.working }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StatusPill, { tone: presentation.tone, children: presentation.word }),
       subtitle,
       onClose: props.onClose,
       technical: props.editor ? void 0 : technical,
-      actions: /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(import_jsx_runtime84.Fragment, { children: [
-        props.onOpenChat && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => props.onOpenChat?.(agent), "data-testid": "topology-drawer-open-chat", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(KitGlyph, { name: "chat" }),
+      actions: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(import_jsx_runtime85.Fragment, { children: [
+        props.onOpenChat && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => props.onOpenChat?.(agent), "data-testid": "topology-drawer-open-chat", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(KitGlyph, { name: "chat" }),
           "Open chat"
         ] }) : null,
-        props.onOpenDetails && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Button, { size: "sm", onClick: () => props.onOpenDetails?.(agent), "data-testid": "topology-drawer-details", children: "Details" }) : null,
-        props.onConnectTo && props.canConnect(agent) ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Button, { size: "sm", onClick: () => props.onConnectTo?.(agent), "data-testid": "topology-drawer-connect", children: "Connect to..." }) : null
+        props.onOpenDetails && agent.kind !== "external" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onOpenDetails?.(agent), "data-testid": "topology-drawer-details", children: "Details" }) : null,
+        props.onConnectTo && props.canConnect(agent) ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onConnectTo?.(agent), "data-testid": "topology-drawer-connect", children: "Connect to..." }) : null
       ] }),
-      children: props.editor ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("div", { className: "topo-drawer__editor", children: props.editor }) : /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(import_jsx_runtime84.Fragment, { children: [
-        nowLine2 ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(DrawerSection, { label: "Now", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("p", { className: "topo-drawer__now".concat(nowLine2.live ? " is-live" : ""), children: [
-            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__now-mark", "aria-hidden": "true" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { children: nowLine2.text })
+      children: props.editor ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("div", { className: "topo-drawer__editor", children: props.editor }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(import_jsx_runtime85.Fragment, { children: [
+        nowLine2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(DrawerSection, { label: "Now", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__now".concat(nowLine2.live ? " is-live" : ""), children: [
+            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__now-mark", "aria-hidden": "true" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { children: nowLine2.text })
           ] }),
-          nowLine2.detail ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("p", { className: "topo-drawer__now-detail", children: nowLine2.detail }) : null
+          nowLine2.detail ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("p", { className: "topo-drawer__now-detail", children: nowLine2.detail }) : null
         ] }) : null,
-        activity2 ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Activity \xB7 24h", action: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__aside", children: plural(activity2.total, activity2.unit === "messages" ? "message" : "turn") }), children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+        activity2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Activity \xB7 24h", action: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__aside", children: plural(activity2.total, activity2.unit === "messages" ? "message" : "turn") }), children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
           ActivityBars,
           {
             values: activity2.values,
@@ -59430,20 +59951,20 @@ function AgentDrawer(props) {
             label: "".concat(agent.label, ": ").concat(plural(activity2.total, "turn"), " in the last 24 hours")
           }
         ) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Connections", count: rows2.length, children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("p", { className: "topo-drawer__empty", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Connections", count: rows2.length, children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__empty", children: [
           "Not wired to anyone, no route feeds it and it has sent no messages ",
           TOPOLOGY_WINDOWS[props.window].phrase,
           "."
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("ul", { className: "topo-drawer__connections", "data-testid": "topology-drawer-connections", children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("li", { className: "topo-drawer__connection", "data-testid": "topology-drawer-connection:".concat(row.peer), children: [
-          row.peerKind === "source" ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("button", { type: "button", className: "topo-drawer__peer is-source", onClick: () => props.onSelect({ kind: "source", id: row.peer }), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", "data-testid": "topology-drawer-connections", children: rows2.map((row) => /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("li", { className: "topo-drawer__connection", "data-testid": "topology-drawer-connection:".concat(row.peer), children: [
+          row.peerKind === "source" ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer is-source", onClick: () => props.onSelect({ kind: "source", id: row.peer }), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
             label(graph, row.peer)
-          ] }) : /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: row.peer }), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(AgentAvatar, { name: label(graph, row.peer), size: 18 }),
-            /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__peer-name", children: label(graph, row.peer) })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: row.peer }), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, row.peer), size: 18 }),
+            /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__peer-name", children: label(graph, row.peer) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__words", children: row.words.join(" \xB7 ") }),
-          row.action ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__words", children: row.words.join(" \xB7 ") }),
+          row.action ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             Button,
             {
               size: "sm",
@@ -59459,12 +59980,12 @@ function AgentDrawer(props) {
             }
           ) : null
         ] }, row.key)) }) }),
-        memory ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+        memory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
           DrawerSection,
           {
             label: "Memory",
-            action: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("button", { type: "button", className: "topo-drawer__link", onClick: () => props.onOpenMemory?.(agent), children: "Open in Memory" }) : void 0,
-            children: /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("p", { className: "topo-drawer__fact", children: [
+            action: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("button", { type: "button", className: "topo-drawer__link", onClick: () => props.onOpenMemory?.(agent), children: "Open in Memory" }) : void 0,
+            children: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("p", { className: "topo-drawer__fact", children: [
               plural(memory.records, "record"),
               memory.quarantined ? " \xB7 ".concat(memory.quarantined, " quarantined") : "",
               memoryGivenAt ? " \xB7 last given ".concat(formatRelativeTime2(memoryGivenAt, props.now)) : ""
@@ -59509,14 +60030,14 @@ function EdgeDrawer(props) {
   const comms = (edge.relation === "wired" || edge.relation === "cross") && edge.endpoints ? edge.endpoints : null;
   const action = comms && edge.state !== "pending" ? edge.state === "declared" ? edge.suppressed ? "reconnect" : "connect" : "disconnect" : null;
   const intentAvailable = Boolean(management && comms && action && onRequestMutation && topologyMutationIntent(management, action, comms, "graph"));
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: RELATION_TITLES[edge.relation],
       subtitle: edge.relation === "traffic" ? windowWords.phrase.replace(/^in /, "In ") : void 0,
       onClose: props.onClose,
-      actions: intentAvailable ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+      actions: intentAvailable ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
         Button,
         {
           size: "sm",
@@ -59529,53 +60050,53 @@ function EdgeDrawer(props) {
         }
       ) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Between", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("ul", { className: "topo-drawer__connections", children: [edge.from, edge.to].map((end) => /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("li", { className: "topo-drawer__connection", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Between", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", children: [edge.from, edge.to].map((end) => /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("li", { className: "topo-drawer__connection", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(
           "button",
           {
             type: "button",
             className: "topo-drawer__peer",
             onClick: () => props.onSelect({ kind: graph.byId.has(end) ? "agent" : "source", id: end }),
             children: [
-              graph.byId.has(end) ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(AgentAvatar, { name: label(graph, end), size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
+              graph.byId.has(end) ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, end), size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__source-mark", "aria-hidden": "true" }),
               label(graph, end)
             ]
           }
         ) }, end)) }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Details", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("ul", { className: "topo-drawer__facts", children: facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("li", { children: fact }, fact)) }) })
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Details", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__facts", children: facts.map((fact) => /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("li", { children: fact }, fact)) }) })
       ]
     }
   );
 }
 function SourceDrawer(props) {
   const { source, graph } = props;
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: source.label,
       subtitle: source.managed ? "Channel \xB7 every member's own route" : "Channel",
       onClose: props.onClose,
-      children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Feeds", count: source.recipients.length, children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("ul", { className: "topo-drawer__connections", children: source.recipients.map((recipient) => /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("li", { className: "topo-drawer__connection", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: recipient }), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(AgentAvatar, { name: label(graph, recipient), size: 18 }),
+      children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Feeds", count: source.recipients.length, children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("ul", { className: "topo-drawer__connections", children: source.recipients.map((recipient) => /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("li", { className: "topo-drawer__connection", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("button", { type: "button", className: "topo-drawer__peer", onClick: () => props.onSelect({ kind: "agent", id: recipient }), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentAvatar, { name: label(graph, recipient), size: 18 }),
           label(graph, recipient)
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("span", { className: "topo-drawer__words", children: source.routes.filter((route) => graph.resolve(route.recipient) === recipient).map((route) => route.key).join(", ") })
+        /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-drawer__words", children: source.routes.filter((route) => graph.resolve(route.recipient) === recipient).map((route) => route.key).join(", ") })
       ] }, recipient)) }) })
     }
   );
 }
 function StoreDrawer(props) {
   const { store } = props;
-  return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
     DetailDrawer,
     {
       testId: "topology-drawer",
       title: store.label,
       subtitle: "Memory store",
       onClose: props.onClose,
-      actions: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(Button, { size: "sm", onClick: () => props.onOpenMemory?.(null), children: "Open in Memory" }) : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(DrawerSection, { label: "Records", children: /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("p", { className: "topo-drawer__fact", children: typeof store.records === "number" ? plural(store.records, "record") : "Not counted" }) })
+      actions: props.onOpenMemory ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(Button, { size: "sm", onClick: () => props.onOpenMemory?.(null), children: "Open in Memory" }) : void 0,
+      children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(DrawerSection, { label: "Records", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("p", { className: "topo-drawer__fact", children: typeof store.records === "number" ? plural(store.records, "record") : "Not counted" }) })
     }
   );
 }
@@ -59583,22 +60104,22 @@ function TopologyDrawer(props) {
   const { target, graph } = props;
   if (target.kind === "agent") {
     const agent = graph.byId.get(target.id);
-    return agent ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(AgentDrawer, { ...props, agent }) : null;
+    return agent ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(AgentDrawer, { ...props, agent }) : null;
   }
   if (target.kind === "edge") {
     const edge = graph.edges.find((candidate) => candidate.id === target.id);
-    return edge ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(EdgeDrawer, { ...props, edge }) : null;
+    return edge ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(EdgeDrawer, { ...props, edge }) : null;
   }
   if (target.kind === "source") {
     const source = graph.sources.find((candidate) => candidate.id === target.id);
-    return source ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(SourceDrawer, { ...props, source }) : null;
+    return source ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(SourceDrawer, { ...props, source }) : null;
   }
   const store = graph.stores.find((candidate) => "store:".concat(candidate.id) === target.id);
-  return store ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(StoreDrawer, { ...props, store }) : null;
+  return store ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(StoreDrawer, { ...props, store }) : null;
 }
 
 // ../packages/console-components/src/topology/topology-glance.tsx
-var import_jsx_runtime85 = require("react/jsx-runtime");
+var import_jsx_runtime86 = require("react/jsx-runtime");
 function problemTone(problems) {
   if (problems.some((problem) => problem.tone === "crit")) return "crit";
   if (problems.length > 0) return "warn";
@@ -59620,8 +60141,8 @@ function TopologyGlance({
     counts.helpers ? "".concat(counts.helpers, " ").concat(counts.helpers === 1 ? "helper" : "helpers") : "",
     counts.working ? "".concat(counts.working, " working") : ""
   ].filter(Boolean).join(", ");
-  return /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)(GlanceStrip, { ariaLabel: "Topology at a glance", testId: "topology-glance", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(GlanceStrip, { ariaLabel: "Topology at a glance", testId: "topology-glance", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
       FigureTile,
       {
         hero: true,
@@ -59630,7 +60151,7 @@ function TopologyGlance({
         loading,
         live: counts.working > 0,
         testId: "topology-glance:agents",
-        meter: ({ width }) => /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+        meter: ({ width }) => /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
           BarcodeMeter,
           {
             filled: counts.longLived,
@@ -59646,7 +60167,7 @@ function TopologyGlance({
         meterMinWidth: 112
       }
     ),
-    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
       FigureTile,
       {
         label: "Connections",
@@ -59656,7 +60177,7 @@ function TopologyGlance({
         foot: topologyConnectionWords(counts)
       }
     ),
-    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+    narrow ? null : /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
       FigureTile,
       {
         label: windowWords.figure,
@@ -59669,7 +60190,7 @@ function TopologyGlance({
         foot: trafficKnown ? void 0 : "No message history yet"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
       FigureTile,
       {
         label: "Problems",
@@ -59684,7 +60205,7 @@ function TopologyGlance({
 }
 
 // ../packages/console-components/src/topology/topology-panel.tsx
-var import_jsx_runtime86 = require("react/jsx-runtime");
+var import_jsx_runtime87 = require("react/jsx-runtime");
 var ALL_MOBS_OPTION = "";
 var MOB_OPTION_INDENT_CAP = 4;
 var ON_OFF2 = ["on", "off"];
@@ -59697,6 +60218,7 @@ var SHOW_RETIRED_STORAGE = "meta-console-topology-show-retired";
 var SHOW_CHANNELS_STORAGE = "meta-console-topology-show-channels";
 var DAY_MS = 24 * 60 * 6e4;
 var PARTICLE_WINDOW_MS = 12e3;
+var OVERVIEW_THRESHOLD = 60;
 var CLUSTER_THRESHOLD = 150;
 var WIRING_DOCS = "https://docs.rkat.ai/meta/topology";
 var VIEW_OPTIONS = [
@@ -59836,13 +60358,13 @@ function TopologyPanel({
   wiringDocsHref = WIRING_DOCS
 }) {
   const hasConnectionView = Boolean(management && management.policy.mode !== "disabled");
-  const [uncontrolledView, setUncontrolledView] = import_react56.default.useState(() => {
+  const [uncontrolledView, setUncontrolledView] = import_react58.default.useState(() => {
     if (defaultView && (defaultView !== "connections" || hasConnectionView)) return defaultView;
-    return readStoredView(hasConnectionView) || "graph";
+    return readStoredView(hasConnectionView);
   });
-  const requestedView = controlledView ?? uncontrolledView;
+  const requestedView = controlledView ?? uncontrolledView ?? "graph";
   const view = requestedView === "connections" && !hasConnectionView ? "graph" : requestedView;
-  const pickView = import_react56.default.useCallback((next) => {
+  const pickView = import_react58.default.useCallback((next) => {
     if (next === "connections" && !hasConnectionView) return;
     if (controlledView == null) {
       setUncontrolledView(next);
@@ -59850,7 +60372,7 @@ function TopologyPanel({
     }
     onViewChange?.(next);
   }, [controlledView, hasConnectionView, onViewChange]);
-  const [edgeMode, setEdgeModeState] = import_react56.default.useState(readStoredEdgeMode);
+  const [edgeMode, setEdgeModeState] = import_react58.default.useState(readStoredEdgeMode);
   const setEdgeMode = (next) => {
     setEdgeModeState(next);
     writeStored(EDGE_STORAGE, next);
@@ -59864,62 +60386,64 @@ function TopologyPanel({
   const [density, setDensity] = usePanelDensity("topology");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("topology");
   const now3 = useNow();
-  const baseGraph = import_react56.default.useMemo(() => buildGraph(nodes, agents, {
+  const baseGraph = import_react58.default.useMemo(() => buildGraph(nodes, agents, {
     links: links ?? void 0,
     routes: routesAccess === "denied" ? [] : routes ?? void 0,
     lineage: lineage ?? void 0,
     operations: management?.operations,
     stores: stores ?? void 0
   }), [agents, links, lineage, management?.operations, nodes, routes, routesAccess, stores]);
-  const sourceVersion = import_react56.default.useSyncExternalStore(
+  const sourceVersion = import_react58.default.useSyncExternalStore(
     activitySource?.subscribe ?? subscribeNothing2,
     activitySource ? () => activitySource.getVersion() : versionZero,
     activitySource ? () => activitySource.getVersion() : versionZero
   );
-  const frameMessages = import_react56.default.useMemo(
+  const frameMessages = import_react58.default.useMemo(
     () => deriveTopologyTraffic(activity2, baseGraph.resolve, 0).messages,
     [activity2, baseGraph]
   );
   const windowMs = TOPOLOGY_WINDOWS[windowId].ms;
-  const trafficWindow = import_react56.default.useMemo(
+  const trafficWindow = import_react58.default.useMemo(
     () => activitySource ? topologySourceWindow(activitySource, now3, windowMs) : topologyTrafficWindow(frameMessages, now3, windowMs),
     // `sourceVersion` re-reads the history when it counts something new.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [activitySource, frameMessages, now3, sourceVersion, windowMs]
   );
-  const graph = import_react56.default.useMemo(
+  const graph = import_react58.default.useMemo(
     () => withTopologyTraffic(baseGraph, trafficWindow.traffic),
     [baseGraph, trafficWindow.traffic]
   );
-  const liveActivity = import_react56.default.useMemo(() => deriveTopologyActivity(activity2, baseGraph), [activity2, baseGraph]);
-  const statusFor = import_react56.default.useCallback((agent) => {
+  const liveActivity = import_react58.default.useMemo(() => deriveTopologyActivity(activity2, baseGraph), [activity2, baseGraph]);
+  const statusFor = import_react58.default.useCallback((agent) => {
     const identity = agent.ref.identity || agent.id;
     const openRun = activitySource ? activitySource.hasOpenRun(identity) : Boolean(liveActivity.busy[agent.id]);
     if (statusOf && agent.agent) return statusOf(agent.agent, openRun);
     return fallbackTopologyStatus(agent, openRun);
   }, [activitySource, liveActivity.busy, sourceVersion, statusOf]);
-  const sectionOf = import_react56.default.useCallback((agent) => {
+  const sectionOf = import_react58.default.useCallback((agent) => {
     if (grouping) return grouping.sectionOf(agentLike(agent)) || "Other";
     return agent.group || "Agents";
   }, [grouping]);
-  const memoryById = import_react56.default.useMemo(
+  const memoryById = import_react58.default.useMemo(
     () => new Map((memoryScopes || []).map((scope) => [scope.identity, scope])),
     [memoryScopes]
   );
-  const [selected, setSelected] = import_react56.default.useState(null);
-  const [hovered, setHovered] = import_react56.default.useState(null);
-  const [connectFor, setConnectFor] = import_react56.default.useState(null);
-  const graphRef = import_react56.default.useRef(null);
-  import_react56.default.useEffect(() => {
+  const [selected, setSelected] = import_react58.default.useState(null);
+  const [hovered, setHovered] = import_react58.default.useState(null);
+  const [connectFor, setConnectFor] = import_react58.default.useState(null);
+  const graphRef = import_react58.default.useRef(null);
+  import_react58.default.useEffect(() => {
     if (!selected) return;
     const exists = selected.kind === "agent" ? graph.byId.has(selected.id) : selected.kind === "edge" ? graph.edges.some((edge) => edge.id === selected.id) : selected.kind === "source" ? graph.sources.some((source) => source.id === selected.id) : graph.stores.some((store) => "store:".concat(store.id) === selected.id);
     if (!exists) setSelected(null);
   }, [graph, selected]);
   const selectedNode = selected && selected.kind !== "edge" ? selected.id : null;
-  const reveal = import_react56.default.useMemo(() => new Set([hovered, selectedNode].filter((id) => Boolean(id))), [hovered, selectedNode]);
+  const selection = import_react58.default.useMemo(() => selectedNode ? [selectedNode] : [], [selectedNode]);
+  const [roleTarget, setRoleTarget] = import_react58.default.useState(null);
+  const reveal = import_react58.default.useMemo(() => new Set([hovered, selectedNode].filter((id) => Boolean(id))), [hovered, selectedNode]);
   const focus = edgeMode === "focus" ? reveal : null;
   const showChannelsNow = show.channels && routesAccess !== "denied";
-  const model = import_react56.default.useMemo(() => buildTopologyView(graph, {
+  const model = import_react58.default.useMemo(() => buildTopologyView(graph, {
     statusOf: statusFor,
     sectionOf,
     sectionOrder: grouping?.order,
@@ -59931,35 +60455,37 @@ function TopologyPanel({
     wiringRoles,
     now: now3
   }), [graph, grouping?.order, memoryById, now3, sectionOf, showChannelsNow, show.helpers, show.retired, statusFor, windowId, wiringRoles]);
-  const edges = import_react56.default.useMemo(() => topologyVizEdges(graph, {
+  const interactiveEdges = focus !== null || showChannelsNow && model.counts.rosterRoutes > 0;
+  const edges = import_react58.default.useMemo(() => !interactiveEdges ? model.edges : topologyVizEdges(graph, {
     showHelpers: show.helpers,
     showChannels: showChannelsNow,
     window: windowId,
     focus,
     reveal,
     now: now3
-  }), [focus, graph, now3, reveal, showChannelsNow, show.helpers, windowId]);
-  const listEdges = import_react56.default.useMemo(() => topologyVizEdges(graph, {
+  }), [interactiveEdges, model.edges, focus, graph, now3, reveal, showChannelsNow, show.helpers, windowId]);
+  const listEdges = import_react58.default.useMemo(() => !showChannelsNow || !model.counts.rosterRoutes ? model.edges : topologyVizEdges(graph, {
     showHelpers: show.helpers,
     showChannels: showChannelsNow,
     window: windowId,
-    reveal: new Set(graph.sources.map((source) => source.id))
-  }), [graph, showChannelsNow, show.helpers, windowId]);
-  const particles = import_react56.default.useMemo(() => frameMessages.filter((message) => message.atMs >= Date.now() - PARTICLE_WINDOW_MS).map((message) => ({ id: message.id, from: message.from, to: message.to, at: message.atMs })), [frameMessages]);
-  const memoryEvents = import_react56.default.useMemo(() => activity2.flatMap((frame2) => {
+    reveal: new Set(graph.sources.map((source) => source.id)),
+    now: now3
+  }), [model, graph, now3, showChannelsNow, show.helpers, windowId]);
+  const particles = import_react58.default.useMemo(() => frameMessages.filter((message) => message.atMs >= Date.now() - PARTICLE_WINDOW_MS).map((message) => ({ id: message.id, from: message.from, to: message.to, at: message.atMs })), [frameMessages]);
+  const memoryEvents = import_react58.default.useMemo(() => activity2.flatMap((frame2) => {
     const op = memoryOp(frame2.event);
     const node2 = op && frame2.identity ? baseGraph.resolve(frame2.identity) : null;
     return op && node2 && frame2.timestampMs ? [{ id: frame2.id, node: node2, op, at: frame2.timestampMs }] : [];
   }), [activity2, baseGraph]);
-  const memoryGiven = import_react56.default.useMemo(() => {
+  const memoryGiven = import_react58.default.useMemo(() => {
     const given = /* @__PURE__ */ new Map();
     for (const event of memoryEvents) {
       if (event.op === "read" && event.at > (given.get(event.node) || 0)) given.set(event.node, event.at);
     }
     return given;
   }, [memoryEvents]);
-  const tools = import_react56.default.useMemo(() => openTools(activity2, (reference) => baseGraph.resolve(reference)), [activity2, baseGraph]);
-  const endpoints = import_react56.default.useMemo(() => graph.agents.map((agent) => ({
+  const tools = import_react58.default.useMemo(() => openTools(activity2, (reference) => baseGraph.resolve(reference)), [activity2, baseGraph]);
+  const endpoints = import_react58.default.useMemo(() => graph.agents.map((agent) => ({
     ref: agent.ref,
     presentation: {
       label: agent.presentation?.label || agent.label,
@@ -59979,8 +60505,8 @@ function TopologyPanel({
     state: agent.state,
     tags: agent.labels
   })), [graph.agents, sectionOf]);
-  const connectedPairs = import_react56.default.useMemo(() => graph.edges.filter((edge) => (edge.relation === "wired" || edge.relation === "cross") && edge.state !== "declared" && edge.endpoints).map((edge) => edge.endpoints), [graph.edges]);
-  const canRequestGraphMutation = import_react56.default.useMemo(() => {
+  const connectedPairs = import_react58.default.useMemo(() => graph.edges.filter((edge) => (edge.relation === "wired" || edge.relation === "cross") && edge.state !== "declared" && edge.endpoints).map((edge) => edge.endpoints), [graph.edges]);
+  const canRequestGraphMutation = import_react58.default.useMemo(() => {
     if (!management || management.policy.mode !== "editable" || !onRequestMutation) return false;
     const connected = new Set(connectedPairs.map((edge) => topologyEdgeKey(edge)));
     return management.affordances.some((affordance) => {
@@ -59988,18 +60514,18 @@ function TopologyPanel({
       return action !== null && topologyMutationIntent(management, action, affordance.edge, "graph") !== null;
     });
   }, [connectedPairs, management, onRequestMutation]);
-  const canConnectFrom = import_react56.default.useCallback((agent) => Boolean(
+  const canConnectFrom = import_react58.default.useCallback((agent) => Boolean(
     management && management.policy.mode === "editable" && onRequestMutation && agent.kind !== "external"
   ), [management, onRequestMutation]);
-  const openChat = import_react56.default.useCallback((id) => {
+  const openChat = import_react58.default.useCallback((id) => {
     if (graph.byId.get(id)?.kind === "external") return;
     if (graph.byId.has(id)) onSelectAgent?.(id);
   }, [graph.byId, onSelectAgent]);
   const busyCount = model.counts.working;
   const liveCount = Object.values(liveActivity.active).filter((at) => at >= Date.now() - 8e3).length;
-  const narrowRef = import_react56.default.useRef(null);
-  const [{ width, height }, setSize] = import_react56.default.useState({ width: 1024, height: 768 });
-  import_react56.default.useEffect(() => {
+  const narrowRef = import_react58.default.useRef(null);
+  const [{ width, height }, setSize] = import_react58.default.useState({ width: 1024, height: 768 });
+  import_react58.default.useEffect(() => {
     const element2 = narrowRef.current;
     if (!element2 || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
@@ -60009,18 +60535,54 @@ function TopologyPanel({
     observer.observe(element2);
     return () => observer.disconnect();
   }, []);
-  const [pickedThisSession, setPickedThisSession] = import_react56.default.useState(false);
+  const [pickedThisSession, setPickedThisSession] = import_react58.default.useState(false);
   const preferList = width < 400 || height > 0 && height < 460;
-  const shownView = preferList && view === "graph" && !pickedThisSession && controlledView == null ? "list" : view;
+  const automatic = view === "graph" && !pickedThisSession && uncontrolledView == null;
+  const grouped = model.nodes.length > OVERVIEW_THRESHOLD && model.lanes.length > 1;
+  const shownView = automatic && preferList && controlledView == null ? "list" : automatic && (model.nodes.length > CLUSTER_THRESHOLD || grouped && controlledView == null) ? "clusters" : view;
   const chooseView = (next) => {
     setPickedThisSession(true);
+    setRoleTarget(null);
+    setHovered(null);
     pickView(next);
+  };
+  const findChoices = import_react58.default.useCallback(() => {
+    const roles = shownView === "roles";
+    return graph.agents.flatMap((agent) => {
+      const status = model.statusById.get(agent.id);
+      if (roles ? agent.kind === "external" || status?.retired : !show.helpers && agent.kind === "helper" || !show.retired && status?.retired) return [];
+      const section = agent.kind === "external" ? agent.authority : sectionOf(agent);
+      const detail = [section, agent.id].filter(Boolean).join(" \xB7 ");
+      return [{
+        key: agent.id,
+        label: agent.label,
+        detail,
+        search: [
+          agent.label,
+          agent.id,
+          agent.role,
+          agent.group,
+          section,
+          agent.ref.identity,
+          ...agent.presentation?.searchTerms ?? []
+        ].join(" ").toLowerCase()
+      }];
+    });
+  }, [graph.agents, model.statusById, sectionOf, show.helpers, show.retired, shownView]);
+  const findAgent2 = (id) => {
+    if (shownView === "roles") {
+      setRoleTarget({ id });
+      return;
+    }
+    setConnectFor(null);
+    setSelected({ kind: "agent", id });
+    graphRef.current?.reveal(id);
   };
   const viewOptions = VIEW_OPTIONS.map((option) => ({
     id: option.id,
-    label: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("span", { className: "topo__view-option", title: option.help, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(KitGlyph, { name: option.glyph }),
-      /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("span", { children: option.label })
+    label: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__view-option", title: option.help, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(KitGlyph, { name: option.glyph }),
+      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("span", { children: option.label })
     ] }),
     ariaLabel: option.label,
     testId: "topology-view:".concat(option.id)
@@ -60094,9 +60656,9 @@ function TopologyPanel({
         { id: ALL_MOBS_OPTION, label: "All mobs", testId: "topology-mob:all" },
         ...mobChoice.mobs.map((mob) => ({
           id: mob.mobId,
-          label: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("span", { className: "topo__mob-option", style: { paddingInlineStart: "".concat(Math.min(mob.depth, MOB_OPTION_INDENT_CAP) * 12, "px") }, children: [
+          label: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__mob-option", style: { paddingInlineStart: "".concat(Math.min(mob.depth, MOB_OPTION_INDENT_CAP) * 12, "px") }, children: [
             mob.name,
-            mob.detail ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("span", { className: "topo__mob-option-detail", children: [
+            mob.detail ? /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("span", { className: "topo__mob-option-detail", children: [
               " ",
               mob.detail
             ] }) : null
@@ -60114,7 +60676,7 @@ function TopologyPanel({
   const summary = topologySummaryFacts(model).map((fact) => ({ key: fact.key, text: fact.text, tone: fact.tone }));
   const noAgents = !loading && graph.agents.length === 0;
   const routesNote = routesAccess === "denied" ? "Routes need routing access" : null;
-  const editor = (sourceId, allowSourceChange) => management ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  const editor = (sourceId, allowSourceChange) => management ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
     ConnectionPicker,
     {
       endpoints,
@@ -60135,7 +60697,7 @@ function TopologyPanel({
     }
   ) : null;
   const connectAgent = connectFor ? graph.byId.get(connectFor) : void 0;
-  const drawer = selected ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  const drawer = selected ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
     TopologyDrawer,
     {
       graph,
@@ -60171,18 +60733,18 @@ function TopologyPanel({
       now: now3
     }
   ) : null;
-  const layout = shownView === "clusters" ? model.nodes.length > CLUSTER_THRESHOLD ? "clusters" : "force" : model.nodes.length > CLUSTER_THRESHOLD ? "clusters" : "lanes";
-  const map4 = /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  const layout = shownView === "clusters" ? grouped || model.nodes.length > CLUSTER_THRESHOLD ? "clusters" : "force" : "lanes";
+  const map4 = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
     EmptyState,
     {
       illustration: "agents",
       title: "No agents in this team yet",
       body: "Agents appear here when the team starts them.",
-      action: onCreateAgent ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Button, { variant: "primary", onClick: onCreateAgent, children: "Add an agent" }) : void 0,
+      action: onCreateAgent ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Button, { variant: "primary", onClick: onCreateAgent, children: "Add an agent" }) : void 0,
       testId: "topology-empty-agents"
     }
-  ) : loading && graph.agents.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(LoadingState, { variant: "graph", label: "Loading the topology" }) : /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(import_jsx_runtime86.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  ) : loading && graph.agents.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(LoadingState, { variant: "graph", label: "Loading the topology" }) : /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(import_jsx_runtime87.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       GraphView,
       {
         ref: graphRef,
@@ -60199,7 +60761,7 @@ function TopologyPanel({
           "data-drag-kind": "none",
           "data-relations": model.hasRelations ? "true" : "false"
         },
-        selection: selectedNode ? [selectedNode] : [],
+        selection,
         onSelect: (ids) => {
           setConnectFor(null);
           const id = ids[0];
@@ -60216,11 +60778,11 @@ function TopologyPanel({
           setConnectFor(null);
           setSelected(id ? { kind: "edge", id } : null);
         },
-        onHover: (target) => setHovered(target?.node ?? null),
+        onHover: interactiveEdges ? (target) => setHovered(target?.node ?? null) : void 0,
         messages: particles,
         memoryEvents,
         legend: model.hasRelations ? "auto" : "off",
-        minimap: model.nodes.length > CLUSTER_THRESHOLD ? "on" : "auto",
+        minimap: "auto",
         showRetired: show.retired,
         cacheKey: "topology:".concat(teamKey || "team"),
         classNames: { legendHeading: "topo__viewbar-tag" },
@@ -60228,28 +60790,29 @@ function TopologyPanel({
         className: "topo__graph"
       }
     ),
-    !model.hasRelations ? /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("div", { className: "topo__notice", role: "status", "data-testid": "topology-empty-relations", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(EmptyIllustration, { name: "connections", size: "inline" }),
-      /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("div", { className: "topo__notice-copy", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("p", { className: "topo__notice-title", children: "No connections yet" }),
-        /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("p", { className: "topo__notice-body", children: [
+    !model.hasRelations ? /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("div", { className: "topo__notice", role: "status", "data-testid": "topology-empty-relations", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(EmptyIllustration, { name: "connections", size: "inline" }),
+      /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("div", { className: "topo__notice-copy", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("p", { className: "topo__notice-title", children: "No connections yet" }),
+        /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("p", { className: "topo__notice-body", children: [
           "These agents are not wired to each other, no route feeds them and they have not messaged each other ",
           TOPOLOGY_WINDOWS[windowId].phrase,
           "."
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("p", { className: "topo__notice-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("a", { href: wiringDocsHref, target: "_blank", rel: "noreferrer", children: "How wiring works" }),
-          canWireMembers && hasConnectionView ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("button", { type: "button", className: "topo__notice-link", onClick: () => chooseView("connections"), children: "Connect agents" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)("p", { className: "topo__notice-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("a", { href: wiringDocsHref, target: "_blank", rel: "noreferrer", children: "How wiring works" }),
+          canWireMembers && hasConnectionView ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("button", { type: "button", className: "topo__notice-link", onClick: () => chooseView("connections"), children: "Connect agents" }) : null
         ] })
       ] })
     ] }) : null
   ] }) });
   let body;
   if (shownView === "roles") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       RoleTree,
       {
         graph,
+        locate: roleTarget,
         statusById: model.statusById,
         onSelectAgent,
         teamName: teamName2,
@@ -60257,25 +60820,27 @@ function TopologyPanel({
       }
     );
   } else if (shownView === "connections" && management) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("div", { className: "topo__editor", children: editor(null, true) });
+    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)("div", { className: "topo__editor", children: editor(null, true) });
   } else if (shownView === "list") {
-    body = /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       DrawerLayout,
       {
-        main: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+        main: /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
           GraphList,
           {
             nodes: model.nodes,
             edges: listEdges,
             lanes: model.lanes,
             ariaLabel: "Agents and their connections",
-            selection: selectedNode ? [selectedNode] : [],
+            selection,
+            showRetired: show.retired,
             onSelect: (ids) => {
               const id = ids[0];
               setConnectFor(null);
               setSelected(id ? { kind: graph.byId.has(id) ? "agent" : id.startsWith("store:") ? "store" : "source", id } : null);
             },
-            onOpen: openChat,
+            onOpen: onSelectAgent ? openChat : void 0,
+            canOpen: (id) => graph.byId.has(id) && graph.byId.get(id)?.kind !== "external",
             testIdPrefix: "topology"
           }
         ),
@@ -60287,7 +60852,7 @@ function TopologyPanel({
       }
     );
   } else {
-    body = /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
       DrawerLayout,
       {
         main: map4,
@@ -60299,7 +60864,7 @@ function TopologyPanel({
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
     "div",
     {
       ref: narrowRef,
@@ -60310,7 +60875,7 @@ function TopologyPanel({
       "data-live-count": liveCount,
       "data-management-mode": management?.policy.mode || "unavailable",
       "data-view": shownView,
-      children: /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(
         PanelShell,
         {
           className: "topo__frame",
@@ -60318,11 +60883,11 @@ function TopologyPanel({
           showTechnicalIds,
           ariaLabel: "Topology",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
               PanelHeader,
               {
                 title,
-                scope: mobChoiceItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Chip, { variant: "quiet", title: mobChoice?.selected ?? void 0, testId: "topology-mob-choice", children: chosenMobName ?? "All mobs" }) : teamName2 ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(Chip, { variant: "quiet", title: teamKey, children: teamName2 }) : void 0,
+                scope: mobChoiceItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Chip, { variant: "quiet", title: mobChoice?.selected ?? void 0, testId: "topology-mob-choice", children: chosenMobName ?? "All mobs" }) : teamName2 ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(Chip, { variant: "quiet", title: teamKey, children: teamName2 }) : void 0,
                 summary,
                 freshness: { at: updatedAtMs ?? void 0, updating: refreshing },
                 refreshing,
@@ -60333,11 +60898,27 @@ function TopologyPanel({
                   onChange: (next) => chooseView(next),
                   testId: "topology-view"
                 },
-                tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" }) : void 0,
+                tools: /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(import_jsx_runtime87.Fragment, { children: [
+                  shownView !== "connections" && graph.agents.length > 3 && /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
+                    SearchPicker,
+                    {
+                      noun: "agent",
+                      label: "Find agent in topology",
+                      caption: "Find agent",
+                      searchIcon: true,
+                      choices: findChoices,
+                      value: shownView === "roles" ? roleTarget?.id ?? "" : selectedNode ?? "",
+                      onChange: findAgent2,
+                      className: "topo__find",
+                      testId: "topology-find"
+                    }
+                  ),
+                  onRefresh && /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" })
+                ] }),
                 menu: { label: "More actions for Topology", items: [...mobChoiceItems, ...menuItems], triggerTestId: "topology-menu" }
               }
             ),
-            !noAgents ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+            !noAgents ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
               TopologyGlance,
               {
                 counts: model.counts,
@@ -60349,8 +60930,8 @@ function TopologyPanel({
                 narrow: width < 360
               }
             ) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(PanelBody, { className: "topo__body", children: [
-              error48 || liveUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime87.jsxs)(PanelBody, { className: "topo__body", children: [
+              error48 || liveUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime87.jsx)(
                 StatusToast,
                 {
                   error: LIVE_UNAVAILABLE,
@@ -60369,14 +60950,14 @@ function TopologyPanel({
 }
 
 // ../packages/console-components/src/workbench/console-workbench.tsx
-var import_jsx_runtime87 = require("react/jsx-runtime");
-
-// ../packages/console-components/src/composer/pending-stack.tsx
-var import_react57 = __toESM(require("react"));
 var import_jsx_runtime88 = require("react/jsx-runtime");
 
-// ../packages/console-components/src/conversation/transport-status.tsx
+// ../packages/console-components/src/composer/pending-stack.tsx
+var import_react59 = __toESM(require("react"));
 var import_jsx_runtime89 = require("react/jsx-runtime");
+
+// ../packages/console-components/src/conversation/transport-status.tsx
+var import_jsx_runtime90 = require("react/jsx-runtime");
 function consoleTransportLabel(state) {
   switch (state.phase) {
     case "connecting":
@@ -60402,21 +60983,21 @@ function consoleTransportLabel(state) {
 function ConsoleTransportStatus({ state, onRetry }) {
   const retryable = state.phase === "retrying" || state.phase === "offline" || state.phase === "stopped";
   const label2 = consoleTransportLabel(state);
-  return /* @__PURE__ */ (0, import_jsx_runtime89.jsxs)("div", { className: "cc-transport-status", title: label2, "data-testid": "console-transport-status", "data-phase": state.phase, role: "status", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime89.jsx)("span", { className: "cc-transport-status__dot", "aria-hidden": "true" }),
-    /* @__PURE__ */ (0, import_jsx_runtime89.jsx)("span", { className: "cc-transport-status__label", children: label2 }),
-    retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime89.jsx)("button", { type: "button", onClick: onRetry, children: "Reconnect" }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("div", { className: "cc-transport-status", title: label2, "data-testid": "console-transport-status", "data-phase": state.phase, role: "status", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-transport-status__dot", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-transport-status__label", children: label2 }),
+    retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("button", { type: "button", onClick: onRetry, children: "Reconnect" }) : null
   ] });
 }
 
 // ../packages/console-components/src/conversation/context-chips.tsx
-var import_react59 = require("react");
+var import_react61 = require("react");
 
 // ../packages/console-components/src/panel-kit/use-modal-dialog.ts
-var import_react58 = __toESM(require("react"));
+var import_react60 = __toESM(require("react"));
 function useModalDialog(initialFocus) {
-  const ref = import_react58.default.useRef(null);
-  import_react58.default.useLayoutEffect(() => {
+  const ref = import_react60.default.useRef(null);
+  import_react60.default.useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     const opener = dialog.ownerDocument.activeElement;
@@ -60432,23 +61013,23 @@ function useModalDialog(initialFocus) {
 }
 
 // ../packages/console-components/src/conversation/context-chips.tsx
-var import_jsx_runtime90 = require("react/jsx-runtime");
+var import_jsx_runtime91 = require("react/jsx-runtime");
 function QuoteActionIcon({ action }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)(import_jsx_runtime90.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("path", { d: "m12.8 3.2 4 4-9 9-5 1 1-5z" }),
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("path", { d: "m10.8 5.2 4 4" })
-  ] }) : action === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action === "up" ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(import_jsx_runtime91.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m12.8 3.2 4 4-9 9-5 1 1-5z" }),
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m10.8 5.2 4 4" })
+  ] }) : action === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action === "up" ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
 }
 function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession }) {
-  const titleId = (0, import_react59.useId)();
-  const errorId = (0, import_react59.useId)();
-  const [draft, setDraft] = (0, import_react59.useState)(record15.quote);
-  const [saving, setSaving] = (0, import_react59.useState)(false);
-  const [error48, setError] = (0, import_react59.useState)("");
-  const input = (0, import_react59.useRef)(null);
+  const titleId = (0, import_react61.useId)();
+  const errorId = (0, import_react61.useId)();
+  const [draft, setDraft] = (0, import_react61.useState)(record15.quote);
+  const [saving, setSaving] = (0, import_react61.useState)(false);
+  const [error48, setError] = (0, import_react61.useState)("");
+  const input = (0, import_react61.useRef)(null);
   const dialog = useModalDialog(input);
-  const begin = (0, import_react59.useRef)(onEditSession);
-  (0, import_react59.useLayoutEffect)(() => begin.current?.(), []);
+  const begin = (0, import_react61.useRef)(onEditSession);
+  (0, import_react61.useLayoutEffect)(() => begin.current?.(), []);
   async function save() {
     if (saving) return;
     try {
@@ -60464,7 +61045,7 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
       setSaving(false);
     }
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(
     "dialog",
     {
       className: "cc-context-chip__editor",
@@ -60487,11 +61068,11 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("h3", { id: titleId, children: "Edit quote" }),
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("label", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("h3", { id: titleId, children: "Edit quote" }),
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("label", { children: [
           "Quote from ",
           record15.label,
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
             "textarea",
             {
               ref: input,
@@ -60508,10 +61089,10 @@ function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession
             }
           )
         ] }),
-        error48 ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("p", { id: errorId, role: "alert", children: error48 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("div", { className: "cc-context-chip__edit-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(Button, { onClick: onClose, disabled: saving, "aria-label": "Cancel quote edit", children: "Cancel" }),
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(Button, { variant: "primary", onClick: () => void save(), disabled: saving, children: saving ? "Saving\u2026" : "Save quote" })
+        error48 ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("p", { id: errorId, role: "alert", children: error48 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("div", { className: "cc-context-chip__edit-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(Button, { onClick: onClose, disabled: saving, "aria-label": "Cancel quote edit", children: "Cancel" }),
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(Button, { variant: "primary", onClick: () => void save(), disabled: saving, children: saving ? "Saving\u2026" : "Save quote" })
         ] })
       ]
     }
@@ -60531,22 +61112,22 @@ function QuoteContextChips({
   onRemove,
   onReorder
 }) {
-  const [editing, setEditing] = (0, import_react59.useState)(null);
-  const [expanded, setExpanded] = (0, import_react59.useState)(true);
-  const listId = (0, import_react59.useId)();
-  const list5 = (0, import_react59.useRef)(null);
-  const pendingFocus = (0, import_react59.useRef)(null);
+  const [editing, setEditing] = (0, import_react61.useState)(null);
+  const [expanded, setExpanded] = (0, import_react61.useState)(true);
+  const listId = (0, import_react61.useId)();
+  const list5 = (0, import_react61.useRef)(null);
+  const pendingFocus = (0, import_react61.useRef)(null);
   const current = onEdit && editing ? records.find((record15) => record15.id === editing) : void 0;
-  (0, import_react59.useEffect)(() => {
+  (0, import_react61.useEffect)(() => {
     if (editing && !current) setEditing(null);
   }, [current, editing]);
   const count3 = records.length;
-  const priorCount = (0, import_react59.useRef)(count3);
-  (0, import_react59.useLayoutEffect)(() => {
+  const priorCount = (0, import_react61.useRef)(count3);
+  (0, import_react61.useLayoutEffect)(() => {
     if (count3 > priorCount.current && list5.current && expanded) list5.current.scrollTop = list5.current.scrollHeight;
     priorCount.current = count3;
   }, [count3, expanded]);
-  (0, import_react59.useLayoutEffect)(() => {
+  (0, import_react61.useLayoutEffect)(() => {
     const target = pendingFocus.current;
     if (!target) return;
     const index3 = records.findIndex((record15) => record15.id === target.id);
@@ -60559,8 +61140,8 @@ function QuoteContextChips({
     }
   }, [records]);
   if (!count3) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("section", { className: "cc-context-chips", "aria-label": "Quoted context for ".concat(destinationLabel), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("section", { className: "cc-context-chips", "aria-label": "Quoted context for ".concat(destinationLabel), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
       "button",
       {
         type: "button",
@@ -60568,33 +61149,33 @@ function QuoteContextChips({
         "aria-controls": listId,
         "aria-expanded": expanded,
         onClick: () => setExpanded((value) => !value),
-        children: /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("span", { children: [
+        children: /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("span", { children: [
           count3,
           " ",
           count3 === 1 ? "quote" : "quotes",
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("span", { className: "cc-context-chips__recipient", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("span", { className: "cc-context-chips__recipient", children: [
             " for ",
             destinationLabel
           ] })
         ] })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("ul", { ref: list5, id: listId, hidden: !expanded, children: records.map((record15, index3) => /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("li", { className: "cc-context-chip", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)(RowDetails, { part: "quote:".concat(record15.id), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("summary", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-context-chip__source", title: record15.label, children: record15.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("span", { className: "cc-context-chip__preview", children: preview(record15.quote) })
+    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("ul", { ref: list5, id: listId, hidden: !expanded, children: records.map((record15, index3) => /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("li", { className: "cc-context-chip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(RowDetails, { part: "quote:".concat(record15.id), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("summary", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-context-chip__source", title: record15.label, children: record15.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "cc-context-chip__preview", children: preview(record15.quote) })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsx)("blockquote", { children: record15.quote }),
-        /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("small", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("blockquote", { children: record15.quote }),
+        /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("small", { children: [
           "User-provided snapshot",
           record15.sourceRange ? "" : " \xB7 original source range unavailable"
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime90.jsxs)("div", { className: "cc-context-chip__actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("div", { className: "cc-context-chip__actions", children: [
         onReorder && count3 > 1 ? ["up", "down"].map((direction) => {
           const where = direction === "up" ? "earlier" : "later";
-          return /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+          return /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
             "button",
             {
               type: "button",
@@ -60605,12 +61186,12 @@ function QuoteContextChips({
               },
               "aria-label": "Move quote from ".concat(record15.label, " ").concat(where),
               title: "Move quote ".concat(where),
-              children: /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(QuoteActionIcon, { action: direction })
+              children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: direction })
             },
             direction
           );
         }) : null,
-        onEdit ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+        onEdit ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
           "button",
           {
             type: "button",
@@ -60621,10 +61202,10 @@ function QuoteContextChips({
               event.currentTarget.focus({ preventScroll: true });
               setEditing(record15.id);
             },
-            children: /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(QuoteActionIcon, { action: "edit" })
+            children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: "edit" })
           }
         ) : null,
-        onRemove ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+        onRemove ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
           "button",
           {
             type: "button",
@@ -60634,12 +61215,12 @@ function QuoteContextChips({
               pendingFocus.current = { id: record15.id, index: index3, remove: true };
               onRemove(record15.id);
             },
-            children: /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(QuoteActionIcon, { action: "remove" })
+            children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(QuoteActionIcon, { action: "remove" })
           }
         ) : null
       ] })
     ] }, record15.id)) }),
-    current && onEdit ? /* @__PURE__ */ (0, import_jsx_runtime90.jsx)(
+    current && onEdit ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
       QuoteEditor,
       {
         record: current,
@@ -61035,12 +61616,12 @@ function createNativeMcpAppsHost(options) {
 }
 
 // src/lib/custom-panels.ts
-var import_react60 = __toESM(require("react"));
+var import_react62 = __toESM(require("react"));
 var EMPTY_PANELS = [];
 function useConsolePanels(supplied = EMPTY_PANELS, modules = [], baseUrl = "", load = loadModule) {
   const moduleKey = JSON.stringify(modules);
-  const [loaded2, setLoaded] = import_react60.default.useState(null);
-  const initial = import_react60.default.useMemo(() => {
+  const [loaded2, setLoaded] = import_react62.default.useState(null);
+  const initial = import_react62.default.useMemo(() => {
     try {
       validateConsolePanels(supplied);
       return { panels: supplied, errors: [] };
@@ -61048,7 +61629,7 @@ function useConsolePanels(supplied = EMPTY_PANELS, modules = [], baseUrl = "", l
       return { panels: EMPTY_PANELS, errors: [String(error48)] };
     }
   }, [supplied]);
-  import_react60.default.useEffect(() => {
+  import_react62.default.useEffect(() => {
     let active = true;
     const paths = JSON.parse(moduleKey);
     void Promise.all(paths.map(async (path2) => {
@@ -69159,7 +69740,7 @@ function createConsoleInstanceCaller(whoami) {
 }
 
 // src/lib/use-listed-gateway-states.ts
-var import_react61 = __toESM(require("react"));
+var import_react63 = __toESM(require("react"));
 var LISTED_GATEWAY_READ_INTERVAL_MS = 6e4;
 var LISTED_GATEWAY_READ_TIMEOUT_MS = 15e3;
 async function readListedGatewayState(gateway, timeoutMs = LISTED_GATEWAY_READ_TIMEOUT_MS) {
@@ -69171,11 +69752,11 @@ async function readListedGatewayState(gateway, timeoutMs = LISTED_GATEWAY_READ_T
 }
 var tabVisible = () => typeof document === "undefined" || document.visibilityState !== "hidden";
 function useListedGatewayStates(gateways, shownId) {
-  const [states, setStates] = import_react61.default.useState({});
+  const [states, setStates] = import_react63.default.useState({});
   const listKey = gateways.map((gateway) => "".concat(gateway.id, "\n").concat(gateway.baseUrl)).join("\n\n");
-  const gatewaysRef = import_react61.default.useRef(gateways);
+  const gatewaysRef = import_react63.default.useRef(gateways);
   gatewaysRef.current = gateways;
-  import_react61.default.useEffect(() => {
+  import_react63.default.useEffect(() => {
     const listed2 = gatewaysRef.current;
     const ids = new Set(listed2.map((gateway) => gateway.id));
     setStates((current) => {
@@ -69220,7 +69801,7 @@ function useListedGatewayStates(gateways, shownId) {
 }
 
 // src/panels/GatewayStrip.tsx
-var import_jsx_runtime91 = require("react/jsx-runtime");
+var import_jsx_runtime92 = require("react/jsx-runtime");
 function listedGatewayStateWords(state) {
   switch (state?.kind) {
     case "signed_in":
@@ -69237,8 +69818,8 @@ function listedGatewayStateWords(state) {
 }
 function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
   if (gateways.length === 0) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)("nav", { className: "meta-gateway-strip", "aria-label": "Gateways", "data-testid": "console-gateway-strip", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("nav", { className: "meta-gateway-strip", "aria-label": "Gateways", "data-testid": "console-gateway-strip", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
       "button",
       {
         type: "button",
@@ -69246,7 +69827,7 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
         "aria-current": shownId === null ? "true" : void 0,
         "data-testid": "console-gateway-home",
         onClick: () => onShow(null),
-        children: /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "meta-gateway-strip__name", children: homeName })
+        children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: homeName })
       }
     ),
     gateways.map((gateway) => {
@@ -69254,7 +69835,7 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
       const state = states[gateway.id];
       const words3 = shown ? "" : listedGatewayStateWords(state);
       const heard = words3 ? "".concat(gateway.name, ", ").concat(words3) : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime91.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
         "button",
         {
           type: "button",
@@ -69266,8 +69847,8 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
           title: gateway.baseUrl,
           onClick: () => onShow(gateway.id),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "meta-gateway-strip__name", children: gateway.name }),
-            words3 ? /* @__PURE__ */ (0, import_jsx_runtime91.jsx)("span", { className: "meta-gateway-strip__state", children: words3 }) : null
+            /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: gateway.name }),
+            words3 ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__state", children: words3 }) : null
           ]
         },
         gateway.id
@@ -69277,7 +69858,7 @@ function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
 }
 
 // src/lib/preference-scope.ts
-var import_react62 = __toESM(require("react"));
+var import_react64 = __toESM(require("react"));
 var LAST_PREFERENCE_SCOPE_KEY = "meta-console-preference-scope:v1";
 var scopedPreferenceKey = (name2, scope) => "".concat(name2, ":").concat(scope);
 function lastPreferenceScope(storage2) {
@@ -69332,13 +69913,13 @@ function browserPreferenceStorage() {
   }
 }
 function useBrowserPreference(name2, scope) {
-  const [state, setState] = import_react62.default.useState(() => ({ scope, value: readPreference(browserPreferenceStorage(), name2, scope) }));
+  const [state, setState] = import_react64.default.useState(() => ({ scope, value: readPreference(browserPreferenceStorage(), name2, scope) }));
   let value = state.value;
   if (state.scope !== scope) {
     value = readPreference(browserPreferenceStorage(), name2, scope);
     setState({ scope, value });
   }
-  const choose = import_react62.default.useCallback((next) => {
+  const choose = import_react64.default.useCallback((next) => {
     writePreference(browserPreferenceStorage(), name2, scope, next);
     setState({ scope, value: next });
   }, [name2, scope]);
@@ -70729,19 +71310,19 @@ function topologyWiringRoles(capabilities) {
 }
 
 // src/panels/ConsoleNotices.tsx
-var import_react63 = __toESM(require("react"));
-var import_jsx_runtime92 = require("react/jsx-runtime");
+var import_react65 = __toESM(require("react"));
+var import_jsx_runtime93 = require("react/jsx-runtime");
 function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
-  const stack = import_react63.default.useRef(null);
-  const previous3 = import_react63.default.useRef(null);
-  import_react63.default.useLayoutEffect(() => {
+  const stack = import_react65.default.useRef(null);
+  const previous3 = import_react65.default.useRef(null);
+  import_react65.default.useLayoutEffect(() => {
     if (error48 && stack.current) stack.current.scrollTop = 0;
   }, [error48]);
   if (!error48 && !update && !panelErrors.length) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("div", { ref: stack, className: "meta-notices", children: [
-    error48 && /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("div", { className: "meta-action-error", "data-testid": "console-action-error", role: "alert", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { children: error48 }),
-      /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { ref: stack, className: "meta-notices", children: [
+    error48 && /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { className: "meta-action-error", "data-testid": "console-action-error", role: "alert", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { children: error48 }),
+      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)(
         IconButton,
         {
           label: "Dismiss error",
@@ -70766,19 +71347,19 @@ function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
         }
       )
     ] }),
-    panelErrors.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("div", { className: "meta-action-error", role: "alert", children: /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("span", { children: [
+    panelErrors.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("div", { className: "meta-action-error", role: "alert", children: /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("span", { children: [
       "Custom panels could not load: ",
       panelErrors.join("; ")
     ] }) }),
-    update && /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("div", { className: "meta-update-notice", "data-testid": "console-bundle-notice", role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { children: update }),
-      /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", onClick: () => window.location.reload(), children: "Reload" })
+    update && /* @__PURE__ */ (0, import_jsx_runtime93.jsxs)("div", { className: "meta-update-notice", "data-testid": "console-bundle-notice", role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("span", { children: update }),
+      /* @__PURE__ */ (0, import_jsx_runtime93.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm", onClick: () => window.location.reload(), children: "Reload" })
     ] })
   ] });
 }
 
 // src/panels/workbench-layout.tsx
-var import_react64 = __toESM(require("react"));
+var import_react66 = __toESM(require("react"));
 
 // src/lib/pane-resize.ts
 function findPaneResizeRoot(handle2) {
@@ -70789,20 +71370,20 @@ function findPaneResizeRoot(handle2) {
 }
 
 // src/panels/workbench-layout.tsx
-var import_jsx_runtime93 = require("react/jsx-runtime");
+var import_jsx_runtime94 = require("react/jsx-runtime");
 function layoutFor(width) {
   return width < 560 ? "phone" : width < 1100 ? "tablet" : "desktop";
 }
 function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
   const [sidebar, setSidebar] = useBrowserPreference("meta-console-sidebar-collapsed", scope);
   const [rail, setRail] = useBrowserPreference("meta-console-rail-collapsed", scope);
-  const [layout, setLayout] = import_react64.default.useState(() => layoutFor(
+  const [layout, setLayout] = import_react66.default.useState(() => layoutFor(
     typeof document === "undefined" ? 1280 : document.documentElement.clientWidth || 1280
   ));
-  const [drawer, setDrawer] = import_react64.default.useState(null);
-  const shell = import_react64.default.useRef(null);
-  const observer = import_react64.default.useRef(null);
-  const attach = import_react64.default.useCallback((node2) => {
+  const [drawer, setDrawer] = import_react66.default.useState(null);
+  const shell = import_react66.default.useRef(null);
+  const observer = import_react66.default.useRef(null);
+  const attach = import_react66.default.useCallback((node2) => {
     observer.current?.disconnect();
     shell.current = node2;
     if (!node2) return;
@@ -70815,32 +71396,32 @@ function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
       observer.current.observe(node2);
     }
   }, []);
-  import_react64.default.useLayoutEffect(() => setDrawer(null), [layout, scope, railVisible]);
+  import_react66.default.useLayoutEffect(() => setDrawer(null), [layout, scope, railVisible]);
   const sidebarCollapsed = layout === "phone" ? drawer !== "sidebar" : sidebar == null ? sidebarDefault : sidebar === "1";
   const railCollapsed = layout !== "desktop" ? drawer !== "rail" : rail == null ? railDefault : rail === "1";
-  const toggleSidebar = import_react64.default.useCallback(() => {
+  const toggleSidebar = import_react66.default.useCallback(() => {
     if (layout === "phone") setDrawer((current) => current === "sidebar" ? null : "sidebar");
     else {
       setDrawer(null);
       setSidebar(sidebarCollapsed ? "0" : "1");
     }
   }, [layout, setSidebar, sidebarCollapsed]);
-  const toggleRail = import_react64.default.useCallback(() => {
+  const toggleRail = import_react66.default.useCallback(() => {
     if (layout !== "desktop") setDrawer((current) => current === "rail" ? null : "rail");
     else setRail(railCollapsed ? "0" : "1");
   }, [layout, setRail, railCollapsed]);
-  const dismiss = import_react64.default.useCallback(() => {
+  const dismiss = import_react66.default.useCallback(() => {
     if (!drawer) return;
     setDrawer(null);
     const toggle = drawer === "sidebar" ? ".meta-topbar__toggle--left" : ".meta-topbar__toggle--right";
     shell.current?.parentElement?.querySelector(toggle)?.focus({ preventScroll: true });
   }, [drawer]);
-  const navigate = import_react64.default.useCallback(() => {
+  const navigate = import_react66.default.useCallback(() => {
     if (!drawer) return;
     setDrawer(null);
     requestAnimationFrame(() => shell.current?.querySelector(".main")?.focus({ preventScroll: true }));
   }, [drawer]);
-  import_react64.default.useLayoutEffect(() => {
+  import_react66.default.useLayoutEffect(() => {
     if (!drawer) return;
     const pane = shell.current?.querySelector("." + drawer);
     pane?.focus({ preventScroll: true });
@@ -70861,11 +71442,11 @@ var sizing = {
 function PaneResizer({ side, scope }) {
   const { initial, min, max, property, label: label2 } = sizing[side];
   const [saved, choose] = useBrowserPreference("meta-console-" + side + "-width", scope);
-  const handle2 = import_react64.default.useRef(null);
-  const [limit, setLimit] = import_react64.default.useState(max);
+  const handle2 = import_react66.default.useRef(null);
+  const [limit, setLimit] = import_react66.default.useState(max);
   const clamp = (n2) => Math.round(Math.max(min, Math.min(n2, limit)));
   const value = clamp(Number(saved) || initial);
-  import_react64.default.useLayoutEffect(() => {
+  import_react66.default.useLayoutEffect(() => {
     const node2 = handle2.current;
     const root4 = node2 && findPaneResizeRoot(node2);
     if (!root4 || typeof ResizeObserver === "undefined") return;
@@ -70876,7 +71457,7 @@ function PaneResizer({ side, scope }) {
     observer.observe(root4);
     return () => observer.disconnect();
   }, [side, min, max]);
-  import_react64.default.useLayoutEffect(() => {
+  import_react66.default.useLayoutEffect(() => {
     const root4 = handle2.current && findPaneResizeRoot(handle2.current);
     if (!root4) return;
     root4.style.setProperty(property, value + "px");
@@ -70884,7 +71465,7 @@ function PaneResizer({ side, scope }) {
       root4.style.removeProperty(property);
     };
   }, [value, property]);
-  return /* @__PURE__ */ (0, import_jsx_runtime93.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime94.jsx)(
     ResizeHandle,
     {
       ref: handle2,
@@ -71629,283 +72210,283 @@ function resolveConsoleReadOnlyOverride(input = {}) {
 }
 
 // src/icon.tsx
-var import_jsx_runtime94 = require("react/jsx-runtime");
+var import_jsx_runtime95 = require("react/jsx-runtime");
 function SpriteSheet() {
-  return /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("svg", { className: "sprite-root", width: "0", height: "0", style: { position: "absolute" }, "aria-hidden": "true", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-image", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "4", width: "18", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "8.5", cy: "9.5", r: "1.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m5 19 5-5 2 2 5-6 4 5" })
+  return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("svg", { className: "sprite-root", width: "0", height: "0", style: { position: "absolute" }, "aria-hidden": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-image", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "4", width: "18", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8.5", cy: "9.5", r: "1.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 19 5-5 2 2 5-6 4 5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-plus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 5v14M5 12h14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-compose", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5 4 20z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m13.5 4.5 3.5 3.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 19h11" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-plus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 5v14M5 12h14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-compose", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5 4 20z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m13.5 4.5 3.5 3.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 19h11" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-new-thread", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m9 15 5.5-5.5 2 2L11 17H9v-2z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m13 9 2 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-new-thread", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m9 15 5.5-5.5 2 2L11 17H9v-2z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m13 9 2 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-bolt", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M13 2 6 13h5l-1 9 8-12h-5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-sliders", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 6h16M4 12h16M4 18h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "8", cy: "12", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-bolt", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13 2 6 13h5l-1 9 8-12h-5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sliders", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h16M4 12h16M4 18h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "12", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-folder", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 6h7l2 2h9v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-play", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m9 7 9 5-9 5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-stop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M8 8h8v8H8z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-chevron", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m7 10 5 5 5-5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-terminal", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m4 6 7 6-7 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M13 18h7" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-folder", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 6h7l2 2h9v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-play", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m9 7 9 5-9 5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-stop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8 8h8v8H8z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-chevron", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m7 10 5 5 5-5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-terminal", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m4 6 7 6-7 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13 18h7" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-team", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "9", cy: "9", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "17", cy: "10", r: "2.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 19a5 5 0 0 1 10 0" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M13.5 19a4 4 0 0 1 7 0" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-team", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "9", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "17", cy: "10", r: "2.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 19a5 5 0 0 1 10 0" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M13.5 19a4 4 0 0 1 7 0" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-branch", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M6 3v6a4 4 0 0 0 4 4h8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M14 7h4v4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "6", cy: "3", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "6", cy: "15", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "18", cy: "13", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-branch", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 3v6a4 4 0 0 0 4 4h8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M14 7h4v4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "3", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "15", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "13", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-shield", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-dot", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-clock", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 7v6l4 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-shield", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-dot", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-clock", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 7v6l4 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-cube", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 3 8 4.5v9L12 21l-8-4.5v-9z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 12 8-4.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 12-8-4.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-cube", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 8 4.5v9L12 21l-8-4.5v-9z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 12 8-4.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 12-8-4.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-sidebar-toggle", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 5v14" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m14 12 3-3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m14 12 3 3" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sidebar-toggle", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 5v14" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 12 3-3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 12 3 3" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-open", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 12V6a2 2 0 0 1 2-2h12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M20 4v6h-6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m20 4-9 9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-open", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 12V6a2 2 0 0 1 2-2h12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 4v6h-6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20 4-9 9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-swap", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M15 7h6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m18 4 3 3-3 3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 17H3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m6 14-3 3 3 3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M21 7H9a4 4 0 0 0-4 4v6" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-swap", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M15 7h6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m18 4 3 3-3 3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 17H3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m6 14-3 3 3 3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 7H9a4 4 0 0 0-4 4v6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-copy", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "4", y: "4", width: "11", height: "11", rx: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-copy", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "9", y: "9", width: "11", height: "11", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "11", height: "11", rx: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-check", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m5 12 4.2 4.2L19 6.5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-archive", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 7h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M6 7v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 11h6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M10 3h4l1 2H9l1-2z" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-check", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 12 4.2 4.2L19 6.5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-archive", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 7h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 7v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 11h6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 3h4l1 2H9l1-2z" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-square-plus", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 8v8M8 12h8" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-square-plus", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8v8M8 12h8" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-info", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 10v6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 7h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-info", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 10v6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 7h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-refresh", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M21 12a9 9 0 0 1-15.4 6.4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 12A9 9 0 0 1 18.4 5.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 16v-4h4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M21 8v4h-4" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-refresh", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 12a9 9 0 0 1-15.4 6.4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12A9 9 0 0 1 18.4 5.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 16v-4h4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M21 8v4h-4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-mic", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M19 11a7 7 0 0 1-14 0" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 18v3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M8 21h8" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-mic", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M19 11a7 7 0 0 1-14 0" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 18v3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8 21h8" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-voice", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 10v4M8 5v14M12 8v8M16 3v18M20 9v6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-mic-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m3 3 18 18M9 9v3a3 3 0 0 0 5.1 2.1M9 4.5A3 3 0 0 1 15 6v4M5 11a7 7 0 0 0 12 5M19 11a7 7 0 0 1-.5 2.6M12 18v3M8 21h8" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-speaker", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-speaker-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM16 9l6 6M22 9l-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-close", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m6 6 12 12M18 6 6 18" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-ellipsis", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "5", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "19", cy: "12", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-voice", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 10v4M8 5v14M12 8v8M16 3v18M20 9v6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-mic-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m3 3 18 18M9 9v3a3 3 0 0 0 5.1 2.1M9 4.5A3 3 0 0 1 15 6v4M5 11a7 7 0 0 0 12 5M19 11a7 7 0 0 1-.5 2.6M12 18v3M8 21h8" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-speaker", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-speaker-off", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 5-6 4H2v6h3l6 4zM16 9l6 6M22 9l-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-close", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m6 6 12 12M18 6 6 18" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-ellipsis", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "5", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "19", cy: "12", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-gear", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.2 2.2M16.9 16.9l2.2 2.2M19.1 4.9l-2.2 2.2M7.1 16.9l-2.2 2.2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-gear", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.2 2.2M16.9 16.9l2.2 2.2M19.1 4.9l-2.2 2.2M7.1 16.9l-2.2 2.2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-search", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "11", cy: "11", r: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m20 20-4.35-4.35" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-search", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20 20-4.35-4.35" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-pin", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m14 4 6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M11 7l6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m8 10 6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M6 12l6 6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m11 13-7 7" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-pin", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m14 4 6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M11 7l6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m8 10 6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 12l6 6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m11 13-7 7" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-star", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-graph", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "6", cy: "6", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "18", cy: "8", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "10", cy: "18", r: "2.2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M8.2 6.4 15.8 7.6M6.7 8.1l2.6 7.8M16.6 9.7l-5.2 6.6" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-star", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-graph", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "6", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "8", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "10", cy: "18", r: "2.2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M8.2 6.4 15.8 7.6M6.7 8.1l2.6 7.8M16.6 9.7l-5.2 6.6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-lanes", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 6h4.25M10.75 6H21M3 12h10.25M16.75 12H21M3 18h2.25M8.75 18H21" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "9", cy: "6", r: "1.75" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "12", r: "1.75" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "7", cy: "18", r: "1.75" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-lanes", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 6h4.25M10.75 6H21M3 12h10.25M16.75 12H21M3 18h2.25M8.75 18H21" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "6", r: "1.75" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "1.75" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "7", cy: "18", r: "1.75" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-clusters", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "8.5", cy: "9", r: "4.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "16", cy: "15.5", r: "4.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-clusters", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8.5", cy: "9", r: "4.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "16", cy: "15.5", r: "4.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-tree", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "6", cy: "5", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M6 7v11h7M6 12h7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "12", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "18", r: "2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-tree", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "5", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 7v11h7M6 12h7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "18", r: "2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-list", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 6h11M9 12h11M9 18h11" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "4.5", cy: "6", r: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "4.5", cy: "12", r: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "4.5", cy: "18", r: "1" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-list", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 6h11M9 12h11M9 18h11" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "6", r: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "12", r: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "4.5", cy: "18", r: "1" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-fit", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-zoom-in", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m20.5 20.5-4.9-4.9M11 8.5v5M8.5 11h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-fit", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 9V5h4M20 9V5h-4M4 15v4h4M20 15v4h-4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-zoom-in", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20.5 20.5-4.9-4.9M11 8.5v5M8.5 11h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-zoom-out", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m20.5 20.5-4.9-4.9M8.5 11h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-zoom-out", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "11", cy: "11", r: "6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m20.5 20.5-4.9-4.9M8.5 11h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-minimap", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "12", y: "11", width: "6", height: "5", rx: "1" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-minimap", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "12", y: "11", width: "6", height: "5", rx: "1" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-filter", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 6h16M7 12h10M10 18h4" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-calendar", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 10h16M9 3v4M15 3v4" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-filter", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h16M7 12h10M10 18h4" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-calendar", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 10h16M9 3v4M15 3v4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-memory", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("ellipse", { cx: "12", cy: "6", rx: "7", ry: "2.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-memory", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("ellipse", { cx: "12", cy: "6", rx: "7", ry: "2.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 6v12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V6M5 12c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-route", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "9", width: "6", height: "6", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 12h6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "18", cy: "12", r: "2.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-route", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "9", width: "6", height: "6", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 12h6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "12", r: "2.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-flag", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M5 21V4M5 4h11l-2 4 2 4H5" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-link", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-arrow-right", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M5 12h14M13 6l6 6-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-expand", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-collapse", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M19 10h-5V5M14 10l6-6M5 14h5v5M10 14l-6 6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-warning", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 4 21.5 20h-19z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 10v4M12 17h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-flag", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 21V4M5 4h11l-2 4 2 4H5" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-link", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-arrow-right", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 12h14M13 6l6 6-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-expand", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M15 4h5v5M20 4l-6 6M9 20H4v-5M4 20l6-6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-collapse", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M19 10h-5V5M14 10l6-6M5 14h5v5M10 14l-6 6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-warning", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 4 21.5 20h-19z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 10v4M12 17h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-alert", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 3 9 9-9 9-9-9z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 8.5V13M12 16h.01" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-alert", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 9 9-9 9-9-9z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8.5V13M12 16h.01" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-person", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "8", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4.5 20a7.5 7.5 0 0 1 15 0" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-person", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "8", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4.5 20a7.5 7.5 0 0 1 15 0" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-minus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M5 12h14" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-chat", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 5h16v11H9l-5 4z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-grip", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "9", cy: "6", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "6", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "9", cy: "12", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "12", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "9", cy: "18", r: "0.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "15", cy: "18", r: "0.6" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-minus", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M5 12h14" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-chat", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 5h16v11H9l-5 4z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-grip", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "6", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "6", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "12", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "12", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "9", cy: "18", r: "0.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "15", cy: "18", r: "0.6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-split-right", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 5v14" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-split-right", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 5v14" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-split-down", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 12h18" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-split-down", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h18" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-sun", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-sun", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-moon", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-k-preference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-k-fact", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "12", r: "1.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-moon", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-preference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2 6.4 20.2l1.1-6.2L3 9.6l6.2-.9L12 3z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-k-fact", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "12", r: "1.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-k-gotcha", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 4.5 20.5 19.5h-17z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-k-procedure", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 6h8M8 12h8M12 18h8" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-k-relationship", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "6", cy: "12", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "18", cy: "12", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 12h6" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-gotcha", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 4.5 20.5 19.5h-17z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-procedure", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 6h8M8 12h8M12 18h8" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-k-relationship", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "6", cy: "12", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "18", cy: "12", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 12h6" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-k-open-loop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-k-reference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M7 4h10v16l-5-3.5L7 20z" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-topology", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "12", cy: "5", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "5", cy: "18", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "19", cy: "18", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M11 6.8 6 16.2M13 6.8l5 9.4M7 18h10" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-open-loop", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-k-reference", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M7 4h10v16l-5-3.5L7 20z" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-topology", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "12", cy: "5", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "5", cy: "18", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "19", cy: "18", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M11 6.8 6 16.2M13 6.8l5 9.4M7 18h10" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-today", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 19h18M7 19a5 5 0 0 1 10 0M12 8v2.5M5.6 11.6l1.6 1.6M18.4 11.6l-1.6 1.6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-approvals", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m8.5 12 2.5 2.5 4.5-5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-today", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 19h18M7 19a5 5 0 0 1 10 0M12 8v2.5M5.6 11.6l1.6 1.6M18.4 11.6l-1.6 1.6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-approvals", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m8.5 12 2.5 2.5 4.5-5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-roster", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "8", cy: "8.5", r: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 19a5 5 0 0 1 10 0M15.5 8h5M15.5 12h5M15.5 16h3.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-roster", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "8.5", r: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 19a5 5 0 0 1 10 0M15.5 8h5M15.5 12h5M15.5 16h3.5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-routing", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 12h6l4-5h7M13 17h7M9 12l4 5M17 4l3 3-3 3M17 14l3 3-3 3" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-logs", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M4 4v16M8 7h12M8 12h8M8 17h10" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("symbol", { id: "i-health", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M3 12h4l2-5 4 10 2-5h6" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-access", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("circle", { cx: "8", cy: "15", r: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "m10.8 12.2 9.2-9.2M17 6l3 3M14.5 8.5l2 2" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-routing", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h6l4-5h7M13 17h7M9 12l4 5M17 4l3 3-3 3M17 14l3 3-3 3" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-logs", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M4 4v16M8 7h12M8 12h8M8 17h10" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("symbol", { id: "i-health", viewBox: "0 0 24 24", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M3 12h4l2-5 4 10 2-5h6" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-access", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { cx: "8", cy: "15", r: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m10.8 12.2 9.2-9.2M17 6l3 3M14.5 8.5l2 2" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-workgraph", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "3", y: "4", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "15", y: "4", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "9", y: "15", width: "6", height: "5", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M6 9v1.5a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9M12 12.5V15" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-workgraph", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "3", y: "4", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "15", y: "4", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "9", y: "15", width: "6", height: "5", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M6 9v1.5a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9M12 12.5V15" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-workorders", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M9 5V3h6v2M8 11h8M8 15h5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-workorders", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { x: "4", y: "5", width: "16", height: "15", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M9 5V3h6v2M8 11h8M8 15h5" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime94.jsxs)("symbol", { id: "i-schedules", viewBox: "0 0 24 24", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6M20 4v3h-3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("path", { d: "M12 8v4l2.5 1.5" })
+    /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("symbol", { id: "i-schedules", viewBox: "0 0 24 24", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M20 12a8 8 0 1 1-2.3-5.6M20 4v3h-3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M12 8v4l2.5 1.5" })
     ] })
   ] });
 }
@@ -71915,9 +72496,9 @@ function Icon({
   label: label2
 }) {
   if (label2) {
-    return /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("svg", { className, role: "img", "aria-label": label2, children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("use", { href: "#".concat(name2) }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { className, role: "img", "aria-label": label2, children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("use", { href: "#".concat(name2) }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("svg", { className, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime94.jsx)("use", { href: "#".concat(name2) }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { className, "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("use", { href: "#".concat(name2) }) });
 }
 
 // src/lib/identity-log.ts
@@ -73214,7 +73795,7 @@ function frameSentence(classified, nameOf) {
 }
 
 // src/lib/activity-ledger.ts
-var import_react65 = __toESM(require("react"));
+var import_react67 = __toESM(require("react"));
 var LEDGER_WINDOW_MS = 24 * 60 * 60 * 1e3;
 var LEDGER_BUCKET_MS = 6e4;
 var MAX_BUCKETS = LEDGER_WINDOW_MS / LEDGER_BUCKET_MS;
@@ -74042,22 +74623,22 @@ function createActivityLedger(options = {}) {
   return new Ledger(options);
 }
 var EMPTY_LEDGER = createActivityLedger({ notifyMs: 0 });
-var ActivityLedgerContext = import_react65.default.createContext(EMPTY_LEDGER);
+var ActivityLedgerContext = import_react67.default.createContext(EMPTY_LEDGER);
 function ActivityLedgerProvider({ ledger, children }) {
-  return import_react65.default.createElement(ActivityLedgerContext.Provider, { value: ledger }, children);
+  return import_react67.default.createElement(ActivityLedgerContext.Provider, { value: ledger }, children);
 }
 function useActivityLedger(options = {}) {
-  const source = import_react65.default.useContext(ActivityLedgerContext);
+  const source = import_react67.default.useContext(ActivityLedgerContext);
   const ledger = options.paused ? EMPTY_LEDGER : source;
-  const version2 = import_react65.default.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
-  const [nowMs, setNowMs] = import_react65.default.useState(() => Date.now());
+  const version2 = import_react67.default.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
+  const [nowMs, setNowMs] = import_react67.default.useState(() => Date.now());
   const tickMs = options.paused ? void 0 : options.tickMs;
-  import_react65.default.useEffect(() => {
+  import_react67.default.useEffect(() => {
     if (!tickMs || tickMs <= 0) return void 0;
     const timer3 = setInterval(() => setNowMs(Date.now()), tickMs);
     return () => clearInterval(timer3);
   }, [tickMs]);
-  return import_react65.default.useMemo(() => ({
+  return import_react67.default.useMemo(() => ({
     version: version2,
     nowMs: Math.max(nowMs, Date.now()),
     identities: () => ledger.identities(),
@@ -74072,7 +74653,7 @@ function useActivityLedger(options = {}) {
 }
 
 // ../packages/console-components/src/viz/charts/swimlanes.tsx
-var import_react66 = require("react");
+var import_react68 = require("react");
 
 // ../packages/console-components/src/viz/charts/swimlane-layout.ts
 var MESSAGES = "__messages";
@@ -74142,15 +74723,15 @@ function toolTickXs(ticks, scale, start2, end) {
 }
 
 // ../packages/console-components/src/viz/charts/swimlanes.tsx
-var import_jsx_runtime95 = require("react/jsx-runtime");
+var import_jsx_runtime96 = require("react/jsx-runtime");
 var PROBLEMS = "__problems";
 var AXIS_H = 20;
 var HIT_PX2 = 6;
 var NO_ITEMS = [];
 function useElementWidth(fallback) {
-  const ref = (0, import_react66.useRef)(null);
-  const [width, setWidth] = (0, import_react66.useState)(fallback);
-  (0, import_react66.useEffect)(() => {
+  const ref = (0, import_react68.useRef)(null);
+  const [width, setWidth] = (0, import_react68.useState)(fallback);
+  (0, import_react68.useEffect)(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const read = () => {
@@ -74201,15 +74782,15 @@ function Swimlanes({
   testId
 }) {
   const [rootRef, measured2] = useElementWidth(defaultWidth);
-  const svgRef = (0, import_react66.useRef)(null);
-  const [active, setActive] = (0, import_react66.useState)(null);
-  const [focusId, setFocusId] = (0, import_react66.useState)(null);
+  const svgRef = (0, import_react68.useRef)(null);
+  const [active, setActive] = (0, import_react68.useState)(null);
+  const [focusId, setFocusId] = (0, import_react68.useState)(null);
   const tid = (part2, id) => testIdPrefix ? "".concat(testIdPrefix, "-").concat(part2).concat(id === void 0 ? "" : ":".concat(id)) : void 0;
   const labelWidth = preferredWidth === "auto" ? Math.min(196, Math.max(104, Math.floor(measured2 * 0.26)), Math.max(124, 38 + 7 * Math.max(0, ...lanes.map((lane) => typeof lane.label === "string" ? lane.label.length : 16)))) : preferredWidth;
   const plotW = Math.max(100, measured2 - labelWidth);
   const messageRow = links.length > Math.max(8, plotW / 34) || links.some((link3) => link3.from === link3.to);
   const showProblems = Boolean(problems && problems.length > 0);
-  const rows2 = (0, import_react66.useMemo)(() => {
+  const rows2 = (0, import_react68.useMemo)(() => {
     const list5 = [];
     if (showProblems) list5.push({ id: PROBLEMS, lane: null });
     if (messageRow) list5.push({ id: MESSAGES, lane: null });
@@ -74217,7 +74798,7 @@ function Swimlanes({
     return list5;
   }, [lanes, showProblems, messageRow]);
   const problemsH = Math.round(laneHeight * 0.8);
-  const rowTop = (0, import_react66.useMemo)(() => {
+  const rowTop = (0, import_react68.useMemo)(() => {
     const tops = /* @__PURE__ */ new Map();
     let y4 = AXIS_H;
     for (const row of rows2) {
@@ -74228,13 +74809,13 @@ function Swimlanes({
   }, [rows2, laneHeight, problemsH]);
   const height = AXIS_H + rows2.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
-  const scale = (0, import_react66.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
+  const scale = (0, import_react68.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
   const nowMs = now3 ?? end;
   const marker = nowMarker(scale, nowMs);
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 19 && tick.x < plotW - 19 && (!marker || Math.abs(marker.x - tick.x) > 46));
-  const laneIds = (0, import_react66.useMemo)(() => new Set(lanes.map((lane) => lane.id)), [lanes]);
-  const folded = (0, import_react66.useMemo)(() => new Set(lanes.filter((lane) => lane.folded).map((lane) => lane.id)), [lanes]);
-  const placed = (0, import_react66.useMemo)(() => {
+  const laneIds = (0, import_react68.useMemo)(() => new Set(lanes.map((lane) => lane.id)), [lanes]);
+  const folded = (0, import_react68.useMemo)(() => new Set(lanes.filter((lane) => lane.folded).map((lane) => lane.id)), [lanes]);
+  const placed = (0, import_react68.useMemo)(() => {
     const out = [];
     for (const span2 of spans) {
       if (!laneIds.has(span2.lane)) continue;
@@ -74257,7 +74838,7 @@ function Swimlanes({
     const order2 = new Map(rows2.map((row, index3) => [row.id, index3]));
     return out.sort((a2, b2) => order2.get(a2.lane) - order2.get(b2.lane) || a2.t - b2.t || (a2.item.id < b2.item.id ? -1 : 1));
   }, [spans, links, marks, problems, showProblems, messageRow, laneIds, rows2, start2, end, plotW, laneHeight]);
-  const { byId, byLane } = (0, import_react66.useMemo)(() => {
+  const { byId, byLane } = (0, import_react68.useMemo)(() => {
     const byId2 = /* @__PURE__ */ new Map();
     const byLane2 = /* @__PURE__ */ new Map();
     for (const entry of placed) {
@@ -74271,7 +74852,7 @@ function Swimlanes({
   const tabStop = focusId && byId.has(focusId) ? focusId : placed[0]?.item.id ?? null;
   const spanEnd = (span2) => scale.x(span2.end ?? Math.min(nowMs, end));
   const combineTurns = Boolean(onSelectGroup);
-  const { painted, groups } = (0, import_react66.useMemo)(
+  const { painted, groups } = (0, import_react68.useMemo)(
     () => groupLaneMarks(placed, byLane, folded, scale, nowMs, combineTurns),
     [placed, byLane, folded, scale, nowMs, combineTurns]
   );
@@ -74281,7 +74862,7 @@ function Swimlanes({
     else if (item.kind === "link" && group && group.length > 1) onSelect?.({ ...item, count: group.length });
     else onSelect?.(item);
   };
-  const bars = (0, import_react66.useMemo)(() => {
+  const bars = (0, import_react68.useMemo)(() => {
     const visible = new Set(painted.map((entry) => entry.item.id));
     const extra = [];
     for (const id of [selectedId, tabStop]) {
@@ -74343,8 +74924,8 @@ function Swimlanes({
     }
     return bestDistance <= HIT_PX2 ? best : null;
   };
-  const requestedFocus = (0, import_react66.useRef)(null);
-  (0, import_react66.useLayoutEffect)(() => {
+  const requestedFocus = (0, import_react68.useRef)(null);
+  (0, import_react68.useLayoutEffect)(() => {
     if (!requestedFocus.current || requestedFocus.current !== tabStop) return;
     requestedFocus.current = null;
     svgRef.current?.querySelector('[data-item][tabindex="0"]')?.focus({ preventScroll: true });
@@ -74417,19 +74998,19 @@ function Swimlanes({
     const x3 = Math.round(at) + 0.5;
     const source = rowCenter(link3.from);
     const target = rowCenter(link3.to);
-    if (source === target) return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { className: "cc-lanes__link-end", cx: x3, cy: source, r: 4 });
+    if (source === target) return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { className: "cc-lanes__link-end", cx: x3, cy: source, r: 4 });
     const sign = target > source ? 1 : -1;
     const gap = Math.min(7, laneHeight / 4);
     const y0 = source + sign * gap;
     const y1 = target - sign * gap;
     const wing = y1 - 3 * sign;
     const alignRight = x3 + 24 > plotW;
-    return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(import_jsx_runtime95.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__link-hit", x1: x3, x2: x3, y1: y0, y2: y1 }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__link", x1: x3, x2: x3, y1: y0, y2: y1 }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { className: "cc-lanes__link-end", cx: x3, cy: y0, r: 1.5 }),
-      /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { className: "cc-lanes__chevron", d: "M".concat(x3 - 3, " ").concat(wing, "L").concat(x3, " ").concat(y1, "L").concat(x3 + 3, " ").concat(wing) }),
-      count3 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("text", { className: "cc-lanes__count", x: x3 + (alignRight ? -5 : 5), textAnchor: alignRight ? "end" : "start", y: y0 + sign * (laneHeight / 2 - gap) + 3, children: count3 }) : null
+    return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(import_jsx_runtime96.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__link-hit", x1: x3, x2: x3, y1: y0, y2: y1 }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__link", x1: x3, x2: x3, y1: y0, y2: y1 }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { className: "cc-lanes__link-end", cx: x3, cy: y0, r: 1.5 }),
+      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("path", { className: "cc-lanes__chevron", d: "M".concat(x3 - 3, " ").concat(wing, "L").concat(x3, " ").concat(y1, "L").concat(x3 + 3, " ").concat(wing) }),
+      count3 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("text", { className: "cc-lanes__count", x: x3 + (alignRight ? -5 : 5), textAnchor: alignRight ? "end" : "start", y: y0 + sign * (laneHeight / 2 - gap) + 3, children: count3 }) : null
     ] });
   }
   const activeEntry = active ? byId.get(active) : void 0;
@@ -74438,7 +75019,7 @@ function Swimlanes({
   const activeCell = activeEntry && groups.get(activeEntry.item.id)?.cell;
   const tooltipX = labelWidth + (activeCell ? activeCell.x + activeCell.width / 2 : activeEntry ? activeEntry.x : 0);
   const tooltipY = activeEntry ? activeEntry.y - 6 : 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -74446,18 +75027,18 @@ function Swimlanes({
       "data-testid": testId ?? tid("swimlanes"),
       style: { height, "--_cc-lanes-label-w": "".concat(labelWidth, "px") },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("div", { className: "cc-lanes__labels", "aria-hidden": false, children: rows2.map((row) => {
+        /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { className: "cc-lanes__labels", "aria-hidden": false, children: rows2.map((row) => {
           const top = rowTop.get(row.id) ?? 0;
           const h2 = row.id === PROBLEMS ? problemsH : laneHeight;
           if (row.id === MESSAGES) {
-            return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("div", { className: "cc-lanes__label cc-lanes__label--messages", style: { top, height: h2 }, "data-testid": tid("lane", "messages"), children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("span", { className: "cc-lanes__label-text", children: "Messages" }) }, row.id);
+            return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { className: "cc-lanes__label cc-lanes__label--messages", style: { top, height: h2 }, "data-testid": tid("lane", "messages"), children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "cc-lanes__label-text", children: "Messages" }) }, row.id);
           }
           if (row.id === PROBLEMS) {
-            return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("div", { className: "cc-lanes__label cc-lanes__label--problems", style: { top, height: h2 }, "data-testid": tid("lane", "problems"), children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("span", { className: "cc-lanes__label-text", children: problemsLabel }) }, row.id);
+            return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { className: "cc-lanes__label cc-lanes__label--problems", style: { top, height: h2 }, "data-testid": tid("lane", "problems"), children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "cc-lanes__label-text", children: problemsLabel }) }, row.id);
           }
           const lane = row.lane;
           const words3 = lane.title ?? (typeof lane.label === "string" ? lane.label : void 0);
-          return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(
             "div",
             {
               className: cx(
@@ -74472,14 +75053,14 @@ function Swimlanes({
               "data-testid": tid("lane", lane.id),
               "data-live": lane.live ? "true" : void 0,
               children: [
-                lane.live ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(StatusMark, { tone: "live", className: "cc-lanes__live" }) : null,
-                lane.onActivate ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("button", { type: "button", className: "cc-lanes__label-btn", onClick: lane.onActivate, "aria-label": lane.activateLabel, children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("span", { className: "cc-lanes__label-text", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(NumberedName, { children: lane.label }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("span", { className: "cc-lanes__label-text", children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(NumberedName, { children: lane.label }) })
+                lane.live ? /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(StatusMark, { tone: "live", className: "cc-lanes__live" }) : null,
+                lane.onActivate ? /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("button", { type: "button", className: "cc-lanes__label-btn", onClick: lane.onActivate, "aria-label": lane.activateLabel, children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "cc-lanes__label-text", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(NumberedName, { children: lane.label }) }) }) : /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "cc-lanes__label-text", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(NumberedName, { children: lane.label }) })
               ]
             },
             row.id
           );
         }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(
           "svg",
           {
             ref: svgRef,
@@ -74508,16 +75089,16 @@ function Swimlanes({
             children: [
               rows2.map((row) => {
                 const top = rowTop.get(row.id) ?? 0;
-                return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__rule", x1: 0, x2: plotW, y1: top + 0.5, y2: top + 0.5 }, "rule:".concat(row.id));
+                return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__rule", x1: 0, x2: plotW, y1: top + 0.5, y2: top + 0.5 }, "rule:".concat(row.id));
               }),
-              /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__rule", x1: 0, x2: plotW, y1: height - 1.5, y2: height - 1.5 }),
-              ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("g", { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__grid", x1: tick.x, x2: tick.x, y1: AXIS_H - 4, y2: height - 2 }),
-                /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("text", { className: "cc-viz-tick", x: tick.x, y: AXIS_H - 8, textAnchor: "middle", children: tick.label })
+              /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__rule", x1: 0, x2: plotW, y1: height - 1.5, y2: height - 1.5 }),
+              ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("g", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__grid", x1: tick.x, x2: tick.x, y1: AXIS_H - 4, y2: height - 2 }),
+                /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("text", { className: "cc-viz-tick", x: tick.x, y: AXIS_H - 8, textAnchor: "middle", children: tick.label })
               ] }, "tick:".concat(tick.t))),
-              marker ? /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("g", { className: "cc-lanes__now", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { x1: marker.x, x2: marker.x, y1: AXIS_H - 4, y2: height - 2 }),
-                /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("text", { className: "cc-viz-tick", x: Math.min(plotW - 2, marker.x + 3), y: AXIS_H - 8, textAnchor: marker.x > plotW - 30 ? "end" : "start", children: "now" })
+              marker ? /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("g", { className: "cc-lanes__now", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { x1: marker.x, x2: marker.x, y1: AXIS_H - 4, y2: height - 2 }),
+                /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("text", { className: "cc-viz-tick", x: Math.min(plotW - 2, marker.x + 3), y: AXIS_H - 8, textAnchor: marker.x > plotW - 30 ? "end" : "start", children: "now" })
               ] }) : null,
               bars.map(({ item, lane, x: x3, y: y4 }) => {
                 if (item.kind !== "span") return null;
@@ -74529,8 +75110,8 @@ function Swimlanes({
                 const level = Math.min(4, Math.floor(Math.log2(items.length)));
                 if (folded.has(lane)) {
                   const h2 = 5 + level * 2;
-                  return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("g", { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("g", { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
                       "rect",
                       {
                         ...props,
@@ -74543,7 +75124,7 @@ function Swimlanes({
                         rx: 1.5
                       }
                     ),
-                    mixedFailure && /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(
+                    mixedFailure && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
                       "rect",
                       {
                         className: "cc-lanes__failure",
@@ -74562,11 +75143,11 @@ function Swimlanes({
                 const width = cell?.width ?? Math.max(MIN_BAR, endX - left);
                 const barH = cell ? 6 + 2 * level : brief ? 8 : Math.max(8, Math.round(laneHeight * 0.36));
                 const ticks2 = cell ? NO_ITEMS : toolTickXs(span2.ticks, scale, left, endX);
-                return /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)("g", { ...props, "data-state": state, "data-volume": cell ? level : void 0, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { className: "cc-lanes__span", x: left, y: y4 - barH / 2, width, height: barH, rx: 1.5 }),
-                  mixedFailure && /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { className: "cc-lanes__failure", x: left, y: y4 - barH / 2, width, height: 3, rx: 1 }),
-                  ticks2.map((tx) => /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("line", { className: "cc-lanes__tick", x1: tx, x2: tx, y1: y4 - barH / 2, y2: y4 + barH / 2 }, tx)),
-                  state === "live" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("circle", { className: "cc-lanes__live-end", cx: items.length > 1 ? scale.x(Math.min(nowMs, end)) : endX, cy: y4, r: 3.5 }) : null
+                return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("g", { ...props, "data-state": state, "data-volume": cell ? level : void 0, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { className: "cc-lanes__span", x: left, y: y4 - barH / 2, width, height: barH, rx: 1.5 }),
+                  mixedFailure && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { className: "cc-lanes__failure", x: left, y: y4 - barH / 2, width, height: 3, rx: 1 }),
+                  ticks2.map((tx) => /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("line", { className: "cc-lanes__tick", x1: tx, x2: tx, y1: y4 - barH / 2, y2: y4 + barH / 2 }, tx)),
+                  state === "live" ? /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("circle", { className: "cc-lanes__live-end", cx: items.length > 1 ? scale.x(Math.min(nowMs, end)) : endX, cy: y4, r: 3.5 }) : null
                 ] }, item.id);
               }),
               bars.map(({ item, x: x3, y: y4 }) => {
@@ -74575,15 +75156,15 @@ function Swimlanes({
                 const count3 = items.length;
                 if (cell) {
                   const h2 = Math.min(laneHeight - 7, 5 + Math.round(4 * Math.log2(count3)));
-                  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("g", { ...common(item, "link"), children: /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("rect", { className: "cc-lanes__volume", x: cell.x, y: y4 + laneHeight / 2 - 4 - h2, width: cell.width, height: h2, rx: 1.5 }) }, item.id);
+                  return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("g", { ...common(item, "link"), children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("rect", { className: "cc-lanes__volume", x: cell.x, y: y4 + laneHeight / 2 - 4 - h2, width: cell.width, height: h2, rx: 1.5 }) }, item.id);
                 }
-                return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("g", { ...common(item, "link"), children: connector(item.link, x3, count3) }, item.id);
+                return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("g", { ...common(item, "link"), children: connector(item.link, x3, count3) }, item.id);
               }),
               bars.map(({ item, x: x3, y: y4 }) => {
                 if (item.kind !== "mark" && item.kind !== "problem") return null;
                 const mark2 = item.mark;
                 const props = common(item, item.kind);
-                return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(
+                return /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
                   "path",
                   {
                     ...props,
@@ -74595,11 +75176,11 @@ function Swimlanes({
                   item.id
                 );
               }),
-              messageRow && route && /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("g", { className: "cc-lanes__trace", "aria-hidden": "true", pointerEvents: "none", children: connector(route, scale.x(route.at), 1) })
+              messageRow && route && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("g", { className: "cc-lanes__trace", "aria-hidden": "true", pointerEvents: "none", children: connector(route, scale.x(route.at), 1) })
             ]
           }
         ),
-        activeEntry ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)(ChartTooltip, { x: tooltipX, y: tooltipY, width: measured2, className: tooltipY < 70 ? "is-below" : void 0, children: itemLabel(activeEntry.item) }) : null
+        activeEntry ? /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(ChartTooltip, { x: tooltipX, y: tooltipY, width: measured2, className: tooltipY < 70 ? "is-below" : void 0, children: itemLabel(activeEntry.item) }) : null
       ]
     }
   );
@@ -75244,312 +75825,8 @@ function buildLaneModel(input) {
 
 // src/panels/activity/agent-picker.tsx
 var import_react69 = __toESM(require("react"));
-
-// src/panels/SearchPicker.tsx
-var import_react68 = __toESM(require("react"));
-
-// src/panels/activity/use-virtual-rows.ts
-var import_react67 = __toESM(require("react"));
-var INITIAL_ROWS = 48;
-function firstAfter(offsets, y4) {
-  let lo = 0;
-  let hi = offsets.length - 1;
-  while (lo < hi) {
-    const mid = lo + hi >> 1;
-    if (offsets[mid + 1] > y4) hi = mid;
-    else lo = mid + 1;
-  }
-  return lo;
-}
-function listOffset(scroller, list5) {
-  return list5 ? list5.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop : 0;
-}
-function VirtualRows({
-  items,
-  estimate: estimate2,
-  density,
-  scrollRef,
-  listRef,
-  overscanPx = 600,
-  apiRef,
-  initialRows = INITIAL_ROWS,
-  children
-}) {
-  const elements = import_react67.default.useRef(/* @__PURE__ */ new Map());
-  const observer = import_react67.default.useRef(null);
-  const callbacks = import_react67.default.useRef(/* @__PURE__ */ new Map());
-  const [version2, setVersion] = import_react67.default.useState(0);
-  const [viewport, setViewport] = import_react67.default.useState({ top: 0, height: 0, width: 0 });
-  const atEnd = import_react67.default.useRef(false);
-  import_react67.default.useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    let lastTop = NaN;
-    let lastWidth = 0;
-    let lastHeight = 0;
-    const read = () => {
-      const height = scroller.clientHeight;
-      const width = scroller.clientWidth;
-      if (!height || !width) return;
-      const top2 = scroller.scrollTop - listOffset(scroller, listRef?.current);
-      if (width === lastWidth && height === lastHeight && Math.abs(top2 - lastTop) < overscanPx / 3) return;
-      lastTop = top2;
-      lastHeight = height;
-      lastWidth = width;
-      setViewport({ top: top2, height, width });
-    };
-    const onScroll = () => {
-      atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
-      read();
-    };
-    read();
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    const resize2 = typeof ResizeObserver === "function" ? new ResizeObserver(read) : null;
-    resize2?.observe(scroller);
-    if (listRef?.current) resize2?.observe(listRef.current);
-    return () => {
-      scroller.removeEventListener("scroll", onScroll);
-      resize2?.disconnect();
-    };
-  }, [scrollRef, listRef, overscanPx]);
-  const heights = import_react67.default.useMemo(() => /* @__PURE__ */ new Map(), [viewport.width, density]);
-  import_react67.default.useEffect(() => {
-    if (typeof ResizeObserver !== "function" || !viewport.width) return;
-    const rows2 = new ResizeObserver((entries) => {
-      let changed = false;
-      for (const entry of entries) {
-        const element2 = entry.target;
-        const key = element2.dataset.virtualKey;
-        if (!key || elements.current.get(key) !== element2) continue;
-        const height = entry.borderBoxSize?.[0]?.blockSize ?? element2.getBoundingClientRect().height;
-        if (height > 0 && heights.get(key) !== height) {
-          heights.set(key, height);
-          changed = true;
-        }
-      }
-      if (changed) setVersion((value) => value + 1);
-    });
-    observer.current = rows2;
-    for (const element2 of elements.current.values()) rows2.observe(element2);
-    return () => {
-      rows2.disconnect();
-      observer.current = null;
-    };
-  }, [heights, viewport.width]);
-  const measureRef = import_react67.default.useCallback((key) => {
-    const existing = callbacks.current.get(key);
-    if (existing) return existing;
-    const callback = (element2) => {
-      const previous3 = elements.current.get(key);
-      if (previous3) observer.current?.unobserve(previous3);
-      if (element2) {
-        element2.dataset.virtualKey = key;
-        elements.current.set(key, element2);
-        callbacks.current.set(key, callback);
-        observer.current?.observe(element2);
-      } else {
-        elements.current.delete(key);
-        callbacks.current.delete(key);
-      }
-    };
-    return callback;
-  }, []);
-  import_react67.default.useEffect(() => {
-    if (heights.size <= Math.max(256, items.length)) return;
-    const keys2 = new Set(items.map((item) => item.key));
-    for (const key of heights.keys()) if (!keys2.has(key)) heights.delete(key);
-  }, [items, heights]);
-  const offsets = import_react67.default.useMemo(() => {
-    const result = [0];
-    for (const item of items) {
-      result.push(result[result.length - 1] + (heights.get(item.key) ?? estimate2(item)));
-    }
-    return result;
-  }, [items, heights, estimate2, version2]);
-  const count3 = items.length;
-  const total = offsets[count3];
-  import_react67.default.useLayoutEffect(() => {
-    const scroller = scrollRef.current;
-    if (atEnd.current && scroller && scroller.scrollTop > 0) scroller.scrollTop = scroller.scrollHeight;
-  }, [total, scrollRef]);
-  import_react67.default.useImperativeHandle(apiRef, () => ({
-    indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
-    scrollToIndex(index3, align = "start") {
-      const scroller = scrollRef.current;
-      if (!scroller || !count3) return;
-      const clamped = Math.max(0, Math.min(count3 - 1, index3));
-      const height = offsets[clamped + 1] - offsets[clamped];
-      const top2 = offsets[clamped] + listOffset(scroller, listRef?.current);
-      const target = align === "center" ? top2 - Math.max(0, (scroller.clientHeight - height) / 2) : top2;
-      scroller.scrollTop = Math.max(0, target);
-    }
-  }), [count3, offsets, scrollRef, listRef]);
-  const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
-  const start2 = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
-  const end = viewport.height > 0 ? Math.min(count3, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1) : Math.min(count3, initialRows);
-  return children({ start: start2, end, padTop: offsets[start2], padBottom: Math.max(0, total - offsets[end]), measureRef });
-}
-
-// src/panels/SearchPicker.tsx
-var import_jsx_runtime96 = require("react/jsx-runtime");
-var estimate = () => 44;
-function SearchPicker(props) {
-  const { caption, label: label2, value, reset, className, testId, searchIcon } = props;
-  const [open, setOpen] = import_react68.default.useState(false);
-  const anchor = import_react68.default.useRef(null);
-  const popupId = import_react68.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(import_jsx_runtime96.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(
-      Button,
-      {
-        ref: anchor,
-        variant: searchIcon ? "ghost" : "default",
-        size: "sm",
-        className,
-        "data-testid": testId,
-        "aria-label": value !== reset.key ? "".concat(label2, ", ").concat(caption) : label2,
-        title: value !== reset.key ? "".concat(label2, " \xB7 ").concat(caption) : label2,
-        "aria-expanded": open,
-        "aria-controls": open ? popupId : void 0,
-        "aria-haspopup": "dialog",
-        onClick: () => setOpen((current) => !current),
-        children: [
-          searchIcon && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(KitGlyph, { name: "search" }),
-          /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("span", { className: "search-picker__caption", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(NumberedName, { children: caption }) }),
-          !searchIcon && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(KitGlyph, { name: "chevron" })
-        ]
-      }
-    ),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
-      Popover,
-      {
-        id: popupId,
-        open,
-        anchorRef: anchor,
-        role: "dialog",
-        ariaLabel: label2,
-        onClose: () => setOpen(false),
-        width: 330,
-        className: "search-picker",
-        children: open && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(Choices, { ...props, onChange: (key) => {
-          props.onChange(key);
-          setOpen(false);
-          anchor.current?.focus({ preventScroll: true });
-        } })
-      }
-    )
-  ] });
-}
-function Choices({ choices, reset, noun, value, onChange }) {
-  const [query, setQuery] = import_react68.default.useState("");
-  const [highlighted, setHighlighted] = import_react68.default.useState(value);
-  const listId = import_react68.default.useId();
-  const api = import_react68.default.useRef(null);
-  const scroll = import_react68.default.useRef(null);
-  const options = import_react68.default.useMemo(choices, [choices]);
-  const matches = import_react68.default.useMemo(() => {
-    const words3 = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return words3.length ? options.filter((option) => words3.every((word) => (option.search ?? option.label.toLowerCase()).includes(word))) : [reset, ...options];
-  }, [options, query, reset]);
-  const index3 = Math.max(0, matches.findIndex((option) => option.key === highlighted));
-  const choose = (position3) => {
-    const key = matches[position3]?.key;
-    if (key !== void 0) onChange(key);
-  };
-  import_react68.default.useLayoutEffect(() => {
-    api.current?.scrollToIndex(index3, "center");
-  }, [index3, query]);
-  const keyDown = (event) => {
-    if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey) return;
-    let next;
-    switch (event.key) {
-      case "ArrowUp":
-        next = index3 - 1;
-        break;
-      case "ArrowDown":
-        next = index3 + 1;
-        break;
-      case "PageUp":
-        next = index3 - 5;
-        break;
-      case "PageDown":
-        next = index3 + 5;
-        break;
-      case "Home":
-        if (query) return;
-        next = 0;
-        break;
-      case "End":
-        if (query) return;
-        next = matches.length - 1;
-        break;
-      case "Enter":
-        event.preventDefault();
-        if (!event.repeat) choose(index3);
-        return;
-      default:
-        return;
-    }
-    event.preventDefault();
-    const target = Math.min(matches.length - 1, Math.max(0, next));
-    setHighlighted(matches[target]?.key ?? null);
-    if (target === index3) api.current?.scrollToIndex(index3, "center");
-  };
-  return /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(import_jsx_runtime96.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(
-      SearchField,
-      {
-        label: "Search ".concat(noun, "s"),
-        placeholder: noun === "agent" ? "Search by name, group or ID" : "Search groups",
-        autoComplete: "off",
-        value: query,
-        onChange: (text18) => {
-          setQuery(text18);
-          setHighlighted(null);
-        },
-        role: "combobox",
-        "aria-autocomplete": "list",
-        "aria-expanded": true,
-        "aria-controls": listId,
-        "aria-activedescendant": matches.length ? "".concat(listId, "-").concat(index3) : void 0,
-        onKeyDown: keyDown
-      }
-    ),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { className: "search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-label": noun === "agent" ? "Agents" : "Groups", children: /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(import_jsx_runtime96.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
-      matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)(
-        "div",
-        {
-          role: "option",
-          ref: measureRef(key),
-          id: "".concat(listId, "-").concat(i2 + start2),
-          "aria-selected": value === key,
-          "aria-posinset": i2 + start2 + 1,
-          "aria-setsize": matches.length,
-          className: i2 + start2 === index3 ? "is-active" : void 0,
-          onMouseDown: (event) => event.preventDefault(),
-          onClick: () => choose(i2 + start2),
-          title: key || void 0,
-          children: [
-            /* @__PURE__ */ (0, import_jsx_runtime96.jsxs)("span", { children: [
-              label2,
-              detail && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("small", { children: detail })
-            ] }),
-            count3 !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("small", { children: count3.toLocaleString() }),
-            value === key && /* @__PURE__ */ (0, import_jsx_runtime96.jsx)(KitGlyph, { name: "check" })
-          ]
-        },
-        key
-      )),
-      /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { "aria-hidden": "true", style: { height: padBottom } })
-    ] }) }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime96.jsx)("div", { role: "status", className: "search-picker__count", children: matches.length ? plural(query.trim() ? matches.length : options.length, noun) : "No matching ".concat(noun, "s") })
-  ] });
-}
-
-// src/panels/activity/agent-picker.tsx
 var import_jsx_runtime97 = require("react/jsx-runtime");
-var byName = new Intl.Collator(void 0, { numeric: true });
+var byName2 = new Intl.Collator(void 0, { numeric: true });
 function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused }) {
   const timeline = mode === "timeline";
   const choices = import_react69.default.useCallback(() => {
@@ -75564,7 +75841,7 @@ function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChan
       const label2 = nameOf(key);
       const group = agent?.group?.trim() || agent?.role?.trim() || "";
       return { key, label: label2, group, count: counts?.get(key), search: [label2, group, agent?.role, key].join(" ").toLowerCase() };
-    }).sort((a2, b2) => byName.compare(a2.label, b2.label) || byName.compare(a2.key, b2.key));
+    }).sort((a2, b2) => byName2.compare(a2.label, b2.label) || byName2.compare(a2.key, b2.key));
     return sorted.map((choice, i2) => ({
       ...choice,
       detail: sorted[i2 - 1]?.label === choice.label || sorted[i2 + 1]?.label === choice.label ? choice.key : choice.group
@@ -84506,7 +84783,10 @@ function RosterWindow({
         focused.current = cell ? positions[Number(cell.dataset.rosterIndex)]?.id ?? null : null;
       },
       onBlurCapture: (event) => {
-        if (event.relatedTarget && (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))) focused.current = null;
+        const view = event.currentTarget.ownerDocument.defaultView;
+        if (event.relatedTarget && view && (!(event.relatedTarget instanceof view.Node) || !event.currentTarget.contains(event.relatedTarget))) {
+          focused.current = null;
+        }
       },
       onScroll: (event) => {
         const top = event.currentTarget.scrollTop;
@@ -99356,8 +99636,8 @@ function sidebarAgentTitle(agent) {
   return title;
 }
 function compareAgentNames(a2, b2) {
-  const byName2 = AGENT_NAME_COLLATOR.compare(sidebarAgentTitle(a2), sidebarAgentTitle(b2));
-  if (byName2 !== 0) return byName2;
+  const byName3 = AGENT_NAME_COLLATOR.compare(sidebarAgentTitle(a2), sidebarAgentTitle(b2));
+  if (byName3 !== 0) return byName3;
   const aKey = sidebarAgentOrderKey(a2);
   const bKey = sidebarAgentOrderKey(b2);
   return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
@@ -107701,7 +107981,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "085c0f4cad4a".trim() : "";
+  const named = true ? "381800c7a862".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

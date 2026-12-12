@@ -45,7 +45,8 @@ function fallbackCopyTextToClipboard(text: string): boolean {
 
   const restoreFocus = document.activeElement === textarea;
   document.body.removeChild(textarea);
-  if (restoreFocus && previous instanceof HTMLElement && previous.isConnected) {
+  const view = document.defaultView;
+  if (restoreFocus && view && (previous instanceof view.HTMLElement || previous instanceof view.SVGElement) && previous.isConnected) {
     previous.focus({ preventScroll: true });
   }
 

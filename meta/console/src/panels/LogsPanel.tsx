@@ -53,7 +53,7 @@ import {
   type LogGroup,
   type LogLevel,
 } from "./activity/logs-model";
-import { VirtualRows, type VirtualRowsApi } from "./activity/use-virtual-rows";
+import { VirtualRows, type VirtualRowsApi } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import { ActivityAgentPicker } from "./activity/agent-picker";
 import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 

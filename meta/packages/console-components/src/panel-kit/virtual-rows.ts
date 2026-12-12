@@ -1,5 +1,5 @@
-// Keep viewport changes local to the list. Scrolling through events must
-// not rebuild the chart, header, filters or the open event inspector.
+// Keep viewport changes local to a measured list. Scrolling should not
+// rebuild the surrounding chart, header, filters or detail pane.
 import React from "react";
 
 /** A small first paint before ResizeObserver has measured the viewport. */

@@ -64,7 +64,7 @@ import {
 } from "./activity/story-model";
 import { ActivityAgentPicker } from "./activity/agent-picker";
 import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
-import { VirtualRows } from "./activity/use-virtual-rows";
+import { VirtualRows } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
 
 interface TimelinePanelProps {

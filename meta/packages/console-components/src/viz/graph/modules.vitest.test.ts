@@ -7,7 +7,7 @@ import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
 import { angleAt, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
 import { layoutGoalHeader } from "./goal-header";
 import { nodeToward, readingOrder } from "./keyboard";
-import { fitText, outwardSides, placeLabels } from "./labels";
+import { fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
 import { buildGraphModel, edgeIsDirected, highlightFor } from "./model";
 import { PARTICLES, admitMessages, easeTravel, travelMs, trimSeen } from "./particles";
 import { POSITION_CACHE_PREFIX, readMinimapHidden, readPositionCache, writeMinimapHidden, writePositionCache } from "./position-cache";
@@ -102,6 +102,8 @@ describe("labels", () => {
     expect(outwardSides(Math.PI / 2)[0]).toBe("below");
     const measure = (text: string) => text.length * 10;
     expect(fitText("Billing", 100, measure)).toBe("Billing");
+    expect(fitGroupLabel("Operations 029", 90, measure)).toBe("Oper… 029");
+    expect(fitGroupLabel("Operations 032", 30, measure)).toBe("032");
     const fitted = fitText("Publish the release", 100, measure);
     expect(fitted.endsWith("…")).toBe(true);
     expect(fitted.startsWith("Publish")).toBe(true);
@@ -308,7 +310,7 @@ describe("the canvas renderer", () => {
         return true;
       },
     }) as unknown as CanvasRenderingContext2D;
-    const model = buildGraphModel({ nodes: [node("a", { live: true }), node("b"), node("c", { kind: "helper" })], edges: [edge("a", "b", "wired")] });
+    const model = buildGraphModel({ nodes: [node("a", { live: true }), node("b"), node("c", { kind: "helper" })], edges: [edge("a", "b", "wired"), edge("a", "c", "wired")] });
     const boxes = new Map([
       ["a", { id: "a", x: 10, y: 10, w: 12, h: 12 }],
       ["b", { id: "b", x: 60, y: 10, w: 12, h: 12 }],
@@ -322,6 +324,7 @@ describe("the canvas renderer", () => {
     expect(drawn).toBe(3);
     expect(calls).toContain(`fillStyle=${VIZ_TOKEN_FALLBACKS.live}`);
     expect(calls).toContain(`strokeStyle=${VIZ_TOKEN_FALLBACKS.edge}`);
+    expect(calls).toContain(`strokeStyle=${VIZ_TOKEN_FALLBACKS.edgeStrong}`);
     expect(calls.filter((call) => call === "arc").length).toBeGreaterThanOrEqual(4);
     expect(nodeAtPoint(boxes, { tx: 0, ty: 0, scale: 1 }, 61, 11, 8, new Map())).toBe("b");
     expect(nodeAtPoint(boxes, { tx: 0, ty: 0, scale: 1 }, 160, 60, 8, new Map())).toBeNull();

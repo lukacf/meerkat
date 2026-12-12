@@ -9,7 +9,7 @@ import React from "react";
 import { estimateLaneLabelWidth } from "../layout/geometry";
 import type { ClusterBundle, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
 import { bundleWidth } from "./edge-geometry";
-import type { LabelPlacement } from "./labels";
+import { fitGroupLabel, type LabelPlacement } from "./labels";
 import { FlagGlyph, MarkGlyph, ProgressRingShape, StatusSquareShape, chevronPath, itemStatusOf } from "./marks";
 import type { GlyphState } from "./marks";
 import type { GraphClassNames, VizAttributes, VizEdge, VizMemoryState, VizNode, VizNodeBox, VizProgress, VizViewport } from "./types";
@@ -426,7 +426,9 @@ export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, l
 });
 
 /** Clusters: one line per group pair, then each group's label and count under its rings. */
-export function ClustersLayer({ clusters, bundles, hot }: {
+export function ClustersLayer({ clusters, bundles, hot, scale, measure }: {
+  scale: number;
+  measure: (text: string) => number;
   clusters: readonly PlacedCluster[];
   bundles: readonly ClusterBundle[];
   hot: ReadonlySet<string>;
@@ -434,7 +436,7 @@ export function ClustersLayer({ clusters, bundles, hot }: {
   const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
   const at = (value: number) => Math.round(value * 10) / 10;
   return (
-    <g className="cc-viz-clusters">
+    <g className={cx("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus")}>
       {bundles.map((bundle) => {
         const a = byId.get(bundle.from);
         const b = byId.get(bundle.to);
@@ -453,20 +455,36 @@ export function ClustersLayer({ clusters, bundles, hot }: {
           />
         );
       })}
-      {clusters.map((cluster) => {
-        const label = cluster.label ? cluster.label.toUpperCase() : "";
-        // A plate in the background colour: bundles pass under the label, not through it.
-        const plate = Math.max(estimateLaneLabelWidth(label), 8 * String(cluster.count).length) + 12;
+      {clusters.map((cluster, index) => {
+        // Clusters are in row order. Their labels keep a fixed font size
+        // through zoom, so fit each between its neighbours in screen px.
+        const prev = clusters[index - 1];
+        const next = clusters[index + 1];
+        const room = Math.min(
+          prev?.cy === cluster.cy ? cluster.cx - prev.cx : Infinity,
+          next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
+          2 * (cluster.r + 36),
+        ) * scale;
+        if (room < 22 || scale < 0.32) return null;
+        const full = cluster.label.toUpperCase();
+        const label = fitGroupLabel(full, Math.max(12, room - 16), measure);
+        const count = cluster.count.toLocaleString();
+        const twoLines = scale >= 0.56;
+        const plate = Math.max(measure(label), twoLines ? 8 * count.length : 0) + 10;
         return (
-          <g key={cluster.id} className="cc-viz-cluster" transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 14)})`}>
+          <g key={cluster.id} className={cx("cc-viz-cluster", hot.has(cluster.id) && "is-hot")}
+            transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 12 / scale)})`}>
+            <title>{cluster.label} · {count}</title>
             <g className="cc-viz-k">
-              <rect className="cc-viz-cluster__plate" x={-plate / 2} y={-11} width={plate} height={30} rx={3} />
+              <rect className="cc-viz-cluster__plate" x={-plate / 2} y={-11} width={plate} height={twoLines ? 29 : 16} rx={3} />
               <text className="cc-viz-cluster__label" textAnchor="middle" y={0}>
                 {label}
               </text>
-              <text className="cc-viz-cluster__count" textAnchor="middle" y={13}>
-                {cluster.count}
-              </text>
+              {twoLines && (
+                <text className="cc-viz-cluster__count" textAnchor="middle" y={13}>
+                  {count}
+                </text>
+              )}
             </g>
           </g>
         );
@@ -479,7 +497,9 @@ export function ClustersLayer({ clusters, bundles, hot }: {
  * Lane rules across the frame (drawn under the picture) or the lane labels
  * pinned to its left edge (drawn over it), in screen space.
  */
-export function LanesLayer({ part, lanes, viewport, width, compact, testIdOf }: {
+export function LanesLayer({ part, lanes, viewport, width, compact, inset, measure = estimateLaneLabelWidth, testIdOf }: {
+  inset?: number;
+  measure?: (text: string) => number;
   part: "rules" | "labels";
   lanes: readonly PlacedLane[];
   viewport: VizViewport;
@@ -509,7 +529,7 @@ export function LanesLayer({ part, lanes, viewport, width, compact, testIdOf }: 
         const y = compact ? top + 14 : lane.labelY * viewport.scale + viewport.ty + 3.5;
         return (
           <text key={lane.id} className="cc-viz-lane__label" x={16} y={Math.round(y)}>
-            {lane.label.toUpperCase()}
+            {inset ? fitGroupLabel(lane.label.toUpperCase(), Math.max(28, inset - 22), measure) : lane.label.toUpperCase()}
           </text>
         );
       })}

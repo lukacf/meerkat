@@ -1,7 +1,11 @@
 import React from "react";
-import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
-import { Button, KitGlyph, Popover, SearchField, plural } from "../../../packages/console-components/src/panel-kit";
-import { VirtualRows, type VirtualRowsApi } from "./activity/use-virtual-rows";
+import { NumberedName } from "./numbered-name";
+import { Button } from "./button";
+import { KitGlyph } from "./glyphs";
+import { Popover } from "./popover";
+import { SearchField } from "./toolbar";
+import { plural } from "./format";
+import { VirtualRows, type VirtualRowsApi } from "./virtual-rows";
 
 interface Choice {
   key: string;
@@ -15,7 +19,8 @@ interface Props {
   noun: "agent" | "group";
   label: string;
   caption: string;
-  reset: Choice;
+  /** Omit for a finder that opens a result without filtering. */
+  reset?: Choice;
   /** Build the directory only when someone opens the picker. */
   choices: () => readonly Choice[];
   value: string;
@@ -41,20 +46,20 @@ export function SearchPicker(props: Props) {
         size="sm"
         className={className}
         data-testid={testId}
-        aria-label={value !== reset.key ? `${label}, ${caption}` : label}
-        title={value !== reset.key ? `${label} · ${caption}` : label}
+        aria-label={reset && value !== reset.key ? `${label}, ${caption}` : label}
+        title={reset && value !== reset.key ? `${label} · ${caption}` : label}
         aria-expanded={open}
         aria-controls={open ? popupId : undefined}
         aria-haspopup="dialog"
         onClick={() => setOpen(current => !current)}
       >
         {searchIcon && <KitGlyph name="search" />}
-        <span className="search-picker__caption"><NumberedName>{caption}</NumberedName></span>
+        <span className="cc-search-picker__caption"><NumberedName>{caption}</NumberedName></span>
         {!searchIcon && <KitGlyph name="chevron" />}
       </Button>
       <Popover
         id={popupId} open={open} anchorRef={anchor} role="dialog" ariaLabel={label}
-        onClose={() => setOpen(false)} width={330} className="search-picker"
+        onClose={() => setOpen(false)} width={330} className="cc-search-picker"
       >
         {open && <Choices {...props} onChange={key => {
           props.onChange(key);
@@ -77,7 +82,7 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     return words.length
       ? options.filter(option => words.every(word => (option.search ?? option.label.toLowerCase()).includes(word)))
-      : [reset, ...options];
+      : reset ? [reset, ...options] : options;
   }, [options, query, reset]);
   const index = Math.max(0, matches.findIndex(option => option.key === highlighted));
   const choose = (position: number) => {
@@ -118,7 +123,7 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
         aria-controls={listId} aria-activedescendant={matches.length ? `${listId}-${index}` : undefined}
         onKeyDown={keyDown}
       />
-      <div className="search-picker__choices" id={listId} ref={scroll} role="listbox" aria-label={noun === "agent" ? "Agents" : "Groups"}>
+      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-label={noun === "agent" ? "Agents" : "Groups"}>
         <VirtualRows items={matches} estimate={estimate} density="picker" scrollRef={scroll} apiRef={api} overscanPx={180}>
           {({ start, end, padTop, padBottom, measureRef }) => (
             <>
@@ -129,7 +134,7 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
                   aria-selected={value === key} aria-posinset={i + start + 1} aria-setsize={matches.length}
                   className={i + start === index ? "is-active" : undefined}
                   onMouseDown={event => event.preventDefault()} onClick={() => choose(i + start)}
-                  title={key || undefined}
+                  title={detail ? `${label} · ${detail}` : label}
                 >
                   <span>{label}{detail && <small>{detail}</small>}</span>
                   {count !== undefined && <small>{count.toLocaleString()}</small>}
@@ -141,7 +146,7 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
           )}
         </VirtualRows>
       </div>
-      <div role="status" className="search-picker__count">
+      <div role="status" className="cc-search-picker__count">
         {matches.length ? plural(query.trim() ? matches.length : options.length, noun) : `No matching ${noun}s`}
       </div>
     </>

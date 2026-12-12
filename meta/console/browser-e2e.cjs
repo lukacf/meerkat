@@ -1721,7 +1721,11 @@ async function runLargeColonyProof() {
     return {
       identity, member_id: identity, agent_id: identity, kind: "identity", state: "active",
       label: (worker ? "Transfer worker " : "Quality reviewer ") + (i + 1),
-      group: worker ? "Workers" : "Team", last_activity_ms: now - 1000 - i * 10,
+      role: worker ? "helper" : "reviewer",
+      group: worker ? "Workers" : "Team " + (i % 6 + 1),
+      labels: worker ? { spawned_by: "operator-" + (i % 20 + 1) } : {},
+      wired_to: ["operator-" + ((worker ? i % 20 : (i + 1) % 100) + 1), "operator-" + ((i + 6) % 100 + 1)],
+      last_activity_ms: now - 1000 - i * 10,
       response_phase: i % 4 === 0 ? "tool-executing" : null,
       addressable: true, affordances: { can_send_message: true },
     };
@@ -1747,6 +1751,8 @@ async function runLargeColonyProof() {
   }
   await withWorkbench({ width: 1440, height: 900 }, {
     sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
+    topologySnapshot: { nodes: agents, node_count: agents.length, mob_id: "operations" },
+    agentListConfig: { group_by: ["group"] },
   }, async (page, server) => {
     const id = name => page.getByTestId(name);
     await id("nav:timeline").click();
@@ -1767,11 +1773,11 @@ async function runLargeColonyProof() {
       const input = page.getByRole("combobox", { name: "Search agents" });
       await input.press("End");
       await page.waitForFunction(() => {
-        const node = document.querySelector(".search-picker input");
+        const node = document.querySelector(".cc-search-picker input");
         const selected = document.getElementById(node.getAttribute("aria-activedescendant"));
         return selected?.getAttribute("aria-posinset") === selected?.getAttribute("aria-setsize") && !!selected;
       });
-      assert.ok(await page.locator(".search-picker [role=option]").count() < 50);
+      assert.ok(await page.locator(".cc-search-picker [role=option]").count() < 50);
       await input.fill("transfer " + worker);
       await input.press("Enter");
       assert.ok(await control.evaluate(node => node === document.activeElement));
@@ -1832,6 +1838,50 @@ async function runLargeColonyProof() {
     await id("roster-search").fill("transfer 519");
     await id("roster-row:operator-519").waitFor();
     assert.equal(await id("roster-summary:matches").textContent(), "1 match");
+
+    // Each of the 20 leads has 21 ephemeral helpers. The grouped overview
+    // and Lanes must be distinct, with the same agents reachable in both.
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("nav:topology").click();
+    const map = id("topology-dense-map");
+    await map.waitFor();
+    assert.equal(await map.getAttribute("data-layout"), "clusters");
+    assert.equal(await id("topology-view:clusters").getAttribute("aria-pressed"), "true");
+    assert.match(await id("topology-glance:agents").textContent(), /420 helpers/);
+    await id("topology-view:graph").click();
+    assert.equal(await map.getAttribute("data-layout"), "lanes");
+    const find = async () => {
+      await id("topology-find").click();
+      const input = page.getByRole("combobox", { name: "Search agents" });
+      await input.fill("transfer 519");
+      await input.press("Enter");
+    };
+    await find();
+    await id("topology-drawer").filter({ hasText: "Transfer worker 519" }).waitFor();
+    await page.keyboard.press("Escape");
+    await id("topology-view:list").click();
+    await find();
+    await id("topology-list-row:operator-519").waitFor();
+    assert.ok(await page.locator(".cc-viz-list__row").count() < 60);
+    await page.keyboard.press("Escape");
+    await id("topology-list-row:operator-519").locator(".cc-viz-list__select").focus();
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => document.activeElement?.closest("tr")?.getAttribute("aria-rowindex") === "521");
+    await page.keyboard.press("Home");
+    await page.waitForFunction(() => document.activeElement?.closest("tr")?.getAttribute("aria-rowindex") === "2");
+    await page.setViewportSize({ width: 390, height: 812 });
+    await page.getByRole("combobox", { name: "Sort by" }).selectOption("degree");
+    await id("topology-view:roles").click();
+    await find();
+    await id("topology-node:operator-519").waitFor();
+    assert.ok(await id("topology-node:operator-519").evaluate(node => node === document.activeElement));
+    assert.ok(await page.locator(".topo-roletree__agent").count() <= 48);
+    await page.setViewportSize({ width: 320, height: 555 });
+    await page.waitForFunction(() => {
+      const row = document.activeElement.getBoundingClientRect();
+      const panel = document.querySelector(".topo-roletree").getBoundingClientRect();
+      return row.top >= panel.top && row.bottom <= panel.bottom;
+    });
   });
 }
 

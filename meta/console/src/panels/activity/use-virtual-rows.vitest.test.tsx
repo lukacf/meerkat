@@ -1,7 +1,7 @@
 import { createRef } from "react";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { VirtualRows, type VirtualRowsApi } from "./use-virtual-rows";
+import { VirtualRows, type VirtualRowsApi } from "../../../../packages/console-components/src/panel-kit/virtual-rows";
 
 afterEach(cleanup);
 

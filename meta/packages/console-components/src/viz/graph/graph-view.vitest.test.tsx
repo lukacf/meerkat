@@ -487,6 +487,18 @@ describe("the list twin", () => {
     expect(container.querySelector("table")).toHaveAttribute("aria-rowcount", "501");
   });
 
+  it("keeps sorts available on a narrow list and accepts an explicit retired view", () => {
+    const { nodes, edges } = team();
+    const { container } = render(<GraphList nodes={nodes} edges={edges} lanes={lanes} ariaLabel="Agents" showRetired />);
+    const labels = () => Array.from(container.querySelectorAll(".cc-viz-list__select"), el => el.textContent);
+    expect(labels()).toContain("Old agent");
+    fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "name" } });
+    const sorted = labels();
+    expect(sorted).toEqual([...sorted].sort());
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    expect(labels()).toEqual([...sorted].reverse());
+  });
+
   it("carries the status and the connection count on the meta line a narrow list shows", () => {
     const { nodes, edges } = team();
     render(<GraphList nodes={nodes} edges={edges} lanes={lanes} ariaLabel="Agents" testIdPrefix="topology" />);

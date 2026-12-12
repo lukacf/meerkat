@@ -1,4 +1,5 @@
 import React from "react";
+import { SearchPicker } from "../panel-kit/search-picker";
 
 import {
   topologyEdgeKey,
@@ -196,7 +197,9 @@ const SHOW_CHANNELS_STORAGE = "meta-console-topology-show-channels";
 const DAY_MS = 24 * 60 * 60_000;
 /** Particles play the messages of the last few seconds only. */
 const PARTICLE_WINDOW_MS = 12_000;
-/** Above this many nodes the map draws groups as rings (the A3.9 level of detail). */
+// Past the point where individual labels drop away, prefer an overview
+// of the groups. Force layouts above 150 always use the cluster renderer.
+const OVERVIEW_THRESHOLD = 60;
 const CLUSTER_THRESHOLD = 150;
 const WIRING_DOCS = "https://docs.rkat.ai/meta/topology";
 
@@ -350,11 +353,11 @@ export function TopologyPanel({
   const hasConnectionView = Boolean(management && management.policy.mode !== "disabled");
 
   // View, with the stored choice and the legacy names.
-  const [uncontrolledView, setUncontrolledView] = React.useState<TopologyPanelView>(() => {
+  const [uncontrolledView, setUncontrolledView] = React.useState<TopologyPanelView | null>(() => {
     if (defaultView && (defaultView !== "connections" || hasConnectionView)) return defaultView;
-    return readStoredView(hasConnectionView) || "graph";
+    return readStoredView(hasConnectionView);
   });
-  const requestedView = controlledView ?? uncontrolledView;
+  const requestedView = controlledView ?? uncontrolledView ?? "graph";
   const view: TopologyPanelView = requestedView === "connections" && !hasConnectionView ? "graph" : requestedView;
   const pickView = React.useCallback((next: TopologyPanelView) => {
     if (next === "connections" && !hasConnectionView) return;
@@ -449,6 +452,8 @@ export function TopologyPanel({
     if (!exists) setSelected(null);
   }, [graph, selected]);
   const selectedNode = selected && selected.kind !== "edge" ? selected.id : null;
+  const selection = React.useMemo(() => selectedNode ? [selectedNode] : [], [selectedNode]);
+  const [roleTarget, setRoleTarget] = React.useState<{ id: string } | null>(null);
   const reveal = React.useMemo(() => new Set([hovered, selectedNode].filter((id): id is string => Boolean(id))), [hovered, selectedNode]);
   const focus = edgeMode === "focus" ? reveal : null;
 
@@ -466,23 +471,25 @@ export function TopologyPanel({
     wiringRoles,
     now,
   }), [graph, grouping?.order, memoryById, now, sectionOf, showChannelsNow, show.helpers, show.retired, statusFor, windowId, wiringRoles]);
-  // Edges: a hover reveals a roster channel's routes and, in Focus mode,
-  // picks the edges drawn.
-  const edges = React.useMemo(() => topologyVizEdges(graph, {
+  // Most maps draw the same edges on hover. Reuse the view's arrays:
+  // a new edge list would redo layout and hit testing on every pointer move.
+  const interactiveEdges = focus !== null || (showChannelsNow && model.counts.rosterRoutes > 0);
+  const edges = React.useMemo(() => !interactiveEdges ? model.edges : topologyVizEdges(graph, {
     showHelpers: show.helpers,
     showChannels: showChannelsNow,
     window: windowId,
     focus,
     reveal,
     now,
-  }), [focus, graph, now, reveal, showChannelsNow, show.helpers, windowId]);
+  }), [interactiveEdges, model.edges, focus, graph, now, reveal, showChannelsNow, show.helpers, windowId]);
   // The list names every relation of a row, a roster channel's routes too.
-  const listEdges = React.useMemo(() => topologyVizEdges(graph, {
+  const listEdges = React.useMemo(() => !showChannelsNow || !model.counts.rosterRoutes ? model.edges : topologyVizEdges(graph, {
     showHelpers: show.helpers,
     showChannels: showChannelsNow,
     window: windowId,
     reveal: new Set(graph.sources.map((source) => source.id)),
-  }), [graph, showChannelsNow, show.helpers, windowId]);
+    now,
+  }), [model, graph, now, showChannelsNow, show.helpers, windowId]);
 
   // Particles and memory uses from the live frames.
   const particles = React.useMemo<VizMessage[]>(() => frameMessages
@@ -566,10 +573,44 @@ export function TopologyPanel({
   // switch keeps Lanes); a view the person picked stays.
   const [pickedThisSession, setPickedThisSession] = React.useState(false);
   const preferList = width < 400 || (height > 0 && height < 460);
-  const shownView: TopologyPanelView = preferList && view === "graph" && !pickedThisSession && controlledView == null ? "list" : view;
+  const automatic = view === "graph" && !pickedThisSession && uncontrolledView == null;
+  const grouped = model.nodes.length > OVERVIEW_THRESHOLD && model.lanes.length > 1;
+  const shownView: TopologyPanelView = automatic && preferList && controlledView == null
+    ? "list"
+    : automatic && (model.nodes.length > CLUSTER_THRESHOLD || (grouped && controlledView == null))
+      ? "clusters"
+      : view;
   const chooseView = (next: TopologyPanelView) => {
     setPickedThisSession(true);
+    setRoleTarget(null);
+    setHovered(null);
     pickView(next);
+  };
+
+  const findChoices = React.useCallback(() => {
+    const roles = shownView === "roles";
+    return graph.agents.flatMap(agent => {
+      const status = model.statusById.get(agent.id);
+      if (roles ? agent.kind === "external" || status?.retired
+        : (!show.helpers && agent.kind === "helper") || (!show.retired && status?.retired)) return [];
+      const section = agent.kind === "external" ? agent.authority : sectionOf(agent);
+      const detail = [section, agent.id].filter(Boolean).join(" · ");
+      return [{
+        key: agent.id, label: agent.label, detail,
+        search: [agent.label, agent.id, agent.role, agent.group, section, agent.ref.identity,
+          ...(agent.presentation?.searchTerms ?? [])].join(" ").toLowerCase(),
+      }];
+    });
+  }, [graph.agents, model.statusById, sectionOf, show.helpers, show.retired, shownView]);
+
+  const findAgent = (id: string) => {
+    if (shownView === "roles") {
+      setRoleTarget({ id });
+      return;
+    }
+    setConnectFor(null);
+    setSelected({ kind: "agent", id });
+    graphRef.current?.reveal(id);
   };
 
   const viewOptions: SegmentOption<TopologyPanelView>[] = VIEW_OPTIONS.map((option) => ({
@@ -740,8 +781,8 @@ export function TopologyPanel({
   ) : null;
 
   const layout = shownView === "clusters"
-    ? model.nodes.length > CLUSTER_THRESHOLD ? "clusters" as const : "force" as const
-    : model.nodes.length > CLUSTER_THRESHOLD ? "clusters" as const : "lanes" as const;
+    ? grouped || model.nodes.length > CLUSTER_THRESHOLD ? "clusters" as const : "force" as const
+    : "lanes" as const;
 
   const map = (
     <div className="topo__map" data-testid="topology-map">
@@ -772,7 +813,7 @@ export function TopologyPanel({
               "data-drag-kind": "none",
               "data-relations": model.hasRelations ? "true" : "false",
             }}
-            selection={selectedNode ? [selectedNode] : []}
+            selection={selection}
             onSelect={(ids) => {
               setConnectFor(null);
               const id = ids[0];
@@ -789,11 +830,11 @@ export function TopologyPanel({
               setConnectFor(null);
               setSelected(id ? { kind: "edge", id } : null);
             }}
-            onHover={(target) => setHovered(target?.node ?? null)}
+            onHover={interactiveEdges ? target => setHovered(target?.node ?? null) : undefined}
             messages={particles}
             memoryEvents={memoryEvents}
             legend={model.hasRelations ? "auto" : "off"}
-            minimap={model.nodes.length > CLUSTER_THRESHOLD ? "on" : "auto"}
+            minimap="auto"
             showRetired={show.retired}
             cacheKey={`topology:${teamKey || "team"}`}
             classNames={{ legendHeading: "topo__viewbar-tag" }}
@@ -828,6 +869,7 @@ export function TopologyPanel({
     body = (
       <RoleTree
         graph={graph}
+        locate={roleTarget}
         statusById={model.statusById}
         onSelectAgent={onSelectAgent}
         teamName={teamName}
@@ -847,13 +889,15 @@ export function TopologyPanel({
             edges={listEdges}
             lanes={model.lanes}
             ariaLabel="Agents and their connections"
-            selection={selectedNode ? [selectedNode] : []}
+            selection={selection}
+            showRetired={show.retired}
             onSelect={(ids) => {
               const id = ids[0];
               setConnectFor(null);
               setSelected(id ? { kind: graph.byId.has(id) ? "agent" : id.startsWith("store:") ? "store" : "source", id } : null);
             }}
-            onOpen={openChat}
+            onOpen={onSelectAgent ? openChat : undefined}
+            canOpen={id => graph.byId.has(id) && graph.byId.get(id)?.kind !== "external"}
             testIdPrefix="topology"
           />
         )}
@@ -911,9 +955,24 @@ export function TopologyPanel({
             onChange: (next) => chooseView(next as TopologyPanelView),
             testId: "topology-view",
           }}
-          tools={onRefresh ? (
-            <IconButton label="Refresh topology" glyph="refresh" reveal onClick={onRefresh} data-testid="topology-refresh" />
-          ) : undefined}
+          tools={(
+            <>
+              {shownView !== "connections" && graph.agents.length > 3 && (
+                <SearchPicker
+                  noun="agent"
+                  label="Find agent in topology"
+                  caption="Find agent"
+                  searchIcon
+                  choices={findChoices}
+                  value={shownView === "roles" ? roleTarget?.id ?? "" : selectedNode ?? ""}
+                  onChange={findAgent}
+                  className="topo__find"
+                  testId="topology-find"
+                />
+              )}
+              {onRefresh && <IconButton label="Refresh topology" glyph="refresh" reveal onClick={onRefresh} data-testid="topology-refresh" />}
+            </>
+          )}
           menu={{ label: "More actions for Topology", items: [...mobChoiceItems, ...menuItems], triggerTestId: "topology-menu" }}
         />
         {!noAgents ? (

@@ -78,7 +78,7 @@ export function DrawerLayout({
     // opener has no effect. Respect any explicit focus move by the caller.
     const main = list.current;
     if (showDrawer) {
-      replacedList.current = !!main && getComputedStyle(main).visibility === "hidden";
+      replacedList.current = !!main && main.ownerDocument.defaultView?.getComputedStyle(main).visibility === "hidden";
       return;
     }
     // A taller, hidden list can have its scrollTop clamped by the browser.
@@ -97,8 +97,9 @@ export function DrawerLayout({
           className="cc-drawer-layout__main"
           ref={list}
           onScroll={event => {
-            if (!showDrawer || getComputedStyle(event.currentTarget).visibility !== "hidden") {
-              listTop.current = event.currentTarget.scrollTop;
+            const main = event.currentTarget;
+            if (!showDrawer || main.ownerDocument.defaultView?.getComputedStyle(main).visibility !== "hidden") {
+              listTop.current = main.scrollTop;
             }
           }}
           onClickCapture={event => { listTop.current = event.currentTarget.scrollTop; }}
@@ -125,7 +126,8 @@ export function DrawerLayout({
               className="cc-drawer-layout__drawer"
               onFocusCapture={event => {
                 const from = event.relatedTarget;
-                if ((from instanceof HTMLElement || from instanceof SVGElement) && !event.currentTarget.contains(from)) {
+                const view = event.currentTarget.ownerDocument.defaultView;
+                if (view && (from instanceof view.HTMLElement || from instanceof view.SVGElement) && !event.currentTarget.contains(from)) {
                   opener.current = from;
                 }
               }}

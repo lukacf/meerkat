@@ -1925,10 +1925,10 @@ button.cc-tile:focus-visible,
   .cc-glance-toggle { display: flex; }
   .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
 }
-/* A map needs enough vertical room for the lanes above its zoom controls. */
+/* Keep space for the map and avoid moving the list when switching views. */
 @container cc-pane (max-height: 670px) or (max-width: 420px) {
-  .topo:is([data-view="graph"], [data-view="clusters"]) .cc-glance-toggle { display: flex; }
-  .topo:is([data-view="graph"], [data-view="clusters"]) .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+  .topo .cc-glance-toggle { display: flex; }
+  .topo .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
 }
 .cc-glance {
   display: grid;
@@ -3120,4 +3120,61 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   .cc-theme-scope :is(.cc-mark, .cc-dot):is([data-tone="live"], .is-live) {
     background: LinkText;
   }
+}
+
+/* The agent and group filters share a searchable, virtual list. */
+.cc-search-picker.cc-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  font-size: 13px;
+}
+.cc-search-picker :is(.cc-search, .cc-search__box, .cc-search__input) {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.cc-search-picker__caption { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cc-search-picker__choices {
+  overflow-y: auto;
+  min-height: 44px;
+  max-height: min(36dvh, 286px);
+  overscroll-behavior: contain;
+  scroll-padding: 4px;
+}
+.cc-search-picker__choices [role="option"] {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+  padding: 4px 8px;
+  border-radius: var(--_cc-radius-sm);
+  box-sizing: border-box;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.cc-search-picker__choices [role="option"] > span {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.cc-search-picker__choices small, .cc-search-picker__count {
+  color: var(--_cc-foreground-meta);
+  font-size: 11px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.cc-search-picker__choices span small { display: block; }
+.cc-search-picker__choices svg { width: 16px; height: 16px; color: var(--_cc-member-accent); }
+.cc-search-picker__choices [role="option"]:hover { background: var(--_cc-surface-hover); }
+.cc-search-picker__choices [role="option"].is-active {
+  background: var(--_cc-surface-soft);
+  box-shadow: inset 2px 0 var(--_cc-member-accent);
+}
+.cc-search-picker__count { padding: 6px 6px 0; border-top: 1px solid var(--_cc-border-soft); }
+@media (forced-colors: active) {
+  .cc-search-picker__choices [role="option"].is-active { outline: 2px solid Highlight; outline-offset: -2px; }
 }

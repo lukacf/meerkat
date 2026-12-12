@@ -1,7 +1,7 @@
 // Label plates (design spec A3.9): 11 px labels on a plate-coloured halo,
 // below the node; on a collision they try right, left, then above; a label
 // that still collides is dropped at this zoom unless its node is selected,
-// hovered, focused or a hub. Placement runs in screen pixels, so it depends
+// hovered or focused. Placement runs in screen pixels, so it depends
 // on the zoom; labels keep their size while marks spread or gather.
 
 export type LabelSide = "below" | "right" | "left" | "above";
@@ -17,7 +17,7 @@ export interface LabelInput {
   r: number;
   /** Placed first when higher. */
   priority: number;
-  /** Placed even when it collides (selected, hovered, focused, hub). */
+  /** Placed even when it collides (selected, hovered, focused). */
   force: boolean;
   /** Sides to try, in order; defaults below, right, left, above. */
   sides?: readonly LabelSide[];
@@ -158,6 +158,17 @@ export function placeLabels(
     placed.set(input.id, chosen.placement);
   }
   return placed;
+}
+
+/** Keep names like “Regional operations 32” distinguishable on a small map. */
+export function fitGroupLabel(text: string, width: number, measure: (text: string) => number): string {
+  if (measure(text) <= width) return text;
+  const suffix = /[ #_-]?\d{1,6}$/u.exec(text);
+  if (!suffix || suffix.index < 2) return fitText(text, width, measure);
+  const rest = width - measure(suffix[0]);
+  return rest >= measure("…")
+    ? fitText(text.slice(0, suffix.index), rest, measure) + suffix[0]
+    : fitText(suffix[0].trim(), width, measure);
 }
 
 /** Truncates `text` with an ellipsis to fit `maxWidth` by the measure. */

@@ -886,6 +886,9 @@
   transition: stroke var(--_cc-dur-fast, 120ms);
 }
 
+.cc-viz-clusters.is-dense .cc-viz-bundle:not(.is-hot) { stroke-opacity: 0.36; }
+.cc-viz-clusters.has-focus .cc-viz-bundle:not(.is-hot) { stroke-opacity: 0.15; }
+
 .cc-viz-bundle.is-hot {
   stroke: var(--_cc-viz-edge-strong);
 }
@@ -914,6 +917,7 @@
   letter-spacing: 0.1em;
 }
 
+.cc-viz-cluster.is-hot .cc-viz-cluster__label { fill: var(--_cc-foreground); }
 .cc-viz-cluster__count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -1323,6 +1327,7 @@
 /* ── The list twin ──────────────────────────────────────────────────── */
 
 .cc-viz-list {
+  scroll-padding-block: 36px 6px;
   height: 100%;
   overflow: auto;
   container-type: inline-size;
@@ -1398,6 +1403,8 @@ th.cc-viz-list__connections {
 .cc-viz-list__row {
   transition: background-color var(--_cc-dur-fast, 120ms);
 }
+
+.cc-viz-list__row.is-interactive { cursor: pointer; }
 
 .cc-viz-list__row:hover {
   background: var(--_cc-surface-hover);
@@ -1498,21 +1505,44 @@ td.cc-viz-list__connections {
   white-space: nowrap;
 }
 
+.cc-viz-list__mobile,
 .cc-viz-list__fold {
   display: none;
 }
 
 /* A narrow list (a Topology pane of 340 px): the name column alone, its
    meta line carrying the status and the connection count. */
-@container cc-viz-list (max-width: 479px) {
+@container cc-viz-list (max-width: 599px) {
+  th.cc-viz-list__name { padding: 5px 12px; }
+  .cc-viz-list__mobile {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .cc-viz-list__mobile .cc-field {
+    text-transform: none;
+    letter-spacing: normal;
+    font-weight: 400;
+  }
+  .cc-viz-list__mobile .cc-select__control { height: 26px; }
+  .cc-viz-list__sort,
   .cc-viz-list__group,
   .cc-viz-list__status,
   .cc-viz-list__connections {
     display: none;
   }
 
+  .cc-viz-list__sub { display: flex; }
+  .cc-viz-list__context {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .cc-viz-list__fold {
     display: inline;
+    padding-left: 2px;
+    flex: none;
   }
 }
 

@@ -1,6 +1,6 @@
 import React from "react";
 import type { ConsoleAgent } from "../../types";
-import { SearchPicker } from "../SearchPicker";
+import { SearchPicker } from "../../../../packages/console-components/src/panel-kit/search-picker";
 
 interface Props {
   agents?: readonly ConsoleAgent[];

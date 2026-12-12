@@ -450,6 +450,38 @@ describe("TopologyPanel", () => {
     expect(screen.queryByTestId("topology-edge:commander:triage:wired")).toBeNull();
   });
 
+  test("keeps every cluster distinguishable and lets the operator choose lanes", () => {
+    const many = Array.from({ length: 160 }, (_, index) => ({
+      identity: `agent-${index}`, label: `Agent ${index}`, group: `Regional customer operations ${index % 10}`, wired_to: [],
+    }));
+    const { container } = render(<TopologyPanel activity={[]} agents={[]} nodes={many} />);
+    expect(screen.getByTestId("topology-view:clusters")).toHaveAttribute("aria-pressed", "true");
+    const captions = Array.from(container.querySelectorAll(".cc-viz-cluster__label"), element => element.textContent);
+    expect(new Set(captions).size).toBe(10);
+    fireEvent.click(screen.getByTestId("topology-view:graph"));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-layout", "lanes");
+    fireEvent.click(screen.getByTestId("topology-view:clusters"));
+    expect(screen.getByTestId("topology-dense-map")).toHaveAttribute("data-layout", "clusters");
+  });
+
+  test("locates a member inside a collapsed, paginated role without opening chat", () => {
+    const many = Array.from({ length: 120 }, (_, index) => queryNode(`transfer-${index}`, { label: `Transfer worker ${index}` }));
+    const onSelect = vi.fn();
+    const { container } = render(<TopologyPanel view="roles" activity={[]} agents={[]} nodes={many} onSelectAgent={onSelect} />);
+    expect(container.querySelectorAll(".topo-roletree__agent")).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("topology-find"));
+    const search = screen.getByRole("combobox", { name: "Search agents" });
+    fireEvent.change(search, { target: { value: "transfer 118" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    const target = screen.getByTestId("topology-node:transfer-118");
+    expect(target).toHaveFocus();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(container.querySelectorAll(".topo-roletree__agent")).toHaveLength(24);
+    fireEvent.click(screen.getByRole("button", { name: /Previous .* agents/ }));
+    expect(container.querySelectorAll(".topo-roletree__agent")).toHaveLength(48);
+    expect(target.isConnected).toBe(false);
+  });
+
   test("switches the map to clusters above 150 nodes", () => {
     const many = Array.from({ length: 160 }, (_, index) => ({ identity: `agent-${index}`, label: `Agent ${index}`, wired_to: [] }));
     render(<TopologyPanel view="graph" activity={[]} agents={[]} nodes={many} />);

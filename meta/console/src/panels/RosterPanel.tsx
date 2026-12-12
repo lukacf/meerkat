@@ -1,7 +1,7 @@
 import React from "react";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { RosterWindow } from "./roster-window";
-import { SearchPicker } from "./SearchPicker";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
 import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";

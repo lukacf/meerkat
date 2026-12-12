@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.23] - 2026-12-12
+
 ### Breaking
 
 - `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a

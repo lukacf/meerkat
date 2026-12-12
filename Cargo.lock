@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "meerkat-meta"
-version = "0.9.22"
+version = "0.9.23"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4367,7 +4367,7 @@ dependencies = [
 
 [[package]]
 name = "meta-extension-state"
-version = "0.9.22"
+version = "0.9.23"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -4381,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "meta-store-conformance"
-version = "0.9.22"
+version = "0.9.23"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

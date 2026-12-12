@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleApp } from "../ConsoleApp";
 import { CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
-import { noteListedGateways } from "../../../packages/console-core/src/listed-gateways";
+import { consolePageOrigin, consoleRequestCredentials, noteListedGateways } from "../../../packages/console-core/src/listed-gateways";
 import { createTwoRootGateway, ensureAbortSignalAny, type TwoRootGateway } from "./fixtures/two-root-gateway";
 
 // One console page, two gateways (contract v0.6.0, #/listed_gateways).
@@ -1003,5 +1003,99 @@ describe("a listed gateway that has not answered yet", () => {
     await homeIsShown();
     expect(screen.getByTestId("console-gateway-home").getAttribute("aria-current")).toBe("true");
     release();
+  });
+});
+
+describe("a console whose host gives it another gateway while a listed gateway is shown", () => {
+  // A product that embeds the console may change what it gives the console:
+  // here the address of the console's own gateway. The list, the choice and
+  // the note of which origins take the browser's credentials were the earlier
+  // gateway's, and end with it.
+  const OTHER = "https://other.example.test";
+
+  it("is that gateway's console at once: the earlier host's list and choice are gone, and neither the listed gateway nor the earlier host is asked anything more", async () => {
+    const home = homeGateway();
+    const other = createTwoRootGateway({ addressing: false, moreLaunchMembers: ["other-only"], experience: {} });
+    const sent = twoGateways(home, eastGateway());
+    const toOther: string[] = [];
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      if (!url.startsWith(OTHER)) return routed(input, init);
+      toOther.push(url.slice(OTHER.length));
+      return other.fetch(url.slice(OTHER.length), init);
+    })(globalThis.fetch));
+    const view = render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    const askedOfEast = sent.filter((request) => request.gateway === "east").length;
+    const askedOfHome = home.requests.length;
+
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={OTHER} />); });
+    // The console is the new gateway's: its roster, and no strip, for it lists none.
+    await screen.findByTestId("sidebar-agent:other-only");
+    await settle(700);
+    expect(screen.queryByTestId("sidebar-agent:east-only")).toBeNull();
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    // The gateway the earlier host listed is asked nothing more, and neither is that host.
+    expect(sent.filter((request) => request.gateway === "east").length).toBe(askedOfEast);
+    expect(home.requests.length).toBe(askedOfHome);
+    // The new gateway was asked for its console.
+    expect(toOther.some((path) => path.replace(/\?.*$/, "") === "/console/experience")).toBe(true);
+  });
+
+  it("takes no list from an answer of the earlier host that comes after the change", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    // The earlier host's gateway takes its time over its document, which lists EAST.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", ((routed) => async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      const response = await routed(input, init);
+      if (!url.startsWith(EAST) && url.replace(/\?.*$/, "").endsWith("/console/experience")) await held;
+      return response;
+    })(globalThis.fetch));
+    const view = render(<ConsoleApp baseUrl="" />);
+    await waitFor(() => expect(sent.some((request) => request.gateway === "home" && request.path.replace(/\?.*$/, "") === "/console/experience")).toBe(true));
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+
+    // The host gives the console the gateway that document lists, as its own.
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={EAST} />); });
+    await screen.findByTestId("sidebar-agent:east-only");
+    // Now the earlier host's document arrives.
+    await act(async () => { release(); });
+    await settle(500);
+    // It names nothing to this console: there is no strip, and a request to
+    // the console's own gateway takes no credentials mode.
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    expect(consoleRequestCredentials(`${EAST}/console/experience`, consolePageOrigin())).toBeUndefined();
+  });
+
+  it("asks the gateway it is given as its own gateway from the first request on, also when that is the gateway the earlier host listed and the page showed", async () => {
+    const home = homeGateway();
+    const sent = twoGateways(home, eastGateway());
+    const view = render(<ConsoleApp baseUrl="" />);
+    await homeIsShown();
+    await show("east");
+    await screen.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+    expect(sent.filter((request) => request.gateway === "east").every((request) => request.credentials === "include")).toBe(true);
+    const before = sent.length;
+    const askedOfHome = home.requests.length;
+
+    // The host now gives the console that same gateway as its own.
+    await act(async () => { view.rerender(<ConsoleApp baseUrl={EAST} />); });
+    await settle(700);
+    await screen.findByTestId("sidebar-agent:east-only");
+    // It is the console's own gateway, not a listed one: it lists none, so there is no strip.
+    expect(screen.queryByTestId("console-gateway-strip")).toBeNull();
+    // It was asked anew, and no request since the change took the credentials
+    // mode: that mode is for a gateway the console's own gateway lists.
+    const since = sent.slice(before);
+    expect(since.filter((request) => request.gateway === "east" && request.path.replace(/\?.*$/, "") === "/console/experience").length).toBeGreaterThan(0);
+    expect(since.filter((request) => request.credentials === "include")).toEqual([]);
+    expect(home.requests.length).toBe(askedOfHome);
   });
 });

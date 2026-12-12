@@ -1070,6 +1070,16 @@ interface ConsoleGatewayScope {
 const HOME_GATEWAY_NAME = "This gateway";
 
 export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
+  // The list of gateways, the one shown and the page's look are one host
+  // authority's: the gateway the host gave this console named them. A keyed
+  // page ends them in the same commit as a change of what the host gives the
+  // console, whichever gateway is shown then, so the console is the new
+  // host's from its first request on.
+  const hostKey = React.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
+  return <ConsoleAppPage key={hostKey} {...props} />;
+}
+
+function ConsoleAppPage(props: ConsoleAppProps): React.JSX.Element {
   // The gateways the host lists beside the page's own, as the page's own
   // gateway last named them, and the one this page shows. The choice is the
   // page's alone and is kept for as long as the page stays loaded.
@@ -1089,6 +1099,9 @@ export function ConsoleApp(props: ConsoleAppProps): React.JSX.Element {
         : { gateways, homeName }
     ));
   }, []);
+  // That note is this page's, and ends with it: a page that follows starts
+  // as one that was told no list, and asks its own gateway as before.
+  React.useLayoutEffect(() => () => noteListedGateways([]), []);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
   // The look of the page (theme, style, density, motion) is the page's own
   // gateway's: a listed gateway is shown in it, so the look does not change

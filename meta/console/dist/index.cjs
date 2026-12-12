@@ -103025,7 +103025,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c5cf5e8dd582".trim() : "";
+  const named = true ? "1b5ef922f2b7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -105375,6 +105375,10 @@ function emptyWorkGraphPanelData() {
 }
 var HOME_GATEWAY_NAME = "This gateway";
 function ConsoleApp(props) {
+  const hostKey = import_react112.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(ConsoleAppPage, { ...props }, hostKey);
+}
+function ConsoleAppPage(props) {
   const [listing, setListing] = import_react112.default.useState({ gateways: [], homeName: "" });
   const [shownId, setShownId] = import_react112.default.useState(null);
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
@@ -105382,6 +105386,7 @@ function ConsoleApp(props) {
     noteListedGateways(gateways);
     setListing((current) => current.homeName === homeName && current.gateways.length === gateways.length && current.gateways.every((gateway, index3) => gateway.id === gateways[index3].id && gateway.name === gateways[index3].name && gateway.baseUrl === gateways[index3].baseUrl) ? current : { gateways, homeName });
   }, []);
+  import_react112.default.useLayoutEffect(() => () => noteListedGateways([]), []);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
   const [pageDisplay, setPageDisplay] = import_react112.default.useState(null);
   const onDisplay = import_react112.default.useCallback((next) => {

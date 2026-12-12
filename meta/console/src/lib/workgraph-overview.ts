@@ -165,6 +165,95 @@ function activeDependency(model: WorkGraphModel, link: WorkGraphModelLink) {
     && !isWorkGraphTerminal(model.items.get(link.to)!.status);
 }
 
+export type ImpactGroup = "holder" | "goal";
+interface Endpoint {
+  id: string;
+  name: string;
+}
+
+/** Index endpoints once per item. The holder of a goal can differ from
+ * the holder of a task under it. A goal always means the top-level goal
+ * shown in the overview. Offer a grouping only if it crosses a boundary. */
+export function impactEndpoints(
+  model: WorkGraphModel, links: readonly WorkGraphModelLink[], directory?: AgentDirectory,
+) {
+  const members = new Map<string, Record<ImpactGroup, Endpoint>>();
+  function member(id: string) {
+    let entry = members.get(id);
+    if (!entry) {
+      const item = model.items.get(id)!;
+      const goal = item.goalId && model.items.get(item.goalId);
+      entry = {
+        holder: workGraphHolderOf(item, directory),
+        goal: goal ? { id: goal.id, name: goal.title } : { id: "", name: "No goal" },
+      };
+      members.set(id, entry);
+    }
+    return entry;
+  }
+  const dependencies: WorkGraphModelLink[] = [];
+  let holder = false;
+  let goal = false;
+  for (const link of links) {
+    if (!activeDependency(model, link)) continue;
+    const source = member(link.from);
+    const target = member(link.to);
+    holder ||= source.holder.id !== target.holder.id;
+    goal ||= source.goal.id !== target.goal.id;
+    dependencies.push(link);
+  }
+  return { members, dependencies, holder, goal };
+}
+
+/** A row describes a direction, e.g. A holds up B. Count work items on
+ * each side independently. Three prerequisites for a single task are
+ * three links but only one waiting task. Keep the actual links in their
+ * original order so opening a row also reveals critical links first. */
+export function groupImpactLinks(index: ReturnType<typeof impactEndpoints>, by: ImpactGroup) {
+  type Pair = { key: string; from: Endpoint; to: Endpoint; links: WorkGraphModelLink[] };
+  const sources = new Map<string, Map<string, Pair>>();
+  const groups = new Map<string, { key: string; label: string; detail?: string; count: number }>();
+  const pairs: Pair[] = [];
+  function count(endpoint: Endpoint) {
+    const found = groups.get(endpoint.id);
+    if (found) found.count++;
+    else groups.set(endpoint.id, { key: endpoint.id, label: endpoint.name, count: 1 });
+  }
+  for (const link of index.dependencies) {
+    const from = index.members.get(link.from)![by];
+    const to = index.members.get(link.to)![by];
+    if (from.id === to.id) continue;
+    count(from);
+    count(to);
+    let targets = sources.get(from.id);
+    if (!targets) sources.set(from.id, targets = new Map());
+    let pair = targets.get(to.id);
+    if (!pair) {
+      pair = { key: JSON.stringify([from.id, to.id]), from, to, links: [] };
+      targets.set(to.id, pair);
+      pairs.push(pair);
+    }
+    pair.links.push(link);
+  }
+  // Distinct goals and workers can share a display name. Disambiguate
+  // those entries only, in both the picker and the diagram.
+  const names = new Map<string, string>();
+  for (const entry of groups.values()) {
+    const other = names.get(entry.label);
+    if (other !== undefined) {
+      entry.detail = entry.key;
+      groups.get(other)!.detail = other;
+    } else names.set(entry.label, entry.key);
+  }
+  const rows = pairs.map(pair => ({
+    ...pair,
+    blockers: pair.links.length === 1 ? 1 : new Set(pair.links.map(link => link.from)).size,
+    waiting: pair.links.length === 1 ? 1 : new Set(pair.links.map(link => link.to)).size,
+  }));
+  rows.sort((a, b) => b.waiting - a.waiting || b.blockers - a.blockers || b.links.length - a.links.length);
+  return { rows, groups };
+}
+
 export interface WorkImpact {
   item: WorkGraphModelItem;
   direct: number;

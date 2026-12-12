@@ -1,12 +1,14 @@
 import React from "react";
-import { Button, IconButton, KitGlyph, SegmentedControl, SelectField, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
+import { AgentAvatar, Button, IconButton, KitGlyph, SegmentedControl, SelectField, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { PageControls, RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { useMeasuredWidth } from "../lib/use-element-width";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
 import { workGraphEdgeWord } from "../lib/workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
-import { indexWorkGraphLinks, workGraphImpact, workState, workStateLabel } from "../lib/workgraph-overview";
+import type { ImpactGroup } from "../lib/workgraph-overview";
+import { groupImpactLinks, impactEndpoints, indexWorkGraphLinks, workGraphImpact, workState, workStateLabel } from "../lib/workgraph-overview";
 
 type LinksProps = {
   model: WorkGraphModel;
@@ -96,12 +98,146 @@ const IMPACT_METRICS = [
   { value: "sole", label: "Only blocker", hint: "Direct dependents with no other known blocker." },
 ] as const;
 
-function ImpactRows({ model, links, card, view, change, trace, restore }: LinksProps & {
+type GroupView = {
+  by: ImpactGroup;
+  filter?: string;
+  page: number;
+  pair?: string;
+  linkPage?: number;
+};
+
+type ImpactProps = LinksProps & {
   view: ImpactView;
   change: (view: ImpactView) => void;
   trace: (id: string) => void;
   restore: React.MutableRefObject<string | null>;
+};
+
+function Impact(props: ImpactProps & { group: GroupView | null; setGroup: (group: GroupView | null) => void }) {
+  const { model, links, group, setGroup } = props;
+  const directory = useAgentDirectory();
+  const index = React.useMemo(() => impactEndpoints(model, links, directory), [model, links, directory]);
+  const grouping = group && index[group.by] ? group : null;
+  const options: { id: ImpactGroup | "item"; label: string }[] = [{ id: "item", label: "Items" }];
+  if (index.holder) options.push({ id: "holder", label: "Holders" });
+  if (index.goal) options.push({ id: "goal", label: "Goals" });
+  return (
+    <div className="work-impact" data-testid="workgraph-impact">
+      {options.length > 1 ? (
+        <SegmentedControl options={options} value={grouping?.by ?? "item"} ariaLabel="Group blockers by"
+          onChange={by => setGroup(by === "item" ? null : { by, page: 0 })} />
+      ) : null}
+      {grouping ? (
+        <ImpactPairs {...props} key={grouping.by} group={grouping} index={index} changeGroup={setGroup} />
+      ) : <ImpactRows {...props} />}
+    </div>
+  );
+}
+
+function ImpactPairs(props: LinksProps & {
+  group: GroupView;
+  restore: React.MutableRefObject<string | null>;
+  index: ReturnType<typeof impactEndpoints>;
+  changeGroup: (group: GroupView) => void;
 }) {
+  const { group, index, changeGroup, critical, highlightCriticalPath, restore } = props;
+  const { by, filter, page } = group;
+  const { rows, groups } = React.useMemo(() => groupImpactLinks(index, by), [index, by]);
+  const selected = filter === undefined ? undefined : groups.get(filter);
+  const filtered = React.useMemo(() => selected
+    ? rows.filter(row => row.from.id === selected.key || row.to.id === selected.key) : rows, [rows, selected]);
+  const pair = React.useMemo(() => group.pair ? filtered.find(row => row.key === group.pair) : null, [filtered, group.pair]);
+  const range = pageRange(filtered.length, 6, page);
+  const maximum = rows[0]?.waiting ?? 1;
+  const root = React.useRef<HTMLDivElement>(null);
+  const focus = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!focus.current && !restore.current) return;
+    const buttons = root.current?.querySelectorAll<HTMLButtonElement>("[data-pair]");
+    const button = Array.from(buttons ?? []).find(el => el.dataset.pair === focus.current)
+      ?? root.current?.querySelector<HTMLButtonElement>("button");
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    focus.current = null;
+    restore.current = null;
+  }, [pair, restore]);
+  const back = () => {
+    focus.current = group.pair ?? null;
+    changeGroup({ by, filter, page });
+  };
+  const names = by === "holder" ? "holders" : "goals";
+  const caption = (id: string) => {
+    const entry = groups.get(id)!;
+    return entry.detail ? entry.label + " · " + entry.detail : entry.label;
+  };
+  if (pair) return (
+    <div className="work-impact__detail" ref={root} onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+        || event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
+      event.stopPropagation();
+      event.preventDefault();
+      back();
+    }}>
+      <div className="work-impact__tools">
+        <button type="button" className="work-map__back" onClick={back}>
+          <KitGlyph name="arrow-right" /> Back to {names}
+        </button>
+        <strong>{plural(pair.links.length, "link")}</strong>
+      </div>
+      <p className="work-impact__hint">{caption(pair.from.id)} → {caption(pair.to.id)}</p>
+      <LinkList {...props} links={pair.links} page={group.linkPage ?? 0}
+        setPage={linkPage => changeGroup({ ...group, linkPage })} />
+    </div>
+  );
+
+  const side = (id: string, count: number, waiting: boolean) => (
+    <span className="work-flow__party">
+      <span className="work-map__name">
+        {by === "holder" ? <AgentAvatar name={groups.get(id)!.label} /> : <KitGlyph name="flag" />}
+        <span className="work-map__title"><NumberedName>{caption(id)}</NumberedName></span>
+      </span>
+      <span className="work-map__summary">{waiting ? count.toLocaleString() + " waiting" : plural(count, "blocker")}</span>
+    </span>
+  );
+  return (
+    <div ref={root} className="work-impact__pairs">
+      <div className="work-impact__tools">
+        <SearchPicker noun={by} label={`Filter dependencies by ${by}`}
+          className="work-impact__find" testId="workgraph-impact-filter"
+          caption={selected ? caption(selected.key) : "All " + names}
+          reset={{ key: "", label: "All " + names }}
+          value={selected ? ":" + selected.key : ""}
+          choices={() => Array.from(groups.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+            .map(entry => ({ ...entry, key: ":" + entry.key, search: (entry.label + " " + entry.key).toLowerCase() }))}
+          onChange={value => changeGroup({ by, filter: value ? value.slice(1) : undefined, page: 0 })} />
+        <LinkPages range={range} label={`${by} pairs`} onChange={page => changeGroup({ by, filter, page })} />
+      </div>
+      <p className="work-impact__hint">Direct dependencies between {names}, ranked by items waiting. Select a row to see the work.</p>
+      {filtered.slice(range.start, range.end).map(row => {
+        const label = `${caption(row.from.id)}, ${plural(row.blockers, "blocker")} → ${caption(row.to.id)}, ${row.waiting} waiting`;
+        const path = highlightCriticalPath && row.links.some(link => critical.has(link.id));
+        return (
+          <button key={row.key} className="work-map__card work-flow" type="button" data-pair={row.key}
+            title={label} aria-label={`Show ${plural(row.links.length, "link")} from ${caption(row.from.id)} to ${caption(row.to.id)}, ${plural(row.blockers, "blocker")}, ${row.waiting} waiting`}
+            onClick={() => {
+              focus.current = "back";
+              changeGroup({ ...group, pair: row.key });
+            }}>
+            {side(row.from.id, row.blockers, false)}
+            <span className="work-flow__link" data-critical={path || undefined}>
+              <span>{plural(row.links.length, "link")}</span>
+              <span className="work-flow__arrow" style={{ height: 1 + 4 * (row.waiting - 1) / Math.max(1, maximum - 1) }} />
+            </span>
+            {side(row.to.id, row.waiting, true)}
+            <KitGlyph name="chevron" />
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function ImpactRows({ model, links, card, view, change, trace, restore }: ImpactProps) {
   const { order, page } = view;
   const counts = React.useMemo(() => workGraphImpact(model, links), [model, links]);
   const rows = React.useMemo(() => [...counts].sort((a, b) => b[order] - a[order] ||
@@ -121,7 +257,7 @@ function ImpactRows({ model, links, card, view, change, trace, restore }: LinksP
   }, [restore]);
 
   return (
-    <div className="work-impact" ref={root} data-testid="workgraph-impact">
+    <div className="work-impact__items" ref={root}>
       <div className="work-impact__tools">
         <strong>{plural(rows.length, "blocker")}</strong>
         <SelectField variant="chip" label="Rank by" ariaLabel="Rank blockers by"
@@ -275,8 +411,9 @@ export function WorkGraphLinks(props: LinksProps) {
   const [mode, setMode] = React.useState<"trace" | "impact" | "list" | null>(null);
   const [listPage, setListPage] = React.useState(0);
   const [impact, setImpact] = React.useState<ImpactView>({ order: "downstream", page: 0 });
+  const [group, setGroup] = React.useState<GroupView | null>(null);
   const restoreImpact = React.useRef<string | null>(null);
-  const [trail, setTrail] = React.useState<{ id: string; fromImpact?: string }[]>([]);
+  const [trail, setTrail] = React.useState<{ id: string; fromImpact?: { id: string; group: GroupView | null } }[]>([]);
   const [cursor, setCursor] = React.useState<string | null>(null);
   // Remember the first neighbor, not just its page. A drawer can change
   // the number of cards that fit on each side while traversing the graph.
@@ -306,7 +443,7 @@ export function WorkGraphLinks(props: LinksProps) {
   const choose = (id: string, fromGraph = false) => {
     moveFocus.current = fromGraph && (id !== current.id || !showTrace);
     if (id !== current.id || showImpact) {
-      setTrail(history => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? id : undefined }]);
+      setTrail(history => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? { id, group } : undefined }]);
     }
     setCursor(id);
     setMode("trace");
@@ -342,7 +479,8 @@ export function WorkGraphLinks(props: LinksProps) {
         ) : null}
       </div>
       {showImpact ? (
-        <ImpactRows {...props} view={impact} change={setImpact} trace={id => choose(id, true)} restore={restoreImpact} />
+        <Impact {...props} view={impact} change={setImpact} group={group} setGroup={setGroup}
+          trace={id => choose(id, true)} restore={restoreImpact} />
       ) : showTrace ? (
         <>
           <div className="work-links__navigation">
@@ -350,7 +488,8 @@ export function WorkGraphLinks(props: LinksProps) {
               <Button size="sm" variant="ghost" onClick={() => {
                 const previous = trail[last]!;
                 if (previous.fromImpact && index.hasImpact) {
-                  restoreImpact.current = previous.fromImpact;
+                  restoreImpact.current = previous.fromImpact.id;
+                  setGroup(previous.fromImpact.group);
                   setMode("impact");
                 } else {
                   moveFocus.current = true;

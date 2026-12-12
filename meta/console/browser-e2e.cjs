@@ -2002,6 +2002,35 @@ async function runLargeWorkGraphProof() {
     await id("workgraph-trace-back").click();
     assert.equal(await sources.first().getAttribute("data-source"), "task-7");
     assert.ok(await sources.first().evaluate(el => el === document.activeElement));
+    // A worker can depend on tasks from two different holders. Find
+    // either direction without filtering away the other end of the link.
+    await impact.getByRole("button", { name: "Holders" }).click();
+    const pairs = impact.locator("button[data-pair]");
+    assert.equal(await pairs.count(), 6);
+    await id("workgraph-impact-filter").click();
+    const holder = page.getByRole("combobox", { name: "Search holders" });
+    await holder.fill("worker 520");
+    await holder.press("Enter");
+    assert.equal(await pairs.count(), 2);
+    assert.ok((await pairs.allTextContents()).every(text => text.includes("Transfer worker 520")));
+    await page.setViewportSize({ width: 320, height: 555 });
+    assert.ok(await map.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await pairs.first().tap();
+    const backToHolders = impact.getByRole("button", { name: "Back to holders" });
+    await backToHolders.waitFor();
+    assert.equal(await id("workgraph-overview-link").count(), 1);
+    await id("workgraph-trace-find").click();
+    const linked = page.getByRole("combobox", { name: "Search linked items" });
+    await linked.fill("task-321");
+    await linked.press("Enter");
+    assert.equal(await active(), "task-321");
+    await id("workgraph-trace-back").click();
+    assert.ok(await backToHolders.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Escape");
+    assert.ok(await pairs.first().evaluate(el => el === document.activeElement));
+    await impact.getByRole("button", { name: "Items" }).click();
+    assert.equal(await sources.first().getAttribute("data-source"), "task-7");
+    await page.setViewportSize({ width: 1620, height: 940 });
     await map.getByRole("button", { name: "Trace", exact: true }).click();
     const slider = map.getByRole("slider");
     await slider.press("End");

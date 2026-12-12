@@ -6,7 +6,7 @@ import { buildWorkGraphModel } from "../lib/workgraph-layout";
 import { buildWorkGraphOverview } from "../lib/workgraph-overview";
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 
-function graph(shape: "chain" | "hub") {
+function graph(shape: "chain" | "hub", groups = false) {
   const items = Array.from({ length: 1_000 }, (_, i): WorkGraphWireItem => ({
     id: String(i + 1), title: "Work " + (i + 1), status: "in_progress", revision: 1,
     created_at: new Date(i * 60000).toISOString(),
@@ -14,6 +14,12 @@ function graph(shape: "chain" | "hub") {
   const edges = items.slice(1).map((item, i): WorkGraphWireEdge => ({
     kind: "blocks", from_id: items[shape === "hub" ? 0 : i]!.id, to_id: item.id,
   }));
+  if (groups) {
+    for (const [i, item] of items.entries()) {
+      item.owner = { key: { kind: "agent", id: "worker-" + i % 12 }, display_name: "Worker " + i % 12 };
+      if (i % 20) edges.push({ kind: "parent", from_id: item.id, to_id: items[i - i % 20]!.id });
+    }
+  }
   const model = buildWorkGraphModel({ items, edges });
   const { links, critical } = buildWorkGraphOverview(model, new Set(model.order), undefined, []);
   const ui = (rows = links) => (
@@ -58,6 +64,36 @@ describe("tracing linked work", () => {
     expect(view.getByTestId("workgraph-impact")).toBeTruthy();
   });
 
+
+  it("pages between holders and goals and drills down to just their dependencies", () => {
+    const { view } = graph("chain", true);
+    const button = (name: string) => view.getByRole("button", { name });
+    const rows = () => view.container.querySelectorAll<HTMLButtonElement>(".work-flow");
+    fireEvent.click(button("Impact"));
+    fireEvent.click(button("Holders"));
+    expect(rows()).toHaveLength(6);
+    fireEvent.click(view.getByLabelText("Next holder pairs"));
+    const target = rows()[2]!;
+    const pair = target.dataset.pair;
+    fireEvent.click(target);
+    expect(document.activeElement).toBe(button("Back to holders"));
+    expect(view.getAllByTestId("workgraph-overview-link")).toHaveLength(6);
+    fireEvent.click(view.getByLabelText("Next links"));
+    fireEvent.keyDown(button("Back to holders"), { key: "Escape" });
+    expect(rows()[2]!.dataset.pair).toBe(pair);
+    expect(document.activeElement).toBe(rows()[2]);
+    fireEvent.click(button("Goals"));
+    expect(rows()).toHaveLength(6);
+    expect(rows()[0]!.textContent).toContain("Work 1");
+    fireEvent.click(rows()[0]!);
+    const links = view.getAllByTestId("workgraph-overview-link");
+    expect(links).toHaveLength(1);
+    expect(links[0]!.textContent).toBe("Work 20blocksWork 21");
+    fireEvent.click(button("Back to goals"));
+    expect(document.activeElement).toBe(rows()[0]);
+    fireEvent.click(button("Items"));
+    expect(view.getByLabelText("Rank blockers by")).toBeTruthy();
+  });
 
   it("follows a long chain by step or neighbor without drawing the whole path", () => {
     const { view, center, neighbors, ui, links } = graph("chain");

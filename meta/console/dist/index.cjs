@@ -97913,6 +97913,75 @@ function indexWorkGraphLinks(links, model) {
 function activeDependency(model, link3) {
   return link3.relation === "blocks" && !workGraphBlockerResolved(model.items.get(link3.from)?.item) && !isWorkGraphTerminal(model.items.get(link3.to).status);
 }
+function impactEndpoints(model, links, directory) {
+  const members = /* @__PURE__ */ new Map();
+  function member(id) {
+    let entry = members.get(id);
+    if (!entry) {
+      const item = model.items.get(id);
+      const goal2 = item.goalId && model.items.get(item.goalId);
+      entry = {
+        holder: workGraphHolderOf(item, directory),
+        goal: goal2 ? { id: goal2.id, name: goal2.title } : { id: "", name: "No goal" }
+      };
+      members.set(id, entry);
+    }
+    return entry;
+  }
+  const dependencies = [];
+  let holder = false;
+  let goal = false;
+  for (const link3 of links) {
+    if (!activeDependency(model, link3)) continue;
+    const source = member(link3.from);
+    const target = member(link3.to);
+    holder || (holder = source.holder.id !== target.holder.id);
+    goal || (goal = source.goal.id !== target.goal.id);
+    dependencies.push(link3);
+  }
+  return { members, dependencies, holder, goal };
+}
+function groupImpactLinks(index3, by) {
+  const sources = /* @__PURE__ */ new Map();
+  const groups = /* @__PURE__ */ new Map();
+  const pairs = [];
+  function count3(endpoint) {
+    const found = groups.get(endpoint.id);
+    if (found) found.count++;
+    else groups.set(endpoint.id, { key: endpoint.id, label: endpoint.name, count: 1 });
+  }
+  for (const link3 of index3.dependencies) {
+    const from = index3.members.get(link3.from)[by];
+    const to = index3.members.get(link3.to)[by];
+    if (from.id === to.id) continue;
+    count3(from);
+    count3(to);
+    let targets = sources.get(from.id);
+    if (!targets) sources.set(from.id, targets = /* @__PURE__ */ new Map());
+    let pair = targets.get(to.id);
+    if (!pair) {
+      pair = { key: JSON.stringify([from.id, to.id]), from, to, links: [] };
+      targets.set(to.id, pair);
+      pairs.push(pair);
+    }
+    pair.links.push(link3);
+  }
+  const names = /* @__PURE__ */ new Map();
+  for (const entry of groups.values()) {
+    const other = names.get(entry.label);
+    if (other !== void 0) {
+      entry.detail = entry.key;
+      groups.get(other).detail = other;
+    } else names.set(entry.label, entry.key);
+  }
+  const rows2 = pairs.map((pair) => ({
+    ...pair,
+    blockers: pair.links.length === 1 ? 1 : new Set(pair.links.map((link3) => link3.from)).size,
+    waiting: pair.links.length === 1 ? 1 : new Set(pair.links.map((link3) => link3.to)).size
+  }));
+  rows2.sort((a2, b2) => b2.waiting - a2.waiting || b2.blockers - a2.blockers || b2.links.length - a2.links.length);
+  return { rows: rows2, groups };
+}
 function workGraphImpact(model, links) {
   const keys2 = /* @__PURE__ */ new Map();
   const edges = [];
@@ -98068,6 +98137,145 @@ var IMPACT_METRICS = [
   { value: "direct", label: "Direct", hint: "Open items with a direct dependency." },
   { value: "sole", label: "Only blocker", hint: "Direct dependents with no other known blocker." }
 ];
+function Impact(props) {
+  const { model, links, group, setGroup } = props;
+  const directory = useAgentDirectory();
+  const index3 = import_react111.default.useMemo(() => impactEndpoints(model, links, directory), [model, links, directory]);
+  const grouping = group && index3[group.by] ? group : null;
+  const options = [{ id: "item", label: "Items" }];
+  if (index3.holder) options.push({ id: "holder", label: "Holders" });
+  if (index3.goal) options.push({ id: "goal", label: "Goals" });
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact", "data-testid": "workgraph-impact", children: [
+    options.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+      SegmentedControl,
+      {
+        options,
+        value: grouping?.by ?? "item",
+        ariaLabel: "Group blockers by",
+        onChange: (by) => setGroup(by === "item" ? null : { by, page: 0 })
+      }
+    ) : null,
+    grouping ? /* @__PURE__ */ (0, import_react112.createElement)(ImpactPairs, { ...props, key: grouping.by, group: grouping, index: index3, changeGroup: setGroup }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(ImpactRows, { ...props })
+  ] });
+}
+function ImpactPairs(props) {
+  const { group, index: index3, changeGroup, critical, highlightCriticalPath, restore } = props;
+  const { by, filter, page } = group;
+  const { rows: rows2, groups } = import_react111.default.useMemo(() => groupImpactLinks(index3, by), [index3, by]);
+  const selected = filter === void 0 ? void 0 : groups.get(filter);
+  const filtered = import_react111.default.useMemo(() => selected ? rows2.filter((row) => row.from.id === selected.key || row.to.id === selected.key) : rows2, [rows2, selected]);
+  const pair = import_react111.default.useMemo(() => group.pair ? filtered.find((row) => row.key === group.pair) : null, [filtered, group.pair]);
+  const range = pageRange(filtered.length, 6, page);
+  const maximum = rows2[0]?.waiting ?? 1;
+  const root4 = import_react111.default.useRef(null);
+  const focus = import_react111.default.useRef(null);
+  import_react111.default.useLayoutEffect(() => {
+    if (!focus.current && !restore.current) return;
+    const buttons = root4.current?.querySelectorAll("[data-pair]");
+    const button = Array.from(buttons ?? []).find((el) => el.dataset.pair === focus.current) ?? root4.current?.querySelector("button");
+    button?.focus({ preventScroll: true });
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    focus.current = null;
+    restore.current = null;
+  }, [pair, restore]);
+  const back = () => {
+    focus.current = group.pair ?? null;
+    changeGroup({ by, filter, page });
+  };
+  const names = by === "holder" ? "holders" : "goals";
+  const caption = (id) => {
+    const entry = groups.get(id);
+    return entry.detail ? entry.label + " \xB7 " + entry.detail : entry.label;
+  };
+  if (pair) return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact__detail", ref: root4, onKeyDown: (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
+    event.stopPropagation();
+    event.preventDefault();
+    back();
+  }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("button", { type: "button", className: "work-map__back", onClick: back, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "arrow-right" }),
+        " Back to ",
+        names
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("strong", { children: plural(pair.links.length, "link") })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("p", { className: "work-impact__hint", children: [
+      caption(pair.from.id),
+      " \u2192 ",
+      caption(pair.to.id)
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+      LinkList,
+      {
+        ...props,
+        links: pair.links,
+        page: group.linkPage ?? 0,
+        setPage: (linkPage) => changeGroup({ ...group, linkPage })
+      }
+    )
+  ] });
+  const side = (id, count3, waiting) => /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-flow__party", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-map__name", children: [
+      by === "holder" ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentAvatar, { name: groups.get(id).label }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "flag" }),
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: caption(id) }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "work-map__summary", children: waiting ? count3.toLocaleString() + " waiting" : plural(count3, "blocker") })
+  ] });
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { ref: root4, className: "work-impact__pairs", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+        SearchPicker,
+        {
+          noun: by,
+          label: "Filter dependencies by ".concat(by),
+          className: "work-impact__find",
+          testId: "workgraph-impact-filter",
+          caption: selected ? caption(selected.key) : "All " + names,
+          reset: { key: "", label: "All " + names },
+          value: selected ? ":" + selected.key : "",
+          choices: () => Array.from(groups.values()).sort((a2, b2) => b2.count - a2.count || a2.label.localeCompare(b2.label)).map((entry) => ({ ...entry, key: ":" + entry.key, search: (entry.label + " " + entry.key).toLowerCase() })),
+          onChange: (value) => changeGroup({ by, filter: value ? value.slice(1) : void 0, page: 0 })
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(LinkPages, { range, label: "".concat(by, " pairs"), onChange: (page2) => changeGroup({ by, filter, page: page2 }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("p", { className: "work-impact__hint", children: [
+      "Direct dependencies between ",
+      names,
+      ", ranked by items waiting. Select a row to see the work."
+    ] }),
+    filtered.slice(range.start, range.end).map((row) => {
+      const label2 = "".concat(caption(row.from.id), ", ").concat(plural(row.blockers, "blocker"), " \u2192 ").concat(caption(row.to.id), ", ").concat(row.waiting, " waiting");
+      const path2 = highlightCriticalPath && row.links.some((link3) => critical.has(link3.id));
+      return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
+        "button",
+        {
+          className: "work-map__card work-flow",
+          type: "button",
+          "data-pair": row.key,
+          title: label2,
+          "aria-label": "Show ".concat(plural(row.links.length, "link"), " from ").concat(caption(row.from.id), " to ").concat(caption(row.to.id), ", ").concat(plural(row.blockers, "blocker"), ", ").concat(row.waiting, " waiting"),
+          onClick: () => {
+            focus.current = "back";
+            changeGroup({ ...group, pair: row.key });
+          },
+          children: [
+            side(row.from.id, row.blockers, false),
+            /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-flow__link", "data-critical": path2 || void 0, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: plural(row.links.length, "link") }),
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "work-flow__arrow", style: { height: 1 + 4 * (row.waiting - 1) / Math.max(1, maximum - 1) } })
+            ] }),
+            side(row.to.id, row.waiting, true),
+            /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "chevron" })
+          ]
+        },
+        row.key
+      );
+    })
+  ] });
+}
 function ImpactRows({ model, links, card, view, change, trace, restore }) {
   const { order: order2, page } = view;
   const counts = import_react111.default.useMemo(() => workGraphImpact(model, links), [model, links]);
@@ -98084,7 +98292,7 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
     target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     restore.current = null;
   }, [restore]);
-  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact", ref: root4, "data-testid": "workgraph-impact", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact__items", ref: root4, children: [
     /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-impact__tools", children: [
       /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("strong", { children: plural(rows2.length, "blocker") }),
       /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
@@ -98257,6 +98465,7 @@ function WorkGraphLinks(props) {
   const [mode, setMode] = import_react111.default.useState(null);
   const [listPage, setListPage] = import_react111.default.useState(0);
   const [impact, setImpact] = import_react111.default.useState({ order: "downstream", page: 0 });
+  const [group, setGroup] = import_react111.default.useState(null);
   const restoreImpact = import_react111.default.useRef(null);
   const [trail2, setTrail] = import_react111.default.useState([]);
   const [cursor, setCursor] = import_react111.default.useState(null);
@@ -98286,7 +98495,7 @@ function WorkGraphLinks(props) {
   const choose = (id, fromGraph = false) => {
     moveFocus.current = fromGraph && (id !== current.id || !showTrace);
     if (id !== current.id || showImpact) {
-      setTrail((history) => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? id : void 0 }]);
+      setTrail((history) => [...history.slice(-31), { id: current.id, fromImpact: showImpact ? { id, group } : void 0 }]);
     }
     setCursor(id);
     setMode("trace");
@@ -98342,12 +98551,24 @@ function WorkGraphLinks(props) {
         )
       ] }) : null
     ] }),
-    showImpact ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(ImpactRows, { ...props, view: impact, change: setImpact, trace: (id) => choose(id, true), restore: restoreImpact }) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+    showImpact ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+      Impact,
+      {
+        ...props,
+        view: impact,
+        change: setImpact,
+        group,
+        setGroup,
+        trace: (id) => choose(id, true),
+        restore: restoreImpact
+      }
+    ) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__navigation", children: [
         last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
           const previous3 = trail2[last];
           if (previous3.fromImpact && index3.hasImpact) {
-            restoreImpact.current = previous3.fromImpact;
+            restoreImpact.current = previous3.fromImpact.id;
+            setGroup(previous3.fromImpact.group);
             setMode("impact");
           } else {
             moveFocus.current = true;
@@ -112599,7 +112820,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3154dd19b1ca".trim() : "";
+  const named = true ? "806fbc4ece05".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

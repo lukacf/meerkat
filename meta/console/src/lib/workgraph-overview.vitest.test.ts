@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 import { buildWorkGraphModel, workGraphDependencies } from "./workgraph-layout";
-import { buildWorkGraphOverview, groupBreakdown, orderedGroupItems, workGraphImpact } from "./workgraph-overview";
+import { buildWorkGraphOverview, groupBreakdown, groupImpactLinks, impactEndpoints, orderedGroupItems, workGraphImpact } from "./workgraph-overview";
 
 function ledger(count: number, holders = 12) {
   const items: WorkGraphWireItem[] = Array.from({ length: count }, (_, i) => ({
@@ -131,6 +131,50 @@ describe("dependency impact", () => {
     ] });
     const reach = workGraphImpact(model, model.links).map(row => [row.item.id, row.downstream]);
     expect(reach).toEqual([["0", 5], ["1", 4], ["2", 4], ["3", 1], ["4", 1]]);
+  });
+
+  it("groups direct dependencies by holder, keeping opposite directions separate", () => {
+    const { items } = ledger(18, 3);
+    items[7]!.status = "completed";
+    items[8]!.status = "failed";
+    items[10]!.owner = undefined;
+    const model = buildWorkGraphModel({ items, edges: [
+      block("0", "1"), block("3", "1"), block("0", "4"), block("1", "3"),
+      block("1", "4"), block("7", "2"), block("1", "7"), block("8", "10"),
+      { kind: "related", from_id: "1", to_id: "8" },
+    ] });
+    const endpoints = impactEndpoints(model, model.links);
+    expect(endpoints.holder).toBe(true);
+    expect(endpoints.goal).toBe(false);
+    const { rows, groups } = groupImpactLinks(endpoints, "holder");
+    expect(rows).toHaveLength(3);
+    const first = rows[0]!;
+    expect([first.from.name, first.to.name, first.blockers, first.waiting, first.links.length])
+      .toEqual(["Worker 0", "Worker 1", 2, 2, 3]);
+    expect(rows.some(row => row.from.id === first.to.id && row.to.id === first.from.id)).toBe(true);
+    expect(rows.some(row => row.from.name === "Worker 2" && row.to.name === "Unassigned")).toBe(true);
+    expect(groups.get(first.from.id)?.count).toBe(4);
+    expect(groups.get(first.to.id)?.count).toBe(4);
+    expect(groupImpactLinks(endpoints, "goal").rows).toHaveLength(0);
+  });
+
+  it("uses the top goal, keeps names distinct by ID and respects visible links", () => {
+    const { items, edges } = ledger(18, 0);
+    items[0]!.title = items[2]!.title = "Ship";
+    const model = buildWorkGraphModel({ items, edges: [
+      ...edges, { kind: "parent", from_id: "5", to_id: "1" },
+      block("5", "1"), block("5", "3"), block("0", "2"), block("3", "7"),
+    ] });
+    const endpoints = impactEndpoints(model, model.links);
+    expect(endpoints.holder).toBe(false);
+    expect(endpoints.goal).toBe(true);
+    const { rows, groups } = groupImpactLinks(endpoints, "goal");
+    expect(groups.get("0")?.detail).toBe("0");
+    expect(groups.get("2")?.detail).toBe("2");
+    expect(rows.map(row => [row.from.id, row.to.id, row.links.length])).toEqual([["0", "2", 2], ["2", "", 1]]);
+    expect(rows[1]!.to.name).toBe("No goal");
+    const subset = impactEndpoints(model, model.links.filter(link => link.to === "7"));
+    expect(groupImpactLinks(subset, "goal").rows.map(row => row.key)).toEqual([rows[1]!.key]);
   });
 
   it("counts the full 1,000-item chain across word boundaries even with shortcuts", () => {

@@ -15,6 +15,7 @@ type LinksProps = {
   highlightCriticalPath: boolean;
   card: (item: WorkGraphModelItem) => React.ReactNode;
   initialId?: string;
+  reveal?: { id: string } | null;
 };
 
 const MODES = [{ id: "trace", label: "Trace" }, { id: "list", label: "List" }] as const;
@@ -57,6 +58,12 @@ function LinkPages({ range, label, onChange }: {
   label: string;
   onChange: (page: number) => void;
 }) {
+  if (range.total < 2) return null;
+  if (range.size === 1 && range.total <= 6) return (
+    <PageControls index={range.index} total={range.total} label={label} onChange={onChange}>
+      {range.index + 1} of {range.total}
+    </PageControls>
+  );
   if (range.total <= 60) return <RangePager range={range} label={label} onChange={onChange} />;
   return (
     <PageControls index={range.index} total={range.total} label={label} onChange={onChange}>
@@ -199,7 +206,7 @@ export function WorkGraphLinks(props: LinksProps) {
   // the number of cards that fit on each side while traversing the graph.
   const offsets = React.useRef(new Map<string, number>());
   const [measure, width] = useMeasuredWidth<HTMLElement>();
-  const branchSize = width && width < 755 ? 1 : BRANCH_SIZE;
+  const branchSize = width && width < 600 ? 1 : BRANCH_SIZE;
   const primary = React.useRef<HTMLDivElement>(null);
   const moveFocus = React.useRef(false);
   const current = index.neighbors.get(cursor ?? initialId ?? "") ?? index.start;
@@ -211,6 +218,13 @@ export function WorkGraphLinks(props: LinksProps) {
     primary.current?.querySelector<HTMLButtonElement>(".work-map__item")?.focus({ preventScroll: true });
     primary.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [current?.id, showTrace]);
+  React.useLayoutEffect(() => {
+    const id = props.reveal?.id;
+    if (id && index.neighbors.has(id)) {
+      setCursor(id);
+      setMode("trace");
+    }
+  }, [props.reveal]);
   if (!current) return null;
   const choose = (id: string, fromGraph = false) => {
     moveFocus.current = fromGraph && id !== current.id;

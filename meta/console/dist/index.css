@@ -26027,6 +26027,7 @@ button.memory-flow__hit:focus-visible {
 }
 .workgraph-graph__focus-text {
   display: flex;
+  flex: 1 1 260px;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 0 8px;
@@ -26036,6 +26037,7 @@ button.memory-flow__hit:focus-visible {
   color: var(--_cc-foreground-muted);
 }
 .workgraph-graph__focus-title {
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 420px;
   overflow: hidden;
@@ -26048,6 +26050,33 @@ button.memory-flow__hit:focus-visible {
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-muted);
   font-variant-numeric: tabular-nums;
+}
+@container work-canvas (max-width: 935px) {
+  .workgraph-graph__focus-text {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .workgraph-graph__focus-counts {
+    grid-column: 1 / -1;
+  }
+  .workgraph-graph__focus-title {
+    max-width: 100%;
+  }
+}
+@container work-canvas (max-width: 520px) {
+  .workgraph-graph__focus {
+    justify-content: space-between;
+    padding-inline: 8px;
+  }
+  .workgraph-graph__focus-text {
+    flex-basis: 100%;
+    order: 2;
+  }
+}
+@container work-canvas (max-height: 270px) {
+  .workgraph-graph__focus-text {
+    display: none;
+  }
 }
 .workgraph-graph__node-title,
 .workgraph-graph__node-meta {
@@ -27428,7 +27457,25 @@ button.workgraph-drawer__link-title:focus-visible {
     font-size: 11px;
   }
 }
-@container work-canvas (max-width: 800px) {
+@container work-canvas (min-width: 652px) and (max-width: 800px) {
+  .work-links[data-before][data-after] {
+    --_wg-node: 94px;
+    --_wg-bridge: 68px;
+    grid-template-columns: minmax(0, 1fr) 25% minmax(0, 1fr);
+  }
+  .work-links__node .work-map__item {
+    padding-inline: 7px 29px;
+  }
+  .work-links .work-map__meta {
+    flex-direction: column;
+    align-items: start;
+    gap: 2px;
+  }
+  .work-links .work-map__meta > span {
+    max-width: 100%;
+  }
+}
+@container work-canvas (max-width: 651px) {
   .work-links,
   .work-links[data-before][data-after] {
     --_wg-bridge: 82px;

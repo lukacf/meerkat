@@ -82,26 +82,30 @@ export function buildWorkGraphOverview(
   const sorted = (groups: Map<string, WorkGroup>) => [...groups.values()].sort((a, b) =>
     rank(a) - rank(b) || b.items.length - a.items.length || a.name.localeCompare(b.name));
 
-  // Links are the real item-to-item relationships, not an inference from
-  // shared goals or holders. Put the longest chain first, in path order.
+  const visibleLinks = model.links.filter(link =>
+    !hiddenRelations.includes(link.relation) && visible.has(link.from) && visible.has(link.to)
+    && !(context?.has(link.from) && context.has(link.to)));
+  return {
+    goals: sorted(goals), holder: sorted(holders), status: sorted(statuses),
+    goalCount, otherCount, ...orderWorkLinks(model, visibleLinks),
+    groupBy: (holders.size > 1 && holders.size <= 24 ? "holder" : "status") as WorkGroupBy,
+  };
+}
+
+/** Links between real endpoints only. Put the longest chain first, in
+ * path order, and include each other link once. */
+export function orderWorkLinks(model: WorkGraphModel, visible: readonly WorkGraphModelLink[]) {
   const critical = new Set(model.criticalPath.edgeIds);
   const path = new Map<string, WorkGraphModelLink>();
   const dependencies: WorkGraphModelLink[] = [];
   const related: WorkGraphModelLink[] = [];
-  for (const link of model.links) {
-    if (hiddenRelations.includes(link.relation) || !visible.has(link.from) || !visible.has(link.to)) continue;
-    if (context?.has(link.from) && context.has(link.to)) continue;
+  for (const link of visible) {
     if (critical.has(link.id)) path.set(link.id, link);
     else if (link.relation === "blocks") dependencies.push(link);
     else related.push(link);
   }
   const links = model.criticalPath.edgeIds.flatMap(id => path.get(id) ?? []).concat(dependencies, related);
-
-  return {
-    goals: sorted(goals), holder: sorted(holders), status: sorted(statuses),
-    goalCount, otherCount, links, critical,
-    groupBy: (holders.size > 1 && holders.size <= 24 ? "holder" : "status") as WorkGroupBy,
-  };
+  return { links, critical };
 }
 
 /** A goal opens with its own item. Within it or a workload, make it easy to

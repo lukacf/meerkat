@@ -1033,12 +1033,9 @@ function vizEdge(model: WorkGraphModel, link: WorkGraphModelLink, critical: Read
 /// the items it is otherwise linked to. No frames: each card says which goal
 /// it is under. Finished blockers are part of the story, so they are drawn
 /// whatever the filters hide. Null when the item is not in the model.
-function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: WorkGraphGraphOptions): WorkGraphGraph | null {
+export function workGraphDependencies(model: WorkGraphModel, focusId: string) {
   const focusEntry = model.items.get(focusId);
   if (!focusEntry) return null;
-  const now = options.now ?? Date.now();
-  const cap = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
-  const selectedId = options.selectedId ?? null;
   // Nearest first, so the cap keeps what is closest to the item.
   const walk = (next: (entry: WorkGraphModelItem) => readonly string[]): string[] => {
     const found: string[] = [];
@@ -1057,13 +1054,32 @@ function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: Wo
   const blockers = walk((entry) => entry.blockerIds);
   const dependents = walk((entry) => entry.dependentIds);
   const chain = new Set([focusId, ...blockers, ...dependents]);
-  const beside: string[] = [];
+  const links: WorkGraphModelLink[] = [];
   for (const link of model.links) {
-    if (link.relation === "blocks") continue;
-    const other = link.from === focusId ? link.to : link.to === focusId ? link.from : null;
-    if (other && !chain.has(other) && !beside.includes(other)) beside.push(other);
+    if (link.relation === "blocks") {
+      if (chain.has(link.from) && chain.has(link.to)) links.push(link);
+    } else if (link.from === focusId || link.to === focusId) {
+      links.push(link);
+    }
   }
-  const wanted = [focusId, ...blockers, ...dependents, ...beside];
+  // An item beside the chain is only linked to the focus itself, even
+  // if it also has dependencies of its own.
+  for (const link of links) {
+    if (link.relation !== "blocks") chain.add(link.from === focusId ? link.to : link.from);
+  }
+  return {
+    items: [...chain], links,
+    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length },
+  };
+}
+
+function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: WorkGraphGraphOptions): WorkGraphGraph | null {
+  const scope = workGraphDependencies(model, focusId);
+  if (!scope) return null;
+  const now = options.now ?? Date.now();
+  const cap = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
+  const selectedId = options.selectedId ?? null;
+  const wanted = scope.items;
   const drawnIds = new Set(wanted.slice(0, Math.max(1, cap)));
   if (selectedId && wanted.includes(selectedId)) drawnIds.add(selectedId);
   const position = new Map(model.order.map((id, index) => [id, index]));
@@ -1091,14 +1107,13 @@ function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: Wo
   });
   const critical = new Set(model.criticalPath.edgeIds);
   const edges: WorkGraphVizEdge[] = [];
-  for (const link of model.links) {
+  for (const link of scope.links) {
     if (!drawnIds.has(link.from) || !drawnIds.has(link.to)) continue;
-    // Among the items beside the chain, only their link to the item itself.
-    if (link.relation !== "blocks" && link.from !== focusId && link.to !== focusId) continue;
     edges.push(vizEdge(model, link, critical));
   }
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
-  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  const drawnEdges = new Set(edges.map(edge => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter(id => drawnEdges.has(id));
   return {
     nodes,
     edges,
@@ -1109,7 +1124,7 @@ function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: Wo
     hiddenCancelled: 0,
     edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
     crossFrameHidden: 0,
-    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length },
+    focus: scope.focus,
   };
 }
 

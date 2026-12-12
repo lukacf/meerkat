@@ -62753,12 +62753,9 @@ function vizEdge(model, link3, critical) {
     attributes: { "data-kind": link3.kind }
   };
 }
-function buildWorkGraphFocus(model, focusId, options) {
+function workGraphDependencies(model, focusId) {
   const focusEntry = model.items.get(focusId);
   if (!focusEntry) return null;
-  const now3 = options.now ?? Date.now();
-  const cap3 = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
-  const selectedId = options.selectedId ?? null;
   const walk = (next) => {
     const found = [];
     const seen = /* @__PURE__ */ new Set([focusId]);
@@ -62776,13 +62773,30 @@ function buildWorkGraphFocus(model, focusId, options) {
   const blockers = walk((entry) => entry.blockerIds);
   const dependents = walk((entry) => entry.dependentIds);
   const chain = /* @__PURE__ */ new Set([focusId, ...blockers, ...dependents]);
-  const beside = [];
+  const links = [];
   for (const link3 of model.links) {
-    if (link3.relation === "blocks") continue;
-    const other = link3.from === focusId ? link3.to : link3.to === focusId ? link3.from : null;
-    if (other && !chain.has(other) && !beside.includes(other)) beside.push(other);
+    if (link3.relation === "blocks") {
+      if (chain.has(link3.from) && chain.has(link3.to)) links.push(link3);
+    } else if (link3.from === focusId || link3.to === focusId) {
+      links.push(link3);
+    }
   }
-  const wanted = [focusId, ...blockers, ...dependents, ...beside];
+  for (const link3 of links) {
+    if (link3.relation !== "blocks") chain.add(link3.from === focusId ? link3.to : link3.from);
+  }
+  return {
+    items: [...chain],
+    links,
+    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length }
+  };
+}
+function buildWorkGraphFocus(model, focusId, options) {
+  const scope = workGraphDependencies(model, focusId);
+  if (!scope) return null;
+  const now3 = options.now ?? Date.now();
+  const cap3 = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
+  const selectedId = options.selectedId ?? null;
+  const wanted = scope.items;
   const drawnIds = new Set(wanted.slice(0, Math.max(1, cap3)));
   if (selectedId && wanted.includes(selectedId)) drawnIds.add(selectedId);
   const position3 = new Map(model.order.map((id, index3) => [id, index3]));
@@ -62810,13 +62824,13 @@ function buildWorkGraphFocus(model, focusId, options) {
   });
   const critical = new Set(model.criticalPath.edgeIds);
   const edges = [];
-  for (const link3 of model.links) {
+  for (const link3 of scope.links) {
     if (!drawnIds.has(link3.from) || !drawnIds.has(link3.to)) continue;
-    if (link3.relation !== "blocks" && link3.from !== focusId && link3.to !== focusId) continue;
     edges.push(vizEdge(model, link3, critical));
   }
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
-  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  const drawnEdges = new Set(edges.map((edge) => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter((id) => drawnEdges.has(id));
   return {
     nodes,
     edges,
@@ -62827,7 +62841,7 @@ function buildWorkGraphFocus(model, focusId, options) {
     hiddenCancelled: 0,
     edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
     crossFrameHidden: 0,
-    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length }
+    focus: scope.focus
   };
 }
 function buildWorkGraphGraph(model, options = {}) {
@@ -96684,28 +96698,29 @@ function buildWorkGraphOverview(model, visible, context, hiddenRelations, direct
   }
   const rank2 = (group) => states.findIndex((state) => group.counts.has(state));
   const sorted = (groups) => [...groups.values()].sort((a2, b2) => rank2(a2) - rank2(b2) || b2.items.length - a2.items.length || a2.name.localeCompare(b2.name));
-  const critical = new Set(model.criticalPath.edgeIds);
-  const path2 = /* @__PURE__ */ new Map();
-  const dependencies = [];
-  const related = [];
-  for (const link3 of model.links) {
-    if (hiddenRelations.includes(link3.relation) || !visible.has(link3.from) || !visible.has(link3.to)) continue;
-    if (context?.has(link3.from) && context.has(link3.to)) continue;
-    if (critical.has(link3.id)) path2.set(link3.id, link3);
-    else if (link3.relation === "blocks") dependencies.push(link3);
-    else related.push(link3);
-  }
-  const links = model.criticalPath.edgeIds.flatMap((id) => path2.get(id) ?? []).concat(dependencies, related);
+  const visibleLinks = model.links.filter((link3) => !hiddenRelations.includes(link3.relation) && visible.has(link3.from) && visible.has(link3.to) && !(context?.has(link3.from) && context.has(link3.to)));
   return {
     goals: sorted(goals),
     holder: sorted(holders),
     status: sorted(statuses),
     goalCount,
     otherCount,
-    links,
-    critical,
+    ...orderWorkLinks(model, visibleLinks),
     groupBy: holders.size > 1 && holders.size <= 24 ? "holder" : "status"
   };
+}
+function orderWorkLinks(model, visible) {
+  const critical = new Set(model.criticalPath.edgeIds);
+  const path2 = /* @__PURE__ */ new Map();
+  const dependencies = [];
+  const related = [];
+  for (const link3 of visible) {
+    if (critical.has(link3.id)) path2.set(link3.id, link3);
+    else if (link3.relation === "blocks") dependencies.push(link3);
+    else related.push(link3);
+  }
+  const links = model.criticalPath.edgeIds.flatMap((id) => path2.get(id) ?? []).concat(dependencies, related);
+  return { links, critical };
 }
 function orderedGroupItems(group) {
   const rank2 = (item) => item.isGoal ? -1 : states.indexOf(workState(item));
@@ -96781,6 +96796,12 @@ function JumpNumber({ value, max, label: label2, onChange }) {
   );
 }
 function LinkPages({ range, label: label2, onChange }) {
+  if (range.total < 2) return null;
+  if (range.size === 1 && range.total <= 6) return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: [
+    range.index + 1,
+    " of ",
+    range.total
+  ] });
   if (range.total <= 60) return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RangePager, { range, label: label2, onChange });
   return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "work-links__jump", children: [
     "Page",
@@ -96915,7 +96936,7 @@ function WorkGraphLinks(props) {
   const [cursor, setCursor] = import_react108.default.useState(null);
   const offsets = import_react108.default.useRef(/* @__PURE__ */ new Map());
   const [measure, width] = useMeasuredWidth2();
-  const branchSize = width && width < 755 ? 1 : BRANCH_SIZE;
+  const branchSize = width && width < 600 ? 1 : BRANCH_SIZE;
   const primary = import_react108.default.useRef(null);
   const moveFocus = import_react108.default.useRef(false);
   const current = index3.neighbors.get(cursor ?? initialId ?? "") ?? index3.start;
@@ -96927,6 +96948,13 @@ function WorkGraphLinks(props) {
     primary.current?.querySelector(".work-map__item")?.focus({ preventScroll: true });
     primary.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [current?.id, showTrace]);
+  import_react108.default.useLayoutEffect(() => {
+    const id = props.reveal?.id;
+    if (id && index3.neighbors.has(id)) {
+      setCursor(id);
+      setMode("trace");
+    }
+  }, [props.reveal]);
   if (!current) return null;
   const choose = (id, fromGraph = false) => {
     moveFocus.current = fromGraph && id !== current.id;
@@ -97037,6 +97065,72 @@ function WorkGraphLinks(props) {
 
 // src/panels/WorkGraphOverview.tsx
 var import_jsx_runtime132 = require("react/jsx-runtime");
+function useMapCards({ model, context, selectedId, onSelect, returnTarget }, underGoal = false) {
+  const directory = useAgentDirectory();
+  return (item) => {
+    const holder = workGraphHolderOf(item, directory);
+    const state = workState(item);
+    const label2 = state === "other" ? workGraphStatusWord(item.status) : workStateLabel(state);
+    const parent = item.goalId && !item.isGoal ? model.items.get(item.goalId)?.title : void 0;
+    const selected = selectedId === item.id;
+    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+      "button",
+      {
+        type: "button",
+        className: "work-map__card work-map__item",
+        "data-item-id": item.id,
+        "aria-pressed": selected,
+        title: [item.title, label2, holder.name, parent].filter(Boolean).join(" \xB7 "),
+        onClick: (event) => {
+          returnTarget.current = event.currentTarget;
+          onSelect?.(selected ? null : item.id);
+        },
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__name", children: [
+            item.isGoal ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "flag" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__title", children: item.title })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__status", "data-state": state, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__mark" }),
+              label2
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { title: holder.name, children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(NumberedName, { children: holder.name }) }),
+            parent && !underGoal ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__parent", children: parent }) : null,
+            context?.has(item.id) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: "Context" }) : null
+          ] })
+        ]
+      },
+      item.id
+    );
+  };
+}
+function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, reveal, ...props }) {
+  const { model } = props;
+  const card = useMapCards(props);
+  const ordered = import_react110.default.useMemo(() => orderWorkLinks(model, links), [model, links]);
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+    "div",
+    {
+      className: "work-map work-map--focus",
+      "data-testid": "workgraph-dependency-map",
+      role: "region",
+      "aria-label": "Dependencies",
+      tabIndex: -1,
+      children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        WorkGraphLinks,
+        {
+          model,
+          initialId: focusId,
+          reveal,
+          ...ordered,
+          highlightCriticalPath,
+          card
+        }
+      )
+    }
+  );
+}
 function GroupCard({ group, onOpen }) {
   const breakdown = groupBreakdown(group);
   const summary = breakdown.map(({ count: count3, label: label2 }) => count3 + " " + label2.toLowerCase()).join(" \xB7 ");
@@ -97126,43 +97220,7 @@ function WorkGraphOverview({
   const goals = page("goals", map4.goals.length, 12, "goals");
   const other = page(by, map4[by].length, 24, by === "status" ? "statuses" : "holders");
   const detail = page("items", items.length, 24, "group items");
-  const card = (item) => {
-    const holder = workGraphHolderOf(item, directory);
-    const state = workState(item);
-    const label2 = state === "other" ? workGraphStatusWord(item.status) : workStateLabel(state);
-    const parent = item.goalId && !item.isGoal ? model.items.get(item.goalId)?.title : void 0;
-    const selected = selectedId === item.id;
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
-      "button",
-      {
-        type: "button",
-        className: "work-map__card work-map__item",
-        "data-item-id": item.id,
-        "aria-pressed": selected,
-        title: [item.title, label2, holder.name, parent].filter(Boolean).join(" \xB7 "),
-        onClick: (event) => {
-          returnTarget.current = event.currentTarget;
-          onSelect?.(selected ? null : item.id);
-        },
-        children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__name", children: [
-            item.isGoal ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "flag" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__title", children: item.title })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "work-map__status", "data-state": state, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__mark" }),
-              label2
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { title: holder.name, children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(NumberedName, { children: holder.name }) }),
-            parent && group?.type !== "goal" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "work-map__parent", children: parent }) : null,
-            context?.has(item.id) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: "Context" }) : null
-          ] })
-        ]
-      },
-      item.id
-    );
-  };
+  const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row) => {
     position3.current = scroll.current?.scrollTop ?? 0;
     setPages((current) => ({ ...current, items: 0 }));
@@ -97762,6 +97820,7 @@ function WorkGraphZoomBar({
   listen,
   notDrawn,
   onOverview,
+  inFocus,
   onShowOutline,
   crossFrameHidden
 }) {
@@ -97816,7 +97875,7 @@ function WorkGraphZoomBar({
         }
       )
     ] }),
-    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: "Overview" }) : null,
+    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : "Overview" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "workgraph-graph__hint", children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
       /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: "Drag to move, pinch to zoom" })
@@ -97940,8 +97999,25 @@ function WorkGraphGraphView({
   const canGroup = visible && visible.size > WORKGRAPH_OVERVIEW_THRESHOLD;
   const keepOverview = canGroup && !cards && !revealRequest;
   const overview = keepOverview && !focusId;
+  const [detailCards, setDetailCards] = import_react111.default.useState(false);
+  const [detailReveal, setDetailReveal] = import_react111.default.useState(null);
+  const detailTarget = import_react111.default.useRef(null);
+  const dependencies = import_react111.default.useMemo(() => {
+    if (!focusId || model.items.size <= 8) return null;
+    const scope = workGraphDependencies(model, focusId);
+    if (!scope || scope.items.length <= 8) return null;
+    const links = scope.links.filter((link3) => !hiddenRelations.includes(link3.relation));
+    if (!links.some((link3) => link3.from === focusId || link3.to === focusId)) return null;
+    return { ...scope, links };
+  }, [model, focusId, hiddenRelations]);
+  const trace = detailCards ? null : dependencies;
+  import_react111.default.useLayoutEffect(() => {
+    setDetailCards(false);
+    setDetailReveal(null);
+    detailTarget.current = null;
+  }, [focusId]);
   const graph = import_react111.default.useMemo(
-    () => overview ? NO_CANVAS : buildWorkGraphGraph(model, {
+    () => trace ? { ...NO_CANVAS, focus: trace.focus } : overview ? NO_CANVAS : buildWorkGraphGraph(model, {
       selectedId: selectedId ?? null,
       showDone,
       showCancelled,
@@ -97955,21 +98031,23 @@ function WorkGraphGraphView({
       focusId,
       crossFrameLinks
     }),
-    [overview, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks]
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks]
   );
   const graphRef = import_react111.default.useRef(null);
   const mainRef = import_react111.default.useRef(null);
   const switched = import_react111.default.useRef(false);
   const switchView = (individual) => {
     switched.current = true;
-    setCards(individual);
+    if (dependencies) setDetailCards(individual);
+    else setCards(individual);
   };
   import_react111.default.useLayoutEffect(() => {
     if (!switched.current) return;
     switched.current = false;
-    const target = overview ? "workgraph-show-cards" : "workgraph-show-overview";
+    const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-cards" : "workgraph-show-overview";
     mainRef.current?.querySelector('[data-testid="'.concat(target, '"]'))?.focus();
-  }, [overview]);
+    if (dependencies && !trace) graphRef.current?.reveal(dependencies.focus.id);
+  }, [overview, dependencies, trace]);
   const canvasRef = import_react111.default.useRef(null);
   const scaleListener = import_react111.default.useRef(null);
   const scaleFrame = import_react111.default.useRef(0);
@@ -98029,6 +98107,10 @@ function WorkGraphGraphView({
       }
       return void 0;
     }
+    if (trace) {
+      if (focusLost()) mainRef.current?.querySelector(".work-map--focus .work-links__center button")?.focus();
+      return void 0;
+    }
     const show = () => {
       graphRef.current?.fitAll();
       if (focusLost()) graphRef.current?.focusNode(focusKey);
@@ -98048,8 +98130,11 @@ function WorkGraphGraphView({
   }, [revealRequest]);
   const followed = import_react111.default.useRef(null);
   const follow = (itemId2) => {
-    if (overview) setCards(true);
-    followed.current = itemId2;
+    if (trace) setDetailReveal({ id: itemId2 });
+    else {
+      if (overview) setCards(true);
+      followed.current = itemId2;
+    }
     onSelect?.(itemId2);
   };
   import_react111.default.useEffect(() => {
@@ -98108,7 +98193,11 @@ function WorkGraphGraphView({
       onFollow: onSelect ? follow : void 0,
       onFocus: onFocus && graph.focus?.id !== selectedId ? onFocus : void 0,
       returnFocus: () => {
-        if (overview) {
+        if (trace) {
+          const button = detailTarget.current;
+          if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
+          else mainRef.current?.querySelector(".work-map--focus .work-links__center button")?.focus();
+        } else if (overview) {
           const button = returnTarget.current;
           if (button?.isConnected) button.focus({ preventScroll: true });
           else mainRef.current?.querySelector(".work-map")?.focus();
@@ -98126,19 +98215,41 @@ function WorkGraphGraphView({
       children: aside.content
     }
   ) }) : null;
-  const main = /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, children: [
+  const main = /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onKeyDown: (event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview) return;
+    if (selectedId) onSelect?.(null);
+    else if (trace) onFocus?.(null);
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  }, children: [
     graph.focus ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "workgraph-graph__focus", "data-testid": "workgraph-focus", "data-focus-id": graph.focus.id, children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" }),
       /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "workgraph-graph__focus-text", children: [
         /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "workgraph-graph__focus-label", children: "Dependencies of" }),
         " ",
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("strong", { className: "workgraph-graph__focus-title", title: graph.focus.title, children: graph.focus.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("strong", { className: "workgraph-graph__focus-title", title: graph.focus.title, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: graph.focus.title }) }),
         /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "workgraph-graph__focus-counts", children: joinMeta(
           graph.focus.blockers ? "".concat(graph.focus.blockers, " before it") : "nothing before it",
           graph.focus.dependents ? "".concat(graph.focus.dependents, " after it") : "nothing after it"
         ) })
-      ] })
+      ] }),
+      trace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-cards", onClick: () => switchView(true), children: "Card view" }) : null
     ] }) : null,
+    trace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+      WorkGraphDependencyMap,
+      {
+        focusId: trace.focus.id,
+        model,
+        links: trace.links,
+        highlightCriticalPath,
+        onSelect,
+        selectedId,
+        returnTarget: detailTarget,
+        reveal: detailReveal
+      },
+      trace.focus.id
+    ) : null,
     keepOverview ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
       WorkGraphOverview,
       {
@@ -98155,7 +98266,7 @@ function WorkGraphGraphView({
       },
       filterKey
     ) : null,
-    !overview ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+    !overview && !trace ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
         GraphView,
         {
@@ -98216,7 +98327,8 @@ function WorkGraphGraphView({
           graphRef,
           listen: listenToScale,
           notDrawn: graph.notDrawn,
-          onOverview: canGroup && !focusId && !revealRequest ? () => switchView(false) : void 0,
+          inFocus: !!dependencies,
+          onOverview: dependencies || canGroup && !focusId && !revealRequest ? () => switchView(false) : void 0,
           onShowOutline,
           crossFrameHidden: graph.crossFrameHidden
         }
@@ -110896,7 +111008,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "2c74994fb8b4".trim() : "";
+  const named = true ? "9455a1537db4".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

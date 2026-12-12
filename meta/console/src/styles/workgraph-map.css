@@ -366,7 +366,17 @@
   }
   .work-links__word { font-size: 11px; }
 }
-@container work-canvas (max-width: 800px) {
+@container work-canvas (min-width: 652px) and (max-width: 800px) {
+  .work-links[data-before][data-after] {
+    --_wg-node: 94px;
+    --_wg-bridge: 68px;
+    grid-template-columns: minmax(0, 1fr) 25% minmax(0, 1fr);
+  }
+  .work-links__node .work-map__item { padding-inline: 7px 29px; }
+  .work-links .work-map__meta { flex-direction: column; align-items: start; gap: 2px; }
+  .work-links .work-map__meta > span { max-width: 100%; }
+}
+@container work-canvas (max-width: 651px) {
   .work-links,
   .work-links[data-before][data-after] {
     --_wg-bridge: 82px;

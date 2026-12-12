@@ -1,5 +1,5 @@
 import React from "react";
-import { WorkGraphOverview } from "./WorkGraphOverview";
+import { WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
 import { WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
 import { useRecordPages } from "./record-pages";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
@@ -48,6 +48,7 @@ import {
   workGraphBindingStatusLabel,
   workGraphBindingTarget,
   workGraphCompletionPolicyText,
+  workGraphDependencies,
   workGraphDoneBy,
   workGraphEventItemId,
   workGraphEventSentence,
@@ -893,6 +894,7 @@ function WorkGraphZoomBar({
   listen,
   notDrawn,
   onOverview,
+  inFocus,
   onShowOutline,
   crossFrameHidden,
 }: {
@@ -900,6 +902,7 @@ function WorkGraphZoomBar({
   listen: (onScale: (scale: number) => void) => () => void;
   notDrawn: number;
   onOverview?: () => void;
+  inFocus?: boolean;
   onShowOutline?: () => void;
   crossFrameHidden: number;
 }): React.JSX.Element {
@@ -945,7 +948,7 @@ function WorkGraphZoomBar({
         />
       </div>
       {onOverview ? (
-        <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>Overview</Button>
+        <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>{inFocus ? "Trace" : "Overview"}</Button>
       ) : null}
       <span className="workgraph-graph__hint">
         <span>Scroll to move, Ctrl + scroll to zoom</span>
@@ -1074,8 +1077,27 @@ export function WorkGraphGraphView({
   const canGroup = visible && visible.size > WORKGRAPH_OVERVIEW_THRESHOLD;
   const keepOverview = canGroup && !cards && !revealRequest;
   const overview = keepOverview && !focusId;
+  // Fitting a long path or a wide fan down to 25% still loses most
+  // nodes. Trace the full reachable set before the canvas cap applies.
+  const [detailCards, setDetailCards] = React.useState(false);
+  const [detailReveal, setDetailReveal] = React.useState<{ id: string } | null>(null);
+  const detailTarget = React.useRef<HTMLButtonElement | null>(null);
+  const dependencies = React.useMemo(() => {
+    if (!focusId || model.items.size <= 8) return null;
+    const scope = workGraphDependencies(model, focusId);
+    if (!scope || scope.items.length <= 8) return null;
+    const links = scope.links.filter(link => !hiddenRelations.includes(link.relation));
+    if (!links.some(link => link.from === focusId || link.to === focusId)) return null;
+    return { ...scope, links };
+  }, [model, focusId, hiddenRelations]);
+  const trace = detailCards ? null : dependencies;
+  React.useLayoutEffect(() => {
+    setDetailCards(false);
+    setDetailReveal(null);
+    detailTarget.current = null;
+  }, [focusId]);
   const graph = React.useMemo(
-    () => overview ? NO_CANVAS : buildWorkGraphGraph(model, {
+    () => trace ? { ...NO_CANVAS, focus: trace.focus } : overview ? NO_CANVAS : buildWorkGraphGraph(model, {
       selectedId: selectedId ?? null,
       showDone,
       showCancelled,
@@ -1089,21 +1111,23 @@ export function WorkGraphGraphView({
       focusId,
       crossFrameLinks,
     }),
-    [overview, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks],
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks],
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
   const mainRef = React.useRef<HTMLDivElement>(null);
   const switched = React.useRef(false);
   const switchView = (individual: boolean) => {
     switched.current = true;
-    setCards(individual);
+    if (dependencies) setDetailCards(individual);
+    else setCards(individual);
   };
   React.useLayoutEffect(() => {
     if (!switched.current) return;
     switched.current = false;
-    const target = overview ? "workgraph-show-cards" : "workgraph-show-overview";
+    const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-cards" : "workgraph-show-overview";
     mainRef.current?.querySelector<HTMLElement>(`[data-testid="${target}"]`)?.focus();
-  }, [overview]);
+    if (dependencies && !trace) graphRef.current?.reveal(dependencies.focus.id);
+  }, [overview, dependencies, trace]);
   const canvasRef = React.useRef<HTMLDivElement | null>(null);
   // The zoom bar's level: the view reports every move from inside its own
   // state update, so the bar hears of it on the next frame instead.
@@ -1147,12 +1171,9 @@ export function WorkGraphGraphView({
   const pendingReveal = React.useRef<string | null>(null);
   // The focus on one item and the whole ledger are two pictures: entering
   // or leaving the focus shows the new one, wherever the person had moved
-  // the old one. One item's dependencies open as Fit shows them, whole down
-  // to a quarter of full size (they are few, and what the item blocks is
-  // drawn at the far right): fitted now, and again over the next frames
-  // while a drawer that gave way lets the canvas take its room. Back among
-  // all work the picture opens from its start, and the item the person came
-  // from is brought into view.
+  // the old one. Small dependency views fit again over the next frames
+  // while a drawer that gave way lets the canvas take its room. Larger
+  // sets already place the requested item in the middle of its links.
   const focusKey = graph.focus?.id ?? null;
   const previousFilter = React.useRef(filterKey);
   React.useLayoutEffect(() => {
@@ -1195,6 +1216,10 @@ export function WorkGraphGraphView({
       }
       return undefined;
     }
+    if (trace) {
+      if (focusLost()) mainRef.current?.querySelector<HTMLButtonElement>(".work-map--focus .work-links__center button")?.focus();
+      return undefined;
+    }
     // A view that was just built draws its cards a frame later: the frames
     // below fit and hand the focus over again.
     const show = () => {
@@ -1219,8 +1244,11 @@ export function WorkGraphGraphView({
   // zoom stays). A selection that went elsewhere drops the wish.
   const followed = React.useRef<string | null>(null);
   const follow = (itemId: string) => {
-    if (overview) setCards(true);
-    followed.current = itemId;
+    if (trace) setDetailReveal({ id: itemId });
+    else {
+      if (overview) setCards(true);
+      followed.current = itemId;
+    }
     onSelect?.(itemId);
   };
   React.useEffect(() => {
@@ -1282,7 +1310,11 @@ export function WorkGraphGraphView({
         onFollow={onSelect ? follow : undefined}
         onFocus={onFocus && graph.focus?.id !== selectedId ? onFocus : undefined}
         returnFocus={() => {
-          if (overview) {
+          if (trace) {
+            const button = detailTarget.current;
+            if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
+            else mainRef.current?.querySelector<HTMLButtonElement>(".work-map--focus .work-links__center button")?.focus();
+          } else if (overview) {
             const button = returnTarget.current;
             if (button?.isConnected) button.focus({ preventScroll: true });
             else mainRef.current?.querySelector<HTMLElement>(".work-map")?.focus();
@@ -1305,7 +1337,15 @@ export function WorkGraphGraphView({
   ) : null;
 
   const main = (
-    <div className="workgraph-graph__main" ref={mainRef}>
+    <div className="workgraph-graph__main" ref={mainRef} onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+        || event.target instanceof HTMLSelectElement || (!trace && !overview)) return;
+      if (selectedId) onSelect?.(null);
+      else if (trace) onFocus?.(null);
+      else return;
+      event.preventDefault();
+      event.stopPropagation();
+    }}>
       {graph.focus ? (
         <div className="workgraph-graph__focus" data-testid="workgraph-focus" data-focus-id={graph.focus.id}>
           {/* The way back comes first: on a pane too narrow to hold the
@@ -1317,7 +1357,7 @@ export function WorkGraphGraphView({
           <span className="workgraph-graph__focus-text">
             <span className="workgraph-graph__focus-label">Dependencies of</span>
             {" "}
-            <strong className="workgraph-graph__focus-title" title={graph.focus.title}>{graph.focus.title}</strong>
+            <strong className="workgraph-graph__focus-title" title={graph.focus.title}><NumberedName>{graph.focus.title}</NumberedName></strong>
             <span className="workgraph-graph__focus-counts">
               {joinMeta(
                 graph.focus.blockers ? `${graph.focus.blockers} before it` : "nothing before it",
@@ -1325,7 +1365,23 @@ export function WorkGraphGraphView({
               )}
             </span>
           </span>
+          {trace ? (
+            <Button size="sm" data-testid="workgraph-focus-cards" onClick={() => switchView(true)}>Card view</Button>
+          ) : null}
         </div>
+      ) : null}
+      {trace ? (
+        <WorkGraphDependencyMap
+          key={trace.focus.id}
+          focusId={trace.focus.id}
+          model={model}
+          links={trace.links}
+          highlightCriticalPath={highlightCriticalPath}
+          onSelect={onSelect}
+          selectedId={selectedId}
+          returnTarget={detailTarget}
+          reveal={detailReveal}
+        />
       ) : null}
       {keepOverview ? (
         <WorkGraphOverview
@@ -1342,7 +1398,7 @@ export function WorkGraphGraphView({
           hidden={!overview}
         />
       ) : null}
-      {!overview ? (<>
+      {!overview && !trace ? (<>
         <div className="workgraph-graph__canvas" ref={canvasRef}>
           <GraphView
             ref={graphRef}
@@ -1410,7 +1466,8 @@ export function WorkGraphGraphView({
           graphRef={graphRef}
           listen={listenToScale}
           notDrawn={graph.notDrawn}
-          onOverview={canGroup && !focusId && !revealRequest ? () => switchView(false) : undefined}
+          inFocus={!!dependencies}
+          onOverview={dependencies || (canGroup && !focusId && !revealRequest) ? () => switchView(false) : undefined}
           onShowOutline={onShowOutline}
           crossFrameHidden={graph.crossFrameHidden}
         />

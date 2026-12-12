@@ -6,9 +6,9 @@ import type { VizRelation } from "../../../packages/console-components/src/viz";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
 import { WorkGraphLinks } from "./WorkGraphLinks";
 import { workGraphStatusWord } from "../lib/workgraph-layout";
-import type { WorkGraphModel, WorkGraphModelItem } from "../lib/workgraph-layout";
+import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
 import {
-  buildWorkGraphOverview, groupBreakdown, orderedGroupItems, workState, workStateLabel,
+  buildWorkGraphOverview, groupBreakdown, orderedGroupItems, orderWorkLinks, workState, workStateLabel,
 } from "../lib/workgraph-overview";
 import type { WorkGroup, WorkGroupBy } from "../lib/workgraph-overview";
 
@@ -25,6 +25,58 @@ type WorkGraphOverviewProps = {
   returnTarget: React.MutableRefObject<HTMLButtonElement | null>;
 };
 
+
+type MapCards = Pick<WorkGraphOverviewProps, "model" | "context" | "selectedId" | "onSelect" | "returnTarget">;
+
+function useMapCards({ model, context, selectedId, onSelect, returnTarget }: MapCards, underGoal = false) {
+  const directory = useAgentDirectory();
+  return (item: WorkGraphModelItem) => {
+    const holder = workGraphHolderOf(item, directory);
+    const state = workState(item);
+    const label = state === "other" ? workGraphStatusWord(item.status) : workStateLabel(state);
+    const parent = item.goalId && !item.isGoal ? model.items.get(item.goalId)?.title : undefined;
+    const selected = selectedId === item.id;
+    return (
+      <button key={item.id} type="button" className="work-map__card work-map__item"
+        data-item-id={item.id} aria-pressed={selected} title={[item.title, label, holder.name, parent].filter(Boolean).join(" · ")}
+        onClick={event => {
+          returnTarget.current = event.currentTarget;
+          onSelect?.(selected ? null : item.id);
+        }}>
+        <span className="work-map__name">
+          {item.isGoal ? <KitGlyph name="flag" /> : null}
+          <span className="work-map__title">{item.title}</span>
+        </span>
+        <span className="work-map__meta">
+          <span className="work-map__status" data-state={state}><span className="work-map__mark" />{label}</span>
+          <span title={holder.name}><NumberedName>{holder.name}</NumberedName></span>
+          {parent && !underGoal ? <span className="work-map__parent">{parent}</span> : null}
+          {context?.has(item.id) ? <span>Context</span> : null}
+        </span>
+      </button>
+    );
+  };
+}
+
+/** An item's full reachable set, including filtered-out and finished
+ * prerequisites. Each neighbor is brought in at reading size on demand. */
+export function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, reveal, ...props }: MapCards & {
+  links: readonly WorkGraphModelLink[];
+  focusId: string;
+  highlightCriticalPath: boolean;
+  reveal: { id: string } | null;
+}) {
+  const { model } = props;
+  const card = useMapCards(props);
+  const ordered = React.useMemo(() => orderWorkLinks(model, links), [model, links]);
+  return (
+    <div className="work-map work-map--focus" data-testid="workgraph-dependency-map"
+      role="region" aria-label="Dependencies" tabIndex={-1}>
+      <WorkGraphLinks model={model} initialId={focusId} reveal={reveal} {...ordered}
+        highlightCriticalPath={highlightCriticalPath} card={card} />
+    </div>
+  );
+}
 
 function GroupCard({ group, onOpen }: { group: WorkGroup; onOpen: () => void }) {
   const breakdown = groupBreakdown(group);
@@ -109,32 +161,7 @@ export function WorkGraphOverview({
   const other = page(by, map[by].length, 24, by === "status" ? "statuses" : "holders");
   const detail = page("items", items.length, 24, "group items");
 
-  const card = (item: WorkGraphModelItem) => {
-    const holder = workGraphHolderOf(item, directory);
-    const state = workState(item);
-    const label = state === "other" ? workGraphStatusWord(item.status) : workStateLabel(state);
-    const parent = item.goalId && !item.isGoal ? model.items.get(item.goalId)?.title : undefined;
-    const selected = selectedId === item.id;
-    return (
-      <button key={item.id} type="button" className="work-map__card work-map__item"
-        data-item-id={item.id} aria-pressed={selected} title={[item.title, label, holder.name, parent].filter(Boolean).join(" · ")}
-        onClick={event => {
-          returnTarget.current = event.currentTarget;
-          onSelect?.(selected ? null : item.id);
-        }}>
-        <span className="work-map__name">
-          {item.isGoal ? <KitGlyph name="flag" /> : null}
-          <span className="work-map__title">{item.title}</span>
-        </span>
-        <span className="work-map__meta">
-          <span className="work-map__status" data-state={state}><span className="work-map__mark" />{label}</span>
-          <span title={holder.name}><NumberedName>{holder.name}</NumberedName></span>
-          {parent && group?.type !== "goal" ? <span className="work-map__parent">{parent}</span> : null}
-          {context?.has(item.id) ? <span>Context</span> : null}
-        </span>
-      </button>
-    );
-  };
+  const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row: WorkGroup) => {
     position.current = scroll.current?.scrollTop ?? 0;
     setPages(current => ({ ...current, items: 0 }));

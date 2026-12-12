@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
-import { buildWorkGraphModel } from "./workgraph-layout";
+import { buildWorkGraphModel, workGraphDependencies } from "./workgraph-layout";
 import { buildWorkGraphOverview, groupBreakdown, orderedGroupItems } from "./workgraph-overview";
 
 function ledger(count: number, holders = 12) {
@@ -64,6 +64,26 @@ describe("WorkGraph overview", () => {
       expect(map.otherCount).toBe(1000);
       expect(map.status.flatMap(row => row.items)).toHaveLength(1000);
     }
+  });
+
+  it("traces both directions across a cycle without following a related item's own chain", () => {
+    const data = ledger(200);
+    data.edges.push(
+      { kind: "blocks", from_id: "5", to_id: "6" },
+      { kind: "blocks", from_id: "6", to_id: "7" },
+      { kind: "blocks", from_id: "7", to_id: "5" },
+      { kind: "related", from_id: "6", to_id: "8" },
+      { kind: "blocks", from_id: "8", to_id: "9" },
+      { kind: "blocks", from_id: "8", to_id: "5" },
+      { kind: "related", from_id: "6", to_id: "10" },
+      { kind: "blocks", from_id: "10", to_id: "11" },
+      { kind: "related", from_id: "10", to_id: "7" },
+    );
+    const scope = workGraphDependencies(buildWorkGraphModel(data), "6")!;
+    expect([...scope.items].sort()).toEqual(["10", "5", "6", "7", "8"]);
+    expect(scope.links.map(link => link.id).sort()).toEqual([
+      "blocks:5:6", "blocks:6:7", "blocks:7:5", "blocks:8:5", "related:6:10", "related:6:8",
+    ]);
   });
 
   it("shows critical steps in path order across goals before other relations", () => {

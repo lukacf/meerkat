@@ -312,6 +312,7 @@
 }
 .workgraph-graph__focus-text {
   display: flex;
+  flex: 1 1 260px;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 0 8px;
@@ -319,6 +320,7 @@
 }
 .workgraph-graph__focus-label { color: var(--_cc-foreground-muted); }
 .workgraph-graph__focus-title {
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 420px;
   overflow: hidden;
@@ -331,6 +333,22 @@
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-muted);
   font-variant-numeric: tabular-nums;
+}
+
+@container work-canvas (max-width: 935px) {
+  .workgraph-graph__focus-text {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .workgraph-graph__focus-counts { grid-column: 1 / -1; }
+  .workgraph-graph__focus-title { max-width: 100%; }
+}
+@container work-canvas (max-width: 520px) {
+  .workgraph-graph__focus { justify-content: space-between; padding-inline: 8px; }
+  .workgraph-graph__focus-text { flex-basis: 100%; order: 2; }
+}
+@container work-canvas (max-height: 270px) {
+  .workgraph-graph__focus-text { display: none; }
 }
 
 /* Cards and headers are the kit's; these keep the pinned label contract

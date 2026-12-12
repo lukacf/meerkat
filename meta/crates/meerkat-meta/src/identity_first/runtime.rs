@@ -22047,6 +22047,8 @@ mod admission_first_topology_tests {
         unwire_calls: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
         /// The wires Core refuses to take away ([`Self::refuse_unwire`]).
         refused_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// The wires whose unwire never answers ([`Self::wedge_unwire`]).
+        wedged_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
         /// Whether a complete roster unlists the identities it does not
         /// list ([`Self::unlist_with_complete_rosters`]).
         unlists: std::sync::atomic::AtomicBool,
@@ -22091,6 +22093,7 @@ mod admission_first_topology_tests {
                 wire_calls: StdTestMutex::new(Vec::new()),
                 unwire_calls: StdTestMutex::new(Vec::new()),
                 refused_unwires: StdTestMutex::new(Vec::new()),
+                wedged_unwires: StdTestMutex::new(Vec::new()),
                 unlists: std::sync::atomic::AtomicBool::new(false),
                 declared: crate::identity_first::core_test_bridge::DeclaredSet::default(),
                 refused_retirements: StdTestMutex::new(BTreeSet::new()),
@@ -22151,6 +22154,15 @@ mod admission_first_topology_tests {
         /// away.
         fn refuse_unwire(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) {
             self.refused_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((a.clone(), b.clone()));
+        }
+
+        /// From now on, the unwire of the wire between `a` and `b` never
+        /// answers.
+        fn wedge_unwire(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) {
+            self.wedged_unwires
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((a.clone(), b.clone()));
@@ -22376,6 +22388,16 @@ mod admission_first_topology_tests {
                 .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
             {
                 return Err(BridgeError::Mob("the unwire is refused".to_string()));
+            }
+            let wedged = self
+                .wedged_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+            if wedged {
+                // The command never answers: its caller's bound ends it.
+                std::future::pending::<()>().await;
             }
             self.live_wires
                 .lock()
@@ -23324,6 +23346,263 @@ mod admission_first_topology_tests {
             })
             .count();
         assert_eq!(incomplete, 0, "no incomplete edge reconcile is reported");
+        Ok(())
+    }
+
+    /// How many incomplete edge reconciles the hook was handed.
+    fn incomplete_reports(
+        reported: &Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>>,
+    ) -> usize {
+        reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count()
+    }
+
+    /// A restore pass in which Core refuses two unwires, one of an edge to a
+    /// placed agent and one of an edge between two local agents, ends, as it
+    /// did: one refused unwire of the first kind does not carry the pass past
+    /// one of the second. Both edges stay wired, and nothing is reported as
+    /// an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_restore_pass_ends_when_one_of_two_refused_unwires_is_between_local_agents()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-mixed-pass")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        let peer_member_rt = register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // Two wires the topology no longer names: one to the placed agent,
+        // one between the two local agents. Core refuses to take either
+        // away.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.land_wire(&lead_rt, &peer_member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &peer_member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let to_placed = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let between_local = ManagedPeerEdge::new(lead.clone(), peer_member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
+        let ended =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with an unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 2, "Core was asked for both");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&to_placed),
+            "the refused edge to the placed agent stays wired: {live:?}"
+        );
+        assert!(
+            live.contains(&between_local),
+            "the refused edge between the local agents stays wired: {live:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            incomplete_reports(&reported),
+            0,
+            "no incomplete edge reconcile is reported"
+        );
+        Ok(())
+    }
+
+    /// The body of the two rows below: the roster lists two of three agents,
+    /// the third is served from its own row, and Core refuses the unwire of
+    /// an edge the topology no longer names between a local agent and a
+    /// placed one, one of them the agent served from its row. The pass goes
+    /// on: the edge stays wired, and the refusal is reported as that edge's
+    /// failed unwire.
+    async fn restore_goes_on_with_an_end_served_from_its_row(
+        instance: &str,
+        placed_end_from_its_row: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), instance)?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The withdrawn edge runs between the local lead and the placed
+        // member. One of the two is served from its row; the roster lists
+        // the other, and a third agent.
+        let (roster, from_rows) = if placed_end_from_its_row {
+            (vec![spec(&lead), spec(&peer_member)], vec![placed(&member)])
+        } else {
+            (vec![placed(&member), spec(&peer_member)], vec![spec(&lead)])
+        };
+        let kept = ManagedPeerEdge::new(lead.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept.clone()]);
+        let restored = super::super::orchestrator::restore_roster(
+            &runtime,
+            &roster,
+            &from_rows,
+            Some(&topology),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(restored.managed_edges, vec![kept.clone()]);
+
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&kept), "the named edge is wired: {live:?}");
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+
+        // The refusal reaches the host as that edge's failed unwire.
+        let stale_edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            lead.to_string(),
+            member.to_string(),
+        )?;
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let failed = loop {
+            let failed = reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(|event| match event {
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete {
+                        failed,
+                        ..
+                    } => Some(failed.clone()),
+                    _ => None,
+                });
+            if let Some(failed) = failed {
+                break failed;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the refused unwire was not reported on the error hook".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].edge, stale_edge, "{failed:?}");
+        assert_eq!(failed[0].operation, "unwire", "{failed:?}");
+        Ok(())
+    }
+
+    /// An agent the runtime serves from its own row, which the roster does
+    /// not list, is an end the pass serves. Here it is the local end of the
+    /// withdrawn edge, and the placed end is the roster's: the pass goes on.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_local_end_of_a_refused_unwire_is_served_from_its_row()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_goes_on_with_an_end_served_from_its_row("restore-past-a-local-row-end", false).await
+    }
+
+    /// The placement of an agent served from its own row counts as a roster
+    /// row's does. Here the placed end of the withdrawn edge is served from
+    /// its row, and the local end is the roster's: the pass goes on.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_placed_end_of_a_refused_unwire_is_served_from_its_row()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_goes_on_with_an_end_served_from_its_row("restore-past-a-placed-row-end", true).await
+    }
+
+    /// An unwire that does not answer within its bound still ends the
+    /// restore pass, as it did, though its edge is one the topology no
+    /// longer names between a local agent and a placed agent of the roster:
+    /// only an unwire Core refuses is passed over. The pass ends with the
+    /// typed time-out, the edge stays wired and is recorded unsettled, and
+    /// nothing is reported as an incomplete edge reconcile.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_pass_ends_on_the_timed_out_unwire_of_a_withdrawn_edge_to_a_placed_agent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-timed-out-unwire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // The unwire of the withdrawn edge never answers.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.wedge_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
+        match super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+            .await
+        {
+            Err(IdentityRuntimeError::PeerWiringTimedOut { operation, waited }) => {
+                assert_eq!(operation, "unwire_peer");
+                assert_eq!(waited, PEER_WIRING_CALL_BUDGET);
+            }
+            Err(other) => return Err(format!("expected a timed-out unwire, got {other}").into()),
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+        }
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&stale), "the edge stays wired: {live:?}");
+        assert!(
+            runtime
+                .unsettled_peer_wiring_snapshot()
+                .await
+                .contains(&(stale.a().clone(), stale.b().clone())),
+            "the timed-out edge's fate is recorded as unknown"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            incomplete_reports(&reported),
+            0,
+            "no incomplete edge reconcile is reported"
+        );
         Ok(())
     }
 

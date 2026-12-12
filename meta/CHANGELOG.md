@@ -931,8 +931,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `compact_member_admission_failed` at stage `profile_restored`, where it
   answered stage `dispatch`. Taking the temporary threshold off seats the
   member once more: its generation advances, a run in flight ends as at a
-  respawn, and the host's `customize_build` is asked for that seat (see
-  Fixed).
+  respawn, and for an agent the host's configuration declares the host's
+  `customize_build` is asked for that seat (see Fixed).
 - A candidate launch of a host built with `extension-state` that registers a
   tool bundle refuses a mob create that the extension checks, where it
   admitted it, lists each mob it binds in `extension_mob_quarantines` as
@@ -1467,7 +1467,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   streaming text, 103,419 rows held about 149 MiB, each page a reader took
   copied the whole log, and a poll that returned no row took 36 ms at
   21,210 rows and 200 ms at 103,419 (a debug build). The log is now
-  bounded (see Changed), a query finds its first row by its sequence
+  bounded (see Breaking), a query finds its first row by its sequence
   number and copies the rows it answers and no other, and it copies them
   after it has let go of the lock, so an append waits for no copy.
 - The gateway's in-memory event log kept a row twice when it was appended

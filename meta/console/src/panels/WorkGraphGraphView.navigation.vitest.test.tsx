@@ -228,6 +228,22 @@ describe("WorkGraphGraphView movement", () => {
     expect(opened.queryByTestId("workgraph-graph")).toBeNull();
   });
 
+  it("browses work outside a short chain without repeating its endpoints or moving the trace", () => {
+    sizeTheCanvas(1024, 540);
+    const tasks = Array.from({ length: 200 }, (_, i) => item("task-" + i, i));
+    const edges = tasks.slice(1, 5).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const visible = new Set(tasks.map(task => task.id!));
+    const view = render(<WorkGraphGraphView items={tasks} visible={visible} edges={edges} attention={[]} />);
+    const overview = view.getByTestId("workgraph-overview");
+    const outside = () => [...overview.querySelectorAll('[data-section="outside"] [data-item-id]')]
+      .map(node => node.getAttribute("data-item-id"));
+    const center = view.getByTestId("workgraph-trace-center");
+    expect(outside()).toEqual(tasks.slice(5, 17).map(task => task.id));
+    fireEvent.change(view.getByLabelText("Select range of items outside these links"), { target: { value: "16" } });
+    expect(outside()).toEqual(["task-197", "task-198", "task-199"]);
+    expect(view.getByTestId("workgraph-trace-center")).toBe(center);
+  });
+
   it("puts real work under a lone goal and keeps its open cards at reading size", () => {
     sizeTheCanvas(560, 260);
     const many = [item("goal", 0), ...Array.from({ length: 25 }, (_, i) => item("task-" + i, i + 1))];

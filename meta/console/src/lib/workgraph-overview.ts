@@ -82,10 +82,29 @@ export function buildWorkGraphOverview(
   const sorted = (groups: Map<string, WorkGroup>) => [...groups.values()].sort((a, b) =>
     rank(a) - rank(b) || b.items.length - a.items.length || a.name.localeCompare(b.name));
 
-  const visibleLinks = model.links.filter(link =>
-    !hiddenRelations.includes(link.relation) && visible.has(link.from) && visible.has(link.to)
-    && !(context?.has(link.from) && context.has(link.to)));
+  const endpoints = new Set<string>();
+  const visibleLinks = model.links.filter(link => {
+    if (hiddenRelations.includes(link.relation) || !visible.has(link.from) || !visible.has(link.to)
+      || (context?.has(link.from) && context.has(link.to))) return false;
+    endpoints.add(link.from);
+    endpoints.add(link.to);
+    return true;
+  });
+  // A few links can coexist with hundreds of independent tasks. Offer a
+  // separate way through those tasks, excluding the whole visible graph
+  // (not just the current trace) and keeping the group totals unchanged.
+  const outside: WorkGraphModelItem[] = [];
+  if (visibleLinks.length && endpoints.size < visible.size) {
+    const buckets = new Map<WorkState, WorkGraphModelItem[]>(states.map(state => [state, []]));
+    for (const id of model.order) {
+      if (!visible.has(id) || context?.has(id) || endpoints.has(id)) continue;
+      const item = model.items.get(id)!;
+      buckets.get(workState(item))!.push(item);
+    }
+    for (const bucket of buckets.values()) for (const item of bucket) outside.push(item);
+  }
   return {
+    outside,
     goals: sorted(goals), holder: sorted(holders), status: sorted(statuses),
     goalCount, otherCount, ...orderWorkLinks(model, visibleLinks),
     groupBy: (holders.size > 1 && holders.size <= 24 ? "holder" : "status") as WorkGroupBy,

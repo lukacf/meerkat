@@ -172,6 +172,7 @@ export function WorkGraphOverview({
   const goals = page("goals", map.goals.length, 12, "goals");
   const other = page(by, map[by].length, 24, by === "status" ? "statuses" : "holders");
   const detail = page("items", items.length, 24, "group items");
+  const outside = page("outside", map.outside.length, 12, "items outside these links");
 
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row: WorkGroup) => {
@@ -253,6 +254,17 @@ export function WorkGraphOverview({
                   {other.controls}
                 </div>
                 {groups(map[by], other)}
+              </section>
+            ) : null}
+            {map.outside.length ? (
+              <section data-section="outside">
+                <div className="work-map__head">
+                  <h4>Work outside these links <small>{plural(map.outside.length, "item")}</small></h4>
+                  {outside.controls}
+                </div>
+                <div className="work-map__grid work-map__items">
+                  {map.outside.slice(outside.start, outside.end).map(card)}
+                </div>
               </section>
             ) : null}
           </>

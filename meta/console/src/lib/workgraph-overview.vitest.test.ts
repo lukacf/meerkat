@@ -29,6 +29,10 @@ describe("WorkGraph overview", () => {
     expect(map.goalCount).toBe(4);
     expect(map.goals.map(group => group.name)).toEqual(["Work 0", "Work 2"]);
     expect(map.otherCount).toBe(196);
+    expect(map.outside).toHaveLength(194);
+    expect(map.outside.slice(0, 3).map(item => item.id)).toEqual(["191", "7", "8"]);
+    const excluded = new Set(map.links.flatMap(link => [link.from, link.to]));
+    expect(map.outside.every(item => !excluded.has(item.id))).toBe(true);
     expect(map.groupBy).toBe("holder");
     expect(map.holder).toHaveLength(12);
     for (const by of ["status", "holder"] as const) {
@@ -44,11 +48,18 @@ describe("WorkGraph overview", () => {
   });
 
   it("retains the parent name without counting context and respects hidden links", () => {
-    const model = buildWorkGraphModel(ledger(200));
+    const data = ledger(200);
+    data.edges.push({ kind: "blocks", from_id: "0", to_id: "10" });
+    const model = buildWorkGraphModel(data);
     const visible = new Set(["0", "1", "2", "3", "4"]);
     const context = new Set(["0", "2"]);
     const map = buildWorkGraphOverview(model, visible, context, ["related"]);
     expect(map.links).toHaveLength(0);
+    expect(map.outside).toHaveLength(0);
+    const mixed = buildWorkGraphOverview(model, visible, context, []);
+    expect(mixed.outside).toHaveLength(0);
+    const filtered = buildWorkGraphOverview(model, new Set([...visible, "5", "10"]), context, ["related"]);
+    expect(filtered.outside.map(item => item.id)).toEqual(["1", "3", "4", "5"]);
     expect(map.goals.map(group => [group.name, group.items.map(item => item.id)])).toEqual([
       ["Work 0", ["1"]], ["Work 2", ["3"]],
     ]);

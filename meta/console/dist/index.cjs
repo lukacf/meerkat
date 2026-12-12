@@ -98388,8 +98388,25 @@ function buildWorkGraphOverview(model, visible, context, hiddenRelations, direct
   }
   const rank2 = (group) => states.findIndex((state) => group.counts.has(state));
   const sorted = (groups) => [...groups.values()].sort((a2, b2) => rank2(a2) - rank2(b2) || b2.items.length - a2.items.length || a2.name.localeCompare(b2.name));
-  const visibleLinks = model.links.filter((link3) => !hiddenRelations.includes(link3.relation) && visible.has(link3.from) && visible.has(link3.to) && !(context?.has(link3.from) && context.has(link3.to)));
+  const endpoints = /* @__PURE__ */ new Set();
+  const visibleLinks = model.links.filter((link3) => {
+    if (hiddenRelations.includes(link3.relation) || !visible.has(link3.from) || !visible.has(link3.to) || context?.has(link3.from) && context.has(link3.to)) return false;
+    endpoints.add(link3.from);
+    endpoints.add(link3.to);
+    return true;
+  });
+  const outside = [];
+  if (visibleLinks.length && endpoints.size < visible.size) {
+    const buckets = new Map(states.map((state) => [state, []]));
+    for (const id of model.order) {
+      if (!visible.has(id) || context?.has(id) || endpoints.has(id)) continue;
+      const item = model.items.get(id);
+      buckets.get(workState(item)).push(item);
+    }
+    for (const bucket of buckets.values()) for (const item of bucket) outside.push(item);
+  }
   return {
+    outside,
     goals: sorted(goals),
     holder: sorted(holders),
     status: sorted(statuses),
@@ -99322,6 +99339,7 @@ function WorkGraphOverview({
   const goals = page("goals", map4.goals.length, 12, "goals");
   const other = page(by, map4[by].length, 24, by === "status" ? "statuses" : "holders");
   const detail = page("items", items.length, 24, "group items");
+  const outside = page("outside", map4.outside.length, 12, "items outside these links");
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row) => {
     position3.current = scroll.current ? scrollSurface(scroll.current).scrollTop : 0;
@@ -99411,6 +99429,16 @@ function WorkGraphOverview({
                 other.controls
               ] }),
               groups(map4[by], other)
+            ] }) : null,
+            map4.outside.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("section", { "data-section": "outside", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("h4", { children: [
+                  "Work outside these links ",
+                  /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("small", { children: plural(map4.outside.length, "item") })
+                ] }),
+                outside.controls
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "work-map__grid work-map__items", children: map4.outside.slice(outside.start, outside.end).map(card) })
             ] }) : null
           ] })
         ]
@@ -113538,7 +113566,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7bf6f1718a10".trim() : "";
+  const named = true ? "aabdbf5f051b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

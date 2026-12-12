@@ -2493,7 +2493,7 @@ manifest cannot be read.
 |--------|--------|--------|
 | `meta/status_identity` | `{identity}` | `IdentityStatus`: `identity`, `state`, `agent_runtime_id` (`null` when not live), `session_id` and `generation` (Core's last binding; `null` when it holds none), `member_id` (Core's mob member id of that binding, live or retired: the identity's roster member id, which is the identity itself when it is already a valid comms name and its `mk--...` encoding otherwise, as for an identity with a `:`; absent when Core holds no binding), `profile`, `runtime_mode` (the runtime mode Core runs the identity's member in; `null` while Core holds no member of it), `addressability`, `display_name`, `labels`, `intent_managed` (`true` when Core drives the identity itself, so Meta's lifecycle verbs refuse it: a host adopted it through an identity intent row, or Core holds an intent row for it that this build cannot read; `false` for every other identity; from 0.9.15 also for one whose record is its row in the mob's identity store, which reads `true` through 0.9.14), `customizer_tools_pending` (`null` once the identity's customizer tools are published) and `delivery_scope` (see [Scope-bound dispatch](#scope-bound-dispatch)); `convergence` (host-adopted identities), `wake_refusal`, `replaced_session` and `roster_listing_superseded` (from 0.9.15; `true` while the host's roster lists the name of an agent that is served from its record in the mob's identity store, so the roster's entry for it is not applied) only when set; `archived` (from 0.9.15; `true` for an archived agent: it has no member and a delivery to it is refused until its unarchive) and `preparation_pending` (from 0.9.15; `true` for an agent that waits for its host's preparation: it has no member yet), each written only when `true` and read from Core's entry of the agent's name, so the read builds and wakes nothing. An agent's spec digest and revision, who asked for it and the operations open for it are not on its status: [`meta/identity/get` and `meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget) answer them, to each caller what it may read |
 | `meta/inspect_identity` | `{identity}` | The execution view: `identity`, `state`, `profile`, `addressability`, `display_name`, `labels`, `generation`, `agent_runtime_id`, `session_id`, `intent_managed`, `output_preview`, `preview_unavailable`, `is_final`, `peer_reachable_count`, `completion_cursor`, and the optional keys of the status |
-| `meta/retire` | `{identity}` | `{identity, cleanup_warning}`. Releases the member's live materialization: the identity stays a member of Core's mob, on the same session at the same generation, and still reads `active`; its next delivery materializes it again, and a delivery scope captured before stays valid. A member that is not materialized is left as it is. No `spawned_by` descendant of the member is retired (earlier releases retired them), and a completion wait on the identity goes on to its next completion. A member that is being woken or has work in flight is refused with `-32052`: nothing is interrupted (earlier releases interrupted its run), and the retire succeeds once it is quiescent. A placed agent, and an agent of the gateway that is wired to a placed agent, are not released: the retire is refused with an internal error (`-32603`), the agent stays as it was, and a later call answers the same. The message of that error is no contract, and a typed refusal follows in a later release (see [An agent placed on a member host](#an-agent-placed-on-a-member-host)). An identity Core holds no member for is refused as invalid state. A retire ends no incarnation: a reset or a delete ends it, with Core's rotation onto a fresh session, and so does a respawn, which wakes the member on its session at a new generation. A member that no identity of the gateway holds and no host adopted (a Console side chat, a member made on the worker plane) is retired instead, by Core's retire: it leaves the roster with its `spawned_by` descendants, work in flight is interrupted rather than refused with `-32052`, and the answer carries no `cleanup_warning`. A member a host adopted is refused (`-32053`) whether or not an identity of the gateway holds it |
+| `meta/retire` | `{identity}` | `{identity, cleanup_warning}`. Releases the member's live materialization: the identity stays a member of Core's mob, on the same session at the same generation, and still reads `active`; its next delivery materializes it again, and a delivery scope captured before stays valid. A member that is not materialized is left as it is. No `spawned_by` descendant of the member is retired (earlier releases retired them), and a completion wait on the identity goes on to its next completion. A member that is being woken or has work in flight is refused with `-32052`: nothing is interrupted (earlier releases interrupted its run), and the retire succeeds once it is quiescent. A placed agent, and an agent of the gateway that is wired to a placed agent, are not released: the retire is refused with an internal error (`-32603`), the agent stays as it was, and a later call answers the same. The message of that error is no contract (see [An agent placed on a member host](#an-agent-placed-on-a-member-host)). An identity Core holds no member for is refused as invalid state. A retire ends no incarnation: a reset or a delete ends it, with Core's rotation onto a fresh session, and so does a respawn, which wakes the member on its session at a new generation. A member that no identity of the gateway holds and no host adopted (a Console side chat, a member made on the worker plane) is retired instead, by Core's retire: it leaves the roster with its `spawned_by` descendants, work in flight is interrupted rather than refused with `-32052`, and the answer carries no `cleanup_warning`. A member a host adopted is refused (`-32053`) whether or not an identity of the gateway holds it |
 | `meta/respawn` | `{identity}` | `{identity, agent_runtime_id, session_id, generation, live_respawn_warning, cleanup_warning}`. From 0.9.15 the member is replaced by its successor on the same session at the next generation, in one step, and the successor is then woken: the identity is never without a member, and a delivery scope captured before is refused as stale. Through 0.9.14, and still for a member the same-session step does not serve (the changelog's Known limitations name them), the live member is retired and then woken on the same session at a new generation. A successor under the member's own profile keeps its wiring and a retirement ends it; either way Meta wires the identity's managed edges (the roster's and the topology controller's) again once the wake answers, bounded, as a reset does; a re-wire that fails is logged and the next reconcile retries it. The atoms are `null` for a peer-only member. A side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` above). Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14) for the affected releases, how it happens and what to do. |
 | `meta/reset` | `{identity}` | `{identity, agent_runtime_id, session_id, generation, cleanup_warning}`. Starts the identity on a fresh session at a new generation, in one Core rotation: Core retires the current incarnation and seats the identity on the fresh empty session in the same step, so it is never without a member. Meta materializes nothing: the fresh life starts on the identity's next delivery or, when its spec owes a kickoff (an autonomous identity's kickoff turn, or an initial message), on that kickoff, which Core runs exactly once on the new session. A reset is not refused while the member has work in flight, as `meta/retire` is: it ends the run in flight and every queued input, typed (see [Reset and work in flight](#reset-and-work-in-flight)). Core's rotation ends the identity's wiring with its incarnation, so Meta wires its managed edges (the roster's and the topology controller's) again at once, bounded; a re-wire that fails is logged and the next reconcile retries it. A cross-mob edge (`wire_cross_mob_by_identity`) ends with the incarnation it named: wire it again for the new one. A reset Core refuses before any of it starts (the mob is not running, or another lifecycle operation of the member is in progress) answers `-32052` and is not carried out later, and so does a reset whose step cannot read the head of Core's member lifecycle journal or record the side effects it owes, before Core is asked. A reset whose rotation failed after any of it reached Core (or where Core's journal cannot tell) answers an internal error (`-32603`) saying it may have started: the identity's next roster compile drives it to its end, so read the identity's status and do not repeat the reset. If Core committed the fresh session but its binding cannot be read back, the reset answers an internal error (`-32603`) that says so: read the identity's status, and do not repeat the reset. A side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` above) |
 | `meta/delete_identity` | `{identity}` | `{identity, cleanup_warning}`; see below |
@@ -4434,6 +4434,11 @@ List identities known to the console aggregator. An identity-first record
 carries `member_id`, Core's mob member id of the identity's last binding, as
 on `meta/status_identity`; it is absent when unknown and on a raw
 runtime-alias record.
+
+In this release an agent placed on a member host is listed twice: once by
+its member's row, a record with no `member_id` and no `session_id`, and once
+by its registration, a record that carries both. A local agent is listed
+once. See [An agent placed on a member host](#an-agent-placed-on-a-member-host).
 
 ### `meta/console/inspect_identity`
 
@@ -7801,8 +7806,7 @@ other members, `list` counts it in the host's `materialized_member_count`,
 `meta/status_identity` answers for it. The launch's member account
 (`runtime_options.member_auth_binding`) is not filled in for a placed agent:
 it runs on the account its member host's configuration resolves. Its
-session is kept by its member host: its row in the Console's member list
-carries no `session_id`.
+session is kept by its member host.
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
@@ -7832,8 +7836,18 @@ can: the "not yet" entries below are limits of this release, not the design.
 - **Not yet: the Console.** The Console lists a placed agent, and its
   timeline holds the frames of the agent's turns. It does not show that
   the agent is placed, it does not load the agent's earlier conversation,
-  it shows no inline app of the agent's tools (MCP Apps), and its session
-  is mapped to no agent there. A person's chat message to it is refused at
+  and it shows no inline app of the agent's tools (MCP Apps). The gateway
+  does not replay such an agent's earlier history: the first read of the
+  agent's identity record (the identity listing, or
+  `meta/console/inspect_identity`, which the Console's Details pane asks)
+  writes one frame of kind `replay_unavailable` into its timeline in place
+  of it, where the timeline stands at that read. It is a frame of the
+  timeline, neither the `-32013` error nor the stream's event of that
+  name. The identity
+  listing ([`meta/console/list_identities`](#meta/console/list_identities))
+  holds a placed agent twice in this release, once by its member's row and
+  once by its registration; the Console's own page shows it once. A
+  person's chat message to it is refused at
   the door as an invalid request, before anything is recorded (see
   [`meta/console/send`](#meta/console/send)). A governed send is not judged
   at that door: it goes to the host's binder. A schedule defined from the
@@ -7867,11 +7881,10 @@ can: the "not yet" entries below are limits of this release, not the design.
   that is at rest when the wire is made is built by the wiring, and
   `meta/retire` releases neither it nor the placed agent. The call is
   refused with an internal error (`-32603`) and the agent stays as it was;
-  the message of that error is no contract, and a typed refusal follows in a
-  later release. To take such a wire away, stop naming the placed agent in
-  the roster and reconcile the roster (`meta/reconcile_identity`): the
-  placed agent is retired and the wire goes with it. While the wire stands,
-  keep naming it in the topology.
+  the message of that error is no contract. To take such a wire away, stop
+  naming the placed agent in the roster and reconcile the roster
+  (`meta/reconcile_identity`): the placed agent is retired and the wire
+  goes with it. While the wire stands, keep naming it in the topology.
 - **Not yet: the tools a build callback registers.** The tools a build
   callback registers (`callback/build_agent`, the SDKs' agent customizer)
   are served by the gateway's host process, and no tool of that process

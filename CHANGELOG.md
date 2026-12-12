@@ -432,6 +432,36 @@ them.
   text. The release is a call of a Rust embedder: no stock surface makes
   it.
 
+- **Behavior:** The OpenAI and global catalog default changes from
+  `gpt-6-astra` (the default from 0.8.34) to `gpt-6.3-astra`, on the OpenAI
+  API route only. What changes: a
+  session that names no model, where no `[agent] model`, no `[models] openai`
+  and no `default_model` of a binding the request names applies, runs
+  `gpt-6.3-astra` when the OpenAI API route serves it: an API key against
+  OpenAI's API, or against an OpenAI-compatible endpoint of your own set as
+  that route's `base_url`. Where no OpenAI route is configured or found in
+  the environment, the resolution names the same model. The fallback web
+  search helper on the API route runs it, the catalog answer (`rkat models`,
+  `models/catalog`, `GET /models/catalog`, `meerkat_models_catalog`) states
+  it as OpenAI's `default_model_id`, and `rkat-rest`'s startup line and the
+  browser runtime's bootstrap name it where no model is configured. What
+  does not change: a session on a GitHub Copilot route, on the ChatGPT
+  sign-in route or on Azure OpenAI that names no model still runs
+  `gpt-6-astra`, the default those routes state, and `rkat auth login
+  openai`, `rkat auth login copilot` and Connect's Copilot setup still write
+  `gpt-6-astra` into the OpenAI bindings they create; an explicit model,
+  `[agent] model`, `[models] openai` and a binding's `default_model` are
+  read first, as before; a session that exists keeps the model it recorded,
+  also when it is resumed. `gpt-6-astra` stays in the catalog as a
+  Recommended model. The catalog rows of the two models are equal in every
+  member but the id and the display name (limits, effort levels, cache
+  defaults, call timeout), so the request Meerkat builds differs in the
+  model it names and in nothing else; whether an account may use the new
+  model, and what it costs, is the provider's. The catalog answer states one
+  OpenAI default, the API route's, while a session on one of the other three
+  routes takes its route's: the model a session runs is on its session
+  record. No wire form and no stored form changes. See Upgrade notes.
+
 ### Added
 
 - `meerkat-machine-schema` adds `Hash`, `Serialize`, and `Deserialize` to
@@ -514,8 +544,10 @@ them.
   not supported, so it is not in the catalog for live sessions. Direct
   OpenAI support does not establish the model on Azure, GitHub Copilot, a
   ChatGPT sign-in or a custom endpoint; a GitHub Copilot account serves it
-  only when the account's own model list names it. A configuration that
-  already defines the id itself must drop that entry (see Upgrade notes).
+  only when the account's own model list names it. From this release it
+  is the OpenAI and global catalog default, the default of the OpenAI API
+  route (see Breaking). A configuration that already defines the id itself
+  must drop that entry (see Upgrade notes).
   (The limits, the modalities, the endpoints, the features and the efforts
   are from OpenAI's model page, the two unsupported request members from
   its guide to the latest model, both as read on 2026-12-11.)
@@ -1002,6 +1034,30 @@ them.
 
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
+
+- The model catalog states the default model of each OpenAI route, and a
+  session that names no model takes the default of the route that serves it.
+  `meerkat_models::openai_route_default_model` answers per backend kind (the
+  public API, Azure OpenAI, the ChatGPT backend, GitHub Copilot), with no
+  wildcard arm, and `meerkat_models::route_default_model` answers for a
+  provider and a backend profile's kind (`None` where the provider's catalog
+  default applies). The create-session resolver reads it where it takes a
+  catalog default: from the backend of the auth binding the request names
+  or, when the request names none, from the route the session's build tries
+  first, asked of the build's own candidates. The new
+  `meerkat::resolve_create_session_model_in_realm` takes the session's realm
+  for that read, and `resolve_create_session_model` reads the reserved
+  `global` realm; `rkat run`, REST, JSON-RPC, the MCP server and Connect
+  pass the realm the session is built in. The fallback web search helper
+  takes the default of the route it runs on, `rkat auth login openai` and
+  `rkat auth login copilot` write their route's default into the binding
+  they create, and Connect's Copilot setup writes it into the OpenAI route
+  it creates beside a chosen route of another provider. A binding's own
+  `default_model`, `[agent] model`, `[models] openai` and an explicit model
+  are read before any of this, as before. The public API route states the
+  OpenAI catalog default; Azure OpenAI, the ChatGPT backend and GitHub
+  Copilot each state `gpt-6-astra` (see Breaking for what a session that
+  names no model runs from this release).
 
 ### Changed
 
@@ -2813,6 +2869,25 @@ them.
   the catalog row and on one with it. Where the refusal comes is taken from
   the 0.9.17 notes and the source, not run on a stored realm. Not shown:
   whether the provider answers the two forms differently.)
+
+- The OpenAI default on the API route: a deployment that names no model for
+  its OpenAI sessions (no `--model`, no `[agent] model`, no
+  `[models] openai`, no `default_model` on a binding its requests name) and
+  is served by an OpenAI API key runs `gpt-6.3-astra` after the upgrade,
+  where it ran `gpt-6-astra`. To stay on the previous model, pass
+  `--model gpt-6-astra` or set `[models] openai = "gpt-6-astra"`; both are
+  read before the catalog default. If the API route's `base_url` is an
+  endpoint of your own, it is asked for `gpt-6.3-astra` unless you name the
+  model it serves. Sessions that exist keep their recorded model. Nothing
+  changes on a GitHub Copilot route, on the ChatGPT sign-in route or on
+  Azure OpenAI, where a session that names no model keeps running
+  `gpt-6-astra`; name `gpt-6.3-astra` there to run it where the account
+  offers it. After going back to 0.9.22 the default is `gpt-6-astra` on
+  every route again; a session created on 0.9.23 without a named model has
+  recorded `gpt-6.3-astra`, which 0.9.22's catalog does not list. (The
+  routes' defaults and the precedence are pinned by rows; going back was
+  read from the source, not run on a stored realm.) See "The OpenAI default
+  model on the API route" in `docs/guides/upgrading.mdx`.
 
 ### Known issues
 

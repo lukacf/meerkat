@@ -116,7 +116,7 @@ should match the workspace `Cargo.toml` version (the current release line is
 `0.9.x`; do not hardcode a stale patch pin). Without an explicit `model`,
 browser bootstrap uses the catalog default of the highest-priority configured
 provider (Anthropic, then OpenAI, then Gemini) and reports it as
-`InitResult.model`. The OpenAI and global catalog default is `gpt-6-astra`.
+`InitResult.model`. The OpenAI and global catalog default is `gpt-6.3-astra`.
 Confirm the proxy's API organization has access; otherwise select `gpt-5.5`
 explicitly. Existing configured models are unchanged. Anthropic examples should
 use the current `claude-opus-5-5` default; Gemini examples should explicitly pin

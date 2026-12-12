@@ -74,7 +74,7 @@ function runGatewayCases() {
       "tests/schedule-fire-gated-real-gateway.test.ts",
       "tests/session-identity-config-root-real-gateway.test.ts",
       "tests/console-allowed-origins-real-gateway.test.ts",
-      // Three of this file's rows. Its other twenty-five need an rkat built from
+      // Three of this file's rows. Its other twenty-seven need an rkat built from
       // the tree, which this check does not name, and are skipped here.
       "tests/mob-hosts-real-gateway.test.ts",
     ], {

@@ -26,16 +26,35 @@ self-hosted aliases appear beside built-in models.
 | Provider | Catalog default |
 |----------|-----------------|
 | Anthropic | `claude-opus-5-5` |
-| OpenAI | `gpt-6-astra` |
+| OpenAI | `gpt-6-astra` from 0.8.34 through 0.9.22; `gpt-6.3-astra` from 0.9.23 |
 | Gemini | `gemini-4-argon` from 0.9.1 through 0.9.17; `gemini-4-neon` from 0.9.18 |
-| Global catalog default | `gpt-6-astra` |
+| Global catalog default | `gpt-6-astra` from 0.8.34 through 0.9.22; `gpt-6.3-astra` from 0.9.23 |
+
+From 0.9.23 each OpenAI route states its own default, and a session that
+names no model takes the default of the route that serves it. The catalog
+default above is the default of the OpenAI API route: an API key against
+OpenAI's API, or against an OpenAI-compatible endpoint of your own set as that
+route's `base_url`. GitHub Copilot routes, the ChatGPT sign-in route and Azure
+OpenAI state `gpt-6-astra`: a session on one of them that names no model runs
+that id, and runs `gpt-6.3-astra` when it is named (`--model`,
+`[agent] model`, `[models] openai`, or the `default_model` of a binding the
+request names) and the account offers it. An Azure OpenAI binding names its
+deployment in `default_model`. The catalog answer (`rkat models`,
+`models/catalog`, `GET /models/catalog`, `meerkat_models_catalog`) states one
+default per provider, `default_model_id`: for OpenAI the API route's, also
+where a realm's sessions run on another route. `rkat-rest`'s startup line and
+the browser runtime's bootstrap name a configured model or that catalog
+default before any session exists; neither reads the realm's routes. The
+model a session runs is on its session record.
 
 <Warning>
 A catalog entry describes Meerkat's supported capability contract, not the
 entitlement of a particular API organization, ChatGPT workspace, cloud
-deployment, or OAuth account. If `gpt-6-astra` is unavailable to the active
-OpenAI account, explicitly select `gpt-5.5` or set a compatible binding
-`default_model`. Both the `gemini-4-argon` default through 0.9.17 and the
+deployment, or OAuth account. If the default of the session's route is
+unavailable to the active OpenAI account (`gpt-6.3-astra` on the OpenAI API
+route from 0.9.23, `gpt-6-astra` on the other routes and before), explicitly
+select a model the account offers, `gpt-5.5` for one, or set a compatible
+binding `default_model`. Both the `gemini-4-argon` default through 0.9.17 and the
 `gemini-4-neon` default from 0.9.18 require paid Gemini API tiers; on
 the free tier, select `gemini-3.8-flash` or, from 0.9.15,
 `gemini-4-hydrogen` explicitly (`--model gemini-3.8-flash`) or keep one as
@@ -120,13 +139,13 @@ Use `rkat models` for every supported ID and its current limits.
 
     | Selected model | Context | Max output | Positioning |
     |----------------|---------|------------|-------------|
-    | `gpt-6-astra` | 1.05M | 128K | Default OpenAI/global model; separate 922K input ceiling |
+    | `gpt-6-astra` | 1.05M | 128K | OpenAI/global default from 0.8.34 through 0.9.22; still selectable, and from 0.9.23 the default of the GitHub Copilot, ChatGPT sign-in and Azure OpenAI routes; separate 922K input ceiling |
     | `gpt-6-sol` | 1.05M | 128K | GPT-6 coding and agentic tier; separate 922K input ceiling |
     | `gpt-6.1-sol` | 1.05M | 128K | Near-Astra performance at lower cost; separate 922K input ceiling |
     | `gpt-6.1-terra` | 1.05M | 128K | Fast, efficient visual reasoning, computer use and writing; separate 922K input ceiling |
     | `gpt-6.2-astra` | 1.05M | 128K | OpenAI's most capable model for the hardest projects, in the catalog from 0.9.17; separate 922K input ceiling |
     | `gpt-6.2-sol` | 1.05M | 128K | OpenAI's go-to model for everyday work, from coding to agents at scale, in the catalog from 0.9.17; separate 922K input ceiling |
-    | `gpt-6.3-astra` | 1.05M | 128K | OpenAI's reasoning model for complex coding, visual design and research, in the catalog from 0.9.23; separate 922K input ceiling |
+    | `gpt-6.3-astra` | 1.05M | 128K | OpenAI's reasoning model for complex coding, visual design and research, in the catalog from 0.9.23 and from then the OpenAI/global default (the default of the OpenAI API route); separate 922K input ceiling |
     | `gpt-6-luna` | 1.05M | 128K | GPT-6 efficient high-volume tier; separate 922K input ceiling |
     | `gpt-5.6-sol` | 1.05M | 128K | GPT-5.6 catalog variant |
     | `gpt-5.6-terra` | 1.05M | 128K | GPT-5.6 catalog variant |
@@ -139,7 +158,7 @@ Use `rkat models` for every supported ID and its current limits.
 
     ```toml
     [agent]
-    model = "gpt-6-astra"
+    model = "gpt-6.3-astra"
     ```
   </Tab>
   <Tab title="Gemini">

@@ -58,7 +58,8 @@ On an otherwise unconfigured setup, Meerkat synthesizes an ephemeral binding
 that reads the key, then uses the normal backend/auth compatibility and
 provider-resolution path. `RKAT_*` variants take precedence over
 provider-native names. With no model/provider/binding hints or configured
-model, the catalog default is OpenAI `gpt-6-astra`, so an Anthropic key alone
+model, the catalog default is OpenAI `gpt-6.3-astra` (`gpt-6-astra` through
+0.9.22), so an Anthropic key alone
 does not make that default run work. Explicit models, binding defaults, and
 compatible configured models retain their normal selection precedence;
 configured bindings can supply credentials instead of this environment path.
@@ -163,7 +164,13 @@ rkat auth login anthropic
 
 Interactive `rkat auth login openai` provisions the ChatGPT OAuth backend.
 Interactive login uses the provider's fixed OAuth/device flow; `--backend`
-and `--method` are accepted but ignored in this mode.
+and `--method` are accepted but ignored in this mode. The binding it writes
+carries `gpt-6-astra`, the default of the ChatGPT sign-in route, as its
+`default_model`, and a run on that route that names no model uses the same id
+(the OpenAI catalog default, `gpt-6.3-astra` from 0.9.23, is the API
+route's). Whether a ChatGPT account serves `gpt-6.3-astra` depends on its
+plan: where it does, pass `--model gpt-6.3-astra` or set it as the binding's
+`default_model`.
 
 For scripted API-key storage, first add a compatible managed-store binding to
 `~/.rkat/config.toml` (or reuse matching existing declarations):
@@ -215,6 +222,10 @@ rkat run --model "$COPILOT_MODEL" \
 The generated routes are `global:copilot_openai`,
 `global:copilot_anthropic`, and `global:copilot_gemini`; the Gemini route's
 `default_model` is `gemini-3.8-flash` rather than the API-key Gemini default.
+The OpenAI route's `default_model` is `gpt-6-astra`, the default GitHub
+Copilot OpenAI routes state, rather than the OpenAI catalog default (from
+0.9.23 `gpt-6.3-astra`, the API route's); name a model the account lists to
+run another.
 They remain ordinary
 OpenAI, Anthropic, and Gemini provider identities; `credential_account =
 "github_copilot"` only makes their GitHub token, derived Copilot token cache,

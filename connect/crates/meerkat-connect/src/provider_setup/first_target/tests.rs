@@ -125,7 +125,7 @@ async fn first_target_preserves_parent_presence_and_unrelated_fields() {
     review
         .verify(
             &crate::realm::read_config(&storage).await.unwrap(),
-            &storage.locator.realm,
+            &storage.locator,
         )
         .unwrap();
     assert!(
@@ -578,7 +578,7 @@ async fn first_target_refresh_preserves_actual_staged_auth_owner() {
             let no_second_bundle = startup.persistence.is_none();
             let after_owner = std::fs::read(&owner_path)
                 .map_err(|error| ConnectError::native("Read later control grant owner", error))?;
-            let current_target = review.verify(&startup.config, &storage.locator.realm);
+            let current_target = review.verify(&startup.config, &storage.locator);
             drop(before);
             drop(after);
             Ok::<_, ConnectError>((same_lease, same_oauth, retained_session, no_second_bundle,

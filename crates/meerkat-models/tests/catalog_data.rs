@@ -14,12 +14,14 @@ use meerkat_core::model_profile::capabilities::{
 use meerkat_core::model_profile::catalog::{
     ImageGenerationModelRoute, ImageGenerationSizeParameter, ModelTier,
 };
+use meerkat_core::provider_matrix::OpenAiBackendKind;
 use meerkat_models::capabilities::{all_capabilities, capabilities_for};
 use meerkat_models::catalog::{
     allowed_models, canonical, catalog, catalog_providers, default_image_generation_model,
     default_model, entry_for, global_default_model, image_generation_model,
     image_generation_provider_defaults, image_generation_provider_for_model, infer_provider,
-    provider_defaults, provider_names, provider_priority,
+    openai_route_default_model, provider_defaults, provider_names, provider_priority,
+    route_default_model,
 };
 use meerkat_models::profile::{inline_video_support_for, profile_for};
 use std::collections::HashSet;
@@ -198,7 +200,7 @@ fn claude_fable_51_is_recommended_without_changing_default_ladder() {
         "claude-fable-5-1 must be in the Anthropic allowlist"
     );
     assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 /// Claude Fable 5.2 (released 2026-11-09) is the recommended Fable row and
@@ -223,7 +225,7 @@ fn claude_fable_5_2_is_cataloged_without_changing_the_defaults() {
     );
     assert_eq!(infer_provider(id), Some(Provider::Anthropic));
     assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 #[test]
@@ -240,7 +242,7 @@ fn gemini_4_neon_owns_the_gemini_default() {
         .expect("gemini provider defaults");
     assert_eq!(defaults.default_model_id, "gemini-4-neon");
     // The platform-wide default stays OpenAI-owned.
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 /// Gemini 4 Carbon (GA 2026-11-10, paid Gemini API tiers only) is a
@@ -264,7 +266,7 @@ fn gemini_4_carbon_is_cataloged_without_changing_the_defaults() {
     );
     assert_eq!(infer_provider(id), Some(Provider::Gemini));
     assert_eq!(default_model(Provider::Gemini), Some("gemini-4-neon"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 /// Gemini 4 Hydrogen (GA 2026-11-12, on the free and the paid Gemini API
@@ -289,7 +291,7 @@ fn gemini_4_hydrogen_is_cataloged_without_changing_the_defaults() {
     );
     assert_eq!(infer_provider(id), Some(Provider::Gemini));
     assert_eq!(default_model(Provider::Gemini), Some("gemini-4-neon"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 /// Neon is the Gemini default on paid API tiers, with the synchronous output cap.
@@ -310,7 +312,7 @@ fn gemini_4_neon_is_cataloged_without_changing_global_or_image_defaults() {
     );
     assert_eq!(infer_provider(id), Some(Provider::Gemini));
     assert_eq!(default_model(Provider::Gemini), Some("gemini-4-neon"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
     let caps = capabilities_for(Provider::Gemini, id).expect("Neon capabilities");
     assert_eq!(caps.thinking, ThinkingSupport::GeminiThinkingLevel);
     assert_eq!(
@@ -342,7 +344,7 @@ fn gemini_default_and_discovery_keep_hydrogen_and_supported_pro_available() {
         default_image_generation_model(Provider::Gemini).map(|profile| profile.model_id),
         Some(IMAGE_DEFAULT_GEMINI)
     );
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 
     let grouped = provider_defaults()
         .iter()
@@ -418,7 +420,7 @@ fn claude_opus_5_5_is_cataloged_and_owns_the_anthropic_default() {
     );
     assert_eq!(infer_provider("claude-opus-5-5"), Some(Provider::Anthropic));
     assert_eq!(default_model(Provider::Anthropic), Some("claude-opus-5-5"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 #[test]
@@ -850,8 +852,8 @@ fn gpt_6_sol_and_luna_are_cataloged_without_changing_the_openai_default() {
         );
         assert_eq!(infer_provider(id), Some(Provider::OpenAI));
     }
-    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6-astra"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6.3-astra"));
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 #[test]
@@ -889,12 +891,16 @@ fn gpt_56_family_remains_cataloged_without_changing_explicit_selection() {
         assert!(!profile.supports_temperature);
     }
 
-    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6-astra"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6.3-astra"));
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
+/// `gpt-6-astra` was the OpenAI and global default through 0.9.22. It stays
+/// in the catalog with its own limits and stays the default of the OpenAI
+/// routes that keep it (see the route rows); the provider's catalog default
+/// and the global default are `gpt-6.3-astra`.
 #[test]
-fn gpt_6_astra_owns_defaults_and_projects_independent_input_limit() {
+fn gpt_6_astra_stays_cataloged_and_projects_independent_input_limit() {
     let caps = capabilities_for(Provider::OpenAI, "gpt-6-astra").expect("Astra capabilities");
     assert_eq!(caps.display_name, "GPT-6 Astra");
     assert_eq!(caps.model_family, "gpt-6");
@@ -914,8 +920,8 @@ fn gpt_6_astra_owns_defaults_and_projects_independent_input_limit() {
             .iter()
             .all(|model| model.model_id != "gpt-6-astra")
     }));
-    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6-astra"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6.3-astra"));
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
     assert_eq!(infer_provider("gpt-6-astra"), Some(Provider::OpenAI));
     assert!(allowed_models(Provider::OpenAI).any(|id| id == "gpt-6-astra"));
 
@@ -929,7 +935,7 @@ fn gpt_6_astra_owns_defaults_and_projects_independent_input_limit() {
     assert_eq!(witness.max_output_tokens(), caps.max_output_tokens);
     assert_eq!(
         registry.default_model(Provider::OpenAI),
-        Some("gpt-6-astra")
+        Some("gpt-6.3-astra")
     );
     assert!(
         registry
@@ -1276,7 +1282,7 @@ fn openai_text_models_route_through_hosted_image_tool() {
 
 #[test]
 fn global_default_and_provider_priority_are_catalog_owned() {
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 
     let priority = provider_priority();
     assert_eq!(
@@ -1291,6 +1297,97 @@ fn global_default_and_provider_priority_are_catalog_owned() {
     );
     assert!(priority.contains(&Provider::OpenAI));
     assert!(priority.contains(&Provider::Gemini));
+}
+
+/// The OpenAI routes state a default of their own per backend kind. Every
+/// answer is a catalog OpenAI model, and the lookup by a backend profile's
+/// kind agrees with the typed one. The id each route states is pinned by a
+/// row of its own below.
+#[test]
+fn openai_routes_state_their_own_default_per_backend_kind() {
+    for kind in OpenAiBackendKind::ALL {
+        let model = openai_route_default_model(*kind);
+        assert!(
+            entry_for(Provider::OpenAI, model).is_some(),
+            "the default of the {} route must be a catalog OpenAI model, got {model}",
+            kind.as_str()
+        );
+        assert_eq!(
+            route_default_model(Provider::OpenAI, kind.as_str()),
+            Some(model),
+            "{}",
+            kind.as_str()
+        );
+    }
+}
+
+/// The public OpenAI API route states `gpt-6.3-astra`: it follows the
+/// provider's catalog default, which is also the global default.
+#[test]
+fn the_openai_api_route_states_gpt_6_3_astra() {
+    assert_eq!(
+        openai_route_default_model(OpenAiBackendKind::OpenAiApi),
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        Some(openai_route_default_model(OpenAiBackendKind::OpenAiApi)),
+        default_model(Provider::OpenAI),
+        "the public API follows the provider's catalog default"
+    );
+}
+
+/// The Azure OpenAI route states `gpt-6-astra`: an Azure binding names a
+/// deployment, and a move of the catalog default does not rename one.
+#[test]
+fn the_azure_openai_route_states_gpt_6_astra() {
+    assert_eq!(
+        openai_route_default_model(OpenAiBackendKind::AzureOpenAi),
+        "gpt-6-astra"
+    );
+}
+
+/// The ChatGPT backend route states `gpt-6-astra`: which models a ChatGPT
+/// sign-in serves depends on its plan.
+#[test]
+fn the_chatgpt_backend_route_states_gpt_6_astra() {
+    assert_eq!(
+        openai_route_default_model(OpenAiBackendKind::ChatGptBackend),
+        "gpt-6-astra"
+    );
+}
+
+/// The GitHub Copilot OpenAI route states `gpt-6-astra`: a Copilot account
+/// serves the models of its own list.
+#[test]
+fn the_copilot_openai_route_states_gpt_6_astra() {
+    assert_eq!(
+        openai_route_default_model(OpenAiBackendKind::Copilot),
+        "gpt-6-astra"
+    );
+}
+
+/// A backend kind the OpenAI matrix does not know, and every route of
+/// another provider, states no default of its own: the provider's catalog
+/// default applies there.
+#[test]
+fn only_known_openai_routes_state_a_route_default() {
+    assert_eq!(route_default_model(Provider::OpenAI, "test_backend"), None);
+    assert_eq!(route_default_model(Provider::OpenAI, ""), None);
+    for provider in [
+        Provider::Anthropic,
+        Provider::Gemini,
+        Provider::SelfHosted,
+        Provider::Other,
+    ] {
+        for kind in OpenAiBackendKind::ALL {
+            assert_eq!(
+                route_default_model(provider, kind.as_str()),
+                None,
+                "{provider:?} {}",
+                kind.as_str()
+            );
+        }
+    }
 }
 
 #[test]
@@ -3184,8 +3281,8 @@ fn gpt_6_2_astra_and_sol_never_offer_effort_none() {
         );
         assert!(caps.openai_responses_params.is_some(), "{id}");
     }
-    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6-astra"));
-    assert_eq!(global_default_model(), "gpt-6-astra");
+    assert_eq!(default_model(Provider::OpenAI), Some("gpt-6.3-astra"));
+    assert_eq!(global_default_model(), "gpt-6.3-astra");
 }
 
 /// GPT-6.3 Astra. OpenAI's model page gives it the limits of GPT-6.2 Astra

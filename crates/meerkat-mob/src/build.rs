@@ -4652,18 +4652,21 @@ pub(crate) mod tests {
         let grant = meerkat::WorkGraphNamespaceGrant::new("mob.test-mob", "default")
             .expect("test WorkGraph grant must match the mob realm");
         let tools = test_workgraph_tools(grant);
-        let args = serde_json::value::RawValue::from_string("{}".to_string())
-            .expect("empty arguments");
+        let args =
+            serde_json::value::RawValue::from_string("{}".to_string()).expect("empty arguments");
         let call = || meerkat_core::ToolCallView {
             id: "call-1",
             name: "workgraph_list",
             args: &args,
         };
 
-        let without_policy = tools.dispatch(call()).await;
+        let taken = tools
+            .dispatch(call())
+            .await
+            .expect("without a policy the read is taken");
         assert!(
-            !matches!(&without_policy, Err(err) if err.error_code() == "access_denied"),
-            "without a policy the read is taken: {without_policy:?}"
+            !taken.result.is_error,
+            "without a policy the read answers without a tool error: {taken:?}"
         );
 
         let gated = meerkat_core::ExecutionPolicyGatedDispatcher::new(
@@ -4676,7 +4679,10 @@ pub(crate) mod tests {
         let err = meerkat_core::AgentToolDispatcher::dispatch(&gated, call())
             .await
             .expect_err("a read-only policy refuses the WorkGraph read");
-        assert_eq!(err, meerkat_core::ToolError::access_denied("workgraph_list"));
+        assert_eq!(
+            err,
+            meerkat_core::ToolError::access_denied("workgraph_list")
+        );
     }
 
     /// R7: an inherited tool filter is read too: an inherited allow list
@@ -4691,10 +4697,7 @@ pub(crate) mod tests {
         open_profile_tool_categories_for_inherited_filter(&mut profile);
         let workgraph = family_names("workgraph");
         let kept = workgraph.first().expect("a WorkGraph tool").clone();
-        let task_tool = family_names("tasks")
-            .first()
-            .expect("a task tool")
-            .clone();
+        let task_tool = family_names("tasks").first().expect("a task tool").clone();
         let comms = family_names("comms");
         let comms_tool = comms.first().expect("a comms tool").clone();
         for (allowed, expected) in [

@@ -219,7 +219,11 @@ async fn task_workflow_renders_without_workgraph() {
         .resolve_and_render(&[builtin_skill_key("task-workflow")])
         .await
         .expect("render task-workflow");
-    assert_eq!(rendered.len(), 1, "one rendered section expected: {rendered:?}");
+    assert_eq!(
+        rendered.len(),
+        1,
+        "one rendered section expected: {rendered:?}"
+    );
     let task = rendered.first().expect("one rendered section");
     assert!(
         task.rendered_body

@@ -1087,8 +1087,13 @@ export function WorkGraphPanel({
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld],
   );
-  // Filtering to a single match should not change the active view.
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  // Pick a default once the pane is visible and has work. Crossing 720px
+  // or hiding a dock tab must not discard an active trace or outline page.
+  // Only an explicit choice carries over to another mount.
+  React.useLayoutEffect(() => {
+    if (viewChoice === null && width !== null && shownView.inScope > 0) setViewChoice(viewMode);
+  }, [viewChoice, width, shownView.inScope, viewMode]);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);

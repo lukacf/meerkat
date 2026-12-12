@@ -1849,6 +1849,24 @@ async function runLargeWorkGraphProof() {
     await id("nav:workgraph").click();
     await id("workgraph-overview").waitFor();
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
+    // Opening on the default Graph is enough. A narrower split should not
+    // switch to Outline and discard the page or the open item's return point.
+    const outside = page.getByLabel("Select range of items outside these links");
+    await outside.selectOption("42");
+    const remaining = id("workgraph-overview").locator('[data-section="outside"] [data-item-id]');
+    assert.equal(await remaining.count(), 520 - 6 - 42 * 12);
+    const last = remaining.last();
+    const lastId = await last.getAttribute("data-item-id");
+    await page.setViewportSize({ width: 390, height: 760 });
+    await page.waitForFunction(() => document.querySelector(".workgraph__measure")?.getBoundingClientRect().width < 400);
+    await last.press("Enter");
+    await id("workgraph-graph-detail").waitFor();
+    await page.keyboard.press("Escape");
+    assert.ok(await last.evaluate(el => el === document.activeElement));
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await page.waitForFunction(() => document.querySelector(".workgraph__measure")?.getBoundingClientRect().width > 900);
+    assert.equal(await outside.inputValue(), "42");
+    assert.equal(await last.getAttribute("data-item-id"), lastId);
     await id("workgraph-view-toggle:tree").click();
     const ranges = page.getByLabel("Select range of outline rows");
     const goals = id("workgraph-outline-jump");

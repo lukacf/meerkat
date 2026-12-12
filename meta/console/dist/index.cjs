@@ -101112,6 +101112,9 @@ function WorkGraphPanel({
     [model, filter, directory, keptId, unheld]
   );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  import_react115.default.useLayoutEffect(() => {
+    if (viewChoice === null && width !== null && shownView.inScope > 0) setViewChoice(viewMode);
+  }, [viewChoice, width, shownView.inScope, viewMode]);
   const setViewMode = (mode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
@@ -113566,7 +113569,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "aabdbf5f051b".trim() : "";
+  const named = true ? "f437805802e9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

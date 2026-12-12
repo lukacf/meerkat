@@ -27,6 +27,80 @@ afterEach(() => {
 });
 
 describe("reading a large colony", () => {
+  it("resolves each agent once for a span window and refreshes aliases without mutating previous reads", () => {
+    const ledger = ledgerAt();
+    for (let i = 0; i < 80; i++) {
+      const identity = i % 2 ? "owner" : "worker";
+      ledger.ingest(frame("run_started", NOW - i, {}, { identity, runId: "r" + i }));
+      ledger.ingest(frame("tool_execution_started", NOW - i, { id: "t" + i }, { identity }));
+    }
+    const resolve = vi.fn((name: string) => name === "worker" ? "owner" : name);
+    ledger.setResolver(resolve);
+    const runs = ledger.runSpans(null);
+    const tools = ledger.toolSpans(null);
+    expect(runs.map((r) => r.identity)).toEqual(Array(80).fill("owner"));
+    expect(tools.map((t) => t.identity)).toEqual(Array(80).fill("owner"));
+    expect(resolve.mock.calls.length).toBeLessThanOrEqual(4);
+    ledger.setResolver(null);
+    expect(ledger.runSpans(null).at(-1)?.identity).toBe("worker");
+    expect(ledger.toolSpans(null).at(-1)?.identity).toBe("worker");
+    expect(runs.at(-1)?.identity).toBe("owner");
+    expect(tools.at(-1)?.identity).toBe("owner");
+    runs[0]!.runId = "changed";
+    tools[0]!.startMs = 0;
+    expect(ledger.runSpans(null)[0]?.runId).toBe("r79");
+    expect(ledger.toolSpans(null)[0]?.startMs).toBe(NOW - 79);
+  });
+
+  it("keeps end-only, out-of-order and tied spans ordered across pruning and reset", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const run = (id: string, time: number, identity: string, event = "run_started") =>
+      ledger.ingest(frame(event, time, {}, { identity, runId: id }));
+    const ids = () => ledger.runSpans(null).map((r) => r.runId);
+    run("a", NOW - 12, "first");
+    run("b", NOW - 4, "second", "interaction_complete");
+    expect(ids()).toEqual(["a", "b"]);
+    run("c", NOW - 4, "first");
+    expect(ids()).toEqual(["a", "c", "b"]);
+    run("b", NOW - 15, "second");
+    expect(ids()).toEqual(["b", "a", "c"]);
+    run("d", NOW, "second");
+    expect(ids()).toEqual(["b", "a", "c", "d"]);
+    expect(ledger.liveState("second").openRun?.runId).toBe("d");
+    expect(ledger.liveState("first").openRun?.runId).toBe("c");
+    run("c", NOW - 20, "first");
+    expect(ledger.liveState("first").openRun?.runId).toBe("a");
+    expect(ids()).toEqual(["c", "b", "a", "d"]);
+    now += LEDGER_WINDOW_MS + 1;
+    ledger.ingestMany(Array.from({ length: 500 }, () => frame("user_input", now, {}, { identity: "second" })));
+    expect(ids()).toEqual([]);
+    expect(ledger.liveState("second").openRun).toBeNull();
+    run("e", now, "first");
+    expect(ids()).toEqual(["e"]);
+    ledger.reset();
+    expect(ids()).toEqual([]);
+  });
+
+  it("reuses counted messages while unrelated turns advance and retires them with the history window", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const resolve = vi.fn((name: string) => name);
+    ledger.setResolver(resolve);
+    ledger.ingest(frame("tool_call_requested", NOW - 10, { id: "c", name: "send_message", args: { to: "other" } }));
+    expect(ledger.traffic()).toEqual([{ from: "domain:billing", to: "other", count: 1, lastMs: NOW - 10 }]);
+    ledger.ingest(frame("run_started", NOW, {}, { runId: "another" }));
+    resolve.mockClear();
+    expect(ledger.totals(null).messagesSent).toBe(1);
+    expect(ledger.traffic()[0]?.to).toBe("other");
+    expect(resolve).not.toHaveBeenCalled();
+    ledger.setResolver((name) => name === "other" ? "operator" : name);
+    expect(ledger.traffic()[0]?.to).toBe("operator");
+    now += LEDGER_WINDOW_MS;
+    ledger.ingestMany(Array.from({ length: 500 }, () => frame("user_input", now)));
+    expect(ledger.traffic()).toEqual([]);
+  });
+
   it("indexes aliases once per roster and refreshes the index as identities change", () => {
     const ledger = ledgerAt();
     const agents = Array.from({ length: 520 }, (_, i) => `domain:billing-${i}`);

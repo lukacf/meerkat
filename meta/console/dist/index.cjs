@@ -74493,6 +74493,8 @@ function createAgentResolver(agents) {
   return (reference) => {
     const trimmed = reference.trim();
     if (!trimmed) return void 0;
+    const match = exact.get(trimmed);
+    if (match) return match;
     const lookup = memberReferenceKeys(trimmed, nested);
     if (lookup.nested) {
       for (const key of lookup.keys) {
@@ -74578,9 +74580,47 @@ function commsBlocksOf(data) {
   }
   return blocks;
 }
+function spanStart(span2) {
+  return span2.startMs ?? span2.endMs ?? 0;
+}
+var SpanOrder = class {
+  constructor() {
+    __publicField(this, "ordered");
+  }
+  clear() {
+    this.ordered = void 0;
+  }
+  update(span2, previous3) {
+    if (!this.ordered || previous3 === spanStart(span2)) return;
+    const tail = this.ordered.at(-1);
+    if (previous3 === void 0 && (!tail || spanStart(span2) > spanStart(tail))) {
+      this.ordered.push(span2);
+    } else {
+      this.clear();
+    }
+  }
+  all(records, spansOf) {
+    if (!this.ordered) {
+      const spans = [];
+      for (const record15 of records) for (const span2 of spansOf(record15)) spans.push(span2);
+      this.ordered = spans.sort((a2, b2) => spanStart(a2) - spanStart(b2));
+    }
+    return this.ordered;
+  }
+};
+function newestOpen(spans) {
+  let latest = null;
+  for (const span2 of spans.values()) {
+    if (span2.endMs !== void 0 || span2.startMs === void 0) continue;
+    if (!latest || span2.startMs > latest.startMs) latest = span2;
+  }
+  return latest;
+}
 var Ledger = class {
   constructor(options = {}) {
     __publicField(this, "version", 0);
+    __publicField(this, "runOrder", new SpanOrder());
+    __publicField(this, "toolOrder", new SpanOrder());
     __publicField(this, "identityRecords", /* @__PURE__ */ new Map());
     // Lookup occurs for each live mark, chart row and agent card. Keep an
     // index of references, so changes inside a record need no invalidation.
@@ -74617,14 +74657,18 @@ var Ledger = class {
   }
   setResolver(resolver2) {
     this.resolver = resolver2;
+    this.derived = null;
     this.recordsByName = null;
     this.peersVersion += 1;
     this.changed();
   }
   reset() {
     this.identityRecords.clear();
+    this.runOrder.clear();
+    this.toolOrder.clear();
     this.recordsByName = null;
     this.messages.clear();
+    this.derived = null;
     this.messageAliases.clear();
     this.callResults.clear();
     this.peerNames.clear();
@@ -74657,7 +74701,10 @@ var Ledger = class {
     const classified = classifyFrame(frame2);
     const identity = this.canonical(frame2.identity);
     changed = this.applySpan(classified, identity, atMs, frame2.event) || changed;
-    changed = this.applyMessages(frame2, data, identity, atMs) || changed;
+    if (this.applyMessages(frame2, data, identity, atMs)) {
+      this.derived = null;
+      changed = true;
+    }
     if (this.seen.has(classified.eventKey)) return changed;
     this.remember(classified.eventKey);
     if (identity) changed = this.count(identity, classified, frame2, atMs) || changed;
@@ -74705,7 +74752,11 @@ var Ledger = class {
     for (const [identity, record15] of this.identityRecords) {
       if (!oldest || record15.lastMs < oldest[1]) oldest = [identity, record15.lastMs];
     }
-    if (oldest) this.identityRecords.delete(oldest[0]);
+    if (oldest) {
+      this.identityRecords.delete(oldest[0]);
+      this.runOrder.clear();
+      this.toolOrder.clear();
+    }
   }
   /** Learn peer ids' names: from the `peers` tool's results, and from every
    * comms notice, which names its peer by id and comms name. */
@@ -74739,6 +74790,7 @@ var Ledger = class {
   learnPeer(reference, name2) {
     if (this.peerNames.get(reference) === name2) return false;
     this.peerNames.set(reference, name2);
+    this.derived = null;
     this.peersVersion += 1;
     return true;
   }
@@ -74770,12 +74822,8 @@ var Ledger = class {
     return changed;
   }
   newestOpenRun(record15) {
-    let newest = null;
-    for (const run of record15.runs.values()) {
-      if (run.endMs !== void 0 || run.startMs === void 0) continue;
-      if (!newest || run.startMs > newest.startMs) newest = run;
-    }
-    return newest;
+    if (record15.openRun === void 0) record15.openRun = newestOpen(record15.runs);
+    return record15.openRun;
   }
   applySpan(classified, identity, atMs, event) {
     if (!identity) return false;
@@ -74792,12 +74840,14 @@ var Ledger = class {
         if (run.endMs !== void 0 || run.startMs === void 0 || run.startMs >= atMs) continue;
         run.endMs = atMs;
         run.outcome = "cancelled";
+        record16.openRun = void 0;
         changed = true;
       }
       for (const tool of record16.tools.values()) {
         if (tool.endMs !== void 0 || tool.startMs === void 0 || tool.startMs >= atMs) continue;
         tool.endMs = atMs;
         tool.outcome = "cancelled";
+        record16.openTool = void 0;
         changed = true;
       }
       for (const [key, startMs] of record16.openModelCalls) {
@@ -74814,6 +74864,7 @@ var Ledger = class {
       let key = span2.runId ? "run:".concat(identity, ":").concat(span2.runId) : span2.key;
       if (!span2.runId && span2.interactionId) key = record15.runByInteraction.get(span2.interactionId) ?? key;
       let run = record15.runs.get(key);
+      const previous3 = run && spanStart(run);
       if (!run) {
         run = { key, identity, toolCalls: 0 };
         record15.runs.set(key, run);
@@ -74839,11 +74890,14 @@ var Ledger = class {
         this.endModelCall(record15, run.runId ?? run.interactionId ?? "", atMs);
         if (run.runId && run.interactionId) this.endModelCall(record15, run.interactionId, atMs);
       }
+      this.runOrder.update(run, previous3);
+      record15.openRun = void 0;
       if (record15.runs.size > MAX_RUNS_PER_IDENTITY) this.dropRun(record15, this.oldestSpan(record15.runs));
       return true;
     }
     if (span2.kind === "tool") {
       let tool = record15.tools.get(span2.key);
+      const previous3 = tool && spanStart(tool);
       if (!tool) {
         tool = { key: span2.key, identity };
         record15.tools.set(span2.key, tool);
@@ -74864,7 +74918,9 @@ var Ledger = class {
           tool.startMs ?? (tool.startMs = atMs - classified.durationMs);
         }
       }
-      if (record15.tools.size > MAX_TOOLS_PER_IDENTITY) record15.tools.delete(this.oldestSpan(record15.tools).key);
+      this.toolOrder.update(tool, previous3);
+      record15.openTool = void 0;
+      if (record15.tools.size > MAX_TOOLS_PER_IDENTITY) this.dropTool(record15, this.oldestSpan(record15.tools));
       return before !== "".concat(tool.startMs, ":").concat(tool.endMs, ":").concat(tool.outcome, ":").concat(tool.durationMs);
     }
     const call = span2.runId ?? "";
@@ -74905,11 +74961,18 @@ var Ledger = class {
   }
   dropRun(record15, run) {
     record15.runs.delete(run.key);
+    this.runOrder.clear();
+    record15.openRun = void 0;
     if (run.interactionId && record15.runByInteraction.get(run.interactionId) === run.key) {
       record15.runByInteraction.delete(run.interactionId);
       record15.openModelCalls.delete(run.interactionId);
     }
     if (run.runId) record15.openModelCalls.delete(run.runId);
+  }
+  dropTool(record15, tool) {
+    record15.tools.delete(tool.key);
+    this.toolOrder.clear();
+    record15.openTool = void 0;
   }
   /** The ends of messages this frame shows: a send call, a send's receipt
    * (which ties the call to its envelope id, or says the send was refused),
@@ -75063,13 +75126,13 @@ var Ledger = class {
   messageEnd(reference, resolved) {
     return resolved ? this.canonical(reference) || reference : this.peerIdentity(reference);
   }
-  /** The messages the ledger counts, rebuilt when the ledger changed: every
-   * record whose send went out, its ends read now (a name the roster learned
-   * since counts with its agent). A send call no receipt tied to its envelope
+  /** Count messages again only when a message or the identity of one of
+   * its ends changes. Normal activity and tokens can outnumber handoffs
+   * by orders of magnitude. A send call no receipt tied to its envelope
    * and a delivery no send was tied to are one message when they share a
    * pair and lie within a minute, paired one to one in time order. */
   derivedMessages() {
-    if (this.derived && this.derived.version === this.version) return this.derived;
+    if (this.derived) return this.derived;
     const messages = [];
     const loose = /* @__PURE__ */ new Map();
     for (const message of this.messages.values()) {
@@ -75124,7 +75187,7 @@ var Ledger = class {
       }
       byMinute.set(minute, (byMinute.get(minute) ?? 0) + 1);
     }
-    this.derived = { version: this.version, messages, sent };
+    this.derived = { messages, sent };
     return this.derived;
   }
   prune(nowMs) {
@@ -75143,8 +75206,8 @@ var Ledger = class {
       for (const [key, endMs] of record15.endedModelCalls) {
         if (endMs < nowMs - LEDGER_WINDOW_MS) record15.endedModelCalls.delete(key);
       }
-      for (const [key, tool] of record15.tools) {
-        if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record15.tools.delete(key);
+      for (const tool of record15.tools.values()) {
+        if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropTool(record15, tool);
       }
       if (record15.buckets.size === 0 && record15.runs.size === 0 && record15.lastMs < nowMs - LEDGER_WINDOW_MS) {
         this.identityRecords.delete(identity);
@@ -75152,7 +75215,10 @@ var Ledger = class {
       }
     }
     for (const [key, message] of this.messages) {
-      if (message.atMs < nowMs - LEDGER_WINDOW_MS) this.messages.delete(key);
+      if (message.atMs < nowMs - LEDGER_WINDOW_MS) {
+        this.messages.delete(key);
+        this.derived = null;
+      }
     }
   }
   changed() {
@@ -75263,10 +75329,9 @@ var Ledger = class {
     for (const record15 of this.recordsFor(identity)) {
       const run = this.newestOpenRun(record15);
       if (run && (!openRun || run.startMs > openRun.startMs)) openRun = run;
-      for (const tool of record15.tools.values()) {
-        if (tool.endMs !== void 0 || tool.startMs === void 0) continue;
-        if (!openTool || tool.startMs > openTool.startMs) openTool = tool;
-      }
+      if (record15.openTool === void 0) record15.openTool = newestOpen(record15.tools);
+      const tool = record15.openTool;
+      if (tool && (!openTool || tool.startMs > openTool.startMs)) openTool = tool;
       if (record15.openModelCalls.size > 0) callingModel = true;
       if (record15.lastMs && (lastActivityMs === void 0 || record15.lastMs > lastActivityMs)) lastActivityMs = record15.lastMs;
     }
@@ -75276,24 +75341,43 @@ var Ledger = class {
     return this.recordsFor(identity).some((record15) => this.newestOpenRun(record15) !== null);
   }
   runSpans(identity, window2 = {}) {
-    return this.spansIn(identity, window2, (record15) => record15.runs.values());
+    return this.spansIn(identity, window2, this.runOrder, (record15) => record15.runs.values());
   }
   toolSpans(identity, window2 = {}) {
-    return this.spansIn(identity, window2, (record15) => record15.tools.values());
+    return this.spansIn(identity, window2, this.toolOrder, (record15) => record15.tools.values());
   }
-  spansIn(identity, window2, spansOf) {
+  spansIn(identity, window2, order2, spansOf) {
     const sinceMs = window2.sinceMs ?? Number.NEGATIVE_INFINITY;
     const untilMs = window2.untilMs ?? Number.POSITIVE_INFINITY;
     const out = [];
+    if (identity === null) {
+      const names = /* @__PURE__ */ new Map();
+      for (const span2 of order2.all(this.identityRecords.values(), spansOf)) {
+        const start2 = spanStart(span2);
+        if (start2 > untilMs) break;
+        if (span2.endMs !== void 0 && span2.endMs < sinceMs) continue;
+        const copy = { ...span2 };
+        if (this.resolver) {
+          let name2 = names.get(span2.identity);
+          if (!name2) {
+            name2 = this.canonical(span2.identity) || span2.identity;
+            names.set(span2.identity, name2);
+          }
+          copy.identity = name2;
+        }
+        out.push(copy);
+      }
+      return out;
+    }
     for (const record15 of this.recordsFor(identity)) {
+      let name2;
       for (const span2 of spansOf(record15)) {
-        const start2 = span2.startMs ?? span2.endMs ?? 0;
-        const end = span2.endMs ?? Number.POSITIVE_INFINITY;
-        if (end < sinceMs || start2 > untilMs) continue;
-        out.push({ ...span2, identity: this.canonical(span2.identity) || span2.identity });
+        if ((span2.endMs ?? Infinity) < sinceMs || spanStart(span2) > untilMs) continue;
+        name2 ?? (name2 = this.canonical(span2.identity) || span2.identity);
+        out.push({ ...span2, identity: name2 });
       }
     }
-    return out.sort((a2, b2) => (a2.startMs ?? a2.endMs ?? 0) - (b2.startMs ?? b2.endMs ?? 0));
+    return out.sort((a2, b2) => spanStart(a2) - spanStart(b2));
   }
   traffic(window2 = {}) {
     const sinceMs = window2.sinceMs ?? Number.NEGATIVE_INFINITY;
@@ -113043,7 +113127,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "073989cd69e3".trim() : "";
+  const named = true ? "280641b8d456".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

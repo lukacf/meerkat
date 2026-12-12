@@ -1574,8 +1574,11 @@ them.
   limits of this change: a member whose WorkGraph switch is off is preloaded
   the core text even where a later grant opens WorkGraph tools to it, and a
   member whose switch is on counts as a holder and is preloaded the WorkGraph
-  texts although its gate keeps those tools closed until a grant. The stock
-  skills a member loads on request are unchanged by this change.
+  texts although its gate keeps those tools closed until a grant. Apart from
+  the reworded task workflow text and the added `mob-communication-core`, the
+  stock skills a member may load on request are unchanged by this change, and
+  some of them still name WorkGraph; the full `mob-communication` text stays
+  among them.
 
 - Reject a queued live delegation worker start after its interaction was
   abandoned. The public generated authority returns a typed refusal without

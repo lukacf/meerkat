@@ -28,9 +28,7 @@
 .today__lanes .cc-skeleton { padding: 0 var(--_cc-panel-pad-x); }
 
 .today__lane-controls,
-.today__pages,
-.today__lane-controls > button,
-.today__page label {
+.today__lane-controls > button {
   display: flex;
   align-items: center;
 }
@@ -55,42 +53,15 @@
   font-weight: 600;
 }
 .today__lane-controls > button:hover { color: var(--_cc-member-accent); }
-.today__lane-controls > button svg,
-.today__page label svg { width: 14px; height: 14px; }
+.today__lane-controls > button svg { width: 14px; height: 14px; }
 .today__lane-controls > button:first-child[aria-expanded=false] svg { transform: rotate(-90deg); }
-.today__pages { gap: 2px; }
-.today__pages > button:first-child svg { transform: rotate(90deg); }
-.today__pages > button:last-child svg { transform: rotate(-90deg); }
-.today__pages > button[aria-disabled=true] { opacity: 0.4; cursor: default; }
-.today__page {
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--_cc-foreground-muted);
-  white-space: nowrap;
-}
 .today__nearby {
   padding: 4px 8px;
   background: var(--_cc-surface-raised);
   border-block-end: 1px solid var(--_cc-border-soft);
 }
-.today__nearby .today__pages { justify-content: space-between; }
-.today__page label {
-  gap: 3px;
-  min-height: 28px;
-  position: relative;
-  padding: 0 5px;
-  border-radius: var(--_cc-radius-sm);
-}
-.today__page label:hover { background: var(--_cc-surface-hover); }
-.today__page label:focus-within { outline: 2px solid var(--_cc-focus-ring); }
-.today__page select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  opacity: 0;
-  cursor: pointer;
-  font-size: 16px;
-}
+.today__nearby .cc-pages { justify-content: space-between; }
+
 
 .today__filters {
   position: sticky;
@@ -352,5 +323,5 @@
   .today__lane-controls .today__find-agent { width: 28px; padding: 0; }
   .today__find-agent .cc-search-picker__caption { display: none; }
   .today__lane-controls { column-gap: 0; }
-  .today__pages { gap: 0; }
+  .today .cc-pages { gap: 0; }
 }

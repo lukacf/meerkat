@@ -8062,6 +8062,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
 
   function renderHealthPanel(snapshot: ConsoleHealthSnapshot | null | undefined) {
+    const openable = new Set(agents.flatMap(agent => [agent.identity, agent.member_id]));
     return (
       <HealthPanel
         identities={snapshot?.identities || []}
@@ -8073,7 +8074,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           loadedModuleCount: snapshot.loaded_module_count,
           unobserved: snapshot.unobserved,
         } : null}
-        canOpen={(identity) => agents.some((candidate) => candidate.identity === identity || candidate.member_id === identity)}
+        canOpen={(identity) => openable.has(identity)}
         onOpen={(identity) => {
           // Beside Health, not in its place (spec B11).
           consoleNavigation.openAgent?.(identity, "details");

@@ -7,6 +7,7 @@ import {
   type ComponentPropsWithRef,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
 
 import { Button } from "./button";
@@ -104,11 +105,13 @@ export function PanelTabPanel({
  * the tab that controls it).
  */
 export function PanelBody({
+  scrollRef,
   className,
   testId,
   tabPanel,
   children,
 }: {
+  scrollRef?: Ref<HTMLDivElement>;
   className?: string;
   testId?: string;
   /** The PanelTabs `idBase` and the active tab. */
@@ -118,6 +121,7 @@ export function PanelBody({
   const ids = tabPanel ? panelTabIds(tabPanel.idBase, tabPanel.tab) : null;
   return (
     <div
+      ref={scrollRef}
       className={cx("cc-panel__body", className)}
       data-testid={testId}
       role={ids ? "tabpanel" : undefined}

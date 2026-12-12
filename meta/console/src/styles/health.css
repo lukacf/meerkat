@@ -3,12 +3,12 @@
    the panel kit (PanelHeader v2, GlanceStrip, EntityCard tiles, HeatStrip);
    only the tile grid and its notes are Health's own. */
 
-.health__body { padding-bottom: var(--_cc-sp-8); }
+.health__body { padding-bottom: var(--_cc-sp-8); scroll-padding-top: 40px; }
 
 /* Small multiples: one tile per agent, the worst first. */
 .health__tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(264px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(264px, 100%), 1fr));
   gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
@@ -22,19 +22,22 @@
 .health__tile[data-tone="warn"] .cc-entity__now { color: var(--_cc-foreground); }
 .health__cell[data-health="retired"] .health__tile { opacity: 0.62; }
 
-.health__more {
-  align-self: flex-start;
-  margin-top: var(--_cc-sp-5);
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--_cc-link-ink);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
+.health__body .cc-section-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--_cc-surface-card);
+  align-items: center;
 }
-.health__more:hover { text-decoration: underline; }
-.health__more:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; border-radius: var(--_cc-radius-xs); }
+.health__body .cc-section-head:has(.cc-pages) { padding-block: 9px; }
+@container cc-pane (max-height: 340px) {
+  .health .cc-panel-head__summary { display: none; }
+  .health .health__filters { padding-block: 5px; }
+  .health .cc-filterbar__search ~ .cc-filterbar__clear { top: 5px; }
+  .health .cc-glance-toggle { padding-block: 4px; }
+}
+.health__body .cc-pages { margin-block: -4px; }
+.health__filter { font-size: 12px; color: var(--_cc-foreground-muted); }
 
 .health__heat-measure { height: 0; }
 .health__heat-note,

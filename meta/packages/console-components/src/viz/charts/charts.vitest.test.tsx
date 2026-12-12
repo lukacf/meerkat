@@ -375,6 +375,29 @@ describe("micro charts", () => {
     expect(view.container.querySelector("tbody th")?.textContent).toBe("Triage");
   });
 
+  it("keeps the keys of wrapped heat rows legible and opens the focused row without remounting every cell", () => {
+    const onOpen = vi.fn();
+    const rows = [
+      { key: "a", label: "Outbound transfer agent 212", values: [0, 22] },
+      { key: "b", label: "Outbound transfer agent 213", values: [0, 3], onOpen },
+    ];
+    const view = render(<HeatStrip label="Team activity" rows={rows} columns={["10:00", "11:00"]} scale={heatLevels([1, 2, 3, 5, 10, 20, 30])} />);
+    const cell = view.container.querySelectorAll(".cc-heat__cell")[3];
+    expect(cell.getAttribute("data-level")).toBe("3");
+    expect(view.getByRole("button").querySelector(".cc-numbered-name > :last-child")?.textContent?.trim()).toBe("213");
+    const chart = view.getByRole("img", { name: "Team activity" });
+    fireEvent.focus(chart);
+    fireEvent.keyDown(chart, { key: "End" });
+    fireEvent.keyDown(chart, { key: "ArrowDown" });
+    expect(view.getByRole("status").textContent).toContain("agent 213 · 11:00 · 3");
+    expect(view.container.querySelectorAll(".cc-heat__cell")[3]).toBe(cell);
+    fireEvent.keyDown(chart, { key: "Enter", repeat: true });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(chart, { key: "Escape" });
+    expect(view.container.querySelector(".cc-heat__cursor")).toBeNull();
+  });
+
   it("gives a dot strip one tab stop, ids per mark and selection by key", () => {
     const onSelect = vi.fn();
     const view = render(

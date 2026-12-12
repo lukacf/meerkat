@@ -1,12 +1,15 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
+import { NumberedName } from "../../panel-kit/numbered-name";
 import { cx } from "../../panel-kit/cx";
 
 export interface HeatRow {
   key: string;
   label: string;
   values: ReadonlyArray<number>;
+  /** Optional direct action on the row label, outside the chart image. */
+  onOpen?: () => void;
 }
 
 /** The ink-ramp level (1-7) of each positive value by its mid-rank among
@@ -51,6 +54,7 @@ export function HeatStrip({
   cell = 10,
   gap = 2,
   rowLabelWidth = 96,
+  scale,
   formatCell,
   caption,
   className,
@@ -68,6 +72,8 @@ export function HeatStrip({
   gap?: number;
   /** Room for the row labels at the left; 0 hides them. */
   rowLabelWidth?: number;
+  /** Share a color scale across pages. Defaults to the visible data. */
+  scale?: (value: number) => number;
   formatCell?: (row: HeatRow, column: number, value: number) => string;
   /** The table twin's caption; `label` otherwise. */
   caption?: string;
@@ -76,8 +82,8 @@ export function HeatStrip({
 }) {
   const [active, setActive] = useState<{ row: number; column: number } | null>(null);
   const columnCount = rows.reduce((acc, row) => Math.max(acc, row.values.length), columns?.length ?? 0);
-  const level = heatLevels(rows.flatMap((row) => row.values));
-  const step = cell + gap;
+  const level = useMemo(() => scale ?? heatLevels(rows.flatMap(row => row.values)), [scale, rows]);
+  const step = rows.some(row => row.onOpen) ? Math.max(24, cell + gap) : cell + gap;
   const tickH = 12;
   // Preserve row height for readable labels. Fit all columns to the
   // available width, including in the space left by a resizable drawer.
@@ -93,13 +99,14 @@ export function HeatStrip({
     observer.observe(box);
     return () => observer.disconnect();
   }, []);
-  const naturalWidth = Math.max(1, rowLabelWidth + columnCount * step - gap);
+  const naturalWidth = Math.max(1, rowLabelWidth + columnCount * (cell + gap) - gap);
   const width = Math.min(naturalWidth, available ?? naturalWidth);
   const labelWidth = width < naturalWidth ? Math.min(rowLabelWidth, Math.floor(width * 0.4)) : rowLabelWidth;
   const columnGap = width < naturalWidth ? Math.min(2, gap) : gap;
   const columnStep = (width - labelWidth + columnGap) / Math.max(1, columnCount);
   const cellWidth = Math.max(1, columnStep - columnGap);
-  const height = tickH + rows.length * step - gap;
+  const cellY = tickH + Math.max(0, (step - gap - cell) / 2);
+  const height = tickH + Math.max(0, rows.length * step - gap);
   const tickAt = columnTick ?? ((index: number) => (index % 6 === 0 ? columns?.[index]?.slice(0, 2) ?? String(index) : null));
   const describe = (rowIndex: number, column: number) => {
     const row = rows[rowIndex];
@@ -115,17 +122,49 @@ export function HeatStrip({
     if (row < 0 || row >= rows.length || column < 0 || column >= columnCount) setActive(null);
     else setActive(current => current?.row === row && current.column === column ? current : { row, column });
   };
+  const selected = active && rows[active.row] && active.column < columnCount ? active : null;
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
-    const moves: Record<string, [number, number]> = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] };
-    const move = moves[event.key];
-    if (!move || !rows.length || !columnCount) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing || !rows.length || !columnCount) return;
+    let { row, column } = selected ?? { row: 0, column: 0 };
+    switch (event.key) {
+      case "ArrowUp": row--; break;
+      case "ArrowDown": row++; break;
+      case "ArrowLeft": column--; break;
+      case "ArrowRight": column++; break;
+      case "Home": column = 0; break;
+      case "End": column = columnCount - 1; break;
+      case "Enter":
+        if (!rows[row].onOpen) return;
+        if (!event.repeat) rows[row].onOpen?.();
+        break;
+      case "Escape": setActive(null); return;
+      default: return;
+    }
     event.preventDefault();
-    const current = active ?? { row: 0, column: 0 };
-    setActive({
-      row: Math.min(rows.length - 1, Math.max(0, current.row + move[0])),
-      column: Math.min(columnCount - 1, Math.max(0, current.column + move[1])),
-    });
+    row = Math.min(rows.length - 1, Math.max(0, row));
+    column = Math.min(columnCount - 1, Math.max(0, column));
+    setActive({ row, column });
+    event.currentTarget.querySelectorAll("g")[row]?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
+  // Only the cursor and tooltip move when the reader explores the grid.
+  const cells = useMemo(() => rows.map((row, i) => (
+    <g key={row.key}>
+      {Array.from({ length: columnCount }, (_, column) => (
+        <rect
+          key={column} className="cc-heat__cell" data-level={level(row.values[column] ?? 0)}
+          x={labelWidth + column * columnStep} y={cellY + i * step}
+          width={cellWidth} height={cell} rx={2}
+        />
+      ))}
+    </g>
+  )), [rows, columnCount, level, labelWidth, columnStep, cellY, step, cellWidth, cell]);
+  const labels = useMemo(() => labelWidth > 0 && rows.map((row, i) => {
+    const style = { width: Math.max(1, labelWidth - 6), height: step, lineHeight: `${step}px`, top: tickH + i * step - gap / 2 };
+    const text = <NumberedName>{row.label}</NumberedName>;
+    return row.onOpen
+      ? <button type="button" className="cc-heat__label" key={row.key} style={style} title={row.label} onClick={row.onOpen}>{text}</button>
+      : <span className="cc-heat__label" key={row.key} style={style} title={row.label}>{text}</span>;
+  }), [rows, labelWidth, step, tickH, gap]);
   return (
     <div className={cx("cc-heat", className)} data-testid={testId}>
       <span ref={boxRef} className="cc-heat__box" style={{ width: naturalWidth, height }}>
@@ -153,39 +192,21 @@ export function HeatStrip({
               </text>
             ) : null;
           })}
-          {rows.map((row, rowIndex) => (
-            <g key={row.key}>
-              {labelWidth > 0 ? (
-                <svg style={{ width: Math.max(1, labelWidth - 4), height, overflow: "hidden" }}>
-                  <text className="cc-heat__label" x={0} y={tickH + rowIndex * step + cell - 1.5}>
-                    {row.label}
-                  </text>
-                </svg>
-              ) : null}
-              {Array.from({ length: columnCount }, (_, column) => {
-                const value = row.values[column] ?? 0;
-                const isActive = active?.row === rowIndex && active.column === column;
-                return (
-                  <rect
-                    key={column}
-                    className={cx("cc-heat__cell", isActive && "is-active")}
-                    data-level={level(value)}
-                    x={labelWidth + column * columnStep}
-                    y={tickH + rowIndex * step}
-                    width={cellWidth}
-                    height={cell}
-                    rx={2}
-                  />
-                );
-              })}
-            </g>
-          ))}
+          {cells}
+          {selected && (
+            <rect className="cc-heat__cursor"
+              x={labelWidth + selected.column * columnStep} y={cellY + selected.row * step}
+              width={cellWidth} height={cell} rx={2}
+            />
+          )}
         </svg>
-        {active && rows[active.row] && active.column < columnCount ? (
-          <ChartTooltip x={labelWidth + active.column * columnStep + cellWidth / 2} y={tickH + active.row * step} width={width}>
-            {describe(active.row, active.column)}
+        {labels}
+        {selected && (
+          <ChartTooltip x={labelWidth + selected.column * columnStep + cellWidth / 2} y={cellY + selected.row * step} width={width}>
+            {describe(selected.row, selected.column)}
           </ChartTooltip>
-        ) : null}
+        )}
+        <span className="cc-visually-hidden" role="status">{selected ? describe(selected.row, selected.column) : ""}</span>
       </span>
       {legend ? (
         <span className="cc-heat__legend" aria-hidden="true">
@@ -196,29 +217,40 @@ export function HeatStrip({
           More
         </span>
       ) : null}
-      <table className="cc-visually-hidden">
-        <caption>{caption ?? label}</caption>
-        <thead>
-          <tr>
-            <th scope="col">Row</th>
-            {Array.from({ length: columnCount }, (_, column) => (
-              <th key={column} scope="col">
-                {columns?.[column] ?? column + 1}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => (
-            <tr key={row.key}>
-              <th scope="row">{row.label}</th>
-              {Array.from({ length: columnCount }, (_, column) => (
-                <td key={column}>{row.values[column] ?? 0}</td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      <HeatTable rows={rows} columns={columns} columnCount={columnCount} caption={caption ?? label} />
     </div>
   );
 }
+
+const HeatTable = memo(function HeatTable({ rows, columns, columnCount, caption }: {
+  rows: ReadonlyArray<HeatRow>;
+  columns?: ReadonlyArray<string>;
+  columnCount: number;
+  caption: string;
+}) {
+  return (
+    <table className="cc-visually-hidden">
+      <caption>{caption}</caption>
+      <thead>
+        <tr>
+          <th scope="col">Row</th>
+          {Array.from({ length: columnCount }, (_, column) => (
+            <th key={column} scope="col">
+              {columns?.[column] ?? column + 1}
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.key}>
+            <th scope="row">{row.label}</th>
+            {Array.from({ length: columnCount }, (_, column) => (
+              <td key={column}>{row.values[column] ?? 0}</td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+});

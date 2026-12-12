@@ -1,4 +1,5 @@
 import React from "react";
+import { PageControls } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { classifyFrame } from "../lib/frame-classifier";
 import { agentHealth, isAgentWorking } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
@@ -130,26 +131,6 @@ type Selection = (
   | { kind: "span"; id: string; agent: string; interactionId?: string; runId?: string }
   | { kind: "entry"; key: string }
 ) & { group?: { items: readonly SwimlaneItem[]; index: number } };
-
-/** Keep the same two target positions when changing pages, including
- * at the ends. A keyboard user can reverse direction without losing focus. */
-function ActivityPager({ index, total, onChange, label, children }: {
-  index: number;
-  total: number;
-  onChange: (index: number) => void;
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="today__pages" role="group" aria-label={label}>
-      <IconButton quiet glyph="chevron" label={`Previous ${label}`} aria-disabled={index <= 0}
-        onClick={() => { if (index > 0) onChange(index - 1); }} />
-      <span className="today__page" aria-live="polite" aria-atomic="true">{children}</span>
-      <IconButton quiet glyph="chevron" label={`Next ${label}`} aria-disabled={index + 1 >= total}
-        onClick={() => { if (index + 1 < total) onChange(index + 1); }} />
-    </div>
-  );
-}
 
 function markerLabel(item: SwimlaneItem): string {
   if (item.kind === "span") return item.span.label;
@@ -625,7 +606,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     const move = (position: number) => onLaneSelect(marks[position], marks);
     nearby = (
       <div className="today__nearby">
-        <ActivityPager index={index} total={marks.length} label={label} onChange={move}>
+        <PageControls index={index} total={marks.length} label={label} onChange={move}>
           <label>
             {label[0].toUpperCase() + label.slice(1)} {index + 1} of {marks.length}
             <KitGlyph name="chevron" />
@@ -633,7 +614,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
               {marks.map((mark, i) => <option key={mark.id} value={i}>{i + 1}. {markerLabel(mark)}</option>)}
             </select>
           </label>
-        </ActivityPager>
+        </PageControls>
       </div>
     );
   }
@@ -672,9 +653,9 @@ export const TimelinePanel = React.memo(function TimelinePanel({
               />
             )}
             {showPager && (
-              <ActivityPager index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
+              <PageControls index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
                 {firstLane}–{lastLane} of {lanes.ranked.length}
-              </ActivityPager>
+              </PageControls>
             )}
           </div>
         ) : null}

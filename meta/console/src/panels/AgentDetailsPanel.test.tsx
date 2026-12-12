@@ -447,6 +447,40 @@ describe("HealthPanel", () => {
     expect(view.getByTestId("health-summary").textContent?.includes("1 working")).toBe(true);
   });
 
+  it("pages every health state and can find a worker outside the first 24 on both views", () => {
+    const onOpen = vi.fn();
+    const identities = Array.from({ length: 520 }, (_, i) => ({
+      ...rows[1], identity: `worker-${i}`, role: "analyst",
+      display_name: `Regional transfer worker ${String(i + 1).padStart(3, "0")}`,
+    }));
+    const props = { identities, stateLabel: identityStateLabel, onOpen };
+    const view = render(<HealthPanel {...props} />);
+    const cards = () => view.container.querySelectorAll(".health__cell");
+    expect(cards()).toHaveLength(24);
+    fireEvent.click(view.getByTestId("health-glance:stalled"));
+    expect(cards()).toHaveLength(24);
+    const pager = view.getByRole("combobox", { name: "Select range of agents" });
+    fireEvent.change(pager, { target: { value: "21" } });
+    expect(cards()).toHaveLength(16);
+    expect(view.getByTestId("health-identity:worker-519")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Next agents" }));
+    expect(cards()).toHaveLength(16);
+    fireEvent.change(view.getByTestId("health-search"), { target: { value: "Analyst 520" } });
+    expect(cards()).toHaveLength(1);
+    expect(view.queryByRole("combobox")).toBeNull();
+    fireEvent.click(view.getByTestId("health-view:hourly"));
+    const heat = within(view.getByTestId("health-heat"));
+    expect(heat.getAllByRole("rowheader")).toHaveLength(1);
+    fireEvent.click(heat.getByRole("button", { name: "Regional transfer worker 520" }));
+    expect(onOpen.mock.calls).toEqual([["worker-519"]]);
+    fireEvent.click(view.getByTestId("health-clear"));
+    expect(heat.getAllByRole("rowheader")).toHaveLength(24);
+    fireEvent.click(view.getByRole("button", { name: "Next agents" }));
+    expect(heat.getAllByRole("rowheader")[0].textContent).toBe("Regional transfer worker 025");
+    view.rerender(<HealthPanel {...props} identities={identities.slice(0, 3)} />);
+    expect(heat.getAllByRole("rowheader")).toHaveLength(3);
+  });
+
   it("says whether the team runs and which modules it loaded", () => {
     const view = render(
       <HealthPanel identities={rows} stateLabel={identityStateLabel} team={{ running: true, loadedModules: ["router", "delivery"], loadedModuleCount: 2 }} />,

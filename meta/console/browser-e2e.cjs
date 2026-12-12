@@ -550,6 +550,7 @@ function startMockConsoleServer(options = {}) {
               }] : []),
             ],
           },
+          ...(options.healthSnapshot ? { health_overview: { live_snapshot: options.healthSnapshot } } : {}),
           ...(topologySnapshot ? {
             topology: {
               panel_id: "console.topology",
@@ -1752,6 +1753,14 @@ async function runLargeColonyProof() {
   await withWorkbench({ width: 1440, height: 900 }, {
     sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
     topologySnapshot: { nodes: agents, node_count: agents.length, mob_id: "operations" },
+    healthSnapshot: {
+      running: true,
+      identities: agents.map(agent => ({
+        identity: agent.identity, display_name: agent.label, role: agent.role, state: "active",
+        addressability: "addressable", labels: agent.labels,
+        progress: { health: agent.response_phase ? "unknown" : "healthy", run_state: agent.response_phase ? "run_open" : "idle" },
+      })),
+    },
     agentListConfig: { group_by: ["group"] },
   }, async (page, server) => {
     const id = name => page.getByTestId(name);
@@ -1882,6 +1891,27 @@ async function runLargeColonyProof() {
       const panel = document.querySelector(".topo-roletree").getBoundingClientRect();
       return row.top >= panel.top && row.bottom <= panel.bottom;
     });
+
+    // Include chart rows beyond the initial page and the last worker.
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("nav:health").click();
+    await id("health-search").waitFor();
+    assert.equal(await page.locator(".health__cell").count(), 24);
+    await page.getByRole("combobox", { name: "Select range of agents" }).selectOption("21");
+    assert.equal(await page.locator(".health__cell").count(), 16);
+    await id("health-view:hourly").click();
+    const heat = id("health-heat");
+    assert.equal(await heat.locator("tbody tr").count(), 24);
+    await page.setViewportSize({ width: 320, height: 555 });
+    await id("health-search").fill("transfer 520");
+    await heat.getByRole("button", { name: "Transfer worker 520" }).waitFor();
+    assert.equal(await heat.locator("tbody tr").count(), 1);
+    const chart = heat.getByRole("img");
+    await chart.press("End");
+    assert.match(await heat.getByRole("status").innerText(), /Transfer worker 520/);
+    await id("health-view:cards").click();
+    await id("health-tile:operator-520").waitFor();
+    assert.equal(await page.locator(".health__cell").count(), 1);
   });
 }
 

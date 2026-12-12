@@ -2272,13 +2272,25 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-heat { display: inline-flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
 .cc-heat__box { max-width: 100%; }
 .cc-heat__label {
-  font-family: var(--_cc-font-display);
-  font-size: 11px;
-  fill: var(--_cc-foreground-meta);
-  stroke: none;
+  position: absolute;
+  left: 0;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: var(--_cc-foreground-meta);
+  font: 11px/1 var(--_cc-font-display);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+button.cc-heat__label { cursor: pointer; color: var(--_cc-foreground); }
+button.cc-heat__label:hover { color: var(--_cc-link-ink); text-decoration: underline; }
+button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
 .cc-heat__cell { stroke: none; fill: var(--_cc-viz-grid); }
-.cc-heat__cell.is-active { stroke: var(--_cc-viz-ink); stroke-width: 1.5; }
+.cc-heat__cursor { fill: none; stroke: var(--_cc-viz-ink); stroke-width: 1.5; pointer-events: none; }
 .cc-heat__cell[data-level="1"], .cc-heat__swatch[data-level="1"] { fill: var(--_cc-viz-seq-1); background: var(--_cc-viz-seq-1); }
 .cc-heat__cell[data-level="2"], .cc-heat__swatch[data-level="2"] { fill: var(--_cc-viz-seq-2); background: var(--_cc-viz-seq-2); }
 .cc-heat__cell[data-level="3"], .cc-heat__swatch[data-level="3"] { fill: var(--_cc-viz-seq-3); background: var(--_cc-viz-seq-3); }
@@ -3178,4 +3190,35 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-search-picker__count { padding: 6px 6px 0; border-top: 1px solid var(--_cc-border-soft); }
 @media (forced-colors: active) {
   .cc-search-picker__choices [role="option"].is-active { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+
+/* Paging through a live collection. */
+.cc-pages, .cc-pages__range label { display: flex; align-items: center; }
+.cc-pages__range label svg { width: 14px; height: 14px; }
+.cc-pages { gap: 2px; }
+.cc-pages > button:first-child svg { transform: rotate(90deg); }
+.cc-pages > button:last-child svg { transform: rotate(-90deg); }
+.cc-pages > button[aria-disabled=true] { opacity: 0.4; cursor: default; }
+.cc-pages__range {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--_cc-foreground-muted);
+  white-space: nowrap;
+}
+.cc-pages__range label {
+  gap: 3px;
+  min-height: 28px;
+  position: relative;
+  padding: 0 5px;
+  border-radius: var(--_cc-radius-sm);
+}
+.cc-pages__range label:hover { background: var(--_cc-surface-hover); }
+.cc-pages__range label:focus-within { outline: 2px solid var(--_cc-focus-ring); }
+.cc-pages__range select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
 }

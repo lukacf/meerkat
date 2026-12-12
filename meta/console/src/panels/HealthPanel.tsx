@@ -2,10 +2,12 @@ import React from "react";
 import type { IdentityStatusRow, UnobservedFacts } from "@console-core";
 import {
   AgentAvatar,
+  Button,
   Chip,
   EmptyState,
   EntityCard,
   FigureTile,
+  FilterBar,
   GlanceStrip,
   HeatStrip,
   KeyValueList,
@@ -23,6 +25,9 @@ import {
   type SummaryFact,
   type Tone,
 } from "../../../packages/console-components/src/panel-kit";
+import { heatLevels } from "../../../packages/console-components/src/viz/charts/heat-strip";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
+import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { identityDisplayTitle } from "../../../packages/console-core/src/agent-title";
 import { reachabilityWords } from "./AgentDetailsPanel";
 import type { ConsoleAgent } from "../types";
@@ -53,10 +58,8 @@ const KIND_ORDER: Readonly<Record<AgentHealthKind, number>> = {
   retired: 8,
 };
 
-/** How many healthy tiles show before "Show all". */
-const HEALTHY_TILES_SHOWN = 24;
-/** Rows of the activity grid: the busiest agents. */
-const HEAT_ROWS_SHOWN = 24;
+/** Bound both cards and the 24-hour chart (including its table twin). */
+const PAGE_SIZE = 24;
 /** Room for the agents' names at the left of the activity grid. */
 const HEAT_LABEL_WIDTH = 140;
 
@@ -161,7 +164,10 @@ export function HealthPanel({
   const [density, setDensity] = usePanelDensity("health");
   const [showIds, setShowIds] = useShowTechnicalIds("health");
   const [filter, setFilter] = React.useState<HealthFilter | null>(null);
-  const [showAllHealthy, setShowAllHealthy] = React.useState(false);
+  const [query, setQuery] = React.useState("");
+  const [view, setView] = React.useState<"cards" | "hourly">("cards");
+  const [page, setPage] = React.useState(0);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
 
   // Named the way every other surface names the agent; the identity is the tooltip.
   const titleOf = (row: IdentityStatusRow) => {
@@ -235,35 +241,57 @@ export function HealthPanel({
     moduleCount !== undefined ? { key: "modules", text: plural(moduleCount, "module"), testId: "health-summary:modules", announce: false } : null,
   ];
 
-  const shown = filter ? entries.filter((entry) => FILTER_KINDS[filter].includes(entry.health.kind)) : entries;
-  const problems = shown.filter((entry) => KIND_ORDER[entry.health.kind] < KIND_ORDER.working);
-  const fine = shown.filter((entry) => KIND_ORDER[entry.health.kind] >= KIND_ORDER.working);
-  const fineShown = showAllHealthy || filter ? fine : fine.slice(0, HEALTHY_TILES_SHOWN);
-  const tiles = [...problems, ...fineShown];
+  const large = entries.length > PAGE_SIZE;
+  const hourly = view === "hourly";
+  const canSearch = entries.length > 8 || Boolean(query);
+  const filtered = React.useMemo(() => {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return entries.filter(entry => {
+      if (filter && !FILTER_KINDS[filter].includes(entry.health.kind)) return false;
+      if (!words.length) return true;
+      const text = [entry.name, entry.identity, entry.row.role, entry.health.word, entry.reason].join(" ").toLowerCase();
+      return words.every(word => text.includes(word));
+    });
+  }, [entries, filter, query]);
+  const range = pageRange(filtered.length, PAGE_SIZE, page);
+  const tiles = filtered.slice(range.start, range.end);
+  // A new query, view or status starts at the first results. A refresh
+  // with fewer rows clamps the page without resetting a reader mid-page.
+  React.useLayoutEffect(() => {
+    if (page !== range.index) setPage(range.index);
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [filter, query, view, page, range.index]);
 
   const [heatRef, heatWidth] = useMeasuredWidth<HTMLDivElement>();
-  // Cells grow with the pane, 8 to 16 px, so the grid reads at every width.
   const heatCell = heatWidth > 0
-    ? Math.max(8, Math.min(16, Math.floor((heatWidth - HEAT_LABEL_WIDTH) / 24) - 3))
-    : 10;
+    ? Math.max(12, Math.min(20, Math.floor((heatWidth - HEAT_LABEL_WIDTH) / 24) - 3))
+    : 12;
   const endMs = hourCeiling(nowMs);
+  const scale = React.useMemo(() => hourly ? heatLevels(filtered.flatMap(entry => entry.activity.hourly)) : undefined, [filtered, hourly]);
   const heat = React.useMemo(() => {
-    const ranked = entries
-      .filter((entry) => entry.health.kind !== "retired")
-      .map((entry) => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) }))
-      .sort((left, right) => right.total - left.total || left.entry.name.localeCompare(right.entry.name));
+    if (large && !hourly) return null;
+    const ranked = filtered
+      .map(entry => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) }))
+      .sort((left, right) => right.total - left.total || left.entry.name.localeCompare(right.entry.name))
+      .slice(range.start, range.end);
     return {
-      rows: ranked.slice(0, HEAT_ROWS_SHOWN).map(({ entry }) => ({ key: entry.identity, label: entry.name, values: entry.activity.hourly })),
-      hidden: Math.max(0, ranked.length - HEAT_ROWS_SHOWN),
+      rows: ranked.map(({ entry }) => ({
+        key: entry.identity, label: entry.name, values: entry.activity.hourly,
+        onOpen: hourly && onOpen && (!canOpen || canOpen(entry.identity)) ? () => onOpen(entry.identity) : undefined,
+      })),
       busiest: ranked[0],
     };
-  }, [entries]);
+  }, [filtered, large, hourly, range.start, range.end, onOpen, canOpen]);
   const heatColumns = React.useMemo(
     () => Array.from({ length: 24 }, (_, index) => hourLabel(endMs - (24 - index) * HOUR_MS)),
     [endMs],
   );
 
-  const toggle = (next: HealthFilter) => setFilter((current) => (current === next ? null : next));
+  const clear = () => { setPage(0); setFilter(null); setQuery(""); };
+  const toggle = (next: HealthFilter) => {
+    setPage(0);
+    setFilter(current => current === next ? null : next);
+  };
   const figure = (key: HealthFilter, label: string, value: number, tone: Tone | undefined, foot?: React.ReactNode) => (
     <FigureTile
       label={label}
@@ -289,24 +317,51 @@ export function HealthPanel({
     testIdPrefix: "health",
   });
 
+  const pager = <RangePager range={range} label="agents" onChange={setPage} />;
+  const sectionName = filter ? `${humanizeEnum(filter === "repair" ? "needs repair" : filter)} agents` : "Agents";
   return (
     <PanelShell className="health" testId="health-panel" density={density} showTechnicalIds={showIds}>
       <PanelHeader
         title="Health"
         summary={summary}
         summaryTestId="health-summary"
+        view={large || hourly ? {
+          ariaLabel: "Health view",
+          value: view,
+          onChange: (next: "cards" | "hourly") => { setPage(0); setView(next); },
+          testId: "health-view",
+          options: [
+            { id: "cards", label: "Cards", glyph: "clusters", testId: "health-view:cards" },
+            { id: "hourly", label: "By hour", glyph: "clock", testId: "health-view:hourly" },
+          ],
+        } : undefined}
         menu={{ label: "More actions for Health", items: menuItems, triggerTestId: "health-menu" }}
       />
       {entries.length ? (
         <GlanceStrip ariaLabel="Health at a glance" testId="health-glance">
           {figure("healthy", "Healthy", healthy, "ok", members ? `of ${plural(members, "agent")}` : undefined)}
-          {figure("working", "Working", working, "live", working ? "busy; health is checked once idle" : undefined)}
+          {figure("working", "Working", working, "live", working ? "checked when idle" : undefined)}
           {figure("degraded", "Degraded", degraded, "warn")}
           {figure("stalled", "Stalled", stalled + broken, "crit", broken ? `${broken} broken` : undefined)}
           {figure("repair", "Needs repair", repair, "warn")}
         </GlanceStrip>
       ) : null}
-      <PanelBody className="health__body">
+      {entries.length > 0 && (canSearch || filter) && (
+        <FilterBar
+          ariaLabel="Health filters"
+          className="health__filters"
+          search={canSearch ? {
+            label: "Search health", placeholder: "Search agents, roles or status", value: query,
+            onChange: value => { setPage(0); setQuery(value); }, testId: "health-search",
+          } : undefined}
+          modified={Boolean(query || filter)}
+          onClear={clear}
+          clearTestId="health-clear"
+        >
+          {filter && hourly && <span className="health__filter">{sectionName}</span>}
+        </FilterBar>
+      )}
+      <PanelBody className="health__body" scrollRef={bodyRef}>
         {entries.length === 0 ? (
           <EmptyState
             illustration="agents"
@@ -315,15 +370,20 @@ export function HealthPanel({
           />
         ) : (
           <>
-            <PanelSection
-              label={filter ? `${humanizeEnum(filter === "repair" ? "needs repair" : filter)} agents` : "Agents"}
-              count={shown.length}
+            {(!hourly || !filtered.length) && <PanelSection
+              label={sectionName}
+              count={range.total < 2 ? filtered.length : undefined}
+              action={pager}
               headerAs="div"
               padded
               testId="health-tiles"
             >
               {tiles.length === 0 ? (
-                <EmptyState inline kind="filtered" title="No agents in this state right now." />
+                <EmptyState
+                  inline kind="filtered"
+                  title={query.trim() ? "No matching agents" : "No agents in this state right now."}
+                  action={<Button size="sm" onClick={clear}>Clear filters</Button>}
+                />
               ) : (
                 <ul className="health__tiles">
                   {tiles.map((entry) => {
@@ -337,7 +397,7 @@ export function HealthPanel({
                           className="health__tile"
                           dataAttributes={{ "data-health": entry.health.kind, "data-tone": entry.health.tone }}
                           mark={<AgentAvatar name={entry.name} size={22} live={entry.health.kind === "working"} />}
-                          title={<span title={entry.identity}>{entry.name}</span>}
+                          title={<span title={entry.identity}><NumberedName>{entry.name}</NumberedName></span>}
                           activateLabel={openable ? `${entry.name}, ${entry.health.word}` : undefined}
                           subtitle={tileSubtitle(entry.row) || undefined}
                           status={<StatusPill tone={entry.health.tone}>{entry.health.word}</StatusPill>}
@@ -357,15 +417,10 @@ export function HealthPanel({
                   })}
                 </ul>
               )}
-              {!filter && !showAllHealthy && fine.length > fineShown.length ? (
-                <button type="button" className="health__more" onClick={() => setShowAllHealthy(true)}>
-                  Show all {fine.length} agents without problems
-                </button>
-              ) : null}
-            </PanelSection>
-            <PanelSection
-              label="Activity by hour"
-              action={<span className="health__heat-note">agents × last 24 hours</span>}
+            </PanelSection>}
+            {heat && heat.rows.length > 0 && <PanelSection
+              label={range.total > 1 ? "Last 24 hours" : "Activity by hour"}
+              action={range.total > 1 ? pager : <span className="health__heat-note">Last 24 hours</span>}
               headerAs="div"
               padded
               testId="health-activity"
@@ -373,19 +428,20 @@ export function HealthPanel({
               <div ref={heatRef} className="health__heat-measure" aria-hidden="true" />
               <HeatStrip
                 rows={heat.rows}
+                scale={scale}
                 columns={heatColumns}
                 rowLabelWidth={HEAT_LABEL_WIDTH}
                 cell={heatCell}
                 gap={heatCell >= 12 ? 3 : 2}
                 columnTick={(index) => (index % 3 === 0 ? heatColumns[index].slice(0, 2) : null)}
                 label={heat.busiest && heat.busiest.total > 0
-                  ? `Events per agent per hour over the last 24 hours; busiest ${heat.busiest.entry.name} with ${heat.busiest.total}`
-                  : "No activity in the last 24 hours"}
+                  ? `Events per agent per hour over the last 24 hours. Busiest on this page is ${heat.busiest.entry.name} with ${heat.busiest.total}.`
+                  : "No activity recorded for these agents in the last 24 hours"}
                 formatCell={(row, column, value) => `${row.label} · ${heatColumns[column]} · ${plural(value, "event")}`}
                 testId="health-heat"
               />
-              {heat.hidden ? <p className="health__note">and {plural(heat.hidden, "quieter agent")} not shown</p> : null}
-            </PanelSection>
+              {!heat.busiest?.total && <p className="health__note">No activity recorded for these agents in the last 24 hours.</p>}
+            </PanelSection>}
             <PanelSection label="Team" headerAs="div" padded testId="health-team">
               <KeyValueList
                 items={[

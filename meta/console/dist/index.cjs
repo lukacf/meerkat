@@ -55950,6 +55950,40 @@ var import_jsx_runtime80 = require("react/jsx-runtime");
 function cx2(...parts) {
   return parts.filter(Boolean).join(" ");
 }
+function GraphScroll({
+  vertical,
+  range,
+  shift,
+  onMove
+}) {
+  const { origin, max, extent } = range;
+  const value = Math.max(0, Math.min(max, Math.round(origin - shift)));
+  const label2 = vertical ? "Scroll graph vertically" : "Scroll graph horizontally";
+  return /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(
+    "input",
+    {
+      type: "range",
+      min: 0,
+      max,
+      value,
+      "aria-label": label2,
+      "aria-orientation": vertical ? "vertical" : "horizontal",
+      "aria-valuetext": Math.round(100 * value / max) + (vertical ? "% from the top" : "% from the left"),
+      title: label2,
+      className: cx2("cc-viz-scroll", vertical ? "is-vertical" : "is-horizontal"),
+      style: { "--_viz-thumb": 100 * extent / (extent + max) + "%" },
+      onChange: (event) => onMove(origin - event.currentTarget.valueAsNumber),
+      onKeyDown: (event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        const page = Math.round(extent * 0.85);
+        const delta = event.key === "PageDown" ? page : event.key === "PageUp" ? -page : event.key === "ArrowDown" || event.key === "ArrowRight" ? 48 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -48 : 0;
+        if (!delta) return;
+        event.preventDefault();
+        onMove(origin - Math.min(max, Math.max(0, value + delta)));
+      }
+    }
+  );
+}
 function ControlGlyph({ name: name2 }) {
   const paths = {
     minus: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("path", { d: "M6 12h12" }),
@@ -57026,16 +57060,43 @@ var IDENTITY_VIEWPORT = { tx: 0, ty: 0, scale: 1 };
 function clampScale(scale, min = ZOOM.min, max = ZOOM.max) {
   return Math.min(max, Math.max(min, scale));
 }
-function constrainDocument(viewport, bounds, width, height) {
+function graphScrollAxis(start2, length, extent, scale, pad4) {
+  const size = length * scale;
+  if (extent <= 0 || size <= 0 || size + pad4 <= extent + 1) return null;
+  const max = Math.ceil(size + 2 * pad4 - extent);
+  return { origin: pad4 - start2 * scale, max, extent };
+}
+function constrainDocument(viewport, bounds, width, height, pad4 = ZOOM.pad) {
   const { scale } = viewport;
   const axis = (shift, start2, length, extent) => {
     if (extent <= 0 || length <= 0) return shift;
+    const range = graphScrollAxis(start2, length, extent, scale, pad4);
+    if (range) return Math.max(range.origin - range.max, Math.min(shift, range.origin));
     const visible = Math.min(length * scale / 2, extent * 0.75);
     return Math.max(visible - (start2 + length) * scale, Math.min(shift, extent - visible - start2 * scale));
   };
   const tx = axis(viewport.tx, bounds.x, bounds.w, width);
   const ty = axis(viewport.ty, bounds.y, bounds.h, height);
   return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
+}
+function followCardScroll(viewport, cards, width, height, axis) {
+  let nearest;
+  let distance = Infinity;
+  for (const card of cards) {
+    const dx = Math.abs(card.x * viewport.scale + viewport.tx - width / 2);
+    const dy = Math.abs(card.y * viewport.scale + viewport.ty - height / 2);
+    const across = dx < width / 2;
+    const down = dy < height / 2;
+    if (across && down) return viewport;
+    if (axis === "x" ? !across : !down) continue;
+    const score = dx / width + dy / height;
+    if (score < distance) {
+      nearest = card;
+      distance = score;
+    }
+  }
+  if (!nearest) return viewport;
+  return axis === "x" ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale } : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
 }
 function zoomAt(viewport, factor, px, py) {
   const scale = clampScale(viewport.scale * factor);
@@ -57512,13 +57573,30 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   const userMovedRef = import_react54.default.useRef(false);
   const onViewportChangeRef = import_react54.default.useRef(props.onViewportChange);
   onViewportChangeRef.current = props.onViewportChange;
-  const scrollBounds = import_react54.default.useRef({ size, enabled: false });
-  scrollBounds.current = { size, enabled: cards && wheelZoom === "scroll" };
-  const setViewport = import_react54.default.useCallback((next, byUser) => {
+  const scrollable = cards && wheelZoom === "scroll";
+  const scrollCards = import_react54.default.useMemo(() => {
+    if (!scrollable) return [];
+    return Array.from(layout.nodes.values(), (box) => {
+      if (model.byId.get(box.id)?.kind !== "goal") return box;
+      const w2 = Math.min(216, box.w);
+      return { ...box, x: box.x - (box.w - w2) / 2, w: w2 };
+    });
+  }, [scrollable, layout.nodes, model.byId]);
+  const scrollBounds = import_react54.default.useRef({ size, pad: fitPad, enabled: scrollable, scrollCards });
+  scrollBounds.current = { size, pad: fitPad, enabled: scrollable, scrollCards };
+  const horizontal = scrollable && graphScrollAxis(layout.bounds.x, layout.bounds.w, size.width, viewport.scale, fitPad);
+  const vertical = scrollable && graphScrollAxis(layout.bounds.y, layout.bounds.h, size.height, viewport.scale, fitPad);
+  const setViewport = import_react54.default.useCallback((next, byUser, axis) => {
     setViewportState((current) => {
       const requested = typeof next === "function" ? next(current) : next;
-      const { enabled, size: size2 } = scrollBounds.current;
-      const value = enabled && byUser ? constrainDocument(requested, layoutRef.current.bounds, size2.width, size2.height) : requested;
+      const { enabled, size: size2, pad: pad4, scrollCards: scrollCards2 } = scrollBounds.current;
+      const { width, height } = size2;
+      const bounds = layoutRef.current.bounds;
+      let value = enabled && byUser ? constrainDocument(requested, bounds, width, height, pad4) : requested;
+      if (axis && enabled && graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad4) && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad4)) {
+        const followed = followCardScroll(value, scrollCards2, width, height, axis);
+        if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad4);
+      }
       if (value === current) return current;
       if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
       if (byUser) userMovedRef.current = true;
@@ -57563,7 +57641,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   fitRef.current = fit;
   import_react54.default.useLayoutEffect(() => {
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
-    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport((current) => current, true);
+    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport((current) => current, true, "x");
   }, [fit, size.width, setViewport]);
   const doFit = import_react54.default.useCallback(() => {
     userMovedRef.current = false;
@@ -58055,6 +58133,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     pressRef.current = null;
     if (press.pan) {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
+      if (press.moved && scrollable) setViewport((current) => current, true, "x");
       if (!press.moved) {
         if (selection.length > 0) select([]);
         props.onEdgeSelect?.(null);
@@ -58124,17 +58203,22 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     const element2 = rootRef.current;
     if (!element2) return void 0;
     const handler = (event) => {
-      if (event.target instanceof Element && event.target.closest(".cc-viz-chrome")) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const rail = target?.closest(".cc-viz-scroll");
+      if (!rail && target?.closest(".cc-viz-chrome")) return;
       const mode = wheelZoomRef.current;
       if (mode === "off" || mode === "pinch" && !event.ctrlKey && !event.metaKey) return;
       event.preventDefault();
-      const rect = element2.getBoundingClientRect();
       if (mode === "scroll" && !event.ctrlKey && !event.metaKey) {
         const { dx, dy } = wheelPixels(event);
-        const sideways = event.shiftKey && Math.abs(dx) < Math.abs(dy);
+        const { enabled, size: size2, pad: pad4 } = scrollBounds.current;
+        const { x: x3, y: y4, w: w2, h: h2 } = layoutRef.current.bounds;
+        const scale = viewportRef.current.scale;
+        const along = enabled && !dx && graphScrollAxis(x3, w2, size2.width, scale, pad4) && !graphScrollAxis(y4, h2, size2.height, scale, pad4);
+        const sideways = (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
         const moveX = sideways ? dy : dx;
         const moveY = sideways ? 0 : dy;
-        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true);
+        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
         return;
       }
       if (event.shiftKey && mode === "always") {
@@ -58143,6 +58227,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
         setViewport((current) => ({ ...current, tx: current.tx - delta }), true);
         return;
       }
+      const rect = element2.getBoundingClientRect();
       const factor = wheelZoomFactor(event);
       setViewport((current) => zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top), true);
     };
@@ -58566,6 +58651,23 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
         ] }) : null }),
         /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: "cc-viz-chrome", children: [
           tooltip,
+          horizontal ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+            GraphScroll,
+            {
+              range: horizontal,
+              shift: viewport.tx,
+              onMove: (tx) => setViewport((current) => ({ ...current, tx }), true, "x")
+            }
+          ) : null,
+          vertical ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+            GraphScroll,
+            {
+              vertical: true,
+              range: vertical,
+              shift: viewport.ty,
+              onMove: (ty) => setViewport((current) => ({ ...current, ty }), true, "y")
+            }
+          ) : null,
           showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
             showLegend ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
               Legend,
@@ -113341,7 +113443,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "db686f3db241".trim() : "";
+  const named = true ? "996dab83fa6f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

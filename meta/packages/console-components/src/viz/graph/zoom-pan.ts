@@ -22,6 +22,15 @@ export function clampScale(scale: number, min: number = ZOOM.min, max: number = 
   return Math.min(max, Math.max(min, scale));
 }
 
+/** Offsets in screen pixels. Leave the same gutter at either end as
+ * the initial fit. Ignore rounding when a card grid fills the width. */
+export function graphScrollAxis(start: number, length: number, extent: number, scale: number, pad: number) {
+  const size = length * scale;
+  if (extent <= 0 || size <= 0 || size + pad <= extent + 1) return null;
+  const max = Math.ceil(size + 2 * pad - extent);
+  return { origin: pad - start * scale, max, extent };
+}
+
 /** Allow some space beside a scrollable document, but keep the work
  * reachable when a trackpad coasts far past its first or last row. */
 export function constrainDocument(
@@ -29,16 +38,50 @@ export function constrainDocument(
   bounds: LayoutBounds,
   width: number,
   height: number,
+  pad: number = ZOOM.pad,
 ): VizViewport {
   const { scale } = viewport;
   const axis = (shift: number, start: number, length: number, extent: number) => {
     if (extent <= 0 || length <= 0) return shift;
+    const range = graphScrollAxis(start, length, extent, scale, pad);
+    if (range) return Math.max(range.origin - range.max, Math.min(shift, range.origin));
     const visible = Math.min(length * scale / 2, extent * 0.75);
     return Math.max(visible - (start + length) * scale, Math.min(shift, extent - visible - start * scale));
   };
   const tx = axis(viewport.tx, bounds.x, bounds.w, width);
   const ty = axis(viewport.ty, bounds.y, bounds.h, height);
   return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
+}
+
+/** A long link can leave whole stretches of the graph empty. When a
+ * scroll lands in one of them, keep its offset and bring a nearby card
+ * on that row or column into view. Never move a legible card away. */
+export function followCardScroll(
+  viewport: VizViewport,
+  cards: readonly RevealBox[],
+  width: number,
+  height: number,
+  axis: "x" | "y",
+): VizViewport {
+  let nearest: RevealBox | undefined;
+  let distance = Infinity;
+  for (const card of cards) {
+    const dx = Math.abs(card.x * viewport.scale + viewport.tx - width / 2);
+    const dy = Math.abs(card.y * viewport.scale + viewport.ty - height / 2);
+    const across = dx < width / 2;
+    const down = dy < height / 2;
+    if (across && down) return viewport;
+    if (axis === "x" ? !across : !down) continue;
+    const score = dx / width + dy / height;
+    if (score < distance) {
+      nearest = card;
+      distance = score;
+    }
+  }
+  if (!nearest) return viewport;
+  return axis === "x"
+    ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale }
+    : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
 }
 
 /** Zoom by `factor` keeping the screen point (px, py) over the same world point. */

@@ -12,7 +12,7 @@ import { buildGraphModel, edgeIsDirected, highlightFor } from "./model";
 import { PARTICLES, admitMessages, easeTravel, travelMs, trimSeen } from "./particles";
 import { POSITION_CACHE_PREFIX, readMinimapHidden, readPositionCache, writeMinimapHidden, writePositionCache } from "./position-cache";
 import type { VizEdge, VizNode, VizNodeBox } from "./types";
-import { fitViewport, needsMinimap, revealViewport, zoomAt, zoomTo } from "./zoom-pan";
+import { fitViewport, followCardScroll, needsMinimap, revealViewport, zoomAt, zoomTo } from "./zoom-pan";
 
 const node = (id: string, extra: Partial<VizNode> = {}): VizNode => ({ id, kind: "agent", label: id, ...extra });
 const edge = (from: string, to: string, relation: VizEdge["relation"], extra: Partial<VizEdge> = {}): VizEdge => ({ id: `${from}-${to}-${relation}`, from, to, relation, ...extra });
@@ -120,6 +120,18 @@ describe("zoom and pan", () => {
     expect(zoomAt(view, 100, 0, 0).scale).toBe(3);
     expect(zoomAt(view, 0.001, 0, 0).scale).toBe(0.25);
     expect(zoomTo(view, 1, 50, 50)).toBe(view);
+  });
+
+  it("keeps the scrolled axis and follows the nearest occupied row or column only in an empty area", () => {
+    const far = { x: 2_500, y: 1_900, w: 200, h: 48 };
+    const close = { ...far, y: 960 };
+    const view = { tx: -4_600, ty: 0, scale: 2 };
+    const followed = followCardScroll(view, [far, close], 800, 600, "x");
+    expect(followed).toEqual({ tx: view.tx, ty: -1_620, scale: 2 });
+    expect(followCardScroll(followed, [close], 800, 600, "x")).toBe(followed);
+    expect(followCardScroll(view, [far, close], 800, 600, "y")).toBe(view);
+    const below = { ...followed, tx: 0 };
+    expect(followCardScroll(below, [far, close], 800, 600, "y")).toEqual(followed);
   });
 
   it("fits inside the padding, centres what fits, pins what does not, and never exceeds the limits", () => {

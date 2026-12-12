@@ -932,6 +932,47 @@
   cursor: default;
 }
 
+/* A proportional thumb at the edge of a scrollable card layout. Keep
+   a wider hit area than the ink, including on touch screens. */
+.cc-viz-graph .cc-viz-scroll {
+  --_viz-track: 16px;
+  --_viz-ink: var(--_cc-foreground-meta);
+  --_viz-size: max(28px, var(--_viz-thumb));
+  position: absolute;
+  pointer-events: auto;
+  appearance: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  background: color-mix(in srgb, var(--_cc-surface-raised) 85%, transparent);
+  cursor: pointer;
+  direction: ltr;
+  inline-size: calc(100% - var(--_viz-track) - 6px);
+  block-size: var(--_viz-track);
+  z-index: 1;
+}
+.cc-viz-scroll.is-horizontal { bottom: 0; left: 3px; }
+.cc-viz-scroll.is-vertical { right: 0; top: 3px; writing-mode: vertical-lr; }
+.cc-viz-graph .cc-viz-scroll:is(:hover, :focus-visible) { --_viz-ink: var(--_cc-foreground); }
+.cc-viz-graph .cc-viz-scroll:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+.cc-viz-scroll::-webkit-slider-thumb {
+  appearance: none;
+  background: var(--_viz-ink);
+  border-radius: 6px;
+  inline-size: var(--_viz-size);
+  block-size: 6px;
+}
+.cc-viz-scroll::-moz-range-thumb {
+  background: var(--_viz-ink);
+  border: none;
+  border-radius: 6px;
+  inline-size: var(--_viz-size);
+  block-size: 6px;
+}
+@media (pointer: coarse) {
+  .cc-viz-graph .cc-viz-scroll { --_viz-track: 24px; }
+}
+
 /* The column's width is bounded by the graph's (it leaves the minimap's
    corner free); the legend inside it takes a fixed cap, never a percentage
    of this shrink-to-fit column. */

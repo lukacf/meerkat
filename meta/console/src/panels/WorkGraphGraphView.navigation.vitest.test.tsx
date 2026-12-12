@@ -143,6 +143,49 @@ describe("WorkGraphGraphView movement", () => {
     expect(scaleOf(transformOf(view)) > scaleOf(scrolled)).toBe(true);
   });
 
+  it("follows a wide chain with a plain wheel and synchronizes the scroll control in both directions", () => {
+    sizeTheCanvas(900, 520);
+    const tasks = Array.from({ length: 60 }, (_, i) => item("task-" + i, i));
+    const links = tasks.slice(1).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const view = render(<WorkGraphGraphView items={tasks} edges={links} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const rail = view.getByLabelText("Scroll graph horizontally") as HTMLInputElement;
+    expect(view.queryByLabelText("Scroll graph vertically")).toBeNull();
+    const [x, y] = shiftOf(transformOf(view));
+    fireEvent.wheel(frame, { deltaY: 165 });
+    expect(shiftOf(transformOf(view))).toEqual([x - 165, y]);
+    expect(rail.valueAsNumber).toBe(165);
+    fireEvent.keyDown(rail, { key: "PageDown" });
+    expect(rail.valueAsNumber).toBe(165 + 765);
+    fireEvent.change(rail, { target: { value: rail.max } });
+    expect(shiftOf(transformOf(view))[0]).toBeCloseTo(x - Number(rail.max));
+    fireEvent.wheel(frame, { deltaY: 20_000 });
+    expect(rail.valueAsNumber).toBe(Number(rail.max));
+    fireEvent.wheel(rail, { deltaY: -120 });
+    expect(rail.valueAsNumber).toBe(Number(rail.max) - 120);
+    view.rerender(<WorkGraphGraphView items={tasks.slice(0, 3)} edges={[]} attention={[]} filterKey="few" />);
+    expect(view.queryByLabelText("Scroll graph horizontally")).toBeNull();
+  });
+
+  it("keeps the two axes independent when a grid overflows in both directions", () => {
+    sizeTheCanvas(650, 310);
+    const tasks = Array.from({ length: 80 }, (_, i) => item("task-" + i, i));
+    const chain = tasks.slice(1, 21).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const view = render(<WorkGraphGraphView items={tasks} edges={chain} attention={[]} />);
+    const vertical = view.getByLabelText("Scroll graph vertically") as HTMLInputElement;
+    const horizontal = view.getByLabelText("Scroll graph horizontally") as HTMLInputElement;
+    const frame = view.getByTestId("workgraph-graph-frame");
+    fireEvent.wheel(frame, { deltaY: 110 });
+    expect(vertical.valueAsNumber).toBe(110);
+    expect(horizontal.valueAsNumber).toBe(0);
+    fireEvent.wheel(frame, { deltaY: 150, shiftKey: true });
+    expect(vertical.valueAsNumber).toBe(110);
+    expect(horizontal.valueAsNumber).toBe(150);
+    fireEvent.keyDown(vertical, { key: "ArrowUp" });
+    expect(vertical.valueAsNumber).toBe(62);
+    expect(horizontal.valueAsNumber).toBe(150);
+  });
+
   it("measures medium graphs and only groups the one that cannot fit legibly", () => {
     sizeTheCanvas(1024, 540);
     const tasks = Array.from({ length: 14 }, (_, i) => item("task-" + i, i));

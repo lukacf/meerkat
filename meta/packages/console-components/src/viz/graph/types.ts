@@ -315,6 +315,8 @@ export interface GraphViewProps {
    * `scroll`: scrolls the picture (down and up, sideways with Shift or a
    * sideways wheel) and zooms only on a trackpad pinch or Ctrl/Cmd + wheel,
    * for a picture that reads top to bottom like a page (WorkGraph).
+   * Card layouts show a scroll control for each overflowing axis. A
+   * plain wheel follows a wide chain when the whole height fits.
    * `pinch`: zooms only on a trackpad pinch or Ctrl/Cmd + wheel and leaves
    * plain scrolling to the page (a small graph inside a scrolling drawer).
    * `off`: leaves every wheel event to the page.

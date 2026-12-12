@@ -13,7 +13,7 @@ import type { TextMeasure } from "../layout/geometry";
 import type { GraphLayout, LayoutPoint } from "../layout/types";
 import { useReducedMotion, useVizTokens } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
-import { GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
+import { GraphScroll, GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
 import { edgeInWindow, edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
 import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
@@ -47,6 +47,8 @@ import {
   centreOn,
   constrainDocument,
   fitViewport,
+  followCardScroll,
+  graphScrollAxis,
   needsMinimap,
   pinchAt,
   revealViewport,
@@ -537,15 +539,33 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const userMovedRef = React.useRef(false);
   const onViewportChangeRef = React.useRef(props.onViewportChange);
   onViewportChangeRef.current = props.onViewportChange;
-  const scrollBounds = React.useRef({ size, enabled: false });
-  scrollBounds.current = { size, enabled: cards && wheelZoom === "scroll" };
-  const setViewport = React.useCallback((next: VizViewport | ((current: VizViewport) => VizViewport), byUser: boolean) => {
+  const scrollable = cards && wheelZoom === "scroll";
+  const scrollCards = React.useMemo(() => {
+    if (!scrollable) return [];
+    return Array.from(layout.nodes.values(), box => {
+      // Only the start of a frame header has text. Its full width can
+      // span thousands of pixels above unrelated work.
+      if (model.byId.get(box.id)?.kind !== "goal") return box;
+      const w = Math.min(216, box.w);
+      return { ...box, x: box.x - (box.w - w) / 2, w };
+    });
+  }, [scrollable, layout.nodes, model.byId]);
+  const scrollBounds = React.useRef({ size, pad: fitPad, enabled: scrollable, scrollCards });
+  scrollBounds.current = { size, pad: fitPad, enabled: scrollable, scrollCards };
+  const horizontal = scrollable && graphScrollAxis(layout.bounds.x, layout.bounds.w, size.width, viewport.scale, fitPad);
+  const vertical = scrollable && graphScrollAxis(layout.bounds.y, layout.bounds.h, size.height, viewport.scale, fitPad);
+  const setViewport = React.useCallback((next: VizViewport | ((current: VizViewport) => VizViewport), byUser: boolean, axis?: "x" | "y") => {
     setViewportState((current) => {
       const requested = typeof next === "function" ? next(current) : next;
-      const { enabled, size } = scrollBounds.current;
-      const value = enabled && byUser
-        ? constrainDocument(requested, layoutRef.current.bounds, size.width, size.height)
-        : requested;
+      const { enabled, size, pad, scrollCards } = scrollBounds.current;
+      const { width, height } = size;
+      const bounds = layoutRef.current.bounds;
+      let value = enabled && byUser ? constrainDocument(requested, bounds, width, height, pad) : requested;
+      if (axis && enabled && graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad)
+        && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad)) {
+        const followed = followCardScroll(value, scrollCards, width, height, axis);
+        if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad);
+      }
       if (value === current) return current;
       if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
       if (byUser) userMovedRef.current = true;
@@ -600,7 +620,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   fitRef.current = fit;
   React.useLayoutEffect(() => {
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
-    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport(current => current, true);
+    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport(current => current, true, "x");
   }, [fit, size.width, setViewport]);
   const doFit = React.useCallback(() => {
     userMovedRef.current = false;
@@ -1157,6 +1177,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     pressRef.current = null;
     if (press.pan) {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
+      if (press.moved && scrollable) setViewport(current => current, true, "x");
       if (!press.moved) {
         if (selection.length > 0) select([]);
         props.onEdgeSelect?.(null);
@@ -1233,18 +1254,25 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const element = rootRef.current;
     if (!element) return undefined;
     const handler = (event: WheelEvent) => {
-      if (event.target instanceof Element && event.target.closest(".cc-viz-chrome")) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const rail = target?.closest(".cc-viz-scroll");
+      if (!rail && target?.closest(".cc-viz-chrome")) return;
       const mode = wheelZoomRef.current;
       if (mode === "off" || (mode === "pinch" && !event.ctrlKey && !event.metaKey)) return;
       event.preventDefault();
-      const rect = element.getBoundingClientRect();
       if (mode === "scroll" && !event.ctrlKey && !event.metaKey) {
         const { dx, dy } = wheelPixels(event);
-        // Shift turns an up-and-down wheel sideways, as it does in a page.
-        const sideways = event.shiftKey && Math.abs(dx) < Math.abs(dy);
+        // A chain that fits vertically has only one direction to
+        // travel. Let a plain mouse wheel follow it, like the trackpad.
+        const { enabled, size, pad } = scrollBounds.current;
+        const { x, y, w, h } = layoutRef.current.bounds;
+        const scale = viewportRef.current.scale;
+        const along = enabled && !dx && graphScrollAxis(x, w, size.width, scale, pad)
+          && !graphScrollAxis(y, h, size.height, scale, pad);
+        const sideways = (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
         const moveX = sideways ? dy : dx;
         const moveY = sideways ? 0 : dy;
-        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true);
+        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
         return;
       }
       if (event.shiftKey && mode === "always") {
@@ -1253,6 +1281,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         setViewport((current) => ({ ...current, tx: current.tx - delta }), true);
         return;
       }
+      const rect = element.getBoundingClientRect();
       const factor = wheelZoomFactor(event);
       setViewport((current) => zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top), true);
     };
@@ -1716,6 +1745,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       </svg>
       <div className="cc-viz-chrome">
         {tooltip}
+        {horizontal ? <GraphScroll range={horizontal} shift={viewport.tx}
+          onMove={tx => setViewport(current => ({ ...current, tx }), true, "x")} /> : null}
+        {vertical ? <GraphScroll vertical range={vertical} shift={viewport.ty}
+          onMove={ty => setViewport(current => ({ ...current, ty }), true, "y")} /> : null}
         {showLegend || controls ? (
           <div className={cx("cc-viz-chrome__left", !showMinimap && "is-wide")} ref={chromeRef}>
             {showLegend ? (

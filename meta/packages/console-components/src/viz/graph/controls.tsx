@@ -5,6 +5,7 @@
 import React from "react";
 
 import type { LayoutBounds } from "../layout/types";
+import type { graphScrollAxis } from "./zoom-pan";
 import { CLUSTER_DOT } from "../layout/geometry";
 import { MarkShape, chevronPath } from "./marks";
 import { vizKindWord, vizRelationWord } from "./words";
@@ -12,6 +13,45 @@ import type { VizNodeKind, VizRelation, VizViewport, VizZoomAction } from "./typ
 
 function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
+}
+
+/** A long card chain can be tens of thousands of pixels wide. Use
+ * native range controls so a pointer, touch or keyboard can traverse it
+ * directly, with no second copy of the graph or scroll-event feedback. */
+export function GraphScroll({
+  vertical, range, shift, onMove,
+}: {
+  vertical?: boolean;
+  range: NonNullable<ReturnType<typeof graphScrollAxis>>;
+  shift: number;
+  onMove: (shift: number) => void;
+}) {
+  const { origin, max, extent } = range;
+  const value = Math.max(0, Math.min(max, Math.round(origin - shift)));
+  const label = vertical ? "Scroll graph vertically" : "Scroll graph horizontally";
+  return (
+    <input
+      type="range"
+      min={0} max={max} value={value}
+      aria-label={label}
+      aria-orientation={vertical ? "vertical" : "horizontal"}
+      aria-valuetext={Math.round(100 * value / max) + (vertical ? "% from the top" : "% from the left")}
+      title={label}
+      className={cx("cc-viz-scroll", vertical ? "is-vertical" : "is-horizontal")}
+      style={{ "--_viz-thumb": 100 * extent / (extent + max) + "%" } as React.CSSProperties}
+      onChange={event => onMove(origin - event.currentTarget.valueAsNumber)}
+      onKeyDown={event => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        const page = Math.round(extent * 0.85);
+        const delta = event.key === "PageDown" ? page : event.key === "PageUp" ? -page
+          : event.key === "ArrowDown" || event.key === "ArrowRight" ? 48
+          : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -48 : 0;
+        if (!delta) return;
+        event.preventDefault();
+        onMove(origin - Math.min(max, Math.max(0, value + delta)));
+      }}
+    />
+  );
 }
 
 /** The controls' glyphs, in the sprite's 24 px stroke style. */

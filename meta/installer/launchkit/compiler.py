@@ -460,7 +460,8 @@ def _readme(spec, *, native_version=None, candidate=False, product=False, public
                     f"Connect with `gcloud compute ssh {spec.project.slug} --project {spec.gcp.project} --zone {spec.gcp.zone} --tunnel-through-iap`. On the VM, run `cd ~/src/{spec.project.slug}` and `.venv/bin/python setup.py`. Keep the remaining setup commands in this SSH session."]
     else:
         origin = ("installs the explicit private candidate from the host-accepted external artifact bundle. Native tools retain signed-candidate provenance; the exact source-built SDK is unsigned and unpublished. Keep that bundle available on this host."
-                  if candidate else "verifies native gateway downloads using published SHA-256 checksums.")
+                  if candidate else "verifies each native gateway download against the SHA-256 this package pins for it in `gateway-archives.sha256`, which the release's published checksums must name too."
+                  if public else "verifies native gateway downloads using published SHA-256 checksums.")
         recovery = (" If dependencies fail to install, correct the reported cause and use the printed retry command in the same project folder; keep `.venv`, `.env`, `workspace`, `data` and `.mobkit`, and continue after installation succeeds."
                     if not candidate else "")
         install += [f"Run `bash install.sh` with Python 3.11+ available. This installs {runtime_pin} and the official MCP Python SDK {MCP_VERSION}, then {origin}{recovery}",
@@ -867,6 +868,9 @@ def generate_package(value, *, runtime_target=None, verified_artifacts=None, pub
     if public_runtime:
         requirements = HOST_REQUIREMENTS
         files.append(PackageFile("requirements.sdk.txt", public_meta_runtime.sdk_requirements()))
+        # The package's own rows for the gateway archives it can install:
+        # install_gateway.py takes no archive of another SHA-256.
+        files.append(PackageFile(public_meta_runtime.GATEWAY_PINS, public_meta_runtime.gateway_pins()))
     if product:
         from .runtime_candidates import _Inputs, MAX_METADATA_BYTES
         inputs = _Inputs(runtime_target.artifact_root)

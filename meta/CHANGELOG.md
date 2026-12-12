@@ -788,6 +788,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is as it was: a Forge package is cut from a commit whose Meta SDK is
   unchanged since the guide's Meta release, and none is cut with this
   change.
+- Forge: an agent team that Forge compiles carries the SHA-256 of each
+  gateway archive it can install, in `gateway-archives.sha256`: the pinned
+  Meta release's own checksum rows for `meta-rpc-gateway` and `meta-gateway`
+  on the four targets, recorded in Forge when its pins moved to that
+  release. The package's `install.sh` takes no archive of another SHA-256.
+  Before, an archive was checked only against the release's checksum file,
+  which is fetched from the same place as the archive. That file is still
+  read and has to name the same SHA-256; where it names another, the install
+  stops before an archive is downloaded (`The release lists another SHA-256
+  for <archive> than this package pins. No binary was installed.`). A
+  package whose pins do not name its archive exactly once is refused before
+  anything is requested. A gateway that is already installed is used again
+  only when it came from the pinned archive; otherwise it is downloaded
+  again. A package compiled before this change has no pins and installs as
+  it did. Custom applications keep their own runtime selection.
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   member's session is judged as that member (see Fixed), which changes what
   a gateway answers for such a holder. A shared member named so in the realm

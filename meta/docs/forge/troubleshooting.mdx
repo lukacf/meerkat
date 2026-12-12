@@ -650,6 +650,26 @@ same folder. Keep `.venv`, `.env`, `workspace`, `data` and `.mobkit` in place.
 selected Python (`PYTHON_BIN`, default `python3`) was not found, and
 `Python 3.11 or newer is required` means it is too old.
 
+### A gateway download is refused
+
+An agent team package carries the SHA-256 of each gateway archive it can
+install, in `gateway-archives.sha256`: the Meta release's own checksum rows,
+recorded in Forge when its pins moved to that release. The installer takes no
+archive of another SHA-256. The release's checksum file is still read, and
+has to name the same one.
+
+| Message | What it means |
+| --- | --- |
+| `The release lists another SHA-256 for <archive> than this package pins. No binary was installed.` | The release's checksum file names another archive than the one this package was compiled for. Nothing but that file was downloaded. Do not change the package's pins: compile the team again with a current Forge, and report the release if it is the pinned one. |
+| `<tool> download checksum mismatch. No binary was installed.` | The archive that arrived is not the one the checksums name. Retry the install; a repeat means the download is altered on its way or at its source. |
+| `This package's gateway pins must name <archive> exactly once.` | `gateway-archives.sha256` is not the file the package was compiled with. Put the package's own file back; `SHA256SUMS` lists its checksum. Nothing was requested. |
+| `This package's gateway pins are invalid.`, `could not be read.` or `exceeded their size limit.` | The same file is damaged or is not a file. Put the package's own file back. |
+
+A gateway that is already installed is used again only when it came from the
+pinned archive; otherwise the installer downloads it again. A package
+compiled before the pins has no such file and checks its archives against
+the release's checksum file alone.
+
 ### Start refuses
 
 | Message | What to do |

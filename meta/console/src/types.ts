@@ -963,6 +963,9 @@ export interface WorkGraphSnapshotResult {
   /// absent only from a runtime that predates them.
   total_items?: number;
   truncated?: boolean;
+  next_cursor?: string;
+  anchor_event_seq?: number;
+  changed_since_anchor?: boolean;
 }
 
 /// `meta/workgraph/events` result: one page of the ledger's events,

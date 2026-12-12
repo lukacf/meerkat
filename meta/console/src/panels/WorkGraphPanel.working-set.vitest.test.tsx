@@ -59,6 +59,7 @@ function workingSet(overrides: Partial<WorkGraphPanelData> = {}): WorkGraphPanel
 function mount(snapshot: WorkGraphPanelData) {
   const onWantFinished = vi.fn();
   const onKeepItem = vi.fn();
+  const onReadMore = vi.fn();
   const onReadActivity = vi.fn();
   const element = (next: WorkGraphPanelData) => (
     <WorkGraphPanel
@@ -67,12 +68,13 @@ function mount(snapshot: WorkGraphPanelData) {
       onRefresh={() => {}}
       onWantFinished={onWantFinished}
       onKeepItem={onKeepItem}
+      onReadMore={onReadMore}
       onReadActivity={onReadActivity}
     />
   );
   const view = render(element(snapshot));
   fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
-  return { view, onWantFinished, onKeepItem, onReadActivity, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
+  return { view, onWantFinished, onKeepItem, onReadActivity, onReadMore, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
 }
 
 type View = ReturnType<typeof mount>["view"];
@@ -188,10 +190,43 @@ describe("WorkGraph panel over the working set", () => {
     expect(view.getByTestId("workgraph-show-finished")).toBeTruthy();
   });
 
+  it("offers a continuation only for verified cursors and keeps the loaded set searchable", () => {
+    const partial = workingSet({ truncated: true, liveTotal: 1500, liveComplete: false, more: true });
+    const { view, onReadMore, update } = mount(partial);
+    expect(text(view, "workgraph-summary")).toContain("12 of 1,507 items");
+    const more = view.getByTestId("workgraph-load-more");
+    more.focus();
+    fireEvent.click(more);
+    expect(onReadMore).toHaveBeenCalledTimes(1);
+    update({ ...partial, readingMore: true });
+    expect(more.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(more);
+    expect(onReadMore).toHaveBeenCalledTimes(1);
+    update({ ...partial, moved: true });
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(text(view, "workgraph-truncated")).toContain("Refresh");
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-search"));
+    update(workingSet());
+    expect(view.queryByTestId("workgraph-truncated")).toBeNull();
+  });
+
+  it("keeps the original total when a partial page contains no finished rows", () => {
+    const { view, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    update(workingSet({ finishedHeld: true, finishedCounts: null, truncated: true, total: 1738, liveTotal: 5, liveComplete: true, more: true }));
+    expect(text(view, "workgraph-summary")).toContain("5 of 1,738 items");
+    expect(text(view, "workgraph-truncated")).toContain("Only open items loaded");
+    expect(scope(view)).toContain("5 items loaded");
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    expect(scope(view)).toContain("1,733 finished items hidden");
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(view.getByTestId("workgraph-show-finished")).toBeTruthy();
+  });
+
   it("says how many open items it holds when more are open than one read returns", () => {
     const { view } = mount(workingSet({ truncated: true, liveTotal: 1500, liveComplete: false }));
     expect(text(view, "workgraph-truncated")).toBe(
-      "Showing 5 of 1500 open items: more are open than one read returns. The figures count the ones shown.",
+      "Showing 5 of 1,500 open items. Counts and search cover loaded items.",
     );
   });
 });

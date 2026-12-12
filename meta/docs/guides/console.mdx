@@ -2084,22 +2084,29 @@ activity in the recent window." unless it began at the start of the ledger:
 the window is the newest 200 sequence numbers, and those also count events
 the panel does not list.
 
-**What the panel reads, and when.** By default: the unfinished items
-(`meta/workgraph/snapshot`, up to 1,000), and the number of all items and of
-failed ones in two reads that return no item (each read is a pass over the
-ledger on the gateway, which is why there are two and not one for each
-status). The counts
-are read again when an item joined or left the unfinished ones, and for a
-person's own refresh: the refresh button, a change they make in the panel,
-docking the panel. An item that is created and finished between two reads
+**What the panel reads, and when.** The panel requests open work first.
+Each `meta/workgraph/snapshot` page holds up to 1,000 items. On gateways
+that support cursors, the panel follows a second page automatically,
+including links between pages. **Load more** extends the window by two
+pages at a time. Refreshes start from the first page with the chosen
+window size. A change to the ledger during paging can leave gaps, so the
+panel keeps the verified pages and asks you to refresh. Older gateways
+can return only the first page. When a notice says that part of the
+ledger is loaded, search and status counts cover the loaded items.
+
+Two additional requests with a zero limit count all items and failures.
+When a history has more pages, the panel uses the failure count to flag
+failures outside the loaded window. The panel repeats these counts when
+items join or leave the unfinished set, when you press refresh, make a
+change in the panel, or dock it. An item that is created and finished between two reads
 never joins the unfinished ones as the panel sees them: it is counted with the
 next count. While signals that the ledger changed keep coming, the finished
 items are counted again once the last count is a minute old; the refresh
 button counts at once. A change of the layout while the panel stays on screen
-reads the unfinished items once. With finished items shown: the 1,000 most recently updated
-items of every status and, when the ledger holds more, the unfinished items
-in a second read, so that open work is never left out for a long history; a
-notice then says which finished items the panel holds. Hiding finished items
+reads the unfinished items once. With finished items shown, the same
+paging controls apply to all statuses, most recently updated first.
+If the result is still partial, the panel also requests open work
+separately so recent completions cannot crowd it out. Hiding finished items
 again, or closing the last WorkGraph pane, reads nothing: the rows that are
 held are hidden, and the next refresh reads the unfinished items. An item a person has
 open that the read does not hold is read by its ID (`meta/workgraph/get`) at
@@ -2109,8 +2116,7 @@ the signed-in person is not shown and a fault of the WorkGraph's store alike.
 When the read fails without the WorkGraph's answer, the item stays as an
 earlier read by its ID gave it; where no such read was made yet (the item
 finished while it was open) the drawer closes until a read gives the item,
-and then opens again by itself. When more than 1,000
-items are open the panel says that it shows a part of them. While the panel
+and then opens again by itself. While the panel
 is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
 tool call) reads the items again a quarter of a second later, with at most
 one read under way and one owed, and at least 2 seconds, or four times as

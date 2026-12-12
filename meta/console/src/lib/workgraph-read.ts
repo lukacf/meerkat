@@ -16,8 +16,8 @@ import type {
 /// and only when the working set gained or lost an item (or a person
 /// refreshed): every snapshot call costs the runtime a pass over the ledger.
 ///
-/// Once a person asks for finished items: one page of every status, most
-/// recently updated first. When that page is cut it drops the items updated
+/// Once a person asks for finished items: a window of every status, most
+/// recently updated first. When that window is cut it drops the items updated
 /// longest ago, which are the open ones nobody touched, so the working set is
 /// then read on its own and joined in.
 ///
@@ -54,10 +54,14 @@ export interface WorkGraphLedgerRead {
   /// The items include finished ones: a person asked for them. False: the
   /// working set alone was read.
   finishedHeld: boolean;
+  /// Another page can be requested from this gateway.
+  more?: boolean;
+  /// The ledger changed or a continuation could not be verified.
+  moved?: boolean;
 }
 
 export type WorkGraphSnapshotReader = (
-  params: { include_terminal?: boolean; limit: number; statuses?: string[] },
+  params: { include_terminal?: boolean; limit: number; statuses?: string[]; cursor?: string },
 ) => Promise<WorkGraphSnapshotResult | null>;
 
 const FINISHED = new Set<string>(["completed", "cancelled", "failed"]);
@@ -69,10 +73,85 @@ function cutOf(snapshot: WorkGraphSnapshotResult | null, limit: number): boolean
   return (snapshot?.items?.length ?? 0) >= limit;
 }
 
-/// The default read: the working set (one `meta/workgraph/snapshot` call
-/// that asks for no finished row).
-export async function readWorkGraphWorkingSet(read: WorkGraphSnapshotReader, limit: number): Promise<WorkGraphLedgerRead> {
-  const live = await read({ limit });
+/** Ordinary refreshes read at most two pages per scope. The operator
+ * can extend the window for a larger ledger. Each refresh starts from
+ * a fresh first page because cursors belong to one ledger observation. */
+export const WORKGRAPH_INITIAL_PAGES = 2;
+
+interface SnapshotWindow {
+  result: WorkGraphSnapshotResult | null;
+  more?: boolean;
+  moved?: boolean;
+}
+
+async function snapshotWindow(
+  read: WorkGraphSnapshotReader,
+  params: { limit: number; include_terminal?: boolean },
+  maxPages: number,
+): Promise<SnapshotWindow> {
+  const first = await read(params);
+  if (!first?.next_cursor || first.truncated === false || !params.limit) return { result: first };
+
+  const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
+  const pages = [first];
+  const visited = new Set<string>();
+  const seen = new Set(first.items?.map(item => item.id));
+  const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
+  let cursor: string | undefined = first.next_cursor;
+  let moved = false;
+  while (cursor && pages.length < pageLimit) {
+    visited.add(cursor);
+    const page = await read({ ...params, cursor });
+    // The cursor orders items by last update. A moved item could
+    // otherwise be missed, counted twice, or lose a dependency. Keep
+    // only the coherent prefix and label it until the next refresh.
+    const ids = new Set(page?.items?.map(item => item.id));
+    if (!page || page.changed_since_anchor
+      || (anchor !== undefined && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor)
+      || (anchor !== undefined && page.event_high_water_mark !== undefined && page.event_high_water_mark !== anchor)
+      || (first.total_items !== undefined && page.total_items !== first.total_items)
+      || first.realm_id !== page.realm_id || first.namespace !== page.namespace
+      || !page.items?.length || ids.size !== page.items.length
+      || page.items.some(item => !item.id || seen.has(item.id))) {
+      moved = true;
+      cursor = undefined;
+      break;
+    }
+    for (const item of page.items) seen.add(item.id);
+    pages.push(page);
+    cursor = page.truncated === false ? undefined : page.next_cursor;
+    if (cursor && visited.has(cursor)) {
+      moved = true;
+      cursor = undefined;
+      break;
+    }
+  }
+  const last = pages[pages.length - 1];
+  // Each continuation contributes edges to earlier pages as well as
+  // its internal edges. Keep that evidence with the rows it describes.
+  return {
+    result: {
+      ...first,
+      captured_at: last.captured_at ?? first.captured_at,
+      event_high_water_mark: last.event_high_water_mark ?? first.event_high_water_mark,
+      items: pages.flatMap(page => page.items ?? []),
+      edges: pages.flatMap(page => page.edges ?? []),
+      attention: pages.flatMap(page => page.attention ?? []),
+      ready_item_ids: pages.every(page => Array.isArray(page.ready_item_ids))
+        ? pages.flatMap(page => page.ready_item_ids ?? []) : undefined,
+      truncated: moved || cutOf(last, params.limit) || (first.total_items !== undefined && seen.size < first.total_items),
+      next_cursor: cursor,
+    },
+    more: Boolean(cursor),
+    moved,
+  };
+}
+
+/// The working set never requests finished rows.
+export async function readWorkGraphWorkingSet(
+  read: WorkGraphSnapshotReader, limit: number, maxPages = WORKGRAPH_INITIAL_PAGES,
+): Promise<WorkGraphLedgerRead> {
+  const { result: live, more, moved } = await snapshotWindow(read, { limit }, maxPages);
   const items = live?.items ?? [];
   const truncated = cutOf(live, limit);
   return {
@@ -87,14 +166,16 @@ export async function readWorkGraphWorkingSet(read: WorkGraphSnapshotReader, lim
     liveTotal: typeof live?.total_items === "number" ? live.total_items : truncated ? null : items.length,
     liveComplete: !truncated,
     finishedHeld: false,
+    more, moved,
   };
 }
 
-/// Reads the ledger with its finished rows through `read` (one
-/// `meta/workgraph/snapshot` call per invocation). A refusal or failure of
-/// either read is the caller's to show.
-export async function readWorkGraphLedger(read: WorkGraphSnapshotReader, limit: number): Promise<WorkGraphLedgerRead> {
-  const first = await read({ include_terminal: true, limit });
+/// A refusal or failure of any page is the caller's to show.
+export async function readWorkGraphLedger(
+  read: WorkGraphSnapshotReader, limit: number, maxPages = WORKGRAPH_INITIAL_PAGES,
+): Promise<WorkGraphLedgerRead> {
+  const all = await snapshotWindow(read, { include_terminal: true, limit }, maxPages);
+  const first = all.result;
   const items = first?.items ?? [];
   const truncated = cutOf(first, limit);
   const total = typeof first?.total_items === "number" ? first.total_items : null;
@@ -118,7 +199,8 @@ export async function readWorkGraphLedger(read: WorkGraphSnapshotReader, limit: 
   }
 
   // The working set: the snapshot leaves terminal rows out unless asked.
-  const live = await read({ limit });
+  const working = await snapshotWindow(read, { limit }, maxPages);
+  const live = working.result;
   const liveItems = live?.items ?? [];
   const liveIds = new Set(liveItems.map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""));
   // An item both reads hold is the later read's.
@@ -147,6 +229,9 @@ export async function readWorkGraphLedger(read: WorkGraphSnapshotReader, limit: 
     eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
     liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
     liveComplete: !cutOf(live, limit),
+    more: all.more || working.more,
+    moved: all.moved || working.moved || (first?.event_high_water_mark != null
+      && live?.event_high_water_mark != null && first.event_high_water_mark !== live.event_high_water_mark),
   };
 }
 
@@ -186,6 +271,8 @@ export interface WorkGraphPanelReadMemory {
   /// count is held.
   countedIds: ReadonlySet<string> | null;
   finishedCounts: WorkGraphFinishedCounts | null;
+  /// Identifies counts safe to reuse when extending the same snapshot.
+  countedMark?: number | null;
   /// When the counts were read, on the reader's clock; null or absent when
   /// no count is held.
   countedAt?: number | null;
@@ -199,9 +286,8 @@ export interface WorkGraphPanelReadMemory {
 
 export interface WorkGraphPanelRead {
   ledger: WorkGraphLedgerRead;
-  /// The runtime's counts of finished items, when the working set alone was
-  /// read. Null with finished rows held (the rows say), and from a runtime
-  /// that does not count.
+  /// The runtime's counts when all finished rows are not available.
+  /// Null with a complete ledger or a runtime that does not count.
   finishedCounts: WorkGraphFinishedCounts | null;
   memory: WorkGraphPanelReadMemory;
   /// The ids of the items read on their own (`keep`): the read of the items
@@ -234,6 +320,7 @@ export function workGraphItemReadRefused(error: unknown): boolean {
 
 export interface WorkGraphPanelReadOptions {
   limit: number;
+  maxPages?: number;
   /// A person asked for finished items: read their rows.
   finished: boolean;
   /// "always": a person's own refresh counts the finished items anew.
@@ -334,15 +421,36 @@ export async function readWorkGraphPanel(
   options: WorkGraphPanelReadOptions,
 ): Promise<WorkGraphPanelRead> {
   if (options.finished) {
-    const held = await keepItems(await readWorkGraphLedger(read, options.limit), options);
+    const held = await keepItems(await readWorkGraphLedger(read, options.limit, options.maxPages), options);
+    // A partial history can put *all* failures on a later page. Retain
+    // authoritative counts for that warning without reading their rows.
+    const { total, liveTotal, more, moved, eventHighWaterMark } = held.ledger;
+    const previous = options.previous;
+    let finishedCounts: WorkGraphFinishedCounts | null = null;
+    if (more && !moved && total != null && liveTotal != null && total > liveTotal) {
+      const finished = total - liveTotal;
+      if (eventHighWaterMark != null && eventHighWaterMark === previous?.countedMark
+        && previous.finishedCounts?.total === finished) {
+        finishedCounts = previous.finishedCounts;
+      } else {
+        const failed = await read({ include_terminal: true, statuses: ["failed"], limit: 0 });
+        if (typeof failed?.total_items === "number"
+          && (failed.event_high_water_mark == null || failed.event_high_water_mark === eventHighWaterMark)) {
+          finishedCounts = { total: finished, failed: Math.min(finished, failed.total_items) };
+        }
+      }
+    }
     return {
       ledger: held.ledger,
-      finishedCounts: null,
-      memory: { countedIds: null, finishedCounts: null, countedAt: null, unreadable: held.unreadable, keptItems: held.keptItems },
+      finishedCounts,
+      memory: {
+        countedIds: null, finishedCounts, countedMark: eventHighWaterMark, countedAt: null,
+        unreadable: held.unreadable, keptItems: held.keptItems,
+      },
       kept: held.kept,
     };
   }
-  const workingSet = await readWorkGraphWorkingSet(read, options.limit);
+  const workingSet = await readWorkGraphWorkingSet(read, options.limit, options.maxPages);
   const ids = idsOf(workingSet.items);
   const previous = options.previous;
   const now = (options.now ?? Date.now)();
@@ -358,11 +466,12 @@ export async function readWorkGraphPanel(
   const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous.finishedCounts;
   const countedIds = due ? (finishedCounts ? ids : null) : previous.countedIds;
   const countedAt = due ? (finishedCounts ? now : null) : previous.countedAt ?? null;
+  const countedMark = due ? workingSet.eventHighWaterMark : previous.countedMark;
   const held = await keepItems(workingSet, options);
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
+    memory: { countedIds, finishedCounts, countedMark, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept,
   };
 }
@@ -370,7 +479,7 @@ export async function readWorkGraphPanel(
 /// What the panel says when the ledger did not fit its read; null when it
 /// did. `held` and `finishedHeld` count the items the panel holds.
 export function workGraphLedgerNotice(
-  ledger: Pick<WorkGraphLedgerRead, "truncated" | "total" | "liveComplete"> & {
+  ledger: Pick<WorkGraphLedgerRead, "truncated" | "total" | "liveComplete" | "moved"> & {
     liveTotal?: number | null;
     /// Absent: finished rows are held (the read of a panel that predates
     /// the working-set read).
@@ -378,23 +487,29 @@ export function workGraphLedgerNotice(
   },
   held: number,
   finishedHeld: number,
+  unseenFailures = 0,
 ): string | null {
   if (!ledger.truncated) return null;
+  if (ledger.moved) return "The ledger changed while loading. Refresh to check for missing items.";
+  const missing = unseenFailures > 0
+    ? unseenFailures === 1 ? "1 failure is outside this page. " : `${unseenFailures.toLocaleString()} failures are outside this page. `
+    : "";
+  const note = missing + "Counts and search cover loaded items.";
+  const amount = (loaded: number, total: number | null | undefined) => typeof total === "number" && total > loaded
+    ? `${loaded.toLocaleString()} of ${total.toLocaleString()}`
+    : `the first ${loaded.toLocaleString()}`;
   if (ledger.finishedHeld === false) {
-    return typeof ledger.liveTotal === "number" && ledger.liveTotal > held
-      ? `Showing ${held} of ${ledger.liveTotal} open items: more are open than one read returns. The figures count the ones shown.`
-      : `Showing the first ${held} open items; the runtime holds more. The figures count the ones shown.`;
+    return `Showing ${amount(held, ledger.liveTotal)} open items. ${note}`;
   }
   if (ledger.liveComplete) {
-    const finishedTotal = typeof ledger.total === "number" ? ledger.total - (held - finishedHeld) : null;
-    const finished = finishedTotal !== null && finishedTotal > finishedHeld
-      ? `the ${finishedHeld} most recently updated of ${finishedTotal} finished ones`
-      : `the ${finishedHeld} most recently updated finished ones`;
-    return `Every open item is here, and ${finished}. The figures count the items here.`;
+    const total = typeof ledger.total === "number" ? ledger.total - (held - finishedHeld) : null;
+    if (!finishedHeld) {
+      const outside = total === 1 ? "1 finished item is" : total && total > 0 ? `${total.toLocaleString()} finished items are` : "Finished items are";
+      return `Only open items loaded. ${outside} outside this page. ${note}`;
+    }
+    return `All open items and ${amount(finishedHeld, total)} finished items loaded. ${note}`;
   }
-  return typeof ledger.total === "number" && ledger.total > held
-    ? `Showing ${held} of ${ledger.total} items: more are open than one read returns. The figures count the ones shown.`
-    : `Showing the first ${held} items; the runtime holds more. The figures count the ones shown.`;
+  return `Showing ${amount(held, ledger.total)} items. ${note}`;
 }
 
 // ── Activity ─────────────────────────────────────────────────────────────

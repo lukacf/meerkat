@@ -871,7 +871,7 @@ test("a full snapshot says it is truncated: the first N, or N of M when the runt
   assert.ok(first.includes('data-testid="workgraph-truncated"'));
   assert.ok(first.includes("Showing the first 6 items"));
   const counted = renderPanel({ ...chainFixture(), truncated: true, total: 1250 });
-  assert.ok(counted.includes("Showing 6 of 1250 items"));
+  assert.ok(counted.includes("Showing 6 of 1,250 items"));
   assert.ok(!renderPanel(chainFixture()).includes('data-testid="workgraph-truncated"'));
 });
 

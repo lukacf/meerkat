@@ -179,6 +179,10 @@ export interface WorkGraphPanelData {
   readyItemIds?: string[] | null;
   /// The read was cut: more items exist than `items` holds.
   truncated?: boolean;
+  /// More snapshot pages are available, or the ledger moved during the read.
+  more?: boolean;
+  moved?: boolean;
+  readingMore?: boolean;
   /// Items of every status matching before the limit, when finished rows
   /// were read and the runtime reports it.
   total?: number | null;
@@ -191,8 +195,8 @@ export interface WorkGraphPanelData {
   /// was read, and `finishedCounts` says how many finished items the
   /// runtime holds. Absent: `items` is everything the host read.
   finishedHeld?: boolean;
-  /// The runtime's counts of finished items while `finishedHeld` is false;
-  /// null when it gave none.
+  /// The runtime's counts while finished items are hidden or incomplete.
+  /// Null when it gave none.
   finishedCounts?: WorkGraphFinishedCounts | null;
   /// Items a pane asked its host to keep (`onKeepItem`) that the runtime did
   /// not give by id: a pane that has one of them open closes it.
@@ -212,6 +216,7 @@ interface WorkGraphPanelProps extends WorkGraphActionHandlers {
   data: WorkGraphPanelData;
   canManage: boolean;
   onRefresh: () => void;
+  onReadMore?: () => void;
   /** Called when a person starts or stops asking for finished items (all of
    * them, or one goal's): the host reads their rows while it is true for
    * any pane. `pane` names the panel that asks; a pane that closes says
@@ -981,6 +986,7 @@ export function WorkGraphPanel({
   data,
   canManage,
   onRefresh,
+  onReadMore,
   onWantFinished,
   onKeepItem,
   onReadActivity,
@@ -1066,7 +1072,16 @@ export function WorkGraphPanel({
   const keptId = viewChoice === "tree" ? null : selected;
   // The finished items the model does not hold: the runtime's counts of
   // them (null: it gave none). Undefined while the model holds them.
-  const unheld = finishedHeld ? undefined : data.finishedCounts ?? null;
+  const unheld = React.useMemo(() => {
+    if (!finishedHeld) return data.finishedCounts ?? null;
+    // Hiding a partial history must not make its missing items disappear
+    // from the hidden total or leave no way to show them again.
+    if (!filter.showFinished && !filter.openedGoals.length && data.truncated
+      && data.total != null && data.liveTotal != null && data.total > data.liveTotal) {
+      return { total: data.total - data.liveTotal, failed: data.finishedCounts?.failed ?? 0 };
+    }
+    return undefined;
+  }, [finishedHeld, data.finishedCounts, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
   const shownView = React.useMemo(
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld],
@@ -1293,7 +1308,8 @@ export function WorkGraphPanel({
   // The finished items of the ledger: the model's own while it holds their
   // rows; otherwise the runtime's counts, which say how many finished and
   // how many of those failed (`known` false: it gave none).
-  const finishedFigures = finishedHeld
+  const hiddenHistory = finishedHeld && !wantFinished && data.truncated && data.finishedCounts != null;
+  const finishedFigures = finishedHeld && !hiddenHistory
     ? { total: counts.completed + counts.cancelled + counts.failed, failed: counts.failed, known: true }
     : data.finishedCounts
       ? { ...data.finishedCounts, known: true }
@@ -1302,7 +1318,10 @@ export function WorkGraphPanel({
   // The unfinished items held. (While finished rows are not held the model
   // may still hold a finished item: the one a person has open.)
   const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
-  const ledgerTotal = finishedHeld ? counts.total : liveCount + finishedTotal;
+  const ledgerTotal = finishedHeld && !hiddenHistory ? counts.total : liveCount + finishedTotal;
+  const reported = finishedHeld ? data.total : data.liveTotal != null && finishedFigures.known
+    ? data.liveTotal + finishedTotal : null;
+  const partialTotal = data.truncated && reported != null && reported > ledgerTotal ? reported : null;
   /// The ledger holds something: an item here, or finished ones not held
   /// (which may exist when the runtime did not count them).
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || (loaded && !finishedFigures.known);
@@ -1634,7 +1653,9 @@ export function WorkGraphPanel({
     : loading
       ? [{ key: "loading", text: "Loading work items", announce: false }]
       : [
-        { key: "items", text: finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
+        { key: "items", text: partialTotal
+          ? `${ledgerTotal.toLocaleString()} of ${plural(partialTotal, "item")}`
+          : finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
         counts.inProgress ? { key: "in-progress", text: `${counts.inProgress} in progress`, tone: "live" } : null,
         counts.blocked ? { key: "blocked", text: `${counts.blocked} blocked`, tone: "warn" } : null,
         finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed} failed`, tone: "crit" } : null,
@@ -1685,19 +1706,34 @@ export function WorkGraphPanel({
   }
   // ── Filters ──────────────────────────────────────────────────────────
   const showFilters = !data.denied && !loading && ledgerHasItems;
-  const ledgerNotice = data.denied
+  // A sibling may have asked for history, or it can still be held
+  // until the next refresh after hiding it. This pane only needs open
+  // pages while its history is hidden.
+  const onlyOpen = !finishedHeld || (data.finishedHeld === true && !wantFinished);
+  const ledgerNotice = data.denied || (onlyOpen && data.liveComplete && !data.moved)
     ? null
     : workGraphLedgerNotice(
       {
         truncated: data.truncated === true,
+        moved: data.moved,
         total: data.total ?? null,
         liveTotal: data.liveTotal ?? null,
         liveComplete: data.liveComplete === true,
-        finishedHeld,
+        finishedHeld: !onlyOpen,
       },
-      data.items.length,
+      onlyOpen ? liveCount : counts.total,
       counts.completed + counts.cancelled + counts.failed,
+      onlyOpen ? 0 : (data.finishedCounts?.failed ?? 0) - counts.failed,
     );
+  const moreFocused = React.useRef(false);
+  const canLoadMore = Boolean(ledgerNotice && data.more && !data.moved && onReadMore);
+  React.useLayoutEffect(() => {
+    if (canLoadMore || !moreFocused.current) return;
+    moreFocused.current = false;
+    if (document.activeElement === document.body) {
+      measureRef.current?.closest(".workgraph")?.querySelector<HTMLInputElement>('[data-testid="workgraph-search"]')?.focus({ preventScroll: true });
+    }
+  }, [canLoadMore]);
   const facetMenu = (
     kind: "holder" | "label",
     word: string,
@@ -1842,7 +1878,7 @@ export function WorkGraphPanel({
       />
       {showFigures ? (
         <GlanceStrip ariaLabel="Work at a glance" testId="workgraph-glance" className="workgraph__glance">
-          {finishedHeld ? (
+          {finishedHeld && !hiddenHistory ? (
             <FigureTile
               hero
               label="Done"
@@ -1947,7 +1983,22 @@ export function WorkGraphPanel({
         </GlanceStrip>
       ) : null}
       {ledgerNotice ? (
-        <Notice tone="warn" flush testId="workgraph-truncated">
+        <Notice
+          tone="warn" flush testId="workgraph-truncated"
+          action={canLoadMore ? (
+            <Button
+              size="sm"
+              data-testid="workgraph-load-more"
+              aria-disabled={data.readingMore || undefined}
+              aria-busy={data.readingMore || undefined}
+              onFocus={() => { moreFocused.current = true; }}
+              onBlur={() => { moreFocused.current = false; }}
+              onClick={data.readingMore ? undefined : onReadMore}
+            >
+              {data.readingMore ? "Loading…" : "Load more"}
+            </Button>
+          ) : undefined}
+        >
           {ledgerNotice}
         </Notice>
       ) : null}
@@ -2004,7 +2055,7 @@ export function WorkGraphPanel({
                   count of them stands until the read answers. */}
               {finishedPending && filter.showFinished
                 ? `${plural(shownView.inScope, "open item")} · reading finished items…`
-                : workGraphScopeText(shownView, filter)}
+                : workGraphScopeText(shownView, filter, Boolean(data.truncated))}
             </span>
             {viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length &&
               shownView.hidden.total > 0 && !shownView.hidden.unknown ? (

@@ -743,7 +743,10 @@ function startMockConsoleServer(options = {}) {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
             jsonrpc: "2.0", id: rpcId,
-            result: payload.method === "meta/workgraph/snapshot" ? options.workGraphSnapshot : { events: options.workGraphEvents ?? [], truncated: false },
+            result: payload.method === "meta/workgraph/events"
+              ? { events: options.workGraphEvents ?? [], truncated: false }
+              : typeof options.workGraphSnapshot === "function"
+                ? options.workGraphSnapshot(payload.params ?? {}) : options.workGraphSnapshot,
           }));
           return;
         }
@@ -2075,6 +2078,74 @@ async function runLargeWorkGraphProof() {
     assert.equal(await impact.getByLabel("Rank blockers by").inputValue(), "direct");
     assert.equal(await sources.first().getAttribute("data-source"), "task-7");
     assert.notEqual(await focusedTop(group), null);
+  }, { hasTouch: true });
+
+  // A real colony can have years of closed work and a few hundred
+  // open items. Old failures and dependencies must survive page turns.
+  const ledger = items.slice(0, 200).concat(Array.from({ length: 2338 }, (_, index) => ({
+    id: "archive-" + index,
+    title: index === 2337 ? "Review the oldest delivery" : "Archived transfer " + index,
+    status: index >= 2336 ? "failed" : "completed",
+    revision: 1, created_at: new Date(now - (200 + index) * 60000).toISOString(),
+  })));
+  const cursors = [];
+  let moving = false;
+  await withWorkbench({ width: 1620, height: 940 }, {
+    sidebarAgents: agents, holdTimelineStream: true,
+    workGraphSnapshot({ include_terminal, statuses, limit, cursor }) {
+      const rows = !include_terminal ? ledger.slice(0, 200) : statuses ? ledger.filter(item => statuses.includes(item.status)) : ledger;
+      const start = cursor ? Number(cursor.slice("from-".length)) : 0;
+      const end = start + limit;
+      if (cursor) cursors.push(cursor);
+      const connections = start ? [{ kind: "related", from_id: rows[start].id, to_id: rows[0].id }] : [];
+      return {
+        items: rows.slice(start, end), edges: connections, attention: [],
+        total_items: rows.length, truncated: end < rows.length,
+        next_cursor: limit && end < rows.length ? "from-" + end : undefined,
+        captured_at: new Date(now).toISOString(), event_high_water_mark: 12, anchor_event_seq: 12,
+        changed_since_anchor: moving && Boolean(cursor),
+      };
+    },
+  }, async page => {
+    const id = name => page.getByTestId(name);
+    await id("nav:workgraph").click();
+    await id("workgraph-overview").waitFor();
+    assert.match(await id("workgraph-summary").textContent(), /2,538 items/);
+    const toggle = id("workgraph-show-finished");
+    const more = id("workgraph-load-more");
+    const notice = id("workgraph-truncated");
+    await toggle.click();
+    await more.waitFor();
+    assert.deepEqual(cursors, ["from-1000"]);
+    assert.match(await notice.textContent(), /2 failures are outside this page/);
+    assert.match(await id("workgraph-summary").textContent(), /2,000 of 2,538/);
+    assert.equal(await id("workgraph-overview-link").count(), 1);
+    await toggle.click();
+    await notice.waitFor({ state: "hidden" });
+    assert.match(await id("workgraph-scope").textContent(), /2,338 finished items hidden \(2 failed\)/);
+    await toggle.click();
+    await more.waitFor();
+    await page.setViewportSize({ width: 320, height: 555 });
+    assert.ok(await notice.evaluate(el => el.scrollWidth <= el.clientWidth));
+    // If the ledger changes between reads, a stale page must not be
+    // mixed in. A refresh with a stable anchor recovers the full view.
+    moving = true;
+    await more.tap();
+    await notice.filter({ hasText: "changed while loading" }).waitFor();
+    assert.equal(await more.count(), 0);
+    assert.equal(await id("workgraph-overview-link").count(), 0);
+    moving = false;
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("workgraph-panel-refresh").click();
+    await notice.waitFor({ state: "hidden" });
+    assert.deepEqual(cursors.slice(-2), ["from-1000", "from-2000"]);
+    assert.equal(await id("workgraph-overview-link").count(), 2);
+    await id("workgraph-filter:failed").click();
+    const search = id("workgraph-search");
+    await search.fill("oldest");
+    await id("workgraph-view-toggle:tree").click();
+    await id("workgraph-panel-item:archive-2337").waitFor();
+    assert.equal(await page.locator(".workgraph-row").count(), 1);
   }, { hasTouch: true });
 }
 

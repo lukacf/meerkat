@@ -152,7 +152,7 @@ import {
   workGraphConflictRefreshRequest,
 } from "./lib/workgraph-actions";
 import {
-  WORKGRAPH_COUNT_AGE_MS,
+  WORKGRAPH_COUNT_AGE_MS, WORKGRAPH_INITIAL_PAGES,
   readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
@@ -1777,6 +1777,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // ledger's event mark of the last read.
   const workGraphFinishedWishesRef = React.useRef(new Map<string, boolean>());
   const workGraphFinishedAskedRef = React.useRef(false);
+  // A larger history is opt-in. Extending one scope must not make
+  // every other ledger fetch more pages on each signal.
+  const workGraphPages = React.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
   const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
   const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
@@ -1791,6 +1794,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
     workGraphFinishedAskedRef.current = false;
+    workGraphPages.current = { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false };
     workGraphHeldIdsRef.current = new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
@@ -5179,16 +5183,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let read: WorkGraphPanelRead | null = null;
       let denied = false;
       try {
-        // The default read is the working set: the snapshot leaves finished
-        // rows out unless asked, so the panel is sent the open, in progress
-        // and blocked items (up to the server's maximum; its default of 100
-        // cuts a larger graph sooner) and the runtime counts the finished
-        // ones. Once a person asks for finished items their rows are read:
-        // one page of every status, and the working set on its own when
-        // that page was cut. An item a person has open is kept among the
-        // items: when the read does not hold it (it finished, or a link
-        // named a finished item) it is read by its id, so no finished row
-        // is read for it. The ledger's events are not read here.
+        // A cursor walk includes links across pages. When a requested
+        // history still has a cut, fetch the working set separately so
+        // that recently finished rows cannot crowd out open work.
         read = await readWorkGraphPanel(
           async (params) => (await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES.workgraphSnapshot,
@@ -5197,6 +5194,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           )) as WorkGraphSnapshotResult | null,
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
+            maxPages: workGraphPages.current[finished ? "all" : "open"],
             finished,
             counts: by === "owed" ? "changed" : "always",
             countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
@@ -5251,6 +5249,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // only a runtime that predates those fields leaves the console to
         // guess from a full page.
         truncated: ledger?.truncated ?? false,
+        more: ledger?.more,
+        moved: ledger?.moved,
         total: ledger?.total ?? null,
         liveTotal: ledger?.liveTotal ?? null,
         liveComplete: ledger?.liveComplete ?? true,
@@ -5289,6 +5289,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
+  const readMoreWorkGraph = React.useCallback(() => {
+    const pages = workGraphPages.current;
+    if (pages.reading) return;
+    pages.reading = true;
+    const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
+    pages[scope] += WORKGRAPH_INITIAL_PAGES;
+    setWorkGraphData(current => ({ ...current, readingMore: true }));
+    void refreshWorkGraphData("owed").finally(() => {
+      if (workGraphPages.current !== pages) return;
+      pages.reading = false;
+      setWorkGraphData(current => ({ ...current, readingMore: false }));
+    });
+  }, [refreshWorkGraphData]);
+
   /// A pane says whether a person asked it for finished items (all of them,
   /// or a goal's). A wish that appears is read for, unless the newest read
   /// already asked for the finished rows: another pane wished first, or the
@@ -8531,6 +8545,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           canManage={canManageWorkGraph}
           onRefresh={() => void refreshWorkGraphData()}
           onWantFinished={setWorkGraphWantsFinished}
+          onReadMore={readMoreWorkGraph}
           onKeepItem={setWorkGraphKeptItem}
           onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}

@@ -269,13 +269,13 @@ export function applyWorkGraphFilter(
 
 /// The line under the filters: how many items are shown, of how many, and
 /// how many finished ones are hidden, by status.
-export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphFilter): string {
+export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphFilter, partial = false): string {
   // With a goal's finished items opened the items shown are not all open.
   const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
   const count = workGraphFilterNarrows(filter)
     ? `Showing ${view.matched.size} of ${plural(view.inScope, noun)}`
     : plural(view.inScope, noun);
-  const shown = filter.showFinished ? `${count}, finished ones included` : count;
+  const shown = filter.showFinished ? partial ? `${count} loaded` : `${count}, finished ones included` : count;
   // Finished rows that are not held and that the runtime did not count.
   if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
   if (view.hidden.total === 0) return shown;

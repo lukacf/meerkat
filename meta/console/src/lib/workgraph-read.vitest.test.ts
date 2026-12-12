@@ -6,14 +6,15 @@ import {
   readWorkGraphActivity,
   readWorkGraphLedger,
   readWorkGraphPanel,
+  readWorkGraphWorkingSet,
   workGraphItemReadRefused,
   workGraphLedgerNotice,
 } from "./workgraph-read";
 
 // What the WorkGraph panel reads. By default the working set alone (open, in
 // progress and blocked items), with the finished ones counted by the runtime
-// and not sent. Once a person asks for finished items: one page of every
-// status, and, only when that page was cut, the working set in a read of its
+// and not sent. Once a person asks for finished items: a window of every
+// status, and, only when that window was cut, the working set in a read of its
 // own, so a long history never pushes open work out of the panel. The
 // ledger's events are read when a person asks for the activity, never with
 // the items.
@@ -21,7 +22,7 @@ import {
 const AT = "2026-11-18T09:00:00Z";
 const item = (id: string, status = "open"): WorkGraphWireItem => ({ id, title: id, status, revision: 1, created_at: AT, updated_at: AT });
 
-type Params = { include_terminal?: boolean; limit: number; statuses?: string[] };
+type Params = { include_terminal?: boolean; limit: number; statuses?: string[]; cursor?: string };
 
 const FINISHED = new Set(["completed", "cancelled", "failed"]);
 
@@ -511,14 +512,14 @@ describe("workGraphLedgerNotice", () => {
 
   it("says how many open items are shown when more are open than one read returns", () => {
     expect(workGraphLedgerNotice({ truncated: true, total: null, liveTotal: 1500, liveComplete: false, finishedHeld: false }, 1000, 0))
-      .toBe("Showing 1000 of 1500 open items: more are open than one read returns. The figures count the ones shown.");
+      .toBe("Showing 1,000 of 1,500 open items. Counts and search cover loaded items.");
     expect(workGraphLedgerNotice({ truncated: true, total: null, liveTotal: null, liveComplete: false, finishedHeld: false }, 1000, 0))
-      .toBe("Showing the first 1000 open items; the runtime holds more. The figures count the ones shown.");
+      .toBe("Showing the first 1,000 open items. Counts and search cover loaded items.");
   });
 
   it("says which finished items are held once they are read", () => {
     expect(workGraphLedgerNotice({ truncated: true, total: 2000, liveTotal: 300, liveComplete: true, finishedHeld: true }, 1300, 1000))
-      .toBe("Every open item is here, and the 1000 most recently updated of 1700 finished ones. The figures count the items here.");
+      .toBe("All open items and 1,000 of 1,700 finished items loaded. Counts and search cover loaded items.");
   });
 });
 
@@ -621,5 +622,113 @@ describe("readWorkGraphActivity", () => {
     const activity = await readWorkGraphActivity(read, { highWaterMark: 10, limit: 200 });
     expect(activity.events).toEqual([]);
     expect(activity.cut).toBe(true);
+  });
+});
+describe("WorkGraph snapshot cursors", () => {
+  const page: WorkGraphSnapshotResult = {
+    captured_at: AT, anchor_event_seq: 42, event_high_water_mark: 42, total_items: 3,
+    items: [item("open"), item("done", "completed")],
+    edges: [{ from_id: "done", to_id: "open", kind: "blocks" }], ready_item_ids: ["open"],
+    truncated: true, next_cursor: "opaque position 1",
+  };
+  const last: WorkGraphSnapshotResult = {
+    captured_at: AT, anchor_event_seq: 42, event_high_water_mark: 42, total_items: 3,
+    items: [item("failed", "failed")], ready_item_ids: [],
+    edges: [{ from_id: "failed", to_id: "done", kind: "related" }],
+    attention: [{ binding_id: "older", work_ref: { item_id: "failed" } }],
+    truncated: false, changed_since_anchor: false,
+  };
+
+  it("uses the second read to recover older failures, bindings and edges across the page boundary", async () => {
+    const { read, calls } = reader([page, last]);
+    const result = await readWorkGraphPanel(read, { limit: 2, finished: true, counts: "changed", previous: null });
+    expect(calls).toEqual([
+      { include_terminal: true, limit: 2 },
+      { include_terminal: true, limit: 2, cursor: "opaque position 1" },
+    ]);
+    expect(result.ledger.items.map(row => row.id)).toEqual(["open", "done", "failed"]);
+    expect(result.ledger.edges).toEqual([...page.edges!, ...last.edges!]);
+    expect(result.ledger.attention).toEqual(last.attention);
+    expect(result.ledger.readyItemIds).toEqual(["open"]);
+    expect(result.ledger.liveTotal).toBe(1);
+    expect(result.ledger.truncated).toBe(false);
+  });
+
+  it("keeps ordinary reads bounded and walks a deeper window on request, preserving readiness", async () => {
+    const pages = Array.from({ length: 3 }, (_, i) => ({
+      items: [item("task-" + i)], total_items: 3, truncated: i < 2,
+      next_cursor: i < 2 ? "position-" + (i + 1) : undefined, ready_item_ids: ["task-" + i],
+    }));
+    const door = reader(pages);
+    const limited = await readWorkGraphWorkingSet(door.read, 1);
+    expect(door.calls).toEqual([{ limit: 1 }, { limit: 1, cursor: "position-1" }]);
+    expect(limited.more).toBe(true);
+    expect(limited.liveComplete).toBe(false);
+    expect(limited.readyItemIds).toEqual(["task-0", "task-1"]);
+    const all = await readWorkGraphWorkingSet(reader(pages).read, 1, 4);
+    expect(all.more).toBe(false);
+    expect(all.liveComplete).toBe(true);
+    expect(all.readyItemIds).toEqual(["task-0", "task-1", "task-2"]);
+  });
+
+  it("still asks for older open work if the mixed window remains incomplete", async () => {
+    const { read, calls } = reader([
+      { ...page, total_items: 6 },
+      { ...last, total_items: 6, truncated: true, next_cursor: "position-2" },
+      { items: [item("older"), item("open")], ready_item_ids: ["older"], total_items: 2, truncated: false },
+    ]);
+    const result = await readWorkGraphLedger(read, 2);
+    expect(calls.at(-1)).toEqual({ limit: 2 });
+    expect(result.items.map(row => row.id)).toEqual(["done", "failed", "older", "open"]);
+    expect(result.more).toBe(true);
+    expect(result.liveComplete).toBe(true);
+    expect(result.truncated).toBe(true);
+    expect(result.readyItemIds).toEqual(["older"]);
+  });
+
+  it("never presents a changed or unverifiable page as a complete ledger", async () => {
+    for (const invalid of [
+      null, { ...last, changed_since_anchor: true }, { ...last, anchor_event_seq: 88 },
+      { ...last, event_high_water_mark: 73 }, { ...last, total_items: 4 },
+      { ...last, realm_id: "elsewhere" }, { ...last, namespace: "another" },
+      { ...last, items: [] }, { ...last, items: [item("done")] },
+      { ...last, items: [item("dup"), item("dup")] },
+    ]) {
+      const { read } = reader([page, invalid]);
+      const result = await readWorkGraphWorkingSet(read, 2, 4);
+      expect(result.items).toEqual(page.items);
+      expect(result.edges).toEqual(page.edges);
+      expect(result.truncated).toBe(true);
+      expect(result.liveComplete).toBe(false);
+      expect(result.more).toBe(false);
+      expect(workGraphLedgerNotice(result, 2, 0)).toContain("Refresh");
+    }
+  });
+
+  it("counts failures outside a partial history only once per ledger version", async () => {
+    const pages = [
+      { ...page, total_items: 10 },
+      { ...last, total_items: 10, truncated: true, next_cursor: "position-2" },
+      { items: [item("open")], total_items: 1, truncated: false, event_high_water_mark: 42 },
+    ];
+    const options = { limit: 2, finished: true, counts: "changed" as const, previous: null };
+    const initial = reader([...pages, { total_items: 3, event_high_water_mark: 42 }]);
+    const partial = await readWorkGraphPanel(initial.read, options);
+    expect(initial.calls.at(-1)).toEqual({ include_terminal: true, statuses: ["failed"], limit: 0 });
+    expect(partial.finishedCounts).toEqual({ total: 9, failed: 3 });
+    expect(workGraphLedgerNotice(partial.ledger, 3, 2, 2)).toContain("2 failures are outside this page.");
+    const second = reader(pages);
+    const same = await readWorkGraphPanel(second.read, { ...options, previous: partial.memory });
+    expect(second.calls).toHaveLength(3);
+    expect(same.finishedCounts).toEqual(partial.finishedCounts);
+  });
+
+  it("stops a repeated cursor and propagates a refusal on a continuation", async () => {
+    const { read, calls } = reader([page, { ...last, truncated: true, next_cursor: page.next_cursor }]);
+    const result = await readWorkGraphWorkingSet(read, 2, 10);
+    expect(result.moved).toBe(true);
+    expect(result.more).toBe(false);
+    expect(calls.length).toBe(2);
+    await expect(readWorkGraphLedger(reader([page, new Error("refused")]).read, 2)).rejects.toThrow("refused");
   });
 });

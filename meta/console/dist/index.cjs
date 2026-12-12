@@ -63353,8 +63353,8 @@ function buildPanelConversationKey2(panelId, target) {
   if (target.kind !== "agent-chat") {
     return "panel:".concat(panelId, ":").concat(target.kind, ":").concat(target.id);
   }
-  const targetKey = target.identity || target.memberId || target.id;
-  return "panel:".concat(panelId, ":").concat(target.kind, ":").concat(targetKey);
+  const targetKey2 = target.identity || target.memberId || target.id;
+  return "panel:".concat(panelId, ":").concat(target.kind, ":").concat(targetKey2);
 }
 function optimisticUserMessageForPanel2(optimisticByPanelKey, panelKey, identity) {
   const direct = optimisticByPanelKey[panelKey];
@@ -97448,7 +97448,7 @@ function deliveryClock(ms) {
 function channelLabel(channel) {
   const value = (channel ?? "").trim();
   if (!value || value === "*") return "Any channel";
-  return value.charAt(0).toUpperCase() + value.slice(1).replace(/[_-]+/g, " ");
+  return value.charAt(0).toUpperCase() + value.slice(1).replace(/[._-]+/g, " ");
 }
 function recipientKind(recipient, sink, isAgent) {
   const value = recipient.trim();
@@ -97562,14 +97562,25 @@ function deliveryView(delivery, summaries) {
     summary: summaries?.[delivery.delivery_id] ?? null
   };
 }
-function sameTarget(route, delivery) {
-  return route.recipient === delivery.recipient && route.sink === delivery.sink && route.target_module === delivery.target_module;
+function targetKey(target) {
+  return JSON.stringify([target.recipient, target.sink, target.target_module]);
 }
-function routeStatus(delivered, failed, total, pending) {
-  if (total === 0) return { tone: "neutral", words: "No deliveries yet" };
-  if (failed > 0) return { tone: "crit", words: "".concat(failed, " of ").concat(total, " failed") };
-  if (pending > 0 && delivered === 0) return { tone: "info", words: "".concat(pending, " waiting") };
-  return { tone: "ok", words: "".concat(delivered, " delivered") };
+function deliveryStatus(deliveries) {
+  let delivered = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const { outcome } of deliveries) {
+    if (outcome === "delivered") delivered++;
+    if (outcome === "failed") failed++;
+    if (outcome === "pending") pending++;
+  }
+  const total = deliveries.length;
+  const counts = { total, delivered, failed, last: deliveries[0] ?? null };
+  if (!total) return { ...counts, tone: "neutral", statusWords: "No deliveries yet" };
+  if (failed) return { ...counts, tone: "crit", statusWords: "".concat(failed, " of ").concat(total, " failed") };
+  if (pending) return { ...counts, tone: "info", statusWords: pending === total ? "".concat(pending, " waiting") : "".concat(pending, " of ").concat(total, " waiting") };
+  if (delivered !== total) return { ...counts, tone: "neutral", statusWords: "".concat(delivered, " of ").concat(total, " delivered") };
+  return { ...counts, tone: "ok", statusWords: "".concat(delivered, " delivered") };
 }
 function buildRoutingModel(data, options = {}) {
   const isAgent = options.isAgent ?? (() => false);
@@ -97577,7 +97588,14 @@ function buildRoutingModel(data, options = {}) {
   const deliveries = (data.deliveries ?? []).map((delivery) => deliveryView(delivery, options.summaries)).sort((a2, b2) => b2.at - a2.at);
   const byKey = new Map(routes.map((route) => [route.route_key, route]));
   const matched = /* @__PURE__ */ new Map();
-  for (const route of routes) matched.set(route.route_key, { deliveries: [], exact: 0, recipient: 0 });
+  const byTarget = /* @__PURE__ */ new Map();
+  for (const route of routes) {
+    const key = targetKey(route);
+    const same = byTarget.get(key);
+    if (same) same.push(route);
+    else byTarget.set(key, [route]);
+    matched.set(route.route_key, { deliveries: [], exact: 0, recipient: 0 });
+  }
   const unmatched = [];
   for (const view of deliveries) {
     const exact = byKey.get(view.delivery.route_id);
@@ -97587,8 +97605,8 @@ function buildRoutingModel(data, options = {}) {
       slot.exact += 1;
       continue;
     }
-    const candidates = routes.filter((route) => sameTarget(route, view.delivery));
-    if (!candidates.length) {
+    const candidates = byTarget.get(targetKey(view.delivery));
+    if (!candidates) {
       unmatched.push(view);
       continue;
     }
@@ -97600,11 +97618,6 @@ function buildRoutingModel(data, options = {}) {
   }
   const routeViews = routes.map((route) => {
     const slot = matched.get(route.route_key);
-    const delivered = slot.deliveries.filter((view) => view.outcome === "delivered").length;
-    const failed = slot.deliveries.filter((view) => view.outcome === "failed").length;
-    const pending = slot.deliveries.filter((view) => view.outcome === "pending").length;
-    const total = slot.deliveries.length;
-    const status = routeStatus(delivered, failed, total, pending);
     return {
       route,
       key: route.route_key,
@@ -97613,13 +97626,8 @@ function buildRoutingModel(data, options = {}) {
       recipientKind: recipientKind(route.recipient, route.sink, isAgent),
       deliveries: slot.deliveries,
       match: slot.recipient > 0 ? "recipient" : slot.exact > 0 ? "exact" : null,
-      sharedWith: routes.filter((other) => other.route_key !== route.route_key && other.recipient === route.recipient && other.sink === route.sink && other.target_module === route.target_module).map((other) => other.route_key),
-      delivered,
-      failed,
-      total,
-      last: slot.deliveries[0] ?? null,
-      tone: status.tone,
-      statusWords: status.words
+      sharedWith: byTarget.get(targetKey(route)).filter((other) => other.route_key !== route.route_key).map((other) => other.route_key),
+      ...deliveryStatus(slot.deliveries)
     };
   });
   const byChannel = /* @__PURE__ */ new Map();
@@ -97640,8 +97648,8 @@ function buildRoutingModel(data, options = {}) {
   const times = deliveries.map((view) => view.at).filter((at) => at > 0);
   let window2 = null;
   if (times.length) {
-    const start2 = Math.min(...times);
-    const end = Math.max(...times);
+    const start2 = times[times.length - 1];
+    const end = times[0];
     const pad4 = Math.max(1e3, (end - start2) * 0.02);
     window2 = { start: start2 - pad4, end: end + pad4, clock: deliveryClock(end) };
   }
@@ -97670,6 +97678,18 @@ function failureSentence(view, recipientName) {
 
 // src/panels/RoutingPanel.tsx
 var import_jsx_runtime132 = require("react/jsx-runtime");
+var ROUTE_PAGE_SIZE = 24;
+var DELIVERY_PAGE_SIZE = 12;
+function routeSections(groups, expanded, filtering) {
+  let total = 0;
+  const sections = groups.map((group) => {
+    const folded = group.foldable && !filtering && !expanded.has(group.channel);
+    const start2 = total;
+    total += folded ? 1 : group.routes.length;
+    return { group, folded, start: start2, end: total };
+  });
+  return { sections, total };
+}
 function formatBackoff(ms) {
   if (ms === void 0 || ms === null || !Number.isFinite(ms) || ms < 0) return "";
   if (ms === 0) return "None";
@@ -97798,7 +97818,7 @@ function DeliveryStrip({
       height: 16,
       markSize: 6,
       label: label2,
-      onSelect: onSelect ? () => onSelect() : void 0
+      onSelect: onSelect ? (item) => onSelect(item.id) : void 0
     }
   );
 }
@@ -97830,7 +97850,7 @@ function RouteRow({
       "data-state": failing ? "failing" : view.total ? "delivering" : "quiet",
       onClick: (event) => {
         const target = event.target;
-        if (target?.closest?.("a, button, input, select, textarea, summary, [role='button']")) return;
+        if (target?.closest?.("a, button, input, select, textarea, summary, .cc-dots.is-selectable, [role='button']")) return;
         onSelect(view.key);
       },
       children: [
@@ -97846,7 +97866,7 @@ function RouteRow({
               "aria-expanded": selected,
               title: routeKeysTitle(view.route),
               onClick: () => onSelect(view.key),
-              children: view.key
+              children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(NumberedName, { children: view.key })
             }
           )
         ] }),
@@ -97860,7 +97880,7 @@ function RouteRow({
             testId: "routing-dots:".concat(view.key),
             testIdPrefix: "routing-delivery",
             matched: view.match === "recipient",
-            onSelect: () => onSelect(view.key)
+            onSelect: (id) => onSelect(view.key, id)
           }
         ),
         /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RouteStatus, { view })
@@ -97868,86 +97888,105 @@ function RouteRow({
     }
   );
 }
+function foldedSummary(group) {
+  const agents = /* @__PURE__ */ new Map();
+  const recipients = /* @__PURE__ */ new Set();
+  const seen = /* @__PURE__ */ new Map();
+  for (const view of group.routes) {
+    const recipient = view.route.recipient;
+    recipients.add(recipient);
+    if (view.recipientKind === "agent") agents.set(recipient, view);
+    for (const delivery of view.deliveries) seen.set(delivery.id, delivery);
+  }
+  const deliveries = [...seen.values()].sort((a2, b2) => b2.at - a2.at);
+  const words3 = agents.size === recipients.size ? plural(agents.size, "agent") + (agents.size === group.routes.length ? ", one route each" : "") : plural(recipients.size, "recipient");
+  return { agents: [...agents.values()].slice(0, 4), words: words3, deliveries, status: deliveryStatus(deliveries) };
+}
 function ChannelBlock({
   group,
   selectedKey,
   onSelect,
-  expanded,
+  folded,
+  visible,
   canFold,
   onToggle,
   live
 }) {
   const nameOf = useRecipientName();
-  const folded = group.foldable && !expanded;
-  const agents = group.routes.filter((view) => view.recipientKind === "agent");
-  const seen = /* @__PURE__ */ new Set();
-  const deliveries = [];
-  for (const view of group.routes) {
-    for (const delivery of view.deliveries) {
-      if (seen.has(delivery.id)) continue;
-      seen.add(delivery.id);
-      deliveries.push(delivery);
-    }
-  }
-  deliveries.sort((a2, b2) => b2.at - a2.at);
-  const failed = deliveries.filter((delivery) => delivery.outcome === "failed").length;
-  const total = deliveries.length;
-  const recipientsWords = agents.length === group.routes.length ? "".concat(plural(agents.length, "agent"), ", one route each") : plural(group.routes.length, "recipient");
-  const foldedView = folded ? {
-    ...group.routes[0],
-    key: "fold:".concat(group.channel),
-    deliveries,
-    total,
-    failed,
-    delivered: deliveries.filter((delivery) => delivery.outcome === "delivered").length,
-    last: deliveries[0] ?? null
-  } : null;
+  const summary = import_react109.default.useMemo(() => folded ? foldedSummary(group) : null, [folded, group]);
+  const collapsible = group.foldable && !folded && canFold;
   return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
     "div",
     {
-      className: cx("routing-flow__group", folded && "is-folded", group.routes.length > 1 && !folded && "is-fan"),
+      className: cx("routing-flow__group", folded && "is-folded", visible.length > 1 && !folded && "is-fan"),
+      "data-channel": group.channel,
       "data-testid": "routing-channel:".concat(group.channel),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": collapsible ? void 0 : true, children: [
           /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(ChannelMark, { active: live }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
+          collapsible ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+            "button",
+            {
+              type: "button",
+              className: "routing-flow__collapse",
+              "aria-expanded": true,
+              "aria-label": "Fold the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label),
+              title: "Fold ".concat(group.label),
+              onClick: onToggle,
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "collapse" })
+              ]
+            }
+          ) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__channel-label", title: group.label, children: group.label }),
           /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__channel-edge" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: foldedView ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { role: "listitem", className: cx("routing-flow__row", "routing-flow__row--folded", failed > 0 && "is-failing"), "data-testid": "routing-fold:".concat(group.channel), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Connector, { className: "routing-flow__edge--in" }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "routing-flow__route", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
-              "button",
-              {
-                type: "button",
-                className: "routing-flow__route-button routing-flow__fold-button",
-                "aria-expanded": false,
-                "aria-label": "Show the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label),
-                onClick: onToggle,
-                children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
-                  plural(group.routes.length, "route")
-                ]
-              }
-            )
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Connector, { className: "routing-flow__edge--out", failing: failed > 0, chevron: true }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: agents.slice(0, 4).map((view) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__many-words", children: recipientsWords })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
-            DeliveryStrip,
-            {
-              deliveries,
-              recipientName: recipientsWords,
-              testId: "routing-dots:".concat(foldedView.key)
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RouteStatus, { view: { ...foldedView, tone: failed ? "crit" : total ? "ok" : "neutral", statusWords: failed ? "".concat(failed, " of ").concat(total, " failed") : total ? "".concat(total, " delivered") : "No deliveries yet" } })
-        ] }) : group.routes.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: summary ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+          "div",
+          {
+            role: "listitem",
+            className: cx("routing-flow__row", "routing-flow__row--folded", summary.status.failed > 0 && "is-failing"),
+            "data-testid": "routing-fold:".concat(group.channel),
+            onClick: (event) => {
+              if (!event.target.closest("button")) onToggle();
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Connector, { className: "routing-flow__edge--in" }),
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "routing-flow__route", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+                  "button",
+                  {
+                    type: "button",
+                    className: "routing-flow__route-button routing-flow__fold-button",
+                    "aria-expanded": false,
+                    "aria-label": "Show the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label),
+                    onClick: onToggle,
+                    children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
+                      plural(group.routes.length, "route")
+                    ]
+                  }
+                )
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Connector, { className: "routing-flow__edge--out", failing: summary.status.failed > 0, chevron: true }),
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: summary.agents.map((view) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "routing-flow__many-words", children: summary.words })
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+                DeliveryStrip,
+                {
+                  deliveries: summary.deliveries,
+                  recipientName: summary.words,
+                  testId: "routing-dots:fold:".concat(group.channel)
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RouteStatus, { view: summary.status })
+            ]
+          }
+        ) : visible.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
           RouteRow,
           {
             view,
@@ -97956,8 +97995,7 @@ function ChannelBlock({
             continued: index3 > 0
           },
           view.key
-        )) }),
-        group.foldable && expanded && canFold ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "routing-flow__fold-row", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": true, onClick: onToggle, icon: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "collapse" }), children: "Fold the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label) }) }) : null
+        )) })
       ]
     }
   );
@@ -97965,11 +98003,40 @@ function ChannelBlock({
 function RouteDrawer({
   view,
   model,
+  delivery,
   onClose
 }) {
   const nameOf = useRecipientName();
   const recipientName = nameOf(view);
   const route = view.route;
+  const [deliveryPage, setDeliveryPage] = import_react109.default.useState(0);
+  const [failuresOnly, setFailuresOnly] = import_react109.default.useState(false);
+  const [highlighted, setHighlighted] = import_react109.default.useState();
+  const deliveries = failuresOnly ? view.deliveries.filter((item) => item.outcome === "failed") : view.deliveries;
+  const range = pageRange(deliveries.length, DELIVERY_PAGE_SIZE, deliveryPage);
+  const selected = import_react109.default.useRef(null);
+  const reveal = import_react109.default.useRef(null);
+  const lastRequest = import_react109.default.useRef(null);
+  import_react109.default.useLayoutEffect(() => {
+    if (!delivery || lastRequest.current === delivery) return;
+    const index3 = view.deliveries.findIndex((item) => item.id === delivery.id);
+    if (index3 < 0) return;
+    lastRequest.current = delivery;
+    reveal.current = delivery.id;
+    setHighlighted(delivery.id);
+    setFailuresOnly(false);
+    setDeliveryPage(Math.floor(index3 / DELIVERY_PAGE_SIZE));
+  }, [delivery, view.deliveries]);
+  import_react109.default.useLayoutEffect(() => {
+    if (!selected.current || reveal.current !== highlighted) return;
+    selected.current.scrollIntoView?.({ block: "nearest" });
+    selected.current.focus({ preventScroll: true });
+    reveal.current = null;
+  });
+  const changePage = (page) => {
+    setHighlighted(void 0);
+    setDeliveryPage(page);
+  };
   const policy = [
     { key: "retries", label: "Retries", value: retriesWords(route.retry_max) },
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
@@ -98023,20 +98090,47 @@ function RouteDrawer({
             view.sharedWith.length ? ", which ".concat(plural(view.sharedWith.length, "other route"), " also reaches") : "",
             "."
           ] }) : null,
-          view.total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(EmptyState, { inline: true, title: "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: view.deliveries.slice(0, 12).map((delivery) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(DeliveryRow, { delivery, recipientName }, delivery.id)) }),
-          view.total > 12 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "routing__quiet", children: "Showing the newest 12 of ".concat(view.total, ".") }) : null
+          view.total > DELIVERY_PAGE_SIZE || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "routing__delivery-controls", children: [
+            view.failed || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              FilterChip,
+              {
+                label: "Failed",
+                tone: "crit",
+                count: view.failed,
+                pressed: failuresOnly,
+                onToggle: (value) => {
+                  setFailuresOnly(value);
+                  changePage(0);
+                },
+                testId: "routing-deliveries-failed"
+              }
+            ) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RangePager, { range, label: "deliveries", onChange: changePage })
+          ] }) : null,
+          deliveries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(EmptyState, { inline: true, title: failuresOnly ? "No failed deliveries." : "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: deliveries.slice(range.start, range.end).map((item) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            DeliveryRow,
+            {
+              delivery: item,
+              recipientName,
+              selectedRef: item.id === highlighted ? selected : void 0
+            },
+            item.id
+          )) })
         ] }),
         model.window && model.window.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "routing__quiet routing__clock-note", children: "Delivery times count from when the runtime started." }) : null
       ]
     }
   );
 }
-function DeliveryRow({ delivery, recipientName }) {
+function DeliveryRow({ delivery, recipientName, selectedRef }) {
   const failed = delivery.outcome === "failed";
   const hover = joinMeta(deliveryTimeWords(delivery), "Delivery ".concat(delivery.id));
   return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
     "li",
     {
+      ref: selectedRef,
+      tabIndex: selectedRef ? -1 : void 0,
+      "aria-current": selectedRef ? "true" : void 0,
       className: cx("routing__delivery", failed && "is-failed"),
       "data-testid": "routing-drawer-delivery:".concat(delivery.id),
       "data-outcome": delivery.outcome,
@@ -98090,30 +98184,111 @@ function RoutingPanel({
     [directory]
   );
   const needle = query.trim().toLowerCase();
-  const matches = import_react109.default.useCallback((view) => {
-    if (failingOnly && view.failed === 0) return false;
-    if (!needle) return true;
-    return [view.key, view.route.recipient, nameOf(view), view.channelLabel, view.route.sink, view.route.target_module].some((value) => value.toLowerCase().includes(needle));
-  }, [failingOnly, needle, nameOf]);
-  const groups = import_react109.default.useMemo(
-    () => model.groups.map((group) => ({ ...group, routes: group.routes.filter(matches) })).filter((group) => group.routes.length > 0),
-    [model.groups, matches]
-  );
-  const shownRoutes = groups.reduce((sum, group) => sum + group.routes.length, 0);
   const filtering = Boolean(needle) || failingOnly;
-  const failingRoutes = model.routes.filter((view) => view.failed > 0).length;
-  const active = selectedKey ? model.routes.find((view) => view.key === selectedKey) ?? null : null;
-  const select = import_react109.default.useCallback((key) => {
-    setSelectedKey(key);
-    if (!key) return;
-    const group = model.groups.find((candidate) => candidate.routes.some((view) => view.key === key));
-    if (group?.foldable) setExpanded((current) => current.has(group.channel) ? current : /* @__PURE__ */ new Set([...current, group.channel]));
-  }, [model.groups]);
-  useNavigationFocus("route", (key) => {
-    select(key);
-    requestAnimationFrame(() => {
-      Array.from(flowRef.current?.querySelectorAll("[data-route-key]") ?? []).find((row) => row.dataset.routeKey === key)?.scrollIntoView?.({ block: "nearest" });
+  const groups = import_react109.default.useMemo(() => {
+    if (!filtering) return model.groups;
+    return model.groups.flatMap((group) => {
+      const eligible = failingOnly ? group.routes.filter((view) => view.failed > 0) : group.routes;
+      const routes = filterWords(eligible, needle, (view) => [
+        view.key,
+        view.route.recipient,
+        nameOf(view),
+        view.channel,
+        view.channelLabel,
+        view.route.sink,
+        view.route.target_module
+      ].join(" "));
+      return routes.length ? [{ ...group, routes: [...routes] }] : [];
     });
+  }, [model.groups, filtering, failingOnly, needle, nameOf]);
+  const shownRoutes = groups.reduce((sum, group) => sum + group.routes.length, 0);
+  const failingRoutes = model.routes.filter((view) => view.failed > 0).length;
+  const [page, setPage] = import_react109.default.useState(0);
+  const [delivery, setDelivery] = import_react109.default.useState(null);
+  const [linked, setLinked] = import_react109.default.useState(null);
+  const focusChannel = import_react109.default.useRef(null);
+  const returning = import_react109.default.useRef(null);
+  const { sections, total } = import_react109.default.useMemo(
+    () => routeSections(groups, expanded, filtering),
+    [groups, expanded, filtering]
+  );
+  const range = pageRange(total, ROUTE_PAGE_SIZE, page);
+  const active = selectedKey ? model.routes.find((view) => view.key === selectedKey) ?? null : null;
+  const close = () => {
+    returning.current = selectedKey;
+    setLinked(null);
+    setSelectedKey(null);
+    setDelivery(null);
+  };
+  const changePage = (index3) => {
+    setLinked(null);
+    setSelectedKey(null);
+    setDelivery(null);
+    setPage(index3);
+    const scroller = flowRef.current?.parentElement;
+    if (scroller) scroller.scrollTop = 0;
+  };
+  function showChannel(channel, start2, open) {
+    focusChannel.current = channel;
+    setPage(Math.floor(start2 / ROUTE_PAGE_SIZE));
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (open) next.add(channel);
+      else next.delete(channel);
+      return next;
+    });
+    if (!open && active && (active.channel || "*") === channel) close();
+  }
+  const select = (key, id) => {
+    if (key === selectedKey && !id) {
+      close();
+      return;
+    }
+    setLinked(null);
+    setSelectedKey(key);
+    setDelivery(id ? { id } : null);
+  };
+  const clear = () => {
+    setQuery("");
+    setFailingOnly(false);
+    changePage(0);
+  };
+  useNavigationFocus("route", (key) => {
+    clear();
+    setSelectedKey(key);
+    setLinked(key);
+  });
+  import_react109.default.useLayoutEffect(() => {
+    if (!linked || !active) return;
+    const owner = sections.find((section) => section.group.channel === (active.channel || "*"));
+    if (!owner) return;
+    if (owner.folded) {
+      setExpanded((current) => /* @__PURE__ */ new Set([...current, owner.group.channel]));
+      return;
+    }
+    const index3 = owner.start + owner.group.routes.indexOf(active);
+    if (index3 < range.start || index3 >= range.end) {
+      setPage(Math.floor(index3 / ROUTE_PAGE_SIZE));
+      return;
+    }
+    const row = Array.from(flowRef.current?.querySelectorAll("[data-route-key]") ?? []).find((node2) => node2.dataset.routeKey === linked);
+    row?.scrollIntoView?.({ block: "nearest" });
+    setLinked(null);
+  }, [linked, active, sections, range.start, range.end]);
+  import_react109.default.useLayoutEffect(() => {
+    const flow3 = flowRef.current;
+    if (!flow3) return;
+    let target;
+    if (focusChannel.current) {
+      const owner = Array.from(flow3.querySelectorAll("[data-channel]")).find((node2) => node2.dataset.channel === focusChannel.current);
+      target = owner?.querySelector(".routing-flow__collapse, .routing-flow__fold-button");
+      focusChannel.current = null;
+    } else if (returning.current && flow3.ownerDocument.activeElement === flow3.ownerDocument.body) {
+      target = Array.from(flow3.querySelectorAll("[data-route-key]")).find((node2) => node2.dataset.routeKey === returning.current)?.querySelector(".routing-flow__route-button");
+    }
+    returning.current = null;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest" });
   });
   const hasData = model.routes.length > 0 || model.deliveries.length > 0;
   const newest = model.deliveries[0];
@@ -98205,25 +98380,18 @@ function RoutingPanel({
           kind: "filtered",
           illustration: "search",
           title: needle ? 'No routes match "'.concat(query.trim(), '"').concat(failingOnly ? " and Failing" : "") : "No route is failing",
-          action: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => {
-            setQuery("");
-            setFailingOnly(false);
-          }, children: "Clear filters" })
+          action: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
         }
-      ) : groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      ) : sections.filter((section) => section.start < range.end && section.end > range.start).map(({ group, start: start2, folded }) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
         ChannelBlock,
         {
           group,
           selectedKey,
-          onSelect: (key) => select(key === selectedKey ? null : key),
-          expanded: expanded.has(group.channel) || filtering && group.routes.length <= 12,
+          onSelect: select,
+          folded,
+          visible: folded ? [] : group.routes.slice(Math.max(0, range.start - start2), range.end - start2),
           canFold: !filtering,
-          onToggle: () => setExpanded((current) => {
-            const next = new Set(current);
-            if (next.has(group.channel)) next.delete(group.channel);
-            else next.add(group.channel);
-            return next;
-          }),
+          onToggle: () => showChannel(group.channel, start2, folded),
           live: liveChannels.has(group.channel)
         },
         group.channel
@@ -98239,11 +98407,11 @@ function RoutingPanel({
       {
         main,
         open: Boolean(active),
-        onClose: () => setSelectedKey(null),
+        onClose: close,
         persistKey: "routing",
         backLabel: "All routes",
         backTestId: "routing-drawer-back",
-        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RouteDrawer, { view: active, model, onClose: () => setSelectedKey(null) }, active.key) : null
+        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RouteDrawer, { view: active, model, delivery, onClose: close }, active.key) : null
       }
     );
   }
@@ -98278,19 +98446,27 @@ function RoutingPanel({
         className: "routing__filters",
         testId: "routing-filters",
         ariaLabel: "Filter routes",
-        search: { label: "Filter routes", value: query, onChange: setQuery, placeholder: "Route or recipient", testId: "routing-search" },
+        search: { label: "Filter routes", value: query, onChange: (value) => {
+          setQuery(value);
+          changePage(0);
+        }, placeholder: "Route or recipient", testId: "routing-search" },
         chips: failingRoutes > 0 || failingOnly ? [{
           label: "Failing",
           count: failingRoutes,
           tone: "crit",
           pressed: failingOnly,
-          onToggle: setFailingOnly,
+          onToggle: (value) => {
+            setFailingOnly(value);
+            changePage(0);
+          },
           testId: "routing-filter:failing"
         }] : [],
-        onClear: () => {
-          setQuery("");
-          setFailingOnly(false);
-        }
+        modified: failingOnly,
+        onClear: clear,
+        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "routing__pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: "Rows" }),
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RangePager, { range, label: "route rows", onChange: changePage })
+        ] }) : null
       }
     ) : null,
     /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusRow, { mode: "toast", error: hasData && error48 ? "Couldn't refresh routing (".concat(error48, ").") : null, errorTestId: "routing-error", updatedAt: updatedAtMs ?? void 0, onRetry: onRefresh }),
@@ -108391,7 +108567,7 @@ function consoleNavControls(input) {
 
 // src/lib/console-navigation.ts
 var AGENT_TARGET_KINDS = /* @__PURE__ */ new Set(["agent-chat", "identity-inspect"]);
-function sameTarget2(shown, target) {
+function sameTarget(shown, target) {
   return Boolean(shown) && shown.kind === target.kind && shown.id === target.id;
 }
 function currentTab(state) {
@@ -108402,7 +108578,7 @@ function paneShowing(state, target) {
   const tab2 = currentTab(state);
   if (!tab2) return null;
   const ids = collectConsoleDockPanelIds(tab2.layout);
-  return state.panels.find((panel) => ids.includes(panel.id) && sameTarget2(panel.target, target))?.id ?? null;
+  return state.panels.find((panel) => ids.includes(panel.id) && sameTarget(panel.target, target))?.id ?? null;
 }
 function splitNeighbour(node2, panelId) {
   if (node2.kind !== "split") return null;
@@ -108564,7 +108740,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "0fd09419606b".trim() : "";
+  const named = true ? "52eaa5480bf8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

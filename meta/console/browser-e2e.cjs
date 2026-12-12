@@ -743,7 +743,7 @@ function startMockConsoleServer(options = {}) {
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              routes: [{
+              routes: options.routingRoutes ?? [{
                 route_key: "route-control-1",
                 recipient: "identity:luka",
                 channel: "identity",
@@ -763,7 +763,7 @@ function startMockConsoleServer(options = {}) {
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              deliveries: [{
+              deliveries: options.routingDeliveries ?? [{
                 delivery_id: "delivery-control-1",
                 route_id: "route-control-1",
                 recipient: "identity:luka",
@@ -1770,6 +1770,16 @@ async function runLargeColonyProof() {
   await withWorkbench({ width: 1440, height: 900 }, {
     sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
     topologySnapshot: { nodes: agents, node_count: agents.length, mob_id: "operations" },
+    routingRoutes: agents.map((agent, i) => ({
+      route_key: "transfer-" + (i + 1), channel: "identity", recipient: agent.identity,
+      sink: "console", target_module: "meta", retry_max: 2, backoff_ms: 25, rate_limit_per_minute: 60,
+    })),
+    routingDeliveries: Array.from({ length: 16 }, (_, i) => ({
+      delivery_id: "delivery-" + i, route_id: "transfer-520", recipient: "operator-520",
+      sink: "console", target_module: "meta", status: "delivered",
+      first_attempt_ms: now - 100 - i * 1000, final_attempt_ms: now - i * 1000,
+      attempts: [{ attempt: 1, status: "delivered", backoff_ms: 0 }],
+    })),
     pendingApprovals: agents.filter((_, i) => i % 3 === 0).map((agent, i) => ({
       pending_id: "review-" + (i * 3 + 1), action_id: "approve-transfer-preview",
       action: "Approve transfer preview", actor_id: agent.identity,
@@ -1897,7 +1907,11 @@ async function runLargeColonyProof() {
     await page.keyboard.press("Escape");
     await id("topology-list-row:operator-519").locator(".cc-viz-list__select").focus();
     await page.keyboard.press("End");
-    await page.waitForFunction(() => document.activeElement?.closest("tr")?.getAttribute("aria-rowindex") === "521");
+    await page.waitForFunction(() => {
+      // The list includes channel nodes for the agents with routes.
+      const last = document.activeElement?.closest("table")?.getAttribute("aria-rowcount");
+      return Number(last) >= 521 && document.activeElement?.closest("tr")?.getAttribute("aria-rowindex") === last;
+    });
     await page.keyboard.press("Home");
     await page.waitForFunction(() => document.activeElement?.closest("tr")?.getAttribute("aria-rowindex") === "2");
     await page.setViewportSize({ width: 390, height: 812 });
@@ -1979,6 +1993,20 @@ async function runLargeColonyProof() {
     await search.press("ArrowDown");
     await page.keyboard.press("Enter");
     await waitForCard();
+
+    // The last mark in the strip is older than the first page of deliveries.
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("nav:routing").click();
+    await id("routing-fold:identity").locator("button").click();
+    await page.getByLabel("Select range of route rows").selectOption("21");
+    await page.waitForFunction(() => document.querySelectorAll("[data-route-key]").length === 16);
+    await id("routing-search").fill("transfer 520");
+    await page.waitForFunction(() => document.querySelectorAll("[data-route-key]").length === 1);
+    await page.setViewportSize({ width: 320, height: 555 });
+    await id("routing-delivery:delivery-15").press("Enter");
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "routing-drawer-delivery:delivery-15");
+    await id("routing-drawer-back").tap();
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "routing-delivery:delivery-15");
   }, { hasTouch: true });
 }
 

@@ -118,7 +118,7 @@ export function deliveryClock(ms: number): "epoch" | "runtime" {
 export function channelLabel(channel: string | undefined): string {
   const value = (channel ?? "").trim();
   if (!value || value === "*") return "Any channel";
-  return value.charAt(0).toUpperCase() + value.slice(1).replace(/[_-]+/g, " ");
+  return value.charAt(0).toUpperCase() + value.slice(1).replace(/[._-]+/g, " ");
 }
 
 /** What a recipient key names: an agent (in the directory, or a team
@@ -254,17 +254,28 @@ export function deliveryView(delivery: Delivery, summaries?: Readonly<Record<str
   };
 }
 
-function sameTarget(route: Route, delivery: Delivery): boolean {
-  return route.recipient === delivery.recipient
-    && route.sink === delivery.sink
-    && route.target_module === delivery.target_module;
+/** Real deliveries often identify a resolution rather than a route.
+ * The three-part key must not mix a recipient's sinks or modules. */
+function targetKey(target: Pick<Route, "recipient" | "sink" | "target_module">): string {
+  return JSON.stringify([target.recipient, target.sink, target.target_module]);
 }
 
-function routeStatus(delivered: number, failed: number, total: number, pending: number): { tone: ModelTone; words: string } {
-  if (total === 0) return { tone: "neutral", words: "No deliveries yet" };
-  if (failed > 0) return { tone: "crit", words: `${failed} of ${total} failed` };
-  if (pending > 0 && delivered === 0) return { tone: "info", words: `${pending} waiting` };
-  return { tone: "ok", words: `${delivered} delivered` };
+export function deliveryStatus(deliveries: readonly DeliveryView[]) {
+  let delivered = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const { outcome } of deliveries) {
+    if (outcome === "delivered") delivered++;
+    if (outcome === "failed") failed++;
+    if (outcome === "pending") pending++;
+  }
+  const total = deliveries.length;
+  const counts = { total, delivered, failed, last: deliveries[0] ?? null };
+  if (!total) return { ...counts, tone: "neutral" as const, statusWords: "No deliveries yet" };
+  if (failed) return { ...counts, tone: "crit" as const, statusWords: `${failed} of ${total} failed` };
+  if (pending) return { ...counts, tone: "info" as const, statusWords: pending === total ? `${pending} waiting` : `${pending} of ${total} waiting` };
+  if (delivered !== total) return { ...counts, tone: "neutral" as const, statusWords: `${delivered} of ${total} delivered` };
+  return { ...counts, tone: "ok" as const, statusWords: `${delivered} delivered` };
 }
 
 /**
@@ -287,7 +298,14 @@ export function buildRoutingModel(
 
   const byKey = new Map(routes.map((route) => [route.route_key, route] as const));
   const matched = new Map<string, { deliveries: DeliveryView[]; exact: number; recipient: number }>();
-  for (const route of routes) matched.set(route.route_key, { deliveries: [], exact: 0, recipient: 0 });
+  const byTarget = new Map<string, Route[]>();
+  for (const route of routes) {
+    const key = targetKey(route);
+    const same = byTarget.get(key);
+    if (same) same.push(route);
+    else byTarget.set(key, [route]);
+    matched.set(route.route_key, { deliveries: [], exact: 0, recipient: 0 });
+  }
   const unmatched: DeliveryView[] = [];
   for (const view of deliveries) {
     const exact = byKey.get(view.delivery.route_id);
@@ -297,8 +315,8 @@ export function buildRoutingModel(
       slot.exact += 1;
       continue;
     }
-    const candidates = routes.filter((route) => sameTarget(route, view.delivery));
-    if (!candidates.length) {
+    const candidates = byTarget.get(targetKey(view.delivery));
+    if (!candidates) {
       unmatched.push(view);
       continue;
     }
@@ -311,11 +329,6 @@ export function buildRoutingModel(
 
   const routeViews: RouteView[] = routes.map((route) => {
     const slot = matched.get(route.route_key)!;
-    const delivered = slot.deliveries.filter((view) => view.outcome === "delivered").length;
-    const failed = slot.deliveries.filter((view) => view.outcome === "failed").length;
-    const pending = slot.deliveries.filter((view) => view.outcome === "pending").length;
-    const total = slot.deliveries.length;
-    const status = routeStatus(delivered, failed, total, pending);
     return {
       route,
       key: route.route_key,
@@ -324,16 +337,10 @@ export function buildRoutingModel(
       recipientKind: recipientKind(route.recipient, route.sink, isAgent),
       deliveries: slot.deliveries,
       match: slot.recipient > 0 ? "recipient" : slot.exact > 0 ? "exact" : null,
-      sharedWith: routes
-        .filter((other) => other.route_key !== route.route_key && other.recipient === route.recipient
-          && other.sink === route.sink && other.target_module === route.target_module)
-        .map((other) => other.route_key),
-      delivered,
-      failed,
-      total,
-      last: slot.deliveries[0] ?? null,
-      tone: status.tone,
-      statusWords: status.words,
+      sharedWith: byTarget.get(targetKey(route))!
+        .filter(other => other.route_key !== route.route_key)
+        .map(other => other.route_key),
+      ...deliveryStatus(slot.deliveries),
     };
   });
 
@@ -358,8 +365,8 @@ export function buildRoutingModel(
   const times = deliveries.map((view) => view.at).filter((at) => at > 0);
   let window: RoutingModel["window"] = null;
   if (times.length) {
-    const start = Math.min(...times);
-    const end = Math.max(...times);
+    const start = times[times.length - 1];
+    const end = times[0];
     // A quiet span still draws its marks apart: pad by 2 % (at least 1 s).
     const pad = Math.max(1000, (end - start) * 0.02);
     window = { start: start - pad, end: end + pad, clock: deliveryClock(end) };

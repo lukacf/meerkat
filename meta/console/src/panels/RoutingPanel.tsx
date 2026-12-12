@@ -10,6 +10,7 @@ import {
   DrawerSection,
   EmptyState,
   FilterBar,
+  FilterChip,
   IconButton,
   KeyValueList,
   KitGlyph,
@@ -32,10 +33,14 @@ import {
   type DotStripItem,
   type SummaryFact,
 } from "../../../packages/console-components/src/panel-kit";
+import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
+import { filterWords } from "./record-pages";
 import { useNavigationFocus } from "../lib/navigation-focus";
 import {
   STRIP_DELIVERIES,
   buildRoutingModel,
+  deliveryStatus,
   failureSentence,
   runtimeOffsetWords,
   type ChannelGroup,
@@ -46,6 +51,24 @@ import {
 } from "./routing-model";
 
 export { deliverySummaries } from "./routing-model";
+
+const ROUTE_PAGE_SIZE = 24;
+const DELIVERY_PAGE_SIZE = 12;
+
+/** A collapsed channel occupies a single row. Page the rows that people
+ * can see after filtering and folding, keeping each channel's full counts. */
+function routeSections(groups: ChannelGroup[], expanded: ReadonlySet<string>, filtering: boolean) {
+  let total = 0;
+  const sections = groups.map(group => {
+    const folded = group.foldable && !filtering && !expanded.has(group.channel);
+    const start = total;
+    total += folded ? 1 : group.routes.length;
+    return { group, folded, start, end: total };
+  });
+  return { sections, total };
+}
+
+type RouteSelect = (key: string, deliveryId?: string) => void;
 
 interface RoutingPanelProps {
   data: RoutingSectionView;
@@ -228,7 +251,7 @@ function DeliveryStrip({
   recipientName: string;
   testId: string;
   testIdPrefix?: string;
-  onSelect?: () => void;
+  onSelect?: (id: string) => void;
   /** The deliveries were matched by recipient, not by the route's key. */
   matched?: boolean;
 }): React.JSX.Element {
@@ -256,12 +279,12 @@ function DeliveryStrip({
       height={16}
       markSize={6}
       label={label}
-      onSelect={onSelect ? () => onSelect() : undefined}
+      onSelect={onSelect ? item => onSelect(item.id) : undefined}
     />
   );
 }
 
-function RouteStatus({ view }: { view: RouteView }): React.JSX.Element {
+function RouteStatus({ view }: { view: Pick<RouteView, "tone" | "total" | "statusWords" | "last"> }): React.JSX.Element {
   return (
     <span className="routing-flow__status" data-tone={view.tone}>
       <span className="routing-flow__status-words">
@@ -281,7 +304,7 @@ function RouteRow({
 }: {
   view: RouteView;
   selected: boolean;
-  onSelect: (key: string) => void;
+  onSelect: RouteSelect;
   /** Not the first route of its channel: the channel is drawn once. */
   continued?: boolean;
 }): React.JSX.Element {
@@ -297,7 +320,7 @@ function RouteRow({
       data-state={failing ? "failing" : view.total ? "delivering" : "quiet"}
       onClick={(event) => {
         const target = event.target as Element | null;
-        if (target?.closest?.("a, button, input, select, textarea, summary, [role='button']")) return;
+        if (target?.closest?.("a, button, input, select, textarea, summary, .cc-dots.is-selectable, [role='button']")) return;
         onSelect(view.key);
       }}
     >
@@ -312,7 +335,7 @@ function RouteRow({
           title={routeKeysTitle(view.route)}
           onClick={() => onSelect(view.key)}
         >
-          {view.key}
+          <NumberedName>{view.key}</NumberedName>
         </button>
       </span>
       <Connector className="routing-flow__edge--out" failing={failing} chevron />
@@ -325,11 +348,29 @@ function RouteRow({
         testId={`routing-dots:${view.key}`}
         testIdPrefix="routing-delivery"
         matched={view.match === "recipient"}
-        onSelect={() => onSelect(view.key)}
+        onSelect={id => onSelect(view.key, id)}
       />
       <RouteStatus view={view} />
     </div>
   );
+}
+
+function foldedSummary(group: ChannelGroup) {
+  const agents = new Map<string, RouteView>();
+  const recipients = new Set<string>();
+  const seen = new Map<string, DeliveryView>();
+  for (const view of group.routes) {
+    const recipient = view.route.recipient;
+    recipients.add(recipient);
+    if (view.recipientKind === "agent") agents.set(recipient, view);
+    // A delivery matched by recipient can belong to multiple routes.
+    for (const delivery of view.deliveries) seen.set(delivery.id, delivery);
+  }
+  const deliveries = [...seen.values()].sort((a, b) => b.at - a.at);
+  const words = agents.size === recipients.size
+    ? plural(agents.size, "agent") + (agents.size === group.routes.length ? ", one route each" : "")
+    : plural(recipients.size, "recipient");
+  return { agents: [...agents.values()].slice(0, 4), words, deliveries, status: deliveryStatus(deliveries) };
 }
 
 /** One channel's routes. A channel with many routes (one per agent) folds
@@ -338,62 +379,55 @@ function ChannelBlock({
   group,
   selectedKey,
   onSelect,
-  expanded,
+  folded,
+  visible,
   canFold,
   onToggle,
   live,
 }: {
   group: ChannelGroup;
   selectedKey: string | null;
-  onSelect: (key: string) => void;
-  expanded: boolean;
+  onSelect: RouteSelect;
+  folded: boolean;
+  visible: RouteView[];
   /** The fold control shows (not while a filter opens the channel). */
   canFold: boolean;
   onToggle: () => void;
   live: boolean;
 }): React.JSX.Element {
   const nameOf = useRecipientName();
-  const folded = group.foldable && !expanded;
-  const agents = group.routes.filter((view) => view.recipientKind === "agent");
-  // A delivery matched by recipient can belong to two routes of a channel:
-  // the folded row counts it once.
-  const seen = new Set<string>();
-  const deliveries: DeliveryView[] = [];
-  for (const view of group.routes) {
-    for (const delivery of view.deliveries) {
-      if (seen.has(delivery.id)) continue;
-      seen.add(delivery.id);
-      deliveries.push(delivery);
-    }
-  }
-  deliveries.sort((a, b) => b.at - a.at);
-  const failed = deliveries.filter((delivery) => delivery.outcome === "failed").length;
-  const total = deliveries.length;
-  const recipientsWords = agents.length === group.routes.length
-    ? `${plural(agents.length, "agent")}, one route each`
-    : plural(group.routes.length, "recipient");
-  const foldedView: RouteView | null = folded ? {
-    ...group.routes[0],
-    key: `fold:${group.channel}`,
-    deliveries,
-    total,
-    failed,
-    delivered: deliveries.filter((delivery) => delivery.outcome === "delivered").length,
-    last: deliveries[0] ?? null,
-  } : null;
+  const summary = React.useMemo(() => folded ? foldedSummary(group) : null, [folded, group]);
+  const collapsible = group.foldable && !folded && canFold;
   return (
     <div
-      className={cx("routing-flow__group", folded && "is-folded", group.routes.length > 1 && !folded && "is-fan")}
+      className={cx("routing-flow__group", folded && "is-folded", visible.length > 1 && !folded && "is-fan")}
+      data-channel={group.channel}
       data-testid={`routing-channel:${group.channel}`}
     >
-      <div className="routing-flow__channel" aria-hidden="true">
+      <div className="routing-flow__channel" aria-hidden={collapsible ? undefined : true}>
         <ChannelMark active={live} />
-        <span className="routing-flow__channel-label">{group.label}</span>
+        {collapsible ? (
+          <button type="button" className="routing-flow__collapse" aria-expanded
+            aria-label={`Fold the ${plural(group.routes.length, "route")} of ${group.label}`}
+            title={`Fold ${group.label}`} onClick={onToggle}>
+            <span className="routing-flow__channel-label">{group.label}</span>
+            <KitGlyph name="collapse" />
+          </button>
+        ) : (
+          <span className="routing-flow__channel-label" title={group.label}>{group.label}</span>
+        )}
         <span className="routing-flow__channel-edge" />
       </div>
       <div className="routing-flow__routes" role="list" aria-label={`${group.label}: ${plural(group.routes.length, "route")}`}>
-        {foldedView ? (
-          <div role="listitem" className={cx("routing-flow__row", "routing-flow__row--folded", failed > 0 && "is-failing")} data-testid={`routing-fold:${group.channel}`}>
+        {summary ? (
+          <div
+            role="listitem"
+            className={cx("routing-flow__row", "routing-flow__row--folded", summary.status.failed > 0 && "is-failing")}
+            data-testid={`routing-fold:${group.channel}`}
+            onClick={event => {
+              if (!(event.target as Element).closest("button")) onToggle();
+            }}
+          >
             <Connector className="routing-flow__edge--in" />
             <span className="routing-flow__route">
               <span className="cc-visually-hidden">{`From ${group.label}: `}</span>
@@ -408,25 +442,25 @@ function ChannelBlock({
                 {plural(group.routes.length, "route")}
               </button>
             </span>
-            <Connector className="routing-flow__edge--out" failing={failed > 0} chevron />
+            <Connector className="routing-flow__edge--out" failing={summary.status.failed > 0} chevron />
             <span className="routing-flow__recipient routing-flow__recipient--many">
               <span className="cc-visually-hidden">Delivers to </span>
               <span className="routing-flow__avatars" aria-hidden="true">
-                {agents.slice(0, 4).map((view) => (
+                {summary.agents.map((view) => (
                   <AgentAvatar key={view.key} name={nameOf(view)} size={18} />
                 ))}
               </span>
-              <span className="routing-flow__many-words">{recipientsWords}</span>
+              <span className="routing-flow__many-words">{summary.words}</span>
             </span>
             <DeliveryStrip
-              deliveries={deliveries}
-              recipientName={recipientsWords}
-              testId={`routing-dots:${foldedView.key}`}
+              deliveries={summary.deliveries}
+              recipientName={summary.words}
+              testId={`routing-dots:fold:${group.channel}`}
             />
-            <RouteStatus view={{ ...foldedView, tone: failed ? "crit" : total ? "ok" : "neutral", statusWords: failed ? `${failed} of ${total} failed` : total ? `${total} delivered` : "No deliveries yet" }} />
+            <RouteStatus view={summary.status} />
           </div>
         ) : (
-          group.routes.map((view, index) => (
+          visible.map((view, index) => (
             <RouteRow
               key={view.key}
               view={view}
@@ -437,13 +471,6 @@ function ChannelBlock({
           ))
         )}
       </div>
-      {group.foldable && expanded && canFold ? (
-        <div className="routing-flow__fold-row">
-          <Button size="sm" variant="ghost" aria-expanded onClick={onToggle} icon={<KitGlyph name="collapse" />}>
-            {`Fold the ${plural(group.routes.length, "route")} of ${group.label}`}
-          </Button>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -451,15 +478,45 @@ function ChannelBlock({
 function RouteDrawer({
   view,
   model,
+  delivery,
   onClose,
 }: {
   view: RouteView;
   model: RoutingModel;
+  delivery: { id: string } | null;
   onClose: () => void;
 }): React.JSX.Element {
   const nameOf = useRecipientName();
   const recipientName = nameOf(view);
   const route = view.route;
+  const [deliveryPage, setDeliveryPage] = React.useState(0);
+  const [failuresOnly, setFailuresOnly] = React.useState(false);
+  const [highlighted, setHighlighted] = React.useState<string>();
+  const deliveries = failuresOnly ? view.deliveries.filter(item => item.outcome === "failed") : view.deliveries;
+  const range = pageRange(deliveries.length, DELIVERY_PAGE_SIZE, deliveryPage);
+  const selected = React.useRef<HTMLLIElement>(null);
+  const reveal = React.useRef<string | null>(null);
+  const lastRequest = React.useRef<{ id: string } | null>(null);
+  React.useLayoutEffect(() => {
+    if (!delivery || lastRequest.current === delivery) return;
+    const index = view.deliveries.findIndex(item => item.id === delivery.id);
+    if (index < 0) return;
+    lastRequest.current = delivery;
+    reveal.current = delivery.id;
+    setHighlighted(delivery.id);
+    setFailuresOnly(false);
+    setDeliveryPage(Math.floor(index / DELIVERY_PAGE_SIZE));
+  }, [delivery, view.deliveries]);
+  React.useLayoutEffect(() => {
+    if (!selected.current || reveal.current !== highlighted) return;
+    selected.current.scrollIntoView?.({ block: "nearest" });
+    selected.current.focus({ preventScroll: true });
+    reveal.current = null;
+  });
+  const changePage = (page: number) => {
+    setHighlighted(undefined);
+    setDeliveryPage(page);
+  };
   const policy = [
     { key: "retries", label: "Retries", value: retriesWords(route.retry_max) },
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
@@ -516,16 +573,26 @@ function RouteDrawer({
             {view.sharedWith.length ? `, which ${plural(view.sharedWith.length, "other route")} also reaches` : ""}.
           </p>
         ) : null}
-        {view.total === 0 ? (
-          <EmptyState inline title="No recent deliveries for this route" />
+        {view.total > DELIVERY_PAGE_SIZE || failuresOnly ? (
+          <div className="routing__delivery-controls">
+            {view.failed || failuresOnly ? (
+              <FilterChip label="Failed" tone="crit" count={view.failed} pressed={failuresOnly}
+                onToggle={value => { setFailuresOnly(value); changePage(0); }}
+                testId="routing-deliveries-failed" />
+            ) : null}
+            <RangePager range={range} label="deliveries" onChange={changePage} />
+          </div>
+        ) : null}
+        {deliveries.length === 0 ? (
+          <EmptyState inline title={failuresOnly ? "No failed deliveries." : "No recent deliveries for this route"} />
         ) : (
           <ul className="routing__deliveries" aria-label={`Recent deliveries to ${recipientName}`}>
-            {view.deliveries.slice(0, 12).map((delivery) => (
-              <DeliveryRow key={delivery.id} delivery={delivery} recipientName={recipientName} />
+            {deliveries.slice(range.start, range.end).map(item => (
+              <DeliveryRow key={item.id} delivery={item} recipientName={recipientName}
+                selectedRef={item.id === highlighted ? selected : undefined} />
             ))}
           </ul>
         )}
-        {view.total > 12 ? <p className="routing__quiet">{`Showing the newest 12 of ${view.total}.`}</p> : null}
       </DrawerSection>
       {model.window && model.window.clock === "runtime" ? (
         <p className="routing__quiet routing__clock-note">Delivery times count from when the runtime started.</p>
@@ -534,11 +601,18 @@ function RouteDrawer({
   );
 }
 
-function DeliveryRow({ delivery, recipientName }: { delivery: DeliveryView; recipientName: string }): React.JSX.Element {
+function DeliveryRow({ delivery, recipientName, selectedRef }: {
+  delivery: DeliveryView;
+  recipientName: string;
+  selectedRef?: React.RefObject<HTMLLIElement | null>;
+}): React.JSX.Element {
   const failed = delivery.outcome === "failed";
   const hover = joinMeta(deliveryTimeWords(delivery), `Delivery ${delivery.id}`);
   return (
     <li
+      ref={selectedRef}
+      tabIndex={selectedRef ? -1 : undefined}
+      aria-current={selectedRef ? "true" : undefined}
       className={cx("routing__delivery", failed && "is-failed")}
       data-testid={`routing-drawer-delivery:${delivery.id}`}
       data-outcome={delivery.outcome}
@@ -599,38 +673,103 @@ export function RoutingPanel({
   );
 
   const needle = query.trim().toLowerCase();
-  const matches = React.useCallback((view: RouteView) => {
-    if (failingOnly && view.failed === 0) return false;
-    if (!needle) return true;
-    return [view.key, view.route.recipient, nameOf(view), view.channelLabel, view.route.sink, view.route.target_module]
-      .some((value) => value.toLowerCase().includes(needle));
-  }, [failingOnly, needle, nameOf]);
-  const groups = React.useMemo(
-    () => model.groups
-      .map((group) => ({ ...group, routes: group.routes.filter(matches) }))
-      .filter((group) => group.routes.length > 0),
-    [model.groups, matches],
-  );
-  const shownRoutes = groups.reduce((sum, group) => sum + group.routes.length, 0);
   const filtering = Boolean(needle) || failingOnly;
-  const failingRoutes = model.routes.filter((view) => view.failed > 0).length;
-
-  const active = selectedKey ? model.routes.find((view) => view.key === selectedKey) ?? null : null;
-  const select = React.useCallback((key: string | null) => {
-    setSelectedKey(key);
-    if (!key) return;
-    const group = model.groups.find((candidate) => candidate.routes.some((view) => view.key === key));
-    if (group?.foldable) setExpanded((current) => (current.has(group.channel) ? current : new Set([...current, group.channel])));
-  }, [model.groups]);
-
-  // Another panel asked to show a route (a name linked to it).
-  useNavigationFocus("route", (key) => {
-    select(key);
-    requestAnimationFrame(() => {
-      Array.from(flowRef.current?.querySelectorAll<HTMLElement>("[data-route-key]") ?? [])
-        .find((row) => row.dataset.routeKey === key)
-        ?.scrollIntoView?.({ block: "nearest" });
+  const groups = React.useMemo(() => {
+    if (!filtering) return model.groups;
+    return model.groups.flatMap(group => {
+      const eligible = failingOnly ? group.routes.filter(view => view.failed > 0) : group.routes;
+      const routes = filterWords(eligible, needle, view => [
+        view.key, view.route.recipient, nameOf(view), view.channel, view.channelLabel, view.route.sink, view.route.target_module,
+      ].join(" "));
+      return routes.length ? [{ ...group, routes: [...routes] }] : [];
     });
+  }, [model.groups, filtering, failingOnly, needle, nameOf]);
+  const shownRoutes = groups.reduce((sum, group) => sum + group.routes.length, 0);
+  const failingRoutes = model.routes.filter(view => view.failed > 0).length;
+  const [page, setPage] = React.useState(0);
+  const [delivery, setDelivery] = React.useState<{ id: string } | null>(null);
+  const [linked, setLinked] = React.useState<string | null>(null);
+  const focusChannel = React.useRef<string | null>(null);
+  const returning = React.useRef<string | null>(null);
+  const { sections, total } = React.useMemo(
+    () => routeSections(groups, expanded, filtering), [groups, expanded, filtering],
+  );
+  const range = pageRange(total, ROUTE_PAGE_SIZE, page);
+  const active = selectedKey ? model.routes.find(view => view.key === selectedKey) ?? null : null;
+  const close = () => {
+    returning.current = selectedKey;
+    setLinked(null);
+    setSelectedKey(null);
+    setDelivery(null);
+  };
+  const changePage = (index: number) => {
+    setLinked(null);
+    setSelectedKey(null);
+    setDelivery(null);
+    setPage(index);
+    const scroller = flowRef.current?.parentElement;
+    if (scroller) scroller.scrollTop = 0;
+  };
+  function showChannel(channel: string, start: number, open: boolean) {
+    focusChannel.current = channel;
+    setPage(Math.floor(start / ROUTE_PAGE_SIZE));
+    setExpanded(current => {
+      const next = new Set(current);
+      if (open) next.add(channel);
+      else next.delete(channel);
+      return next;
+    });
+    if (!open && active && (active.channel || "*") === channel) close();
+  }
+  const select: RouteSelect = (key, id) => {
+    if (key === selectedKey && !id) { close(); return; }
+    setLinked(null);
+    setSelectedKey(key);
+    setDelivery(id ? { id } : null);
+  };
+  const clear = () => { setQuery(""); setFailingOnly(false); changePage(0); };
+
+  // A signal can link to a route before the first read, under a folded
+  // channel, outside the current page or behind an unrelated filter.
+  useNavigationFocus("route", key => {
+    clear();
+    setSelectedKey(key);
+    setLinked(key);
+  });
+  React.useLayoutEffect(() => {
+    if (!linked || !active) return;
+    const owner = sections.find(section => section.group.channel === (active.channel || "*"));
+    if (!owner) return;
+    if (owner.folded) {
+      setExpanded(current => new Set([...current, owner.group.channel]));
+      return;
+    }
+    const index = owner.start + owner.group.routes.indexOf(active);
+    if (index < range.start || index >= range.end) {
+      setPage(Math.floor(index / ROUTE_PAGE_SIZE));
+      return;
+    }
+    const row = Array.from(flowRef.current?.querySelectorAll<HTMLElement>("[data-route-key]") ?? [])
+      .find(node => node.dataset.routeKey === linked);
+    row?.scrollIntoView?.({ block: "nearest" });
+    setLinked(null);
+  }, [linked, active, sections, range.start, range.end]);
+  React.useLayoutEffect(() => {
+    const flow = flowRef.current;
+    if (!flow) return;
+    let target: HTMLElement | null | undefined;
+    if (focusChannel.current) {
+      const owner = Array.from(flow.querySelectorAll<HTMLElement>("[data-channel]"))
+        .find(node => node.dataset.channel === focusChannel.current);
+      target = owner?.querySelector<HTMLElement>(".routing-flow__collapse, .routing-flow__fold-button");
+      focusChannel.current = null;
+    } else if (returning.current && flow.ownerDocument.activeElement === flow.ownerDocument.body) {
+      target = Array.from(flow.querySelectorAll<HTMLElement>("[data-route-key]"))
+        .find(node => node.dataset.routeKey === returning.current)?.querySelector(".routing-flow__route-button");
+    }
+    returning.current = null;
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest" });
   });
 
   const hasData = model.routes.length > 0 || model.deliveries.length > 0;
@@ -721,26 +860,23 @@ export function RoutingPanel({
             kind="filtered"
             illustration="search"
             title={needle ? `No routes match "${query.trim()}"${failingOnly ? " and Failing" : ""}` : "No route is failing"}
-            action={<Button size="sm" onClick={() => { setQuery(""); setFailingOnly(false); }}>Clear filters</Button>}
+            action={<Button size="sm" onClick={clear}>Clear filters</Button>}
           />
         ) : (
-          groups.map((group) => (
-            <ChannelBlock
-              key={group.channel}
-              group={group}
-              selectedKey={selectedKey}
-              onSelect={(key) => select(key === selectedKey ? null : key)}
-              expanded={expanded.has(group.channel) || (filtering && group.routes.length <= 12)}
-              canFold={!filtering}
-              onToggle={() => setExpanded((current) => {
-                const next = new Set(current);
-                if (next.has(group.channel)) next.delete(group.channel);
-                else next.add(group.channel);
-                return next;
-              })}
-              live={liveChannels.has(group.channel)}
-            />
-          ))
+          sections.filter(section => section.start < range.end && section.end > range.start)
+            .map(({ group, start, folded }) => (
+              <ChannelBlock
+                key={group.channel}
+                group={group}
+                selectedKey={selectedKey}
+                onSelect={select}
+                folded={folded}
+                visible={folded ? [] : group.routes.slice(Math.max(0, range.start - start), range.end - start)}
+                canFold={!filtering}
+                onToggle={() => showChannel(group.channel, start, folded)}
+                live={liveChannels.has(group.channel)}
+              />
+            ))
         )}
         {!filtering ? <UnmatchedBlock deliveries={model.unmatched} /> : null}
         {model.approximate || model.window?.clock === "runtime" ? (
@@ -757,11 +893,11 @@ export function RoutingPanel({
       <DrawerLayout
         main={main}
         open={Boolean(active)}
-        onClose={() => setSelectedKey(null)}
+        onClose={close}
         persistKey="routing"
         backLabel="All routes"
         backTestId="routing-drawer-back"
-        drawer={active ? <RouteDrawer key={active.key} view={active} model={model} onClose={() => setSelectedKey(null)} /> : null}
+        drawer={active ? <RouteDrawer key={active.key} view={active} model={model} delivery={delivery} onClose={close} /> : null}
       />
     );
   }
@@ -794,17 +930,25 @@ export function RoutingPanel({
           className="routing__filters"
           testId="routing-filters"
           ariaLabel="Filter routes"
-          search={{ label: "Filter routes", value: query, onChange: setQuery, placeholder: "Route or recipient", testId: "routing-search" }}
+          search={{ label: "Filter routes", value: query, onChange: value => { setQuery(value); changePage(0); }, placeholder: "Route or recipient", testId: "routing-search" }}
           chips={failingRoutes > 0 || failingOnly ? [{
             label: "Failing",
             count: failingRoutes,
             tone: "crit",
             pressed: failingOnly,
-            onToggle: setFailingOnly,
+            onToggle: value => { setFailingOnly(value); changePage(0); },
             testId: "routing-filter:failing",
           }] : []}
-          onClear={() => { setQuery(""); setFailingOnly(false); }}
-        />
+          modified={failingOnly}
+          onClear={clear}
+        >
+          {range.total > 1 ? (
+            <div className="routing__pages">
+              <span>Rows</span>
+              <RangePager range={range} label="route rows" onChange={changePage} />
+            </div>
+          ) : null}
+        </FilterBar>
       ) : null}
       <StatusRow mode="toast" error={hasData && error ? `Couldn't refresh routing (${error}).` : null} errorTestId="routing-error" updatedAt={updatedAtMs ?? undefined} onRetry={onRefresh} />
       <div className="routing__body">{body}</div>

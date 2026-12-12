@@ -745,6 +745,29 @@ them.
 - RPC and Mob recovery controls verify that invalid host-constructed
   finite-routing state is refused and valid recovery remains accepted.
 
+- The model catalog states the default model of each OpenAI route, and a
+  session that names no model takes the default of the route that serves it.
+  `meerkat_models::openai_route_default_model` answers per backend kind (the
+  public API, Azure OpenAI, the ChatGPT backend, GitHub Copilot), with no
+  wildcard arm, and `meerkat_models::route_default_model` answers for a
+  provider and a backend profile's kind (`None` where the provider's catalog
+  default applies). The create-session resolver reads it where it takes a
+  catalog default: from the backend of the auth binding the request names
+  or, when the request names none, from the route the session's build tries
+  first, asked of the build's own candidates. The new
+  `meerkat::resolve_create_session_model_in_realm` takes the session's realm
+  for that read, and `resolve_create_session_model` reads the reserved
+  `global` realm; `rkat run`, REST, JSON-RPC, the MCP server and Connect
+  pass the realm the session is built in. The fallback web search helper
+  takes the default of the route it runs on, `rkat auth login openai` and
+  `rkat auth login copilot` write their route's default into the binding
+  they create, and Connect's Copilot setup writes it into the OpenAI route
+  it creates beside a chosen route of another provider. A binding's own
+  `default_model`, `[agent] model`, `[models] openai` and an explicit model
+  are read before any of this, as before. Every OpenAI route states
+  `gpt-6-astra` here, which is also the catalog default, so no session's
+  model changes with this entry.
+
 ### Changed
 
 - The private TLC exclusivity renderer now selects one in-domain representative

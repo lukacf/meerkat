@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use meerkat::{
     AgentFactory, CreateSessionModelResolutionRequest, FactoryAgentBuilder,
     PersistentSessionService, Session, SystemPromptOverride,
-    build_persistent_service_with_runtime_adapter, resolve_create_session_model,
+    build_persistent_service_with_runtime_adapter,
     surface::{
         PersistentRuntimeExecutor, materialize_session_with_reserved_admission_and_actor_slot,
     },
@@ -491,8 +491,9 @@ impl ConnectSession {
             .model
             .auth_binding
             .or(options.build.auth_binding.clone());
-        let model = resolve_create_session_model(&config, options.model)
-            .map_err(|e| ConnectError::native("resolve setup model", e))?;
+        let model =
+            crate::realm::resolve_session_model(&config, &storage.locator.realm, options.model)
+                .map_err(|e| ConnectError::native("resolve setup model", e))?;
         options.build.realm_id = Some(storage.locator.realm.clone());
         options.build.provider = Some(model.provider);
         if let Some(binding) = model.auth_binding {

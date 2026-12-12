@@ -108,8 +108,12 @@ async fn current(
     if actual != *target {
         return Err(invalid("Provider target changed; restart selection"));
     }
-    let selected = resolve_create_session_model(&startup.config, request.clone())
-        .map_err(|e| ConnectError::native("Revalidate provider model", e))?;
+    let selected = crate::realm::resolve_session_model(
+        &startup.config,
+        &startup.storage.locator.realm,
+        request.clone(),
+    )
+    .map_err(|e| ConnectError::native("Revalidate provider model", e))?;
     if request.model.as_ref() != Some(&selected.model)
         || request.provider != Some(selected.provider)
         || selected.auth_binding.as_ref() != Some(&target.auth_binding)

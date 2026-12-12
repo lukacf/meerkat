@@ -32,8 +32,12 @@ async fn refresh_choice(startup: &mut SessionStartup, choice: &Choice) -> Result
     let config = crate::realm::read_config(&startup.storage).await?;
     let target = resolve_explicit_auth_binding_target(&config, &choice.target.auth_binding)
         .map_err(|error| ConnectError::native("Refresh reviewed credential owner", error))?;
-    let resolution = resolve_create_session_model(&config, choice.request.clone())
-        .map_err(|error| ConnectError::native("Refresh reviewed provider model", error))?;
+    let resolution = crate::realm::resolve_session_model(
+        &config,
+        &startup.storage.locator.realm,
+        choice.request.clone(),
+    )
+    .map_err(|error| ConnectError::native("Refresh reviewed provider model", error))?;
     if target != choice.target || resolution != choice.resolution {
         return Err(ConnectError::InvalidInput(
             "The reviewed native provider target or model changed. Review provider setup again; any completed credential operation remains saved.".into(),
@@ -68,7 +72,11 @@ pub(crate) async fn present(
             auth_binding: Some(reference.clone()),
             ..Default::default()
         };
-        let selected = match resolve_create_session_model(&startup.config, request.clone()) {
+        let selected = match crate::realm::resolve_session_model(
+            &startup.config,
+            &startup.storage.locator.realm,
+            request.clone(),
+        ) {
             // Core's account affinity runs a shared credential account's route
             // of the model's family; this target's session would not run on it.
             Ok(selected) if selected.auth_binding.as_ref() != Some(&reference) => continue,

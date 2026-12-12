@@ -285,19 +285,41 @@ fn parse_provider_param(provider: &str) -> Result<Provider, String> {
     })
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_rpc_create_session_model(
     config: &meerkat_core::Config,
     model: Option<String>,
     provider: Option<Provider>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider,
             auth_binding,
         },
+        realm,
+    )
+}
+
+/// Resolve a create's model for a session of this runtime's realm.
+fn resolve_rpc_create_session_model_for_runtime(
+    runtime: &crate::session_runtime::SessionRuntime,
+    config: &meerkat_core::Config,
+    model: Option<String>,
+    provider: Option<Provider>,
+    auth_binding: Option<meerkat_core::AuthBindingRef>,
+) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
+    resolve_rpc_create_session_model(
+        config,
+        model,
+        provider,
+        auth_binding,
+        runtime.realm_id().as_ref(),
     )
 }
 
@@ -675,7 +697,8 @@ pub(crate) async fn create_session_with_params_on_route_and_configured_mcp(
     // Reconstruct server-owned binding provenance before the shared resolver;
     // clients carry only realm/binding/profile atoms.
     let auth_binding = params.auth_binding.clone().map(Into::into);
-    let model_resolution = match resolve_rpc_create_session_model(
+    let model_resolution = match resolve_rpc_create_session_model_for_runtime(
+        &runtime,
         &effective_config,
         params.model.clone(),
         provider,
@@ -1215,9 +1238,10 @@ mod tests {
     use super::{
         ATIF_EXPORT_MAX_EVENTS, AtifExportBounds, AtifExportBudget, AtifExportRefusal,
         CreateSessionResult, create_session_model_resolution_error_code,
-        resolve_rpc_create_session_model,
+        resolve_rpc_create_session_model, resolve_rpc_create_session_model_for_runtime,
     };
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn test_bounds(max_events: usize) -> AtifExportBounds {
         AtifExportBounds {
@@ -1544,6 +1568,76 @@ mod tests {
         assert!(err.contains("provider-shaped-cache-key"));
     }
 
+    /// A runtime in the realm `team`, whose only OpenAI binding is a GitHub
+    /// Copilot route while the reserved `global` realm holds no route: a
+    /// create that names no model takes the Copilot route's default, the
+    /// model a create that names that route takes.
+    #[tokio::test]
+    async fn rpc_create_session_resolution_reads_the_runtime_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let blob_store: Arc<dyn meerkat_core::BlobStore> =
+            Arc::new(meerkat_store::MemoryBlobStore::new());
+        let runtime = crate::session_runtime::SessionRuntime::new(
+            meerkat::AgentFactory::new(temp.path().join("sessions")),
+            meerkat_core::Config::default(),
+            10,
+            meerkat::PersistenceBundle::new(
+                store,
+                Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+                blob_store,
+            )
+            .expect("construct runtime authority"),
+            crate::router::NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime");
+        let team = meerkat_core::RealmId::parse("team").unwrap();
+        runtime.set_realm_context(Some(team.clone()), None, None);
+
+        let config = meerkat_core::Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let named = resolve_rpc_create_session_model_for_runtime(
+            &runtime,
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: team,
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+        )
+        .expect("a create that names the route resolves");
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+        let unnamed =
+            resolve_rpc_create_session_model_for_runtime(&runtime, &config, None, None, None)
+                .expect("a create that names nothing resolves");
+        assert_eq!(unnamed.model, named.model);
+        assert_eq!(unnamed.provider, meerkat_core::Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+    }
+
     fn inherited_gemini_binding() -> (meerkat_core::Config, meerkat_core::AuthBindingRef) {
         let mut config = meerkat_core::Config::default();
         let mut global = meerkat_core::RealmConfigSection::default();
@@ -1601,7 +1695,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_rpc_create_session_model(&config, None, None, None)
+        let resolved = resolve_rpc_create_session_model(&config, None, None, None, None)
             .expect("RPC lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -1610,7 +1704,7 @@ mod tests {
     #[test]
     fn rpc_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = inherited_gemini_binding();
-        let resolved = resolve_rpc_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_rpc_create_session_model(&config, None, None, Some(binding), None)
             .expect("RPC resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -1627,6 +1721,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 

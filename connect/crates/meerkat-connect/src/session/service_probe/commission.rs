@@ -209,8 +209,12 @@ impl Closed {
         admission.enter().map_err(|_| contract::unavailable())?;
         let mut config = crate::realm::read_config(&self.0.storage).await?;
         config.tools.mcp_servers = vec![selected.config.clone()];
-        let model = meerkat::resolve_create_session_model(&config, self.0.model.clone())
-            .map_err(|_| contract::unavailable())?;
+        let model = crate::realm::resolve_session_model(
+            &config,
+            &self.0.storage.locator.realm,
+            self.0.model.clone(),
+        )
+        .map_err(|_| contract::unavailable())?;
         let build = meerkat_core::SessionBuildOptions {
             realm_id: Some(self.0.storage.locator.realm.clone()),
             provider: Some(model.provider),

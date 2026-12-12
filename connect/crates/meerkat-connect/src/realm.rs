@@ -144,6 +144,115 @@ pub(crate) fn own_config_runtime(
     ))
 }
 
+/// Resolve a session's model for a session of `realm`, the realm its build
+/// then runs in. Where the request names no model and no auth binding, the
+/// route that realm's chain serves the session on states the default
+/// (`meerkat::resolve_create_session_model_in_realm`); a request that names
+/// an auth binding is resolved by that binding alone. Every model resolution
+/// of this crate goes through here, so that none reads the routes of the
+/// reserved `global` realm for a session of another realm.
+pub(crate) fn resolve_session_model(
+    config: &Config,
+    realm: &meerkat_core::RealmId,
+    request: meerkat::CreateSessionModelResolutionRequest,
+) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
+    meerkat::resolve_create_session_model_in_realm(config, request, Some(realm))
+}
+
+#[cfg(test)]
+mod session_model_tests {
+    use super::*;
+    use meerkat::CreateSessionModelResolutionRequest;
+    use meerkat_core::provider_matrix::OpenAiBackendKind;
+    use meerkat_core::{Provider, RealmId};
+
+    /// A session of a realm whose only OpenAI binding is a GitHub Copilot
+    /// route, while the reserved `global` realm holds no route, takes the
+    /// Copilot route's default when it names no model: a session's model is
+    /// resolved in the realm the session builds in. The resolution selects
+    /// no auth binding.
+    #[test]
+    fn a_session_model_is_resolved_in_the_realm_the_session_builds_in() {
+        let config = Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let team = RealmId::parse("team").unwrap();
+        let resolved = resolve_session_model(
+            &config,
+            &team,
+            CreateSessionModelResolutionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.model,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        assert_eq!(resolved.provider, Provider::OpenAI);
+        assert_eq!(resolved.auth_binding, None);
+    }
+
+    /// No production source of this crate calls the facade's realm-less
+    /// model resolver, which reads the routes of the reserved `global` realm:
+    /// every session model goes through [`resolve_session_model`] with the
+    /// realm the session builds in. Test files and test directories are not
+    /// read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_its_realm() {
+        fn visit(directory: &std::path::Path, needle: &str, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needle, offenders);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let calls = std::fs::read_to_string(&path)
+                    .unwrap()
+                    .matches(needle)
+                    .count();
+                if calls > 0 {
+                    offenders.push(format!("{}: {calls}", path.display()));
+                }
+            }
+        }
+        // Spelled in two parts so that this file does not hold the call.
+        let needle = ["resolve_create_session_model", "("].concat();
+        let mut offenders = Vec::new();
+        visit(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &needle,
+            &mut offenders,
+        );
+        assert!(
+            offenders.is_empty(),
+            "these sources call the facade's realm-less model resolver: {offenders:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod own_config_tests {
     use super::*;

@@ -155,13 +155,16 @@ impl TargetReview {
             ));
         }
         validate_api_key_target(config, &target)?;
-        let selected = resolve_create_session_model(config, self.request.clone())
+        let selected = crate::realm::resolve_session_model(config, realm, self.request.clone())
             .map_err(|error| ConnectError::native("Resolve reviewed first-target model", error))?;
-        let ordinary =
-            resolve_create_session_model(config, CreateSessionModelResolutionRequest::default())
-                .map_err(|error| {
-                    ConnectError::native("Resolve ordinary model after first-target setup", error)
-                })?;
+        let ordinary = crate::realm::resolve_session_model(
+            config,
+            realm,
+            CreateSessionModelResolutionRequest::default(),
+        )
+        .map_err(|error| {
+            ConnectError::native("Resolve ordinary model after first-target setup", error)
+        })?;
         if selected.model != self.model
             || selected.provider != self.provider
             || ordinary.model != self.model
@@ -232,16 +235,23 @@ async fn prepare(
             "The own-realm snapshot already contains a binding or the requested profile name. No existing profile was replaced.",
         ));
     }
-    let selected = resolve_create_session_model(&current, original_request.clone())
-        .map_err(|error| ConnectError::native("Resolve first-target requested model", error))?;
+    let selected = crate::realm::resolve_session_model(
+        &current,
+        &startup.storage.locator.realm,
+        original_request.clone(),
+    )
+    .map_err(|error| ConnectError::native("Resolve first-target requested model", error))?;
     if selected.model != expected_model || selected.provider != expected_provider {
         return Err(invalid(
             "The native model selection changed while setup was awaiting input. No target was saved; review the model again.",
         ));
     }
-    let ordinary =
-        resolve_create_session_model(&current, CreateSessionModelResolutionRequest::default())
-            .map_err(|error| ConnectError::native("Resolve prior ordinary realm model", error))?;
+    let ordinary = crate::realm::resolve_session_model(
+        &current,
+        &startup.storage.locator.realm,
+        CreateSessionModelResolutionRequest::default(),
+    )
+    .map_err(|error| ConnectError::native("Resolve prior ordinary realm model", error))?;
     let previous_default_model = (ordinary.model != selected.model).then_some(ordinary.model);
     let backend = direct_backend(selected.provider)?;
     let mut patch = serde_json::json!({"realm": {
@@ -401,8 +411,12 @@ pub(super) async fn present<I: Future<Output = io::Result<()>>, W: Write>(
     input
         .require_terminal()
         .map_err(|error| ConnectError::native("Require protected first-target terminal", error))?;
-    let selected = resolve_create_session_model(&startup.config, original_request.clone())
-        .map_err(|error| ConnectError::native("Resolve first-target model", error))?;
+    let selected = crate::realm::resolve_session_model(
+        &startup.config,
+        &startup.storage.locator.realm,
+        original_request.clone(),
+    )
+    .map_err(|error| ConnectError::native("Resolve first-target model", error))?;
     direct_backend(selected.provider)?;
     writeln!(output, "No native model target is configured for this realm or its parents. Create a managed API-key target for provider: {}; model: {}; owner realm: {}.",
         selected.provider.as_str(), review_text(&selected.model), review_text(startup.storage.locator.realm.as_str()))

@@ -979,20 +979,36 @@ impl ProviderInput {
     }
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_mcp_create_session_model(
     config: &Config,
     model: Option<String>,
     provider: Option<ProviderInput>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::connection::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider: provider.map(ProviderInput::to_provider),
             auth_binding,
         },
+        realm,
     )
+}
+
+/// Resolve a run's model for a session of this server's realm.
+fn resolve_mcp_create_session_model_for_state(
+    state: &MeerkatMcpState,
+    config: &Config,
+    model: Option<String>,
+    provider: Option<ProviderInput>,
+    auth_binding: Option<meerkat_core::AuthBindingRef>,
+) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
+    resolve_mcp_create_session_model(config, model, provider, auth_binding, Some(&state.realm_id))
 }
 
 fn create_session_model_resolution_error_to_tool_error(
@@ -6224,7 +6240,8 @@ async fn handle_meerkat_run_with_help_tools(
         .map_err(|e| {
             ToolCallError::internal(format!("Failed to compose realm config chain: {e}"))
         })?;
-    let model_resolution = resolve_mcp_create_session_model(
+    let model_resolution = resolve_mcp_create_session_model_for_state(
+        state,
         &config,
         input.model.as_ref().map(|model| model.as_str().to_string()),
         input.provider,
@@ -8346,6 +8363,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(config_path).unwrap(), config_text);
     }
 
+    /// A server in the realm `team`, whose only OpenAI binding is a GitHub
+    /// Copilot route while the reserved `global` realm holds no route: a run
+    /// that names no model takes the Copilot route's default, the model a
+    /// run that names that route takes.
+    #[tokio::test]
+    async fn mcp_create_session_resolution_reads_the_server_realm() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "team".into(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+        let state = MeerkatMcpState::new_with_bootstrap_and_test_client(bootstrap, false)
+            .await
+            .expect("the server state loads");
+        assert_eq!(state.realm_id.as_str(), "team");
+
+        let config = Config::from_persisted_toml(
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .unwrap()
+        .0;
+        let named = resolve_mcp_create_session_model_for_state(
+            &state,
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: state.realm_id.clone(),
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+        )
+        .expect("a run that names the route resolves");
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+        let unnamed = resolve_mcp_create_session_model_for_state(&state, &config, None, None, None)
+            .expect("a run that names nothing resolves");
+        assert_eq!(unnamed.model, named.model);
+        assert_eq!(unnamed.provider, Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+    }
+
     fn mcp_inherited_gemini_binding() -> (Config, meerkat_core::AuthBindingRef) {
         let mut config = Config::default();
         let mut global = meerkat_core::RealmConfigSection::default();
@@ -8403,7 +8481,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_mcp_create_session_model(&config, None, None, None)
+        let resolved = resolve_mcp_create_session_model(&config, None, None, None, None)
             .expect("MCP lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, Provider::Anthropic);
@@ -8412,7 +8490,7 @@ mod tests {
     #[test]
     fn mcp_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = mcp_inherited_gemini_binding();
-        let resolved = resolve_mcp_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_mcp_create_session_model(&config, None, None, Some(binding), None)
             .expect("MCP resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -8435,6 +8513,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 

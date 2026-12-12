@@ -2092,24 +2092,29 @@ async fn resolve_default_model(state: &AppState) -> Result<String, ApiError> {
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, None, None, None)
+    resolve_rest_create_session_model(&config, None, None, None, Some(&state.realm))
         .map(|resolution| resolution.model)
         .map_err(|err| ApiError::Configuration(err.to_string()))
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_rest_create_session_model(
     config: &Config,
     model: Option<String>,
     provider: Option<Provider>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider,
             auth_binding,
         },
+        realm,
     )
 }
 
@@ -2132,7 +2137,7 @@ async fn resolve_rest_create_session_model_for_state(
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, model, provider, auth_binding)
+    resolve_rest_create_session_model(&config, model, provider, auth_binding, Some(&state.realm))
         .map_err(create_session_model_resolution_error_to_api)
 }
 
@@ -14633,7 +14638,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_rest_create_session_model(&config, None, None, None)
+        let resolved = resolve_rest_create_session_model(&config, None, None, None, None)
             .expect("REST lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, Provider::Anthropic);
@@ -14642,7 +14647,7 @@ mod tests {
     #[test]
     fn rest_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = rest_inherited_gemini_binding();
-        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding), None)
             .expect("REST resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -14665,6 +14670,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 
@@ -15418,6 +15424,98 @@ auth_profile = "openai_key"
         .expect("the host loads");
         state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
         state
+    }
+
+    /// A REST host over `root` in the realm `realm_id`, whose own
+    /// configuration is `config_toml`. The scripted model resolves no
+    /// credential.
+    async fn rest_host_in_realm(
+        root: &std::path::Path,
+        realm_id: &str,
+        config_toml: &str,
+    ) -> AppState {
+        let realms_root = root.join("realms");
+        let realm_root = realms_root.join(realm_id);
+        tokio::fs::create_dir_all(&realm_root).await.unwrap();
+        tokio::fs::write(realm_root.join("config.toml"), config_toml)
+            .await
+            .unwrap();
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.state_root = Some(realms_root);
+        bootstrap.realm.selection = meerkat_core::RealmSelection::Explicit {
+            realm_id: realm_id.to_string(),
+        };
+        bootstrap.context.context_root = Some(root.to_path_buf());
+        bootstrap.context.user_config_root = Some(root.join("user"));
+        let mut state = AppState::load_from_with_bootstrap(
+            root.to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(root),
+        )
+        .await
+        .expect("the host loads");
+        state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
+        state
+    }
+
+    /// A host in a realm whose only OpenAI binding is a GitHub Copilot route,
+    /// while the reserved `global` realm holds no route. At both places the
+    /// host resolves a session's model, the create path and the path that
+    /// rebuilds a session given no model, a request that names no model
+    /// takes the Copilot route's default: the model a request that names
+    /// that route takes.
+    #[tokio::test]
+    async fn rest_resolves_a_session_model_in_the_host_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = rest_host_in_realm(
+            temp.path(),
+            "rest-route-default-test",
+            r#"
+[realm.rest-route-default-test.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.rest-route-default-test.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.rest-route-default-test.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .await;
+        let route = meerkat_core::AuthBindingRef {
+            realm: state.realm.clone(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        };
+        let named = resolve_rest_create_session_model_for_state(&state, None, None, Some(route))
+            .await
+            .map_err(|_| "a request that names the route")
+            .unwrap();
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+
+        let created = resolve_rest_create_session_model_for_state(&state, None, None, None)
+            .await
+            .map_err(|_| "the create path")
+            .unwrap();
+        assert_eq!(created.model, named.model);
+        assert_eq!(created.provider, Provider::OpenAI);
+        assert_eq!(created.auth_binding, None);
+
+        let rebuilt = resolve_default_model(&state)
+            .await
+            .map_err(|_| "the rebuild path")
+            .unwrap();
+        assert_eq!(rebuilt, named.model);
     }
 
     /// One `POST` with a JSON body on `app`: the status and the JSON answer.

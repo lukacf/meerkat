@@ -14,12 +14,14 @@ use meerkat_core::model_profile::capabilities::{
 use meerkat_core::model_profile::catalog::{
     ImageGenerationModelRoute, ImageGenerationSizeParameter, ModelTier,
 };
+use meerkat_core::provider_matrix::OpenAiBackendKind;
 use meerkat_models::capabilities::{all_capabilities, capabilities_for};
 use meerkat_models::catalog::{
     allowed_models, canonical, catalog, catalog_providers, default_image_generation_model,
     default_model, entry_for, global_default_model, image_generation_model,
     image_generation_provider_defaults, image_generation_provider_for_model, infer_provider,
-    provider_defaults, provider_names, provider_priority,
+    openai_route_default_model, provider_defaults, provider_names, provider_priority,
+    route_default_model,
 };
 use meerkat_models::profile::{inline_video_support_for, profile_for};
 use std::collections::HashSet;
@@ -1291,6 +1293,70 @@ fn global_default_and_provider_priority_are_catalog_owned() {
     );
     assert!(priority.contains(&Provider::OpenAI));
     assert!(priority.contains(&Provider::Gemini));
+}
+
+/// The OpenAI routes state a default of their own per backend kind: the
+/// public API follows the provider's catalog default, and Azure OpenAI, the
+/// ChatGPT backend and GitHub Copilot keep `gpt-6-astra`, whatever the
+/// catalog default is. Every answer is a catalog OpenAI model.
+#[test]
+fn openai_routes_state_their_own_default_per_backend_kind() {
+    for kind in OpenAiBackendKind::ALL {
+        let model = openai_route_default_model(*kind);
+        assert!(
+            entry_for(Provider::OpenAI, model).is_some(),
+            "the default of the {} route must be a catalog OpenAI model, got {model}",
+            kind.as_str()
+        );
+        assert_eq!(
+            route_default_model(Provider::OpenAI, kind.as_str()),
+            Some(model),
+            "{}",
+            kind.as_str()
+        );
+    }
+
+    assert_eq!(
+        Some(openai_route_default_model(OpenAiBackendKind::OpenAiApi)),
+        default_model(Provider::OpenAI),
+        "the public API follows the provider's catalog default"
+    );
+    for kind in [
+        OpenAiBackendKind::AzureOpenAi,
+        OpenAiBackendKind::ChatGptBackend,
+        OpenAiBackendKind::Copilot,
+    ] {
+        assert_eq!(
+            openai_route_default_model(kind),
+            "gpt-6-astra",
+            "{}",
+            kind.as_str()
+        );
+    }
+}
+
+/// A backend kind the OpenAI matrix does not know, and every route of
+/// another provider, states no default of its own: the provider's catalog
+/// default applies there.
+#[test]
+fn only_known_openai_routes_state_a_route_default() {
+    assert_eq!(route_default_model(Provider::OpenAI, "test_backend"), None);
+    assert_eq!(route_default_model(Provider::OpenAI, ""), None);
+    for provider in [
+        Provider::Anthropic,
+        Provider::Gemini,
+        Provider::SelfHosted,
+        Provider::Other,
+    ] {
+        for kind in OpenAiBackendKind::ALL {
+            assert_eq!(
+                route_default_model(provider, kind.as_str()),
+                None,
+                "{provider:?} {}",
+                kind.as_str()
+            );
+        }
+    }
 }
 
 #[test]

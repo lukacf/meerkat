@@ -16,7 +16,7 @@ use std::{
 
 use meerkat::{
     CreateSessionModelResolutionError, CreateSessionModelResolutionRequest, HostAuthDevicePoll,
-    HostAuthService, HostAuthTarget, resolve_create_session_model,
+    HostAuthService, HostAuthTarget,
 };
 use meerkat_auth_core::{
     auth_oauth::{OAuthError, bind_loopback_callback_with_redirect},
@@ -254,8 +254,12 @@ pub(crate) async fn ready_for_open(
     startup: &mut SessionStartup,
     request: &CreateSessionModelResolutionRequest,
 ) -> Result<bool, ConnectError> {
-    let resolution = resolve_create_session_model(&startup.config, request.clone())
-        .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
+    let resolution = crate::realm::resolve_session_model(
+        &startup.config,
+        &startup.storage.locator.realm,
+        request.clone(),
+    )
+    .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
     let candidates = resolve_auth_binding_candidates_for_provider(
         &startup.config,
         resolution.provider,
@@ -339,7 +343,9 @@ where
         present_provider_setup_inner(startup, model, choose_model, input, output, interrupt)
             .await?;
     selected
-        .map(|request| retain_model_selection(&startup.config, request))
+        .map(|request| {
+            retain_model_selection(&startup.config, &startup.storage.locator.realm, request)
+        })
         .transpose()
 }
 
@@ -349,9 +355,10 @@ where
 // credential candidates, currentness and token contents remain native-owned.
 fn retain_model_selection(
     config: &meerkat_core::Config,
+    realm: &meerkat_core::RealmId,
     mut request: CreateSessionModelResolutionRequest,
 ) -> Result<CreateSessionModelResolutionRequest, ConnectError> {
-    let selected = resolve_create_session_model(config, request.clone())
+    let selected = crate::realm::resolve_session_model(config, realm, request.clone())
         .map_err(|error| ConnectError::native("Retain setup model selection", error))?;
     request.model = Some(selected.model);
     request.provider = Some(selected.provider);
@@ -381,8 +388,12 @@ where
         model: model.clone(),
         ..Default::default()
     };
-    let resolution = resolve_create_session_model(&startup.config, original.clone())
-        .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
+    let resolution = crate::realm::resolve_session_model(
+        &startup.config,
+        &startup.storage.locator.realm,
+        original.clone(),
+    )
+    .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
     if !choose_model {
         let candidates = resolve_auth_binding_candidates_for_provider(
             &startup.config,
@@ -437,7 +448,11 @@ where
     // model's family, whichever route of the account a request names. List
     // only the targets the model's session runs on.
     choices.retain(|reference| {
-        match resolve_create_session_model(&startup.config, request_for(reference)) {
+        match crate::realm::resolve_session_model(
+            &startup.config,
+            &startup.storage.locator.realm,
+            request_for(reference),
+        ) {
             Ok(selected) => selected.auth_binding.as_ref() == Some(reference),
             // Choosing this target reports the refusal.
             Err(_) => true,
@@ -481,7 +496,11 @@ where
             continue;
         };
         let request = request_for(reference);
-        let selected = match resolve_create_session_model(&startup.config, request.clone()) {
+        let selected = match crate::realm::resolve_session_model(
+            &startup.config,
+            &startup.storage.locator.realm,
+            request.clone(),
+        ) {
             Ok(selected) => selected,
             Err(CreateSessionModelResolutionError::ProviderModelMismatch(_)) => {
                 writeln!(output, "That target cannot use the requested model. Choose another listed target, or /quit. The requested model is unchanged.")

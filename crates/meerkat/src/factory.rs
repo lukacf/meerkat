@@ -3848,10 +3848,48 @@ fn configured_model_for_provider(config: &Config, provider: Provider) -> Option<
     (!configured.is_empty()).then(|| configured.clone())
 }
 
+/// The default model of the route that serves a session of `provider`,
+/// where that route states one of its own
+/// ([`meerkat_models::route_default_model`]) and `registry` gives that model
+/// to the provider. `None` when the route is not known, when it follows the
+/// provider's catalog default, and when the registry gives the model to
+/// another provider or to none: the provider's own default then applies.
+fn route_own_default_model(
+    registry: &ModelRegistry,
+    provider: Provider,
+    route: Option<&meerkat_core::BackendProfile>,
+) -> Option<&'static str> {
+    let backend = route.filter(|backend| backend.provider == provider)?;
+    meerkat_models::route_default_model(provider, &backend.backend_kind).filter(|model| {
+        registry
+            .entry(model)
+            .is_some_and(|entry| entry.provider == provider)
+    })
+}
+
+/// The backend of the route a build of `provider` in `realm` tries first
+/// when the request names no auth binding: the first of the candidates the
+/// build itself walks
+/// (`AgentFactory::resolve_realm_binding_candidates_for_provider`, asked
+/// here exactly as the build asks it), so a route the build finds outside
+/// the config, the synthetic env-var route, is seen here too. `None` when
+/// the candidates do not resolve; the build reports that fault itself.
+fn default_selection_backend(
+    config: &Config,
+    provider: Provider,
+    realm: Option<&RealmId>,
+) -> Option<meerkat_core::BackendProfile> {
+    AgentFactory::resolve_realm_binding_candidates_for_provider(config, provider, None, realm)
+        .ok()
+        .and_then(|candidates| candidates.into_iter().next())
+        .map(|target| target.backend)
+}
+
 fn resolve_provider_constrained_create_model(
     config: &Config,
     registry: &ModelRegistry,
     provider: Provider,
+    route: Option<&meerkat_core::BackendProfile>,
 ) -> Result<String, CreateSessionModelResolutionError> {
     if !config.agent.model.is_empty() {
         match registry.entry(&config.agent.model) {
@@ -3867,9 +3905,11 @@ fn resolve_provider_constrained_create_model(
     if let Some(model) = configured_model_for_provider(config, provider) {
         return Ok(model);
     }
-    registry
-        .default_model(provider)
+    // The route that serves the session states the default where it has one
+    // of its own; the provider's catalog default applies otherwise.
+    route_own_default_model(registry, provider, route)
         .map(str::to_string)
+        .or_else(|| registry.default_model(provider).map(str::to_string))
         .ok_or(CreateSessionModelResolutionError::MissingProviderDefault { provider })
 }
 
@@ -3882,9 +3922,31 @@ fn resolve_provider_constrained_create_model(
 /// through the effective realm config before model selection, which both
 /// infers its provider and validates inherited owner/profile facts. Known
 /// provider/model mismatches fail closed.
+///
+/// Where a catalog default is taken, the route that serves the session
+/// states it when it has a default of its own
+/// ([`meerkat_models::route_default_model`]): the named auth binding's
+/// backend, or, when the request names none, the default selection of the
+/// reserved `global` realm. A session of another realm resolves through
+/// [`resolve_create_session_model_in_realm`].
 pub fn resolve_create_session_model(
     config: &Config,
     request: CreateSessionModelResolutionRequest,
+) -> Result<CreateSessionModelResolution, CreateSessionModelResolutionError> {
+    resolve_create_session_model_in_realm(config, request, None)
+}
+
+/// [`resolve_create_session_model`] for a session of `realm`.
+///
+/// `realm` names the realm whose chain a build of the session walks for its
+/// auth binding when the request names none (`None` reads the reserved
+/// `global` realm). It decides only which route's default is taken where a
+/// catalog default applies; it selects no auth binding, and a request that
+/// names an auth binding is resolved by that binding alone.
+pub fn resolve_create_session_model_in_realm(
+    config: &Config,
+    request: CreateSessionModelResolutionRequest,
+    realm: Option<&RealmId>,
 ) -> Result<CreateSessionModelResolution, CreateSessionModelResolutionError> {
     let registry = config.model_registry(meerkat_models::canonical())?;
     let model_was_explicit = request.model.is_some();
@@ -3932,18 +3994,28 @@ pub fn resolve_create_session_model(
         }
         (model, Some(target.backend.provider))
     } else if let Some(provider) = constrained_provider {
-        let model = resolve_provider_constrained_create_model(config, &registry, provider)
+        // The route that serves the session: the named binding's backend,
+        // or the realm's default selection for the provider.
+        let default_selection = match resolved_binding.as_ref() {
+            Some(_) => None,
+            None => default_selection_backend(config, provider, realm),
+        };
+        let route = resolved_binding
+            .as_ref()
+            .map(|target| &target.backend)
+            .or(default_selection.as_ref());
+        let model = resolve_provider_constrained_create_model(config, &registry, provider, route)
             .map_err(|error| match (error, resolved_binding.as_ref()) {
-                (
-                    CreateSessionModelResolutionError::MissingProviderDefault { provider },
-                    Some(target),
-                ) => CreateSessionModelResolutionError::BindingMissingProviderDefault {
-                    realm: target.auth_binding.realm.clone(),
-                    binding: target.auth_binding.binding.clone(),
-                    provider,
-                },
-                (error, _) => error,
-            })?;
+            (
+                CreateSessionModelResolutionError::MissingProviderDefault { provider },
+                Some(target),
+            ) => CreateSessionModelResolutionError::BindingMissingProviderDefault {
+                realm: target.auth_binding.realm.clone(),
+                binding: target.auth_binding.binding.clone(),
+                provider,
+            },
+            (error, _) => error,
+        })?;
         (model, Some(provider))
     } else if !config.agent.model.is_empty() {
         (config.agent.model.clone(), None)
@@ -3956,7 +4028,19 @@ pub fn resolve_create_session_model(
     {
         (model, Some(provider))
     } else {
-        (meerkat_models::global_default_model().to_string(), None)
+        // Nothing names a model or a provider: the global catalog default,
+        // or, where the realm's default selection for that model's provider
+        // is a route with a default of its own, that route's default.
+        let global = meerkat_models::global_default_model();
+        let model = registry
+            .entry(global)
+            .map(|entry| entry.provider)
+            .and_then(|provider| {
+                let default_selection = default_selection_backend(config, provider, realm);
+                route_own_default_model(&registry, provider, default_selection.as_ref())
+            })
+            .unwrap_or(global);
+        (model.to_string(), None)
     };
 
     let mut provider = provider_hint
@@ -5955,7 +6039,24 @@ impl AgentFactory {
                 "provider {search_provider:?} web search is not enabled in config"
             ));
         }
-        let Some(model) = registry.default_model(search_provider).map(str::to_string) else {
+        // The helper is its own model route: its binding is resolved first,
+        // so that its model is the default of the route it runs on (the
+        // route's own where it states one, else the provider's).
+        let Ok((realm, binding_id, auth_binding)) =
+            Self::resolve_web_search_binding_for_provider(config, search_provider, selected_realm)
+        else {
+            return unavailable(format!(
+                "failed to resolve web-search auth binding for provider {search_provider:?}"
+            ));
+        };
+        let route = realm
+            .lookup_binding(&binding_id)
+            .ok()
+            .map(|(_binding, backend, _auth)| backend);
+        let Some(model) = route_own_default_model(registry, search_provider, route)
+            .map(str::to_string)
+            .or_else(|| registry.default_model(search_provider).map(str::to_string))
+        else {
             return unavailable(format!("no default model for provider {search_provider:?}"));
         };
         let Some(profile) = registry.profile_for_provider(search_provider, &model) else {
@@ -5969,13 +6070,6 @@ impl AgentFactory {
             ));
         }
 
-        let Ok((realm, _binding_id, auth_binding)) =
-            Self::resolve_web_search_binding_for_provider(config, search_provider, selected_realm)
-        else {
-            return unavailable(format!(
-                "failed to resolve web-search auth binding for provider {search_provider:?}"
-            ));
-        };
         // The helper reads none of the account's stated limits (its route
         // takes the account's model list once it loads, as the session's own
         // does), so its resolution admits an account whose limits are pending,
@@ -14562,6 +14656,143 @@ mod tests {
         section
     }
 
+    /// One OpenAI helper route as explicit tables with an inline credential:
+    /// a backend of `backend_kind`, an auth profile of the first method that
+    /// backend supports and one binding, the section's provider default,
+    /// which stores a `default_model` of its own.
+    #[cfg(all(feature = "openai", not(target_arch = "wasm32")))]
+    fn openai_helper_route(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+    ) -> RealmConfigSection {
+        let auth_method = backend_kind
+            .supported_auth_methods()
+            .first()
+            .expect("every OpenAI backend kind supports an auth method")
+            .as_str();
+        let mut section = RealmConfigSection::default();
+        section.backend.insert(
+            "helper".to_string(),
+            BackendProfileConfig {
+                provider: "openai".to_string(),
+                backend_kind: backend_kind.as_str().to_string(),
+                // Never reached: every helper request here is refused first.
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                options: serde_json::Value::Null,
+                server: None,
+            },
+        );
+        section.auth.insert(
+            "helper".to_string(),
+            meerkat_core::AuthProfileConfig {
+                provider: "openai".to_string(),
+                auth_method: auth_method.to_string(),
+                source: CredentialSourceSpec::InlineSecret {
+                    secret: "sk-test-openai".to_string(),
+                },
+                constraints: Default::default(),
+                metadata_defaults: Default::default(),
+            },
+        );
+        section.binding.insert(
+            "search".to_string(),
+            ProviderBindingConfig {
+                backend_profile: "helper".to_string(),
+                auth_profile: "helper".to_string(),
+                credential_account: None,
+                default_model: Some("gpt-5.5".to_string()),
+                policy: Default::default(),
+                provider_default: true,
+            },
+        );
+        section
+    }
+
+    /// The helper's model is the default of the route it runs on: the
+    /// provider's catalog default on the public API route and the route's
+    /// own on an Azure OpenAI route. The helper binding's stored
+    /// `default_model` is not read.
+    #[cfg(all(feature = "openai", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn factory_helper_takes_the_default_of_the_route_it_runs_on() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::new(temp.path().join("sessions"));
+        for (backend_kind, expected) in [
+            (
+                OpenAiBackendKind::OpenAiApi,
+                meerkat_models::default_model(Provider::OpenAI).expect("OpenAI catalog default"),
+            ),
+            (OpenAiBackendKind::AzureOpenAi, "gpt-6-astra"),
+        ] {
+            let mut config = Config::default();
+            config
+                .realm
+                .insert("global".to_string(), openai_helper_route(backend_kind));
+            let registry = factory.model_registry(&config).unwrap();
+            let executor = factory
+                .build_web_search_executor(
+                    &config,
+                    &registry,
+                    Provider::OpenAI,
+                    &AgentBuildConfig {
+                        runtime_build_mode: RuntimeBuildMode::StandaloneEphemeral,
+                        ..AgentBuildConfig::new("gpt-5.5")
+                    },
+                    meerkat_core::new_event_tap(),
+                    true,
+                )
+                .await
+                .unwrap()
+                .expect("explicit enable provisions the helper");
+            let policy = Arc::new(RecordingHelperPolicy::default());
+            let authorization = meerkat_core::LlmRequestAuthorization::new(
+                meerkat_core::WorkAuthorizationContext::new(
+                    Arc::clone(&policy) as Arc<dyn meerkat_core::authorization::WorkAuthorization>,
+                    meerkat_core::exact_operation::OperationExecutionScope::Domain,
+                ),
+                meerkat_core::OperationId::new(),
+                meerkat_core::authorization::ModelAuthorizationUse::Inference,
+            )
+            .with_coordinates(Some(meerkat_core::RunId::new()), None);
+            let error = executor
+                .execute_web_search_authorized(
+                    meerkat_core::web_search::WebSearchRequest {
+                        query: "fixture query".to_string(),
+                        provider: None,
+                        provider_params: None,
+                        context: None,
+                    },
+                    Some(authorization),
+                )
+                .await
+                .expect_err("the refused helper does not search");
+            assert!(
+                matches!(error, meerkat_llm_core::LlmError::OperationRefused { .. }),
+                "{}: {error:?}",
+                backend_kind.as_str()
+            );
+
+            let prepared = policy.prepared.lock().expect("prepared lock");
+            assert_eq!(
+                prepared.len(),
+                1,
+                "{}: one helper preparation",
+                backend_kind.as_str()
+            );
+            let meerkat_core::authorization::AuthorizationOperation::Model(facts) =
+                &prepared[0].operation
+            else {
+                unreachable!("a helper search is a model operation");
+            };
+            assert_eq!(
+                facts.identity.model,
+                expected,
+                "{}: the helper runs the default of its own route",
+                backend_kind.as_str()
+            );
+        }
+    }
+
     /// The factory-built helper is authorized as its own resolved route B in
     /// the session's realm chain, never as the controller's binding A, and
     /// its prepared facts keep the calling run.
@@ -15621,6 +15852,509 @@ mod tests {
                 origin: BindingOrigin::Configured,
             },
         )
+    }
+
+    /// The model the Azure OpenAI, ChatGPT and GitHub Copilot routes keep as
+    /// their own default (`meerkat_models::openai_route_default_model`).
+    const OPENAI_OWN_ROUTE_DEFAULT: &str = "gpt-6-astra";
+
+    fn openai_catalog_default() -> &'static str {
+        meerkat_models::default_model(Provider::OpenAI).expect("OpenAI catalog default")
+    }
+
+    /// The default a session that names no model takes on an OpenAI route of
+    /// `backend_kind`: the provider's catalog default on the public API, the
+    /// route's own on the three others.
+    fn openai_route_default(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+    ) -> &'static str {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        match backend_kind {
+            OpenAiBackendKind::OpenAiApi => openai_catalog_default(),
+            OpenAiBackendKind::AzureOpenAi
+            | OpenAiBackendKind::ChatGptBackend
+            | OpenAiBackendKind::Copilot => OPENAI_OWN_ROUTE_DEFAULT,
+        }
+    }
+
+    /// One OpenAI route as explicit tables: a backend of `backend_kind`, an
+    /// auth profile of the first method that backend supports and a binding,
+    /// all named `route`, the binding being the section's default binding.
+    fn openai_route_section(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+        default_model: Option<&str>,
+    ) -> RealmConfigSection {
+        let auth_method = backend_kind
+            .supported_auth_methods()
+            .first()
+            .expect("every OpenAI backend kind supports an auth method")
+            .as_str();
+        let mut section = RealmConfigSection::default();
+        section.backend.insert(
+            "route".to_string(),
+            BackendProfileConfig {
+                provider: "openai".to_string(),
+                backend_kind: backend_kind.as_str().to_string(),
+                base_url: None,
+                options: serde_json::Value::Null,
+                server: None,
+            },
+        );
+        section.auth.insert(
+            "route".to_string(),
+            AuthProfileConfig {
+                provider: "openai".to_string(),
+                auth_method: auth_method.to_string(),
+                source: CredentialSourceSpec::ManagedStore,
+                constraints: Default::default(),
+                metadata_defaults: Default::default(),
+            },
+        );
+        section.binding.insert(
+            "route".to_string(),
+            ProviderBindingConfig {
+                backend_profile: "route".to_string(),
+                auth_profile: "route".to_string(),
+                credential_account: None,
+                default_model: default_model.map(str::to_string),
+                policy: Default::default(),
+                provider_default: false,
+            },
+        );
+        section.default_binding = Some("route".to_string());
+        section
+    }
+
+    fn config_with_openai_route(
+        realm: &str,
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+        default_model: Option<&str>,
+    ) -> Config {
+        let mut config = Config::default();
+        config.realm.insert(
+            realm.to_string(),
+            openai_route_section(backend_kind, default_model),
+        );
+        config
+    }
+
+    fn route_binding(realm: &str) -> AuthBindingRef {
+        AuthBindingRef {
+            realm: RealmId::parse(realm).expect("realm"),
+            binding: BindingId::parse("route").expect("binding"),
+            profile: None,
+            origin: BindingOrigin::Configured,
+        }
+    }
+
+    /// A request that names an OpenAI route and no model takes that route's
+    /// default: the provider's catalog default on the public API, and the
+    /// route's own on Azure OpenAI, the ChatGPT backend and GitHub Copilot.
+    #[test]
+    fn a_named_openai_route_takes_the_default_of_its_backend_kind() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("dev", *backend_kind, None);
+            let resolved = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest {
+                    auth_binding: Some(route_binding("dev")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves");
+            assert_eq!(
+                resolved.model,
+                openai_route_default(*backend_kind),
+                "{}",
+                backend_kind.as_str()
+            );
+            assert_eq!(resolved.provider, Provider::OpenAI);
+            let named = resolved.auth_binding.expect("the named binding is kept");
+            assert_eq!(
+                (named.realm.as_str(), named.binding.as_str()),
+                ("dev", "route")
+            );
+        }
+    }
+
+    /// The route's default is the last word only: the binding's own
+    /// `default_model`, a configured provider model, a configured global
+    /// model and an explicit model each win on a route with a default of
+    /// its own.
+    #[test]
+    fn a_route_default_yields_to_every_named_and_configured_model() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let named = |config: &Config, model: Option<&str>| {
+            resolve_create_session_model(
+                config,
+                CreateSessionModelResolutionRequest {
+                    model: model.map(str::to_string),
+                    auth_binding: Some(route_binding("dev")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves")
+            .model
+        };
+        for backend_kind in [
+            OpenAiBackendKind::AzureOpenAi,
+            OpenAiBackendKind::ChatGptBackend,
+            OpenAiBackendKind::Copilot,
+        ] {
+            assert_eq!(
+                named(
+                    &config_with_openai_route("dev", backend_kind, Some("gpt-5.5")),
+                    None
+                ),
+                "gpt-5.5",
+                "{}: the binding's default_model",
+                backend_kind.as_str()
+            );
+            let mut provider_model = config_with_openai_route("dev", backend_kind, None);
+            provider_model.models.openai = "gpt-5.4".to_string();
+            assert_eq!(
+                named(&provider_model, None),
+                "gpt-5.4",
+                "{}: the configured provider model",
+                backend_kind.as_str()
+            );
+            let mut global_model = config_with_openai_route("dev", backend_kind, None);
+            global_model.agent.model = "gpt-5.6".to_string();
+            assert_eq!(
+                named(&global_model, None),
+                "gpt-5.6",
+                "{}: the configured global model",
+                backend_kind.as_str()
+            );
+            assert_eq!(
+                named(
+                    &config_with_openai_route("dev", backend_kind, None),
+                    Some("gpt-5.5-pro")
+                ),
+                "gpt-5.5-pro",
+                "{}: the explicit model",
+                backend_kind.as_str()
+            );
+        }
+    }
+
+    /// A session that names neither a model nor an auth binding takes the
+    /// default of the route its build tries first, the default selection of
+    /// its realm chain, with or without a named provider. The resolution
+    /// selects no auth binding.
+    #[test]
+    fn a_session_that_names_no_binding_takes_the_default_of_its_default_selection() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("global", *backend_kind, None);
+            for provider in [None, Some(Provider::OpenAI)] {
+                let resolved = resolve_create_session_model(
+                    &config,
+                    CreateSessionModelResolutionRequest {
+                        provider,
+                        ..Default::default()
+                    },
+                )
+                .expect("default resolution");
+                assert_eq!(
+                    resolved.model,
+                    openai_route_default(*backend_kind),
+                    "{} {provider:?}",
+                    backend_kind.as_str()
+                );
+                assert_eq!(resolved.provider, Provider::OpenAI);
+                assert_eq!(
+                    resolved.auth_binding,
+                    None,
+                    "{} {provider:?}: the resolution selects no auth binding",
+                    backend_kind.as_str()
+                );
+            }
+        }
+    }
+
+    /// The default selection's stored `default_model` is read only when the
+    /// request names that binding. A session that names nothing takes the
+    /// route's default, as it took the catalog default before routes stated
+    /// one.
+    #[test]
+    fn a_default_selection_stored_default_applies_only_when_its_binding_is_named() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("global", *backend_kind, Some("gpt-5.5"));
+            let unnamed = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+            )
+            .expect("default resolution");
+            assert_eq!(
+                unnamed.model,
+                openai_route_default(*backend_kind),
+                "{}",
+                backend_kind.as_str()
+            );
+            let named = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest {
+                    auth_binding: Some(route_binding("global")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves");
+            assert_eq!(named.model, "gpt-5.5", "{}", backend_kind.as_str());
+        }
+    }
+
+    /// The realm decides which route serves a session that names nothing: a
+    /// realm with an OpenAI route of its own is served there, a realm with
+    /// none inherits the route of `global`, and the entry that takes no
+    /// realm reads `global`.
+    #[test]
+    fn the_session_realm_decides_the_route_whose_default_is_taken() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let mut config = config_with_openai_route("global", OpenAiBackendKind::Copilot, None);
+        config.realm.insert(
+            "team".to_string(),
+            openai_route_section(OpenAiBackendKind::OpenAiApi, None),
+        );
+        config
+            .realm
+            .insert("child".to_string(), RealmConfigSection::default());
+        let in_realm = |realm: Option<&str>| {
+            let realm = realm.map(|realm| RealmId::parse(realm).expect("realm"));
+            resolve_create_session_model_in_realm(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+                realm.as_ref(),
+            )
+            .expect("default resolution")
+            .model
+        };
+        assert_eq!(in_realm(Some("team")), openai_catalog_default());
+        assert_eq!(in_realm(Some("child")), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(in_realm(Some("global")), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(in_realm(None), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution")
+                .model,
+            OPENAI_OWN_ROUTE_DEFAULT,
+            "the entry that takes no realm reads the reserved global realm"
+        );
+
+        // The other way round: `global` holds the public API route and the
+        // session's realm a route with a default of its own.
+        let mut config = config_with_openai_route("global", OpenAiBackendKind::OpenAiApi, None);
+        config.realm.insert(
+            "team".to_string(),
+            openai_route_section(OpenAiBackendKind::ChatGptBackend, None),
+        );
+        let team = RealmId::parse("team").expect("realm");
+        assert_eq!(
+            resolve_create_session_model_in_realm(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+                Some(&team),
+            )
+            .expect("default resolution")
+            .model,
+            OPENAI_OWN_ROUTE_DEFAULT
+        );
+        assert_eq!(
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution")
+                .model,
+            openai_catalog_default()
+        );
+    }
+
+    /// A zero-config GitHub Copilot route is reached only by a request that
+    /// names it; such a request that names no model takes the Copilot
+    /// route's default.
+    #[test]
+    fn a_named_zero_config_copilot_route_takes_the_copilot_default() {
+        let resolved = resolve_create_session_model(
+            &Config::default(),
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(AuthBindingRef {
+                    realm: RealmId::global(),
+                    binding: BindingId::parse("copilot_openai").expect("binding"),
+                    profile: None,
+                    origin: BindingOrigin::Configured,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("the zero-config route resolves from the request alone");
+        assert_eq!(resolved.model, OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(resolved.provider, Provider::OpenAI);
+    }
+
+    /// The GitHub Copilot token routes as explicit tables on the shared
+    /// account, with no default binding and no stored default model. The
+    /// OpenAI route is the realm's only OpenAI binding, so a session that
+    /// names nothing is served on it and takes its default; the Anthropic
+    /// route states no default of its own and follows its provider's.
+    #[test]
+    fn copilot_token_routes_give_their_route_default_named_or_not() {
+        use meerkat_core::provider_matrix::{
+            AnthropicAuthMethod, AnthropicBackendKind, OpenAiAuthMethod, OpenAiBackendKind,
+        };
+        let account =
+            meerkat_core::CredentialAccountId::parse("github_copilot").expect("account id");
+        let mut section = RealmConfigSection::default();
+        for (id, provider, backend_kind, auth_method) in [
+            (
+                "copilot_openai",
+                Provider::OpenAI,
+                OpenAiBackendKind::Copilot.as_str(),
+                OpenAiAuthMethod::GitHubCopilotToken.as_str(),
+            ),
+            (
+                "copilot_anthropic",
+                Provider::Anthropic,
+                AnthropicBackendKind::Copilot.as_str(),
+                AnthropicAuthMethod::GitHubCopilotToken.as_str(),
+            ),
+        ] {
+            section.backend.insert(
+                id.to_string(),
+                BackendProfileConfig {
+                    provider: provider.as_str().to_string(),
+                    backend_kind: backend_kind.to_string(),
+                    base_url: None,
+                    options: serde_json::Value::Null,
+                    server: None,
+                },
+            );
+            section.auth.insert(
+                id.to_string(),
+                AuthProfileConfig {
+                    provider: provider.as_str().to_string(),
+                    auth_method: auth_method.to_string(),
+                    source: CredentialSourceSpec::Env {
+                        env: "COPILOT_GITHUB_TOKEN".to_string(),
+                        fallback: vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()],
+                    },
+                    constraints: Default::default(),
+                    metadata_defaults: Default::default(),
+                },
+            );
+            section.binding.insert(
+                id.to_string(),
+                ProviderBindingConfig {
+                    backend_profile: id.to_string(),
+                    auth_profile: id.to_string(),
+                    credential_account: Some(account.clone()),
+                    default_model: None,
+                    policy: Default::default(),
+                    provider_default: false,
+                },
+            );
+        }
+        let mut config = Config::default();
+        config.realm.insert("global".to_string(), section);
+        let binding = |id: &str| AuthBindingRef {
+            realm: RealmId::global(),
+            binding: BindingId::parse(id).expect("binding"),
+            profile: None,
+            origin: BindingOrigin::Configured,
+        };
+
+        let unnamed =
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution");
+        assert_eq!(unnamed.model, OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(unnamed.provider, Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+
+        let named = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(binding("copilot_openai")),
+                ..Default::default()
+            },
+        )
+        .expect("the named OpenAI route resolves");
+        assert_eq!(named.model, OPENAI_OWN_ROUTE_DEFAULT);
+
+        let anthropic = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(binding("copilot_anthropic")),
+                ..Default::default()
+            },
+        )
+        .expect("the named Anthropic route resolves");
+        assert_eq!(anthropic.provider, Provider::Anthropic);
+        assert_eq!(
+            Some(anthropic.model.as_str()),
+            meerkat_models::default_model(Provider::Anthropic),
+            "a route of another provider follows its provider's catalog default"
+        );
+    }
+
+    /// An OpenAI backend of a kind the backend matrix does not know states
+    /// no default of its own: the provider's catalog default applies.
+    #[test]
+    fn an_openai_backend_of_an_unknown_kind_follows_the_catalog_default() {
+        let (config, auth_binding) = create_model_configured_auth_binding(Provider::OpenAI, None);
+        let resolved = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(auth_binding),
+                ..Default::default()
+            },
+        )
+        .expect("a named route resolves");
+        assert_eq!(resolved.model, openai_catalog_default());
+        assert_eq!(resolved.provider, Provider::OpenAI);
+    }
+
+    /// The synthetic env-var route takes the default of the backend its
+    /// environment selects: Azure OpenAI when the Azure key and endpoint are
+    /// set and no public key is, the public API otherwise. The environment
+    /// here is a view built in the test, not the process's.
+    #[test]
+    fn the_env_default_route_takes_the_default_of_the_backend_its_environment_selects() {
+        let registry = Config::default()
+            .model_registry(meerkat_models::canonical())
+            .expect("registry");
+        let route_default = |variables: &[(&str, &str)]| {
+            let realm =
+                RealmConnectionSet::synthesize_env_default_from_lookup(Provider::OpenAI, |name| {
+                    variables
+                        .iter()
+                        .find(|(variable, _)| *variable == name)
+                        .map(|(_, value)| (*value).to_string())
+                });
+            let (_binding, backend, _auth) = realm
+                .lookup_binding("default")
+                .expect("the env default binding");
+            super::route_own_default_model(&registry, Provider::OpenAI, Some(backend))
+        };
+        assert_eq!(
+            route_default(&[("OPENAI_API_KEY", "set")]),
+            Some(openai_catalog_default())
+        );
+        assert_eq!(
+            route_default(&[
+                ("AZURE_OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_ENDPOINT", "https://azure.invalid"),
+            ]),
+            Some(OPENAI_OWN_ROUTE_DEFAULT)
+        );
+        assert_eq!(
+            route_default(&[
+                ("OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_ENDPOINT", "https://azure.invalid"),
+            ]),
+            Some(openai_catalog_default()),
+            "a public key beside the Azure pair keeps the public API route"
+        );
+        assert_eq!(route_default(&[]), Some(openai_catalog_default()));
     }
 
     #[test]

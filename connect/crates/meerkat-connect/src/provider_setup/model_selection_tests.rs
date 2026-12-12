@@ -2,6 +2,7 @@
 //! No runtime, session, credential store, provider or service is opened here.
 
 use super::*;
+use meerkat::resolve_create_session_model;
 use meerkat_core::{Config, Provider, RealmId};
 
 fn model_config(model: &str) -> Config {
@@ -34,6 +35,12 @@ default_model = "{model}"
     .0
 }
 
+/// The realm the fixtures' bindings live in, as the realm a session of
+/// these rows builds in.
+fn owner_realm() -> RealmId {
+    RealmId::parse("owner").unwrap()
+}
+
 fn binding(name: &str) -> AuthBindingRef {
     AuthBindingRef {
         realm: RealmId::parse("owner").unwrap(),
@@ -49,7 +56,7 @@ fn continuation_request_keeps_initial_model_provider_after_defaults_change() {
     let refreshed = model_config("claude-sonnet-4-5");
     let unresolved = CreateSessionModelResolutionRequest::default();
     let initial_choice = resolve_create_session_model(&initial, unresolved.clone()).unwrap();
-    let retained = retain_model_selection(&initial, unresolved.clone()).unwrap();
+    let retained = retain_model_selection(&initial, &owner_realm(), unresolved.clone()).unwrap();
 
     // This is the old main.rs behavior: resolve the original default request
     // again after finalization has refreshed the realm's configuration.
@@ -84,7 +91,7 @@ fn continuation_request_preserves_explicit_target_and_model_choices() {
             ..Default::default()
         };
         let initial_choice = resolve_create_session_model(&initial, request.clone()).unwrap();
-        let retained = retain_model_selection(&initial, request.clone()).unwrap();
+        let retained = retain_model_selection(&initial, &owner_realm(), request.clone()).unwrap();
         let actual = resolve_create_session_model(&refreshed, retained.clone()).unwrap();
         assert_eq!(retained.auth_binding, Some(binding("configured")));
         assert_eq!(actual.auth_binding, initial_choice.auth_binding);
@@ -109,8 +116,12 @@ fn continuation_request_preserves_explicit_target_and_model_choices() {
 fn absent_binding_keeps_native_current_candidate_resolution() {
     let initial = binding_config("gpt-6-astra", "original");
     let refreshed = binding_config("gpt-5.4", "current");
-    let retained =
-        retain_model_selection(&initial, CreateSessionModelResolutionRequest::default()).unwrap();
+    let retained = retain_model_selection(
+        &initial,
+        &owner_realm(),
+        CreateSessionModelResolutionRequest::default(),
+    )
+    .unwrap();
     assert!(
         retained.auth_binding.is_none(),
         "Toolkit must not invent a credential candidate pin"
@@ -147,6 +158,7 @@ fn retained_explicit_binding_cannot_fall_back_after_owner_removes_it() {
     let refreshed = binding_config("gpt-5.4", "replacement");
     let retained = retain_model_selection(
         &initial,
+        &owner_realm(),
         CreateSessionModelResolutionRequest {
             auth_binding: Some(binding("configured")),
             ..Default::default()
@@ -160,6 +172,7 @@ fn retained_explicit_binding_cannot_fall_back_after_owner_removes_it() {
     assert!(
         retain_model_selection(
             &initial,
+            &owner_realm(),
             CreateSessionModelResolutionRequest {
                 model: Some("gpt-6-astra".into()),
                 provider: Some(Provider::Anthropic),

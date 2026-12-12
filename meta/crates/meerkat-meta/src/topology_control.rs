@@ -1872,26 +1872,36 @@ impl TopologyRuntimeHandle {
                 .collect(),
             ..Default::default()
         };
-        if let Err(error) = context
+        let refused_unwires = match context
             .runtime
             .reconcile_managed_peer_edges_admitted(&desired_edges)
             .await
         {
-            for edge in &desired_edges {
-                if let Ok(logical) =
-                    DesiredPeerEdge::new(edge.a().to_string(), edge.b().to_string())
-                {
-                    report.failures.push(
-                        crate::unified_runtime::edge_types::EdgeReconcileFailure {
-                            edge: logical,
-                            operation: "reconcile".to_string(),
-                            error: error.to_string(),
-                        },
-                    );
+            Ok(refused) => refused,
+            Err(error) => {
+                // A reconcile that failed while the topology names no edge
+                // has no edge to file its failure under: the failure is the
+                // reconcile's own entry, so the report does not read
+                // complete.
+                if desired_edges.is_empty() {
+                    return identity_reconcile_failure("reconcile", error.to_string());
                 }
+                for edge in &desired_edges {
+                    if let Ok(logical) =
+                        DesiredPeerEdge::new(edge.a().to_string(), edge.b().to_string())
+                    {
+                        report.failures.push(
+                            crate::unified_runtime::edge_types::EdgeReconcileFailure {
+                                edge: logical,
+                                operation: "reconcile".to_string(),
+                                error: error.to_string(),
+                            },
+                        );
+                    }
+                }
+                return report;
             }
-            return report;
-        }
+        };
         let actual_after = match context.runtime.logical_peer_edges().await {
             Ok(edges) => edges
                 .iter()
@@ -1949,7 +1959,22 @@ impl TopologyRuntimeHandle {
                 managed.clone()
             }
         };
+        // An unwire Core refused is that edge's own failure: the edge stays
+        // wired, so it is listed neither as unwired nor as waiting for a
+        // member, and no other edge carries its failure.
+        let refused_edges = refused_unwires
+            .iter()
+            .map(|refused| (refused.a.clone(), refused.b.clone()))
+            .collect::<BTreeSet<_>>();
+        let refused = |a: &crate::identity_first::AgentIdentity,
+                       b: &crate::identity_first::AgentIdentity| {
+            refused_edges.contains(&(a.clone(), b.clone()))
+                || refused_edges.contains(&(b.clone(), a.clone()))
+        };
         for (a, b) in reconciled_away.difference(&desired) {
+            if refused(a, b) {
+                continue;
+            }
             let logical = match DesiredPeerEdge::new(a.to_string(), b.to_string()) {
                 Ok(edge) => edge,
                 Err(_) => continue,
@@ -1960,6 +1985,11 @@ impl TopologyRuntimeHandle {
                 report.unwired_edges.push(logical);
             }
         }
+        report.failures.extend(
+            refused_unwires
+                .iter()
+                .filter_map(|refused| refused.as_reconcile_failure()),
+        );
         if !pending_recovery_edges.is_empty() {
             let recovery_complete = match context
                 .runtime
@@ -1973,6 +2003,11 @@ impl TopologyRuntimeHandle {
             };
             if !recovery_complete {
                 for (a, b) in &pending_recovery_edges {
+                    // An edge whose unwire Core refused is listed as that
+                    // failure, not as waiting for a member.
+                    if refused(a, b) {
+                        continue;
+                    }
                     let Ok(logical) = DesiredPeerEdge::new(a.to_string(), b.to_string()) else {
                         continue;
                     };

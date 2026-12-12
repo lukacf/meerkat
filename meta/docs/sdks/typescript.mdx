@@ -1793,7 +1793,10 @@ was refused or is unfinished, has `null` for all of them.
   call is refused with an internal error, `-32603`), and the wire is taken
   away by no longer naming the placed agent in the roster and calling
   `reconcileIdentity()`, which retires the placed agent. While the wire
-  stands, keep naming it in the topology. See
+  stands, keep naming it in the topology. A topology that stops naming it
+  does not take it away: `reconcileEdges()` reports the refused unwire in
+  `failures` (`operation` `unwire`), and `reconcileIdentity()` and a start
+  go on with the wire still standing. See
   [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host)
   for the whole list.
 - **A work order for a placed agent.** An agent on a member host has no

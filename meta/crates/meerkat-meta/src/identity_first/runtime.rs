@@ -598,6 +598,67 @@ enum PeerTopologyAttempt {
     Stale,
 }
 
+/// Outcome of one plan / wire / revalidate pass of the managed-edge
+/// reconcile.
+enum PeerReconcileAttempt {
+    /// The pass committed, with the unwires Core refused in it.
+    Committed(Vec<RefusedPeerUnwire>),
+    /// An involved endpoint's binding changed during the wiring; nothing was
+    /// committed and the plan must be remade.
+    Stale,
+}
+
+/// An unwire Core refused in a managed-edge reconcile: an edge the desired
+/// topology no longer holds that stays wired. The edge is left as it was,
+/// managed if this process wired it, so the next pass asks Core again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedPeerUnwire {
+    pub(crate) a: AgentIdentity,
+    pub(crate) b: AgentIdentity,
+    /// Core's refusal, as the bridge answered it.
+    pub(crate) error: String,
+}
+
+impl RefusedPeerUnwire {
+    /// Whether `identity` is an end of the edge.
+    pub(crate) fn touches(&self, identity: &AgentIdentity) -> bool {
+        &self.a == identity || &self.b == identity
+    }
+
+    /// The refusal as an edge reconcile reports a failed operation: on its
+    /// own edge, with the operation `unwire`. `None` for a pair that is no
+    /// reportable edge.
+    pub(crate) fn as_reconcile_failure(
+        &self,
+    ) -> Option<crate::unified_runtime::edge_types::EdgeReconcileFailure> {
+        let edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            self.a.to_string(),
+            self.b.to_string(),
+        )
+        .ok()?;
+        Some(crate::unified_runtime::edge_types::EdgeReconcileFailure {
+            edge,
+            operation: "unwire".to_string(),
+            error: self.error.clone(),
+        })
+    }
+}
+
+/// The first unwire Core refused, as the error a managed-edge reconcile
+/// returned for it before refusals were listed. A pass that names no refusal
+/// is `Ok`.
+pub(crate) fn first_refused_unwire_as_error(
+    refused: Vec<RefusedPeerUnwire>,
+) -> Result<(), IdentityRuntimeError> {
+    match refused.into_iter().next() {
+        Some(first) => Err(IdentityRuntimeError::Internal(format!(
+            "bridge unwire_peer: {}",
+            first.error
+        ))),
+        None => Ok(()),
+    }
+}
+
 struct ConsoleHumanSend<'a> {
     delivery_identity: &'a meerkat_mob::MobDeliveryIdentity,
     expected_session: Option<&'a str>,
@@ -8041,6 +8102,22 @@ impl IdentityRuntime {
         &self,
         desired_edges: &[ManagedPeerEdge],
     ) -> Result<(), IdentityRuntimeError> {
+        first_refused_unwire_as_error(
+            self.reconcile_managed_peer_edges_listing_refused(desired_edges)
+                .await?,
+        )
+    }
+
+    /// [`Self::reconcile_managed_peer_edges`], answering the unwires Core
+    /// refused instead of failing on the first of them. An edge the desired
+    /// topology no longer holds that Core would not take away stays wired,
+    /// the rest of the pass is carried out, and the caller decides what a
+    /// refused unwire means to it. Every other failure of the pass is the
+    /// error it was.
+    pub(crate) async fn reconcile_managed_peer_edges_listing_refused(
+        &self,
+        desired_edges: &[ManagedPeerEdge],
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         if self.is_candidate_launch() {
             let desired = desired_edges
                 .iter()
@@ -8049,7 +8126,7 @@ impl IdentityRuntime {
             self.census_managed_peer_edges(&desired, None)
                 .await
                 .log("managed peer-edge reconcile");
-            return Ok(());
+            return Ok(Vec::new());
         }
         let topology_controller = self.topology_controller();
         let _topology_guard = match topology_controller.as_ref() {
@@ -8093,9 +8170,12 @@ impl IdentityRuntime {
         let result = self
             .reconcile_managed_peer_edges_admitted(desired_edges)
             .await;
+        // A pass in which Core refused an unwire settles no pending
+        // recovery, as when it was the pass's error.
+        let settled = matches!(&result, Ok(refused) if refused.is_empty());
         let mut recovery_inspection_error = None;
         if let Some(controller) = topology_controller.as_ref() {
-            let recovery_complete = if result.is_ok() && !pending_recovery_edges.is_empty() {
+            let recovery_complete = if settled && !pending_recovery_edges.is_empty() {
                 match self
                     .pending_recovery_is_physically_complete(desired_edges, &pending_recovery_edges)
                     .await
@@ -8110,17 +8190,42 @@ impl IdentityRuntime {
                 false
             };
             controller
-                .finalize_recovered_pending(result.is_ok() && recovery_complete)
+                .finalize_recovered_pending(settled && recovery_complete)
                 .await
                 .map_err(|error| {
                     IdentityRuntimeError::Internal(format!("topology recovery receipt: {error}"))
                 })?;
         }
-        result?;
+        let refused = result?;
         if let Some(error) = recovery_inspection_error {
             return Err(error);
         }
-        Ok(())
+        Ok(refused)
+    }
+
+    /// Report the unwires Core refused in a pass that goes on past them, as
+    /// an incomplete edge reconcile is reported: one `ReconcileIncomplete`
+    /// event on the error hook, naming the first failed operations, and a
+    /// log line for each of those. Nothing is reported for a pass with no
+    /// refusal.
+    pub(crate) fn report_refused_peer_unwires(&self, refused: &[RefusedPeerUnwire]) {
+        let failures = refused
+            .iter()
+            .filter_map(RefusedPeerUnwire::as_reconcile_failure)
+            .collect::<Vec<_>>();
+        if failures.is_empty() {
+            return;
+        }
+        let report = crate::unified_runtime::types::UnifiedRuntimeReconcileEdgesReport {
+            failures,
+            ..Default::default()
+        };
+        if let Some(alert) =
+            crate::unified_runtime::edge_reconcile::reconcile_incomplete_alert(&report)
+        {
+            self.emit_error(alert);
+        }
+        crate::unified_runtime::edge_reconcile::log_reconcile_failures(&report.failures);
     }
 
     pub(crate) async fn pending_recovery_is_physically_complete(
@@ -8183,10 +8288,10 @@ impl IdentityRuntime {
     pub(crate) async fn reconcile_managed_peer_edges_admitted(
         &self,
         desired_edges: &[ManagedPeerEdge],
-    ) -> Result<(), IdentityRuntimeError> {
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         let _guard = self.managed_peer_reconcile_lock.lock().await;
         let Some(bridge) = self.bridge.clone() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let desired: BTreeSet<(AgentIdentity, AgentIdentity)> = desired_edges
             .iter()
@@ -8199,28 +8304,29 @@ impl IdentityRuntime {
     /// The replan loop shared by the full reconcile and the wake path's
     /// target-scoped reconcile. The caller holds the managed-peer reconcile
     /// lock (and the topology admission guard when a controller exists).
+    /// Answers the unwires Core refused in the pass that committed.
     async fn reconcile_managed_peer_edges_planned(
         &self,
         bridge: &Arc<dyn SessionBridge>,
         desired: &BTreeSet<(AgentIdentity, AgentIdentity)>,
         scope: Option<&AgentIdentity>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(), IdentityRuntimeError> {
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         // A candidate launch rewires no member, here either (the topology
         // controller's reconcile and the wake path's scoped reconcile).
         if self.is_candidate_launch() {
             self.census_managed_peer_edges(desired, scope)
                 .await
                 .log("managed peer-edge reconcile");
-            return Ok(());
+            return Ok(Vec::new());
         }
         for _attempt in 0..PEER_TOPOLOGY_MAX_PLAN_ATTEMPTS {
             match self
                 .reconcile_managed_peer_edges_attempt(bridge, desired, scope, deadline)
                 .await?
             {
-                PeerTopologyAttempt::Committed => return Ok(()),
-                PeerTopologyAttempt::Stale => {
+                PeerReconcileAttempt::Committed(refused) => return Ok(refused),
+                PeerReconcileAttempt::Stale => {
                     tracing::debug!(
                         "identity-first topology plan went stale during wiring; replanning"
                     );
@@ -8236,13 +8342,18 @@ impl IdentityRuntime {
     /// [`Self::reconcile_managed_peer_edges_planned`]. With a `scope`, only
     /// edges touching that identity are planned, wired or cleaned up (the
     /// wake path's target-only reconcile); every other edge is left alone.
+    ///
+    /// An unwire Core refuses does not end the pass: the edge stays wired,
+    /// and managed if it was, everything else is committed, and the refusal
+    /// is answered with the commit. An unwire that does not answer within
+    /// its bound ends the pass as before (its edge is recorded unsettled).
     async fn reconcile_managed_peer_edges_attempt(
         &self,
         bridge: &Arc<dyn SessionBridge>,
         desired: &BTreeSet<(AgentIdentity, AgentIdentity)>,
         scope: Option<&AgentIdentity>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<PeerTopologyAttempt, IdentityRuntimeError> {
+    ) -> Result<PeerReconcileAttempt, IdentityRuntimeError> {
         let in_scope = |edge: &(AgentIdentity, AgentIdentity)| {
             scope.is_none_or(|target| &edge.0 == target || &edge.1 == target)
         };
@@ -8502,7 +8613,7 @@ impl IdentityRuntime {
                     // A refusal from an endpoint that was retired or respawned
                     // under the plan is the plan going stale, not a failure.
                     if self.peer_bindings_moved(&epoch, &involved).await {
-                        return Ok(PeerTopologyAttempt::Stale);
+                        return Ok(PeerReconcileAttempt::Stale);
                     }
                     return Err(IdentityRuntimeError::Internal(format!(
                         "bridge wire_peers_batch: {error}"
@@ -8583,11 +8694,28 @@ impl IdentityRuntime {
                 for edge in &handed_to_rows {
                     managed.remove(edge);
                 }
+                // An unwire that did not answer within its bound ends the
+                // pass, as before. One Core refused does not: its edge stays
+                // wired, and managed if it was, and the refusal is answered
+                // with the commit, so every other unwire of the pass is
+                // settled.
+                let mut refused = Vec::new();
+                let mut timed_out = None;
                 for (a, b, result) in unwire_results {
-                    result?.map_err(|e| {
-                        IdentityRuntimeError::Internal(format!("bridge unwire_peer: {e}"))
-                    })?;
-                    managed.remove(&(a, b));
+                    match result {
+                        Ok(Ok(())) => {
+                            managed.remove(&(a, b));
+                        }
+                        Ok(Err(error)) => refused.push(RefusedPeerUnwire { a, b, error }),
+                        Err(error) => {
+                            if timed_out.is_none() {
+                                timed_out = Some(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = timed_out {
+                    return Err(error);
                 }
                 // A row that did not read is this pass's error: every edge
                 // whose owner it left unknown stayed wired and managed.
@@ -8602,12 +8730,12 @@ impl IdentityRuntime {
                         ),
                     });
                 }
-                Ok::<(), IdentityRuntimeError>(())
+                Ok::<Vec<RefusedPeerUnwire>, IdentityRuntimeError>(refused)
             })
             .await;
         match committed {
-            Some(result) => result.map(|()| PeerTopologyAttempt::Committed),
-            None => Ok(PeerTopologyAttempt::Stale),
+            Some(result) => result.map(PeerReconcileAttempt::Committed),
+            None => Ok(PeerReconcileAttempt::Stale),
         }
     }
 
@@ -9629,8 +9757,17 @@ impl IdentityRuntime {
             .filter(|edge| touches(edge.a(), edge.b()))
             .map(|edge| (edge.a().clone(), edge.b().clone()))
             .collect();
-        self.reconcile_managed_peer_edges_planned(&bridge, &desired, Some(target), Some(deadline))
-            .await
+        // A wake does not go on past an unwire Core refused: the refusal is
+        // the wake's error, as it was.
+        first_refused_unwire_as_error(
+            self.reconcile_managed_peer_edges_planned(
+                &bridge,
+                &desired,
+                Some(target),
+                Some(deadline),
+            )
+            .await?,
+        )
     }
 
     /// Complete a foreground materialization with an internal seam after the

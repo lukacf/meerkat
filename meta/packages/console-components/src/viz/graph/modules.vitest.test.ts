@@ -7,7 +7,7 @@ import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
 import { angleAt, edgeInWindow, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
 import { layoutGoalHeader } from "./goal-header";
 import { nodeToward, readingOrder } from "./keyboard";
-import { fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
+import { cardTitleLines, fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
 import { buildGraphModel, edgeIsDirected, highlightFor } from "./model";
 import { PARTICLES, admitMessages, easeTravel, travelMs, trimSeen } from "./particles";
 import { POSITION_CACHE_PREFIX, readMinimapHidden, readPositionCache, writeMinimapHidden, writePositionCache } from "./position-cache";
@@ -93,6 +93,19 @@ describe("labels", () => {
     const obstacle = { id: "b", x: 62, y: 82, r: 6 };
     expect(placeLabels([node], [obstacle], frame).has("a")).toBe(false);
     expect(placeLabels([{ ...node, force: true }], [obstacle], frame).get("a")?.side).toBe("left");
+  });
+
+  it("wraps titles without orphaning an item number or cutting a surrogate pair", () => {
+    const measure = (text: string) => text.length;
+    expect(cardTitleLines("Verify final report · #021", 22, measure)).toEqual(["Verify final", "report · #021"]);
+    expect(cardTitleLines("Collect\n  receipts", 18, measure)).toEqual(["Collect receipts", ""]);
+    const title = "tracking" + "z".repeat(50) + "-045";
+    const [first, second] = cardTitleLines(title, 14, measure);
+    expect(first).toHaveLength(14);
+    expect(second).toContain("…-045");
+    expect(measure(second)).toBeLessThanOrEqual(14);
+    expect(fitText("Ship 📨 packages", 7, measure)).toBe("Ship…");
+    expect(cardTitleLines("12345📬789", 6, measure)).toEqual(["12345", "📬789"]);
   });
 
   it("tries outward first around a radial centre and fits text with an ellipsis", () => {

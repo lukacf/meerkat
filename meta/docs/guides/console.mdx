@@ -2050,15 +2050,18 @@ directly, as do links to specific items. Choose **Overview** or **Fit**
 on a large graph to return to the groups. When only a few groups have
 work and there are no links, previews show up to five items per group.
 
-Each goal in card view is a frame holding its items. Items that depend on one
-another read left to right along their `blocks` links; items with no
-dependency wrap in rows across the pane. A link between items of two goals
-is not drawn until one of them is selected: the number on a card's corner
-counts such links, and "Draw every link between goals" in the panel menu
-draws them all. Selecting a card opens the same drawer. A link in the drawer
-to another item opens that item and brings its card into view, at the same
-zoom. **Show its
-dependencies** in the drawer (from either view) redraws the picture as that
+Each goal in card view is a frame holding its items. Follow `blocks` links
+from left to right. Independent items wrap across the pane. With
+**Comfortable** density, long titles can take two lines. **Compact**
+keeps one title line even on a wide screen. Large maps start at 100%
+when they would take more than two screens to read.
+
+The number on a card's corner counts links to other goals. Select one end
+of a link to draw it or choose **Draw every link between goals** in the
+panel menu. Links that continue offscreen are fainter so you can follow
+the critical path. Selecting a card opens its drawer. Follow a link in
+the drawer to bring the next card into view at the same zoom.
+**Show its dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
 goals. Above four items this opens in **Trace** so you can follow the
 full chain, including items beyond the 300-card canvas limit. **Card view**

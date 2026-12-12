@@ -1562,8 +1562,7 @@ export function WorkGraphPanel({
         onFocus={showDependencies}
         crossFrameLinks={allLinks ? "all" : "selected"}
         highlightCriticalPath={highlightCriticalPath}
-        // Narrow panes draw compact cards (168 x 36) whatever the density.
-        density={density === "compact" || (width !== null && width < 600) ? "compact" : "comfortable"}
+        density={density}
         canManage={canManage}
         handlers={handlers}
         cacheKey="panel"

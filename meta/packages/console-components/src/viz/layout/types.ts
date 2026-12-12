@@ -19,6 +19,8 @@ export interface LayoutNode {
   h: number;
   /** The label's width at 11 px; spacing and collision use it. */
   labelWidth: number;
+  /** Width of an item title when this view allows a second line. */
+  itemTitleWidth?: number;
 }
 
 export interface LayoutEdge {

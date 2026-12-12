@@ -8,7 +8,7 @@
 // With `wrapLoose`, cards that have no link to another card of their block
 // wrap into a grid at the layout's width, under the block's linked cards.
 
-import { frameHeaderHeight, itemCardSize } from "./geometry";
+import { ITEM_TITLE_INSET, ITEM_TITLE_LINE, frameHeaderHeight, itemCardSize } from "./geometry";
 import type {
   EdgeRoute,
   GraphLayout,
@@ -44,7 +44,7 @@ export const LAYERED = {
 
 interface Block {
   /** Centres relative to the block's top-left. */
-  centres: Map<string, LayoutPoint>;
+  centres: Map<string, VizNodeBox>;
   w: number;
   h: number;
 }
@@ -155,6 +155,11 @@ export function orderRanks(
 
 const isCard = (node: LayoutNode) => node.kind === "item" || node.kind === "goal";
 
+function cardHeight(node: LayoutNode, width: number = node.w): number {
+  return node.itemTitleWidth !== undefined && node.itemTitleWidth > width - ITEM_TITLE_INSET
+    ? node.h + ITEM_TITLE_LINE : node.h;
+}
+
 /**
  * The linked part of a block: ranks left to right, rows following the
  * predecessors. With `clearSkips`, a link that skips ranks runs straight
@@ -209,14 +214,14 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
       return isCard(node) ? node.w : node.w + LAYERED.markLabelGap + node.labelWidth;
     })),
   );
-  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node) => node.h));
+  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node) => cardHeight(node)));
   const colX: number[] = [];
   let x = 0;
   for (let r = 0; r < layers.length; r += 1) {
     colX.push(x);
     x += colWidth[r] + (r < layers.length - 1 ? LAYERED.rankGap : 0);
   }
-  const centres = new Map<string, LayoutPoint>();
+  const centres = new Map<string, VizNodeBox>();
   let maxRow = 0;
   layers.forEach((layer, r) => {
     for (const id of layer) {
@@ -224,6 +229,7 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
       const rowIndex = row.get(id) ?? 0;
       maxRow = Math.max(maxRow, rowIndex);
       centres.set(id, {
+        id, w: node.w, h: cardHeight(node),
         x: colX[r] + node.w / 2,
         y: rowIndex * (rowHeight + LAYERED.rowGap) + rowHeight / 2,
       });
@@ -257,25 +263,39 @@ function layoutBlock(
   const loose = items.filter((node) => !stays(node)).sort(compareNodes);
   const block = layoutLinked(items.filter(stays), edges, clearSkips);
   if (loose.length === 0) return block;
-  const cellW = Math.max(...loose.map((node) => node.w));
-  const cellH = Math.max(LAYERED.minMarkRow, ...loose.map((node) => node.h));
-  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (cellW + LAYERED.wrapGap)));
-  const top = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
-  const centres = new Map(block.centres);
-  loose.forEach((node, index) => {
-    const column = index % columns;
-    const line = Math.floor(index / columns);
-    centres.set(node.id, {
-      x: column * (cellW + LAYERED.wrapGap) + node.w / 2,
-      y: top + line * (cellH + LAYERED.rowGap) + cellH / 2,
-    });
-  });
+  const minimum = Math.max(...loose.map((node) => node.w));
+  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
-  const lines = Math.ceil(loose.length / columns);
+  // A phone often fits a single card. Spend any spare space on its
+  // title before deciding whether the row needs a second line.
+  const fluid = loose.every(node => node.itemTitleWidth !== undefined);
+  const cellW = fluid
+    ? Math.max(minimum, Math.min(320, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
+    : minimum;
+  const centres = new Map(block.centres);
+  let y = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
+  const fixedH = fluid ? 0 : Math.max(LAYERED.minMarkRow, ...loose.map(node => node.h));
+  for (let first = 0; first < loose.length; first += columns) {
+    const end = Math.min(first + columns, loose.length);
+    let cellH = fixedH;
+    if (fluid) {
+      for (let i = first; i < end; i++) cellH = Math.max(cellH, cardHeight(loose[i], cellW));
+    }
+    for (let i = first; i < end; i++) {
+      const node = loose[i];
+      const w = fluid ? cellW : node.w;
+      centres.set(node.id, {
+        id: node.id, w, h: fluid ? cellH : node.h,
+        x: (i - first) * (cellW + LAYERED.wrapGap) + w / 2,
+        y: y + cellH / 2,
+      });
+    }
+    y += cellH + LAYERED.rowGap;
+  }
   return {
     centres,
     w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
-    h: top + lines * cellH + (lines - 1) * LAYERED.rowGap,
+    h: y - LAYERED.rowGap,
   };
 }
 
@@ -482,10 +502,8 @@ export function layoutLayered(
         const innerX = x + LAYERED.padX;
         const innerW = width - 2 * LAYERED.padX;
         const top = y + header;
-        const byId = new Map(tree.items.map((item) => [item.id, item]));
-        for (const [id, centre] of block.centres) {
-          const node = byId.get(id)!;
-          boxes.set(id, { id, x: innerX + centre.x, y: top + centre.y, w: node.w, h: node.h });
+        for (const [id, box] of block.centres) {
+          boxes.set(id, { ...box, x: innerX + box.x, y: top + box.y });
         }
         let childY = top + block.h + gap;
         tree.children.forEach((_, index) => {
@@ -515,10 +533,8 @@ export function layoutLayered(
   // Frames fill the width the view gives them (items stay left-aligned in them).
   const width = Math.max(rootBlock.w, ...measured.map((frame) => frame.w), measured.length > 0 && options.width > 0 ? options.width : 0);
   let y = LAYERED.pad;
-  const rootById = new Map(rootItems.map((item) => [item.id, item]));
-  for (const [id, centre] of rootBlock.centres) {
-    const node = rootById.get(id)!;
-    boxes.set(id, { id, x: LAYERED.pad + centre.x, y: y + centre.y, w: node.w, h: node.h });
+  for (const [id, box] of rootBlock.centres) {
+    boxes.set(id, { ...box, x: LAYERED.pad + box.x, y: y + box.y });
   }
   if (rootBlock.h > 0) y += rootBlock.h + (measured.length > 0 ? LAYERED.frameGap : 0);
   measured.forEach((frame, index) => {

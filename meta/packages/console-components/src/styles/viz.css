@@ -717,6 +717,13 @@
   stroke-width: 1.5px;
 }
 
+/* A long dependency may cross several screens. Keep it traceable
+   without competing with links attached to cards in this viewport. */
+.cc-viz-edge:is(.is-through, .is-partial):not(.is-hot, .is-accent, .is-selected, .is-boosted, .is-downstream) :is(.cc-viz-edge__line, .cc-viz-edge__chevron) {
+  stroke-opacity: var(--_viz-edge-opacity, 0.48);
+}
+.cc-viz-edge.is-through { --_viz-edge-opacity: 0.16; }
+
 /* The accent path (WorkGraph's critical path): 2 px in the accent. */
 .cc-viz-edge.is-accent .cc-viz-edge__line {
   stroke: var(--_cc-viz-live);

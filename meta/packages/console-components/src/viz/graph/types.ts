@@ -265,6 +265,8 @@ export interface GraphViewProps {
    * grid at the view's width instead of stacking in one column.
    */
   wrapLoose?: boolean;
+  /** Comfortable SVG cards: give long item titles a second line. */
+  wrapItemTitles?: boolean;
   /**
    * Layered: a link that skips ranks runs straight, and the cards of the
    * ranks between leave its row free.

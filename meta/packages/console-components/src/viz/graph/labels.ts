@@ -175,12 +175,44 @@ export function fitGroupLabel(text: string, width: number, measure: (text: strin
 export function fitText(text: string, maxWidth: number, measure: (text: string) => number): string {
   if (maxWidth <= 0) return "";
   if (measure(text) <= maxWidth) return text;
+  return fittingPrefix(text, maxWidth, measure, "…") + "…";
+}
+
+function fittingPrefix(text: string, maxWidth: number, measure: (text: string) => number, suffix: string): string {
   let lo = 0;
   let hi = text.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (measure(`${text.slice(0, mid).trimEnd()}…`) <= maxWidth) lo = mid;
+    if (measure(text.slice(0, mid).trimEnd() + suffix) <= maxWidth) lo = mid;
     else hi = mid - 1;
   }
-  return lo > 0 ? `${text.slice(0, lo).trimEnd()}…` : "…";
+  // A cut between the two halves of a supplementary character would
+  // otherwise leave a replacement glyph at the edge of a card.
+  if (lo > 0 && lo < text.length && /[\uD800-\uDBFF]/.test(text[lo - 1])) lo--;
+  return text.slice(0, lo).trimEnd();
+}
+
+/** Wrap at a word when possible. A long identifier can use both lines,
+ * keeping its distinguishing number visible at the end of the second. */
+export function cardTitleLines(text: string, width: number, measure: (text: string) => number): [string, string] {
+  const clean = text.trim().replace(/\s+/gu, " ");
+  if (measure(clean) <= width) return [clean, ""];
+  let first = fittingPrefix(clean, width, measure, "");
+  const boundary = first.lastIndexOf(" ");
+  if (clean[first.length] !== " " && boundary > 0 && measure(first.slice(0, boundary)) >= width * 0.4) {
+    first = first.slice(0, boundary);
+  }
+  // Keep a trailing item number or the last short word with enough
+  // of the title to read as a line. Leave long unbroken tokens intact.
+  let rest = clean.slice(first.length).trimStart();
+  if (measure(rest) < width * 0.4) {
+    for (let i = first.lastIndexOf(" "); i > 0; i = first.lastIndexOf(" ", i - 1)) {
+      const tail = clean.slice(i + 1);
+      if (measure(tail) > width || measure(first.slice(0, i)) < width * 0.4) break;
+      first = first.slice(0, i);
+      rest = tail;
+      if (measure(rest) >= width * 0.4 && !/[·—-]$/u.test(first)) break;
+    }
+  }
+  return [first, fitGroupLabel(rest, width, measure)];
 }

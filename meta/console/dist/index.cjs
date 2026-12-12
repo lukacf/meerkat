@@ -53918,6 +53918,8 @@ function markGeometry(kind, size = "md") {
 function itemCardSize(density) {
   return density === "compact" ? { w: 168, h: 36 } : { w: 216, h: 48 };
 }
+var ITEM_TITLE_INSET = 38;
+var ITEM_TITLE_LINE = 16;
 function frameHeaderHeight(density) {
   return density === "compact" ? 28 : 34;
 }
@@ -54722,6 +54724,9 @@ function orderRanks(items, edges, rank2) {
   return layers.map((layer) => layer.map((node2) => node2.id));
 }
 var isCard = (node2) => node2.kind === "item" || node2.kind === "goal";
+function cardHeight(node2, width = node2.w) {
+  return node2.itemTitleWidth !== void 0 && node2.itemTitleWidth > width - ITEM_TITLE_INSET ? node2.h + ITEM_TITLE_LINE : node2.h;
+}
 function layoutLinked(items, edges, clearSkips) {
   if (items.length === 0) return { centres: /* @__PURE__ */ new Map(), w: 0, h: 0 };
   const rank2 = rankItems(items, edges);
@@ -54764,7 +54769,7 @@ function layoutLinked(items, edges, clearSkips) {
       return isCard(node2) ? node2.w : node2.w + LAYERED.markLabelGap + node2.labelWidth;
     }))
   );
-  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node2) => node2.h));
+  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node2) => cardHeight(node2)));
   const colX = [];
   let x3 = 0;
   for (let r3 = 0; r3 < layers.length; r3 += 1) {
@@ -54779,6 +54784,9 @@ function layoutLinked(items, edges, clearSkips) {
       const rowIndex = row.get(id) ?? 0;
       maxRow = Math.max(maxRow, rowIndex);
       centres.set(id, {
+        id,
+        w: node2.w,
+        h: cardHeight(node2),
         x: colX[r3] + node2.w / 2,
         y: rowIndex * (rowHeight + LAYERED.rowGap) + rowHeight / 2
       });
@@ -54800,25 +54808,37 @@ function layoutBlock(items, edges, wrapWidth, clearSkips) {
   const loose = items.filter((node2) => !stays(node2)).sort(compareNodes);
   const block = layoutLinked(items.filter(stays), edges, clearSkips);
   if (loose.length === 0) return block;
-  const cellW = Math.max(...loose.map((node2) => node2.w));
-  const cellH = Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
-  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (cellW + LAYERED.wrapGap)));
-  const top = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
-  const centres = new Map(block.centres);
-  loose.forEach((node2, index3) => {
-    const column = index3 % columns;
-    const line = Math.floor(index3 / columns);
-    centres.set(node2.id, {
-      x: column * (cellW + LAYERED.wrapGap) + node2.w / 2,
-      y: top + line * (cellH + LAYERED.rowGap) + cellH / 2
-    });
-  });
+  const minimum = Math.max(...loose.map((node2) => node2.w));
+  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
-  const lines = Math.ceil(loose.length / columns);
+  const fluid = loose.every((node2) => node2.itemTitleWidth !== void 0);
+  const cellW = fluid ? Math.max(minimum, Math.min(320, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap)) : minimum;
+  const centres = new Map(block.centres);
+  let y4 = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
+  const fixedH = fluid ? 0 : Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
+  for (let first = 0; first < loose.length; first += columns) {
+    const end = Math.min(first + columns, loose.length);
+    let cellH = fixedH;
+    if (fluid) {
+      for (let i2 = first; i2 < end; i2++) cellH = Math.max(cellH, cardHeight(loose[i2], cellW));
+    }
+    for (let i2 = first; i2 < end; i2++) {
+      const node2 = loose[i2];
+      const w2 = fluid ? cellW : node2.w;
+      centres.set(node2.id, {
+        id: node2.id,
+        w: w2,
+        h: fluid ? cellH : node2.h,
+        x: (i2 - first) * (cellW + LAYERED.wrapGap) + w2 / 2,
+        y: y4 + cellH / 2
+      });
+    }
+    y4 += cellH + LAYERED.rowGap;
+  }
   return {
     centres,
     w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
-    h: top + lines * cellH + (lines - 1) * LAYERED.rowGap
+    h: y4 - LAYERED.rowGap
   };
 }
 function routeBetween(from, to) {
@@ -54982,10 +55002,8 @@ function layoutLayered(nodes, edges, frames, options) {
         const innerX = x3 + LAYERED.padX;
         const innerW = width2 - 2 * LAYERED.padX;
         const top = y5 + header;
-        const byId = new Map(tree.items.map((item) => [item.id, item]));
-        for (const [id, centre] of block.centres) {
-          const node2 = byId.get(id);
-          boxes.set(id, { id, x: innerX + centre.x, y: top + centre.y, w: node2.w, h: node2.h });
+        for (const [id, box] of block.centres) {
+          boxes.set(id, { ...box, x: innerX + box.x, y: top + box.y });
         }
         let childY = top + block.h + gap;
         tree.children.forEach((_2, index3) => {
@@ -55013,10 +55031,8 @@ function layoutLayered(nodes, edges, frames, options) {
   const measured2 = roots.map(measureFrame);
   const width = Math.max(rootBlock.w, ...measured2.map((frame2) => frame2.w), measured2.length > 0 && options.width > 0 ? options.width : 0);
   let y4 = LAYERED.pad;
-  const rootById = new Map(rootItems.map((item) => [item.id, item]));
-  for (const [id, centre] of rootBlock.centres) {
-    const node2 = rootById.get(id);
-    boxes.set(id, { id, x: LAYERED.pad + centre.x, y: y4 + centre.y, w: node2.w, h: node2.h });
+  for (const [id, box] of rootBlock.centres) {
+    boxes.set(id, { ...box, x: LAYERED.pad + box.x, y: y4 + box.y });
   }
   if (rootBlock.h > 0) y4 += rootBlock.h + (measured2.length > 0 ? LAYERED.frameGap : 0);
   measured2.forEach((frame2, index3) => {
@@ -55209,6 +55225,11 @@ function computeGraphLayout(input) {
     case "lanes":
       return layoutLanes(nodes, edges, lanes, options);
     case "layered":
+      if (density === "comfortable" && input.measureItemTitle) {
+        for (const node2 of nodes) {
+          if (node2.kind === "item") node2.itemTitleWidth = input.measureItemTitle(node2.label);
+        }
+      }
       return layoutLayered(nodes, edges, framesFor(input.nodes, input.frames), options);
     case "radial":
       return layoutRadial(nodes, edges, input.center, options);
@@ -56424,14 +56445,38 @@ function fitGroupLabel(text18, width, measure) {
 function fitText(text18, maxWidth, measure) {
   if (maxWidth <= 0) return "";
   if (measure(text18) <= maxWidth) return text18;
+  return fittingPrefix(text18, maxWidth, measure, "\u2026") + "\u2026";
+}
+function fittingPrefix(text18, maxWidth, measure, suffix) {
   let lo = 0;
   let hi = text18.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (measure("".concat(text18.slice(0, mid).trimEnd(), "\u2026")) <= maxWidth) lo = mid;
+    if (measure(text18.slice(0, mid).trimEnd() + suffix) <= maxWidth) lo = mid;
     else hi = mid - 1;
   }
-  return lo > 0 ? "".concat(text18.slice(0, lo).trimEnd(), "\u2026") : "\u2026";
+  if (lo > 0 && lo < text18.length && /[\uD800-\uDBFF]/.test(text18[lo - 1])) lo--;
+  return text18.slice(0, lo).trimEnd();
+}
+function cardTitleLines(text18, width, measure) {
+  const clean = text18.trim().replace(/\s+/gu, " ");
+  if (measure(clean) <= width) return [clean, ""];
+  let first = fittingPrefix(clean, width, measure, "");
+  const boundary = first.lastIndexOf(" ");
+  if (clean[first.length] !== " " && boundary > 0 && measure(first.slice(0, boundary)) >= width * 0.4) {
+    first = first.slice(0, boundary);
+  }
+  let rest = clean.slice(first.length).trimStart();
+  if (measure(rest) < width * 0.4) {
+    for (let i2 = first.lastIndexOf(" "); i2 > 0; i2 = first.lastIndexOf(" ", i2 - 1)) {
+      const tail = clean.slice(i2 + 1);
+      if (measure(tail) > width || measure(first.slice(0, i2)) < width * 0.4) break;
+      first = first.slice(0, i2);
+      rest = tail;
+      if (measure(rest) >= width * 0.4 && !/[·—-]$/u.test(first)) break;
+    }
+  }
+  return [first, fitGroupLabel(rest, width, measure)];
 }
 
 // ../packages/console-components/src/viz/graph/model.ts
@@ -56736,7 +56781,7 @@ function itemCardGeometry(w2, h2, twoLines) {
     square: { x: left + (overview ? 11 : 15), y: twoLines ? titleY - 4.5 : 0 },
     titleX: left + (overview ? 21 : 28),
     titleY,
-    metaY: top + (comfortable ? 37 : 29.5)
+    metaY: top + (comfortable ? h2 - 11 : 29.5)
   };
 }
 function ItemCardBody({ props }) {
@@ -56744,14 +56789,17 @@ function ItemCardBody({ props }) {
   const w2 = box.w;
   const h2 = box.h;
   const status = itemStatusOf(node2.status);
-  const twoLines = Boolean(props.meta);
+  const twoLines = Boolean(props.meta || props.secondTitle);
   const { left, top, square, titleX, titleY, metaY } = itemCardGeometry(w2, h2, twoLines);
   return /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-card", x: left, y: top, width: w2, height: h2, rx: 4 }),
     props.accent ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("rect", { className: "cc-viz-card__rule", x: left, y: top, width: 2, height: h2 }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("g", { transform: "translate(".concat(square.x, " ").concat(square.y, ")"), children: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(StatusSquareShape, { status, live: props.live }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: titleX, y: titleY, children: props.title }),
-    twoLines ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("text", { className: cx3("cc-viz-card__title", props.classNames?.itemTitle), x: titleX, y: titleY, children: [
+      props.title,
+      props.secondTitle ? /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("tspan", { x: titleX, dy: ITEM_TITLE_LINE, children: props.secondTitle }) : null
+    ] }),
+    props.meta ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
       node2.avatar ? /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("g", { className: "cc-viz-card__avatar", transform: "translate(".concat(left + 17, " ").concat(metaY - 3.6, ")"), children: [
         /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("circle", { r: 7 }),
         /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("text", { y: 3, children: node2.avatar.slice(0, 1).toUpperCase() })
@@ -57357,6 +57405,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     lanes,
     frames,
     wrapLoose = false,
+    wrapItemTitles = false,
     clearSkippedRows = false,
     center,
     density = "comfortable",
@@ -57416,10 +57465,11 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   const kind = effectiveLayoutKind(layoutKind, model.nodes.length);
   const cards = kind === "layered";
   const useCanvas = renderer === "canvas" || renderer !== "svg" && (model.nodes.length > SVG_LIMITS.nodes || model.edges.length > SVG_LIMITS.edges);
+  const expandedCards = cards && wrapItemTitles && density === "comfortable" && !useCanvas;
   const tokens = useVizTokens(rootRef, useCanvas);
   const fitPad = fitPadding !== void 0 && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
   const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
-  const layoutWidth = size.width > 0 ? Math.max(320, size.width - 2 * fitPad) : 960;
+  const layoutWidth = size.width > 0 ? Math.max(cards ? 1 : 320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   const chromeRef = import_react54.default.useRef(null);
   const [chromeHeight, setChromeHeight] = import_react54.default.useState(0);
@@ -57461,6 +57511,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       // Lanes share the height the fit leaves them (clear of the chrome).
       height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
+      measureItemTitle: expandedCards ? measures.title : void 0,
       wrapLoose,
       clearSkippedRows
     };
@@ -57471,10 +57522,11 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     }
     if (kind === "layered" && first.frames.length > 0 && first.bounds.h > 0 && size.height > 0) {
       const fitScale = Math.max(CARD_MIN_SCALE, Math.min(1, (size.height - fitPad - fitBottom) / first.bounds.h));
+      if (wrapItemTitles && first.bounds.h > (size.height - fitPad - fitBottom) * 2) return first;
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapItemTitles, clearSkippedRows]);
   const layoutRef = import_react54.default.useRef(layout);
   layoutRef.current = layout;
   import_react54.default.useEffect(() => {
@@ -57604,7 +57656,8 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       return value;
     });
   }, []);
-  const limits = cards ? { minScale: CARD_MIN_SCALE, maxScale: 1, alignTop: true } : kind === "lanes" ? { minScale: LANE_MIN_SCALE, maxScale: 1 } : kind === "clusters" ? { minScale: 0.3, maxScale: 1.6 } : { minScale: 0.45, maxScale: 1.5 };
+  const overflow = wrapItemTitles && (layout.bounds.h > (size.height - fitPad - fitBottom) * 2 || layout.bounds.w > (size.width - 2 * fitPad) * 2);
+  const limits = cards ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true } : kind === "lanes" ? { minScale: LANE_MIN_SCALE, maxScale: 1 } : kind === "clusters" ? { minScale: 0.3, maxScale: 1.6 } : { minScale: 0.45, maxScale: 1.5 };
   const fitBounds = import_react54.default.useMemo(() => {
     let { x: x0, y: y0 } = layout.bounds;
     let x1 = layout.bounds.x + layout.bounds.w;
@@ -57729,7 +57782,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
   import_react54.default.useEffect(() => {
     const messages = props.messages ?? [];
     if (messages.length === 0) return;
-    const { fly, overflow } = admitMessages(messages, seenMessages.current, flightsRef.current.length, Date.now());
+    const { fly, overflow: overflow2 } = admitMessages(messages, seenMessages.current, flightsRef.current.length, Date.now());
     trimSeen(seenMessages.current);
     let started = false;
     for (const message of fly) {
@@ -57759,7 +57812,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       });
       started = true;
     }
-    for (const message of overflow) {
+    for (const message of overflow2) {
       const edge = edgeBetween(message.from, message.to);
       const key = edge?.id ?? "".concat(message.from, ">").concat(message.to);
       const count3 = (badgesRef.current.get(key)?.count ?? 0) + 1;
@@ -58359,6 +58412,14 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     w: (size.width + 2 * CARD_OVERSCAN) / viewport.scale,
     h: (size.height + 2 * CARD_OVERSCAN) / viewport.scale
   } : null;
+  const outsideCards = (point4) => cardWindow && (point4.x < cardWindow.x || point4.y < cardWindow.y || point4.x > cardWindow.x + cardWindow.w || point4.y > cardWindow.y + cardWindow.h);
+  const svgEdges = import_react54.default.useMemo(() => {
+    if (!cards || !accentEdges.size) return model.edges;
+    const background = [];
+    const foreground = [];
+    for (const edge of model.edges) (accentEdges.has(edge.id) ? foreground : background).push(edge);
+    return background.concat(foreground);
+  }, [model.edges, accentEdges, cards]);
   const renderNode = (node2, box, exitingNode) => {
     const card = isCardKind(node2.kind);
     const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD && size.width > 0 && size.height > 0 && node2.id !== focusedId && !selectedSet.has(node2.id) && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN || (box.y + box.h / 2) * viewport.scale + viewport.ty < -CARD_OVERSCAN || (box.x - box.w / 2) * viewport.scale + viewport.tx > size.width + CARD_OVERSCAN || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
@@ -58366,10 +58427,16 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node2.kind === "goal" ? 14 : 19))) : 1;
     const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node2.label;
+    let secondTitle;
     let meta3 = node2.sublabel ?? "";
     let goal;
     if (!offscreen && node2.kind === "item") {
-      title = fitGroupLabel(node2.label, glyphBox.w - (overview && glyphBox.w < 200 ? 25 : 38), measures.title);
+      const width = glyphBox.w - (overview && glyphBox.w < 200 ? 25 : ITEM_TITLE_INSET);
+      if (!overview && expandedCards && box.h >= itemCardSize(density).h + ITEM_TITLE_LINE) {
+        [title, secondTitle] = cardTitleLines(node2.label, width, measures.title);
+      } else {
+        title = fitGroupLabel(node2.label, width, measures.title);
+      }
       meta3 = node2.sublabel && !overview ? fitText(node2.sublabel, box.w - (node2.avatar ? 28 : 10) - 10, measures.meta) : "";
     } else if (!offscreen && node2.kind === "goal") {
       const frame2 = frameById.get(node2.id);
@@ -58409,6 +58476,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
         dot: dots.get(node2.id) ?? 0,
         classNames,
         title: card ? title : node2.label,
+        secondTitle,
         meta: meta3,
         goal,
         offscreen,
@@ -58541,11 +58609,13 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                 }))
               }
             ) : null,
-            !useCanvas ? model.edges.map((edge) => {
+            !useCanvas ? svgEdges.map((edge) => {
               const entry = edgeGeometry.get(edge.id);
               if (!entry) return null;
               if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
               if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
+              const before = outsideCards(entry.shape.points[0]);
+              const after = outsideCards(entry.shape.points[3]);
               return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
                 EdgeView,
                 {
@@ -58558,7 +58628,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
                   accent: accentEdges.has(edge.id),
                   boosted: boosts.has(edge.id),
                   selected: props.selectedEdge === edge.id,
-                  className: classNames?.edge
+                  className: cx4(classNames?.edge, before && after ? "is-through" : (before || after) && "is-partial")
                 },
                 edge.id
               );
@@ -100345,6 +100415,7 @@ function WorkGraphGraphView({
           frames: graph.frames,
           layout: "layered",
           wrapLoose: true,
+          wrapItemTitles: true,
           clearSkippedRows: true,
           density,
           selection,
@@ -101370,7 +101441,7 @@ function WorkGraphPanel({
         onFocus: showDependencies,
         crossFrameLinks: allLinks ? "all" : "selected",
         highlightCriticalPath,
-        density: density === "compact" || width !== null && width < 600 ? "compact" : "comfortable",
+        density,
         canManage,
         handlers: handlers2,
         cacheKey: "panel",
@@ -113443,7 +113514,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "996dab83fa6f".trim() : "";
+  const named = true ? "8ccf12df2c11".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -6,7 +6,7 @@
 
 import React from "react";
 
-import { estimateLaneLabelWidth } from "../layout/geometry";
+import { ITEM_TITLE_LINE, estimateLaneLabelWidth } from "../layout/geometry";
 import type { ClusterBundle, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
 import { bundleWidth } from "./edge-geometry";
 import { fitGroupLabel, type LabelPlacement } from "./labels";
@@ -50,6 +50,7 @@ export interface NodeViewProps {
   dot: number;
   classNames?: GraphClassNames;
   title: string;
+  secondTitle?: string;
   meta: string;
   /** Goal nodes: the header's parts, laid out (x from the header's left edge). */
   goal?: GoalHeaderLayout;
@@ -117,7 +118,7 @@ export function itemCardGeometry(w: number, h: number, twoLines: boolean): {
     square: { x: left + (overview ? 11 : 15), y: twoLines ? titleY - 4.5 : 0 },
     titleX: left + (overview ? 21 : 28),
     titleY,
-    metaY: top + (comfortable ? 37 : 29.5),
+    metaY: top + (comfortable ? h - 11 : 29.5),
   };
 }
 
@@ -126,7 +127,7 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
   const w = box.w;
   const h = box.h;
   const status = itemStatusOf(node.status);
-  const twoLines = Boolean(props.meta);
+  const twoLines = Boolean(props.meta || props.secondTitle);
   const { left, top, square, titleX, titleY, metaY } = itemCardGeometry(w, h, twoLines);
   return (
     <>
@@ -137,8 +138,9 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
       </g>
       <text className={cx("cc-viz-card__title", props.classNames?.itemTitle)} x={titleX} y={titleY}>
         {props.title}
+        {props.secondTitle ? <tspan x={titleX} dy={ITEM_TITLE_LINE}>{props.secondTitle}</tspan> : null}
       </text>
-      {twoLines ? (
+      {props.meta ? (
         <>
           {node.avatar ? (
             <g className="cc-viz-card__avatar" transform={`translate(${left + 17} ${metaY - 3.6})`}>

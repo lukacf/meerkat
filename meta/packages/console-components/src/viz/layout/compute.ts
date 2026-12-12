@@ -29,6 +29,8 @@ export interface GraphLayoutInput {
   positions?: ReadonlyMap<string, LayoutPoint>;
   /** Layered: wrap the cards that have no link in their block into a grid at `width`. */
   wrapLoose?: boolean;
+  /** When supplied, measure long item titles for a second line. */
+  measureItemTitle?: TextMeasure;
   /** Layered: keep the row of a link that skips ranks clear of the cards between. */
   clearSkippedRows?: boolean;
 }
@@ -112,6 +114,11 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
     case "lanes":
       return layoutLanes(nodes, edges, lanes, options);
     case "layered":
+      if (density === "comfortable" && input.measureItemTitle) {
+        for (const node of nodes) {
+          if (node.kind === "item") node.itemTitleWidth = input.measureItemTitle(node.label);
+        }
+      }
       return layoutLayered(nodes, edges, framesFor(input.nodes, input.frames), options);
     case "radial":
       return layoutRadial(nodes, edges, input.center, options);

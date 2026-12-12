@@ -117,6 +117,23 @@ describe("layered layout, wrapped", () => {
     expect(new Set(ids.map((id) => Math.round(layout.nodes.get(id)!.x))).size).toBe(4);
   });
 
+  it("gives a narrow single column its full width and grows only rows needing another line", () => {
+    const nodes = [goal("g"), card("a", "g"), card("b", "g"), card("c", "g")];
+    const input = {
+      nodes, edges: [], layout: "layered" as const, width: 324, wrapLoose: true,
+      measureItemTitle: (value: string) => value === "b" ? 280 : 220,
+    };
+    const layout = computeGraphLayout(input);
+    const cards = ["a", "b", "c"].map(id => layout.nodes.get(id)!);
+    expect(cards.map(box => [box.w, box.h])).toEqual([[292, 48], [292, 64], [292, 48]]);
+    expect(overlapping(layout.nodes, ["a", "b", "c"])).toEqual([]);
+    const dense = computeGraphLayout({ ...input, density: "compact" });
+    expect(dense.nodes.get("b")).toMatchObject({ w: 168, h: 36 });
+    const wide = computeGraphLayout({ ...input, width: 880 });
+    expect(wide.nodes.get("b")).toMatchObject({ w: 272, h: 64 });
+    expect(wide.nodes.get("a")!.y).toBe(wide.nodes.get("b")!.y);
+  });
+
   it("wraps inside a nested frame at the narrower width the nesting leaves", () => {
     const outer = range(8, "outer-");
     const inner = range(8, "inner-");

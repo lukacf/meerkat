@@ -143,6 +143,22 @@ describe("WorkGraphGraphView movement", () => {
     expect(scaleOf(transformOf(view)) > scaleOf(scrolled)).toBe(true);
   });
 
+  it("uses readable type for large card maps, with a second title line in comfortable density", () => {
+    sizeTheCanvas(400, 360);
+    const tasks = Array.from({ length: 64 }, (_, i) =>
+      item("task-" + i, i, { title: "Review regional allocation and delivery schedules for September · #" + i }));
+    const props = { items: tasks, edges: [], attention: [] };
+    const view = render(<WorkGraphGraphView {...props} />);
+    const card = () => node(view.container, "task-0");
+    expect(scaleOf(transformOf(view))).toBe(1);
+    expect(card().querySelector(".cc-viz-card__title tspan")?.textContent).toContain("#0");
+    expect(card().querySelector(".cc-viz-card__meta")).not.toBeNull();
+    expect(view.queryByLabelText("Scroll graph horizontally")).toBeNull();
+    view.rerender(<WorkGraphGraphView {...props} density="compact" />);
+    expect(card().querySelector(".cc-viz-card__title tspan")).toBeNull();
+    expect(card().querySelector(".cc-viz-card__title")?.textContent).toContain("#0");
+  });
+
   it("follows a wide chain with a plain wheel and synchronizes the scroll control in both directions", () => {
     sizeTheCanvas(900, 520);
     const tasks = Array.from({ length: 60 }, (_, i) => item("task-" + i, i));

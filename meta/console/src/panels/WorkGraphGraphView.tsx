@@ -1469,6 +1469,7 @@ export function WorkGraphGraphView({
             // down one column, and a link that skips a step does not run
             // through the card between.
             wrapLoose
+            wrapItemTitles
             clearSkippedRows
             density={density}
             selection={selection}

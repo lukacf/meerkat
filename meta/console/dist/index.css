@@ -7921,6 +7921,12 @@ button.topo-roletree__agent:focus-visible {
   stroke: var(--_cc-viz-edge-strong);
   stroke-width: 1.5px;
 }
+.cc-viz-edge:is(.is-through, .is-partial):not(.is-hot, .is-accent, .is-selected, .is-boosted, .is-downstream) :is(.cc-viz-edge__line, .cc-viz-edge__chevron) {
+  stroke-opacity: var(--_viz-edge-opacity, 0.48);
+}
+.cc-viz-edge.is-through {
+  --_viz-edge-opacity: 0.16;
+}
 .cc-viz-edge.is-accent .cc-viz-edge__line {
   stroke: var(--_cc-viz-live);
   stroke-width: 2px;

@@ -8,7 +8,7 @@ import React from "react";
 
 import { computeGraphLayout, effectiveLayoutKind, toLayoutEdges, toLayoutNodes } from "../layout/compute";
 import { forceLayoutFrom, runForce, seedForce } from "../layout/force";
-import { createTextMeasure, estimateLabelWidth, isCardKind, markGeometry } from "../layout/geometry";
+import { ITEM_TITLE_INSET, ITEM_TITLE_LINE, createTextMeasure, itemCardSize, estimateLabelWidth, isCardKind, markGeometry } from "../layout/geometry";
 import type { TextMeasure } from "../layout/geometry";
 import type { GraphLayout, LayoutPoint } from "../layout/types";
 import { useReducedMotion, useVizTokens } from "../tokens";
@@ -17,7 +17,7 @@ import { GraphScroll, GraphTooltip, Legend, Minimap, ZoomControls } from "./cont
 import { edgeInWindow, edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
 import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
-import { LABEL_GAP, LABEL_HEIGHT, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
+import { LABEL_GAP, LABEL_HEIGHT, cardTitleLines, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
 import type { LabelInput, LabelPlacement, LabelSide } from "./labels";
 import { buildGraphModel, highlightFor } from "./model";
 import type { GraphModel, Highlight } from "./model";
@@ -295,6 +295,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     lanes,
     frames,
     wrapLoose = false,
+    wrapItemTitles = false,
     clearSkippedRows = false,
     center,
     density = "comfortable",
@@ -360,13 +361,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const kind = effectiveLayoutKind(layoutKind, model.nodes.length);
   const cards = kind === "layered";
   const useCanvas = renderer === "canvas" || (renderer !== "svg" && (model.nodes.length > SVG_LIMITS.nodes || model.edges.length > SVG_LIMITS.edges));
+  const expandedCards = cards && wrapItemTitles && density === "comfortable" && !useCanvas;
   const tokens = useVizTokens(rootRef, useCanvas);
 
   // Layout. Lanes and clusters spread across the frame; force settles in idle chunks.
   // Layered pictures sit closer to the frame's edge (the A3.9 WorkGraph frames, 24 px in).
   const fitPad = fitPadding !== undefined && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
   const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
-  const layoutWidth = size.width > 0 ? Math.max(320, size.width - 2 * fitPad) : 960;
+  const layoutWidth = size.width > 0 ? Math.max(cards ? 1 : 320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   // The bottom-left chrome (legend and zoom controls) stays clear of the fitted picture.
   const chromeRef = React.useRef<HTMLDivElement | null>(null);
@@ -410,6 +412,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       // Lanes share the height the fit leaves them (clear of the chrome).
       height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
+      measureItemTitle: expandedCards ? measures.title : undefined,
       wrapLoose,
       clearSkippedRows,
     };
@@ -424,10 +427,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     // Frames, likewise, fill the width at the scale that fits their height.
     if (kind === "layered" && first.frames.length > 0 && first.bounds.h > 0 && size.height > 0) {
       const fitScale = Math.max(CARD_MIN_SCALE, Math.min(1, (size.height - fitPad - fitBottom) / first.bounds.h));
+      // When the map already requires scrolling, use the actual pane
+      // width. A wider second layout would shrink every label for no gain.
+      if (wrapItemTitles && first.bounds.h > (size.height - fitPad - fitBottom) * 2) return first;
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapItemTitles, clearSkippedRows]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 
@@ -573,8 +579,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       return value;
     });
   }, []);
+  // Shrinking a multi-screen document still leaves most cards out of
+  // view. Start at reading size and keep the usual fit for short chains.
+  const overflow = wrapItemTitles && (layout.bounds.h > (size.height - fitPad - fitBottom) * 2
+    || layout.bounds.w > (size.width - 2 * fitPad) * 2);
   const limits: FitLimits = cards
-    ? { minScale: CARD_MIN_SCALE, maxScale: 1, alignTop: true }
+    ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true }
     : kind === "lanes"
       ? { minScale: LANE_MIN_SCALE, maxScale: 1 }
       : kind === "clusters"
@@ -1431,6 +1441,17 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       w: (size.width + 2 * CARD_OVERSCAN) / viewport.scale,
       h: (size.height + 2 * CARD_OVERSCAN) / viewport.scale,
     } : null;
+  const outsideCards = (point: LayoutPoint) => cardWindow && (point.x < cardWindow.x || point.y < cardWindow.y
+    || point.x > cardWindow.x + cardWindow.w || point.y > cardWindow.y + cardWindow.h);
+  // When several arrowheads share a destination, keep the critical
+  // path on top. Preserve the order within each set across hover changes.
+  const svgEdges = React.useMemo(() => {
+    if (!cards || !accentEdges.size) return model.edges;
+    const background: VizEdge[] = [];
+    const foreground: VizEdge[] = [];
+    for (const edge of model.edges) (accentEdges.has(edge.id) ? foreground : background).push(edge);
+    return background.concat(foreground);
+  }, [model.edges, accentEdges, cards]);
   const renderNode = (node: VizNode, box: VizNodeBox, exitingNode: boolean) => {
     const card = isCardKind(node.kind);
     // Keep an accessible, focusable SVG hit area for every card. Text,
@@ -1447,10 +1468,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node.kind === "goal" ? 14 : 19))) : 1;
     const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node.label;
+    let secondTitle: string | undefined;
     let meta = node.sublabel ?? "";
     let goal: GoalHeaderLayout | undefined;
     if (!offscreen && node.kind === "item") {
-      title = fitGroupLabel(node.label, glyphBox.w - (overview && glyphBox.w < 200 ? 25 : 38), measures.title);
+      const width = glyphBox.w - (overview && glyphBox.w < 200 ? 25 : ITEM_TITLE_INSET);
+      if (!overview && expandedCards && box.h >= itemCardSize(density).h + ITEM_TITLE_LINE) {
+        [title, secondTitle] = cardTitleLines(node.label, width, measures.title);
+      } else {
+        title = fitGroupLabel(node.label, width, measures.title);
+      }
       meta = node.sublabel && !overview ? fitText(node.sublabel, box.w - (node.avatar ? 28 : 10) - 10, measures.meta) : "";
     } else if (!offscreen && node.kind === "goal") {
       const frame = frameById.get(node.id);
@@ -1490,6 +1517,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         dot={dots.get(node.id) ?? 0}
         classNames={classNames}
         title={card ? title : node.label}
+        secondTitle={secondTitle}
         meta={meta}
         goal={goal}
         offscreen={offscreen}
@@ -1625,11 +1653,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             />
           ) : null}
           {!useCanvas
-            ? model.edges.map((edge) => {
+            ? svgEdges.map((edge) => {
                 const entry = edgeGeometry.get(edge.id);
                 if (!entry) return null;
                 if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
                 if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
+                const before = outsideCards(entry.shape.points[0]);
+                const after = outsideCards(entry.shape.points[3]);
                 return (
                   <EdgeView
                     key={edge.id}
@@ -1642,7 +1672,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
                     accent={accentEdges.has(edge.id)}
                     boosted={boosts.has(edge.id)}
                     selected={props.selectedEdge === edge.id}
-                    className={classNames?.edge}
+                    className={cx(classNames?.edge, before && after ? "is-through" : (before || after) && "is-partial")}
                   />
                 );
               })

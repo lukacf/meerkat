@@ -100,6 +100,7 @@ async fn companion_skills_load_from_builtin_source_by_stable_slug() {
         "schedule-workflow",
         "skill-discovery-workflow",
         "builtin-utilities-workflow",
+        "mob-communication-core",
         #[cfg(feature = "mcp")]
         "mcp-server-setup",
         #[cfg(feature = "comms")]
@@ -133,6 +134,11 @@ async fn companion_skills_are_listed_only_when_capabilities_are_available() {
     assert!(!without_caps.iter().any(|name| name == "work-orders"));
     assert!(!without_caps.iter().any(|name| name == "schedule-workflow"));
     assert!(!without_caps.iter().any(|name| name == "mob-communication"));
+    assert!(
+        !without_caps
+            .iter()
+            .any(|name| name == "mob-communication-core")
+    );
 
     let workgraph_caps = embedded_skill_names_with_capabilities(&["work_graph"]).await;
     assert!(
@@ -157,6 +163,79 @@ async fn companion_skills_are_listed_only_when_capabilities_are_available() {
 
     let comms_caps = embedded_skill_names_with_capabilities(&["comms"]).await;
     assert!(comms_caps.iter().any(|name| name == "mob-communication"));
+    assert!(
+        comms_caps
+            .iter()
+            .any(|name| name == "mob-communication-core")
+    );
+}
+
+/// The rendered sections a member is given: the core text names no
+/// WorkGraph, the full text still does.
+#[tokio::test]
+async fn mob_communication_core_renders_without_workgraph_and_the_full_text_with_it() {
+    let _ = meerkat::SESSION_VERSION;
+    let engine = DefaultSkillEngine::new(EmbeddedSkillSource::new(), vec![capability("comms")]);
+
+    let core = engine
+        .resolve_and_render(&[builtin_skill_key("mob-communication-core")])
+        .await
+        .expect("render mob-communication-core");
+    assert_eq!(core.len(), 1, "one rendered section expected: {core:?}");
+    let core = core.first().expect("one rendered section");
+    assert!(
+        core.rendered_body
+            .contains("Use comms for live coordination.")
+            && core.rendered_body.contains("send_request"),
+        "the core section keeps the comms rules: {}",
+        core.rendered_body
+    );
+    assert!(
+        !core.rendered_body.contains("WorkGraph"),
+        "the core section must name no WorkGraph: {}",
+        core.rendered_body
+    );
+
+    let full = engine
+        .resolve_and_render(&[builtin_skill_key("mob-communication")])
+        .await
+        .expect("render mob-communication");
+    assert_eq!(full.len(), 1, "one rendered section expected: {full:?}");
+    let full = full.first().expect("one rendered section");
+    assert!(
+        full.rendered_body
+            .contains("Persist shared work in WorkGraph"),
+        "the full section keeps its WorkGraph rules"
+    );
+}
+
+/// The task workflow text is preloaded only to members that hold no
+/// WorkGraph tool: it names no WorkGraph.
+#[tokio::test]
+async fn task_workflow_renders_without_workgraph() {
+    let _ = meerkat::SESSION_VERSION;
+    let engine = DefaultSkillEngine::new(EmbeddedSkillSource::new(), vec![capability("builtins")]);
+    let rendered = engine
+        .resolve_and_render(&[builtin_skill_key("task-workflow")])
+        .await
+        .expect("render task-workflow");
+    assert_eq!(
+        rendered.len(),
+        1,
+        "one rendered section expected: {rendered:?}"
+    );
+    let task = rendered.first().expect("one rendered section");
+    assert!(
+        task.rendered_body
+            .contains("Use builtin task tools for lightweight project work tracking"),
+        "the task workflow section keeps its rules: {}",
+        task.rendered_body
+    );
+    assert!(
+        !task.rendered_body.contains("WorkGraph"),
+        "the task workflow section must name no WorkGraph: {}",
+        task.rendered_body
+    );
 }
 
 #[cfg(not(feature = "comms"))]

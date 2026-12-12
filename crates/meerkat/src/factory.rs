@@ -15392,6 +15392,42 @@ mod tests {
         assert_eq!(build_override.auto_compact_threshold, 9_000);
     }
 
+    /// A session that names `gpt-6.3-astra` is an OpenAI session built with
+    /// the row's limits: the default compaction trigger is 80 percent of the
+    /// 922,000-token input ceiling and the default output allowance is the
+    /// row's 128,000 tokens. Naming the model moves no default.
+    #[test]
+    fn gpt_6_3_astra_resolves_by_name_with_the_astra_limits() {
+        let config = Config::default();
+        let resolved = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                model: Some("gpt-6.3-astra".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("a cataloged model resolves by name");
+        assert_eq!(resolved.model, "gpt-6.3-astra");
+        assert_eq!(resolved.provider, Provider::OpenAI);
+
+        let registry = config
+            .model_registry(meerkat_models::canonical())
+            .expect("registry");
+        let compaction = model_aware_compaction_config(
+            &config,
+            &registry,
+            Provider::OpenAI,
+            "gpt-6.3-astra",
+            None,
+            None,
+        );
+        assert_eq!(compaction.auto_compact_threshold, 737_600);
+        assert_eq!(
+            model_aware_default_max_tokens(&registry, Provider::OpenAI, "gpt-6.3-astra"),
+            128_000
+        );
+    }
+
     #[test]
     fn astra_is_global_and_openai_default_but_explicit_models_win() {
         let config = Config::default();
@@ -16769,6 +16805,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
         ] {
             let identity = SessionLlmIdentity {
@@ -16820,6 +16857,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",

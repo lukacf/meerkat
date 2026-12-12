@@ -7,7 +7,7 @@
  * running: its roster and every agent's session are the same before and
  * after.
  *
- * Four kinds of rows:
+ * Five kinds of rows:
  *
  * - Rows that need the gateway only (META_RPC_GATEWAY_BIN names a built
  *   rpc_gateway). A bind to an address nothing listens on is refused and
@@ -42,6 +42,17 @@
  *   accepted. A placed agent whose profile does not make that choice is
  *   offered no order tool, and a member host started without its option is
  *   given no agent of such a profile.
+ * - Rows that wire a placed agent to an agent the gateway itself runs (the
+ *   `describe` after that): the host's topology provider names the wire and
+ *   `reconcileEdges` applies it. The gateway's agent of such a wire stays
+ *   built: a retire of it, which is taken while the agent has no such wire,
+ *   is refused while the wire stands, and an agent at rest is built by the
+ *   wiring. The wire goes with the placed agent: once the roster names the
+ *   placed agent no longer and is reconciled, the placed agent is retired,
+ *   the wire is gone, and a retire of the gateway's agent is taken again.
+ *   The wire is committed and delivers in neither direction: the gateway
+ *   names no address at which a member host reaches the gateway's own
+ *   agents.
  *
  * The gateway of every row logs at `debug` into a file, and keeps its home
  * under the row's scratch directory: the rows that hand it a bootstrap token
@@ -51,7 +62,8 @@
  * in both processes, and run them on a stand-in: a chat-completions endpoint
  * of this file on a loopback port, reached over the self-hosted route with
  * no credential. It answers with fixed text, and with one tool call where a
- * row tells an agent to accept a work order.
+ * row tells an agent to accept a work order, to list its peers or to send a
+ * peer a message.
  *
  * What these rows do not show. A candidate launch's refusal: the SDK builder
  * starts no candidate launch, so that refusal is a row of the gateway's own
@@ -90,7 +102,7 @@ import {
   WorkOrderRefusedError,
   workOrderAssign,
 } from "../src/index.js";
-import type { AgentCustomizer, MetaRuntime } from "../src/index.js";
+import type { AgentCustomizer, MetaRuntime, TopologyProvider } from "../src/index.js";
 
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
@@ -1514,6 +1526,14 @@ const ORDER_CALL =
   /(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)/g;
 
 /**
+ * What a row tells an agent on the stand-in model to do with its comms
+ * tools: `LIST-PEERS key=..` and `SEND-PEER peer_id=.. body=.. key=..`. The
+ * key names the one call.
+ */
+const PEER_CALL =
+  /(LIST-PEERS|SEND-PEER)(?: peer_id=([0-9a-f-]+))?(?: body=([a-z0-9-]+))? key=([a-z0-9-]+)/g;
+
+/**
  * A chat-completions endpoint on a loopback port that answers every request
  * with fixed text and keeps, of every request, the messages, as text, and
  * the names of the tools it offers.
@@ -1522,13 +1542,14 @@ const ORDER_CALL =
  * three order commands, and which offers that command's tool, is answered,
  * once for each key, with a call of it under the call id `call-<key>`:
  * `workgraph_order_pending`, `workgraph_order_get` with the order's id, or
- * `workgraph_order_accept` with the id, the version and the key. The request
- * that carries the call's result is answered with the fixed text again,
- * which ends the turn.
+ * `workgraph_order_accept` with the id, the version and the key. The two
+ * comms commands are answered the same way: `peers`, or `send_message` with
+ * the peer's id and the body. The request that carries the call's result is
+ * answered with the fixed text again, which ends the turn.
  */
 class StandInModel {
   readonly requests: TurnRequest[] = [];
-  /** The keys of the order calls the model made already. */
+  /** The keys of the calls the model made already. */
   private readonly called = new Set<string>();
 
   private constructor(private readonly server: HttpServer) {}
@@ -1557,6 +1578,25 @@ class StandInModel {
     };
   }
 
+  /** The tool call that answers a request, when its last comms command is a new one. */
+  private peerCall(request: TurnRequest): Record<string, unknown> | null {
+    const told = [...request.text.matchAll(PEER_CALL)];
+    if (told.length === 0) return null;
+    const [, command, peerId, body, key] = told[told.length - 1];
+    const [name, args]: [string, Record<string, unknown>] =
+      command === "LIST-PEERS"
+        ? ["peers", {}]
+        : ["send_message", { peer_id: peerId, body, handling_mode: "queue" }];
+    if (!request.tools.includes(name)) return null;
+    if (this.called.has(key)) return null;
+    this.called.add(key);
+    return {
+      id: `call-${key}`,
+      type: "function",
+      function: { name, arguments: JSON.stringify(args) },
+    };
+  }
+
   static async start(): Promise<StandInModel> {
     const server = createHttpServer();
     const model = new StandInModel(server);
@@ -1574,7 +1614,7 @@ class StandInModel {
           tools: (body.tools ?? []).map((tool) => tool.function?.name ?? ""),
         };
         model.requests.push(asked);
-        const call = model.orderCall(asked);
+        const call = model.orderCall(asked) ?? model.peerCall(asked);
         const message =
           call === null
             ? { role: "assistant", content: "observed" }
@@ -1664,6 +1704,26 @@ class StandInModel {
     }
   }
 
+  /**
+   * Whether, within `withinMs`, an agent was handed `token` as a peer
+   * message: a request that holds it and is not its sender's own, which
+   * holds the command with it.
+   */
+  async delivered(token: string, withinMs: number): Promise<boolean> {
+    const deadline = Date.now() + withinMs;
+    for (;;) {
+      if (
+        this.requests.some(
+          (request) => request.text.includes(token) && !request.text.includes(`body=${token}`),
+        )
+      ) {
+        return true;
+      }
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+
   async close(): Promise<void> {
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
@@ -1725,6 +1785,8 @@ interface PlacedLaunch {
   workOrders?: "given" | "not_given";
   /** With `workOrders`: false switches the gateway's WorkGraph off. */
   workgraph?: boolean;
+  /** The host's topology provider, when the row has one. */
+  topology?: TopologyProvider;
 }
 
 /**
@@ -1763,6 +1825,9 @@ async function withGatewayAndModel(
   }
   if (launch.workOrders !== undefined) {
     builder = builder.workgraph(launch.workgraph !== false);
+  }
+  if (launch.topology !== undefined) {
+    builder = builder.topologyProvider(launch.topology);
   }
   const runtime = await builder.build();
   try {
@@ -2261,6 +2326,318 @@ describe("a work order for an agent placed on a bound member host", () => {
           assert.equal(hosts[0].materializedMemberCount, 0, JSON.stringify(hosts[0]));
         },
       );
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// A wire between a placed agent and an agent the gateway itself runs.
+// ---------------------------------------------------------------------------
+
+/**
+ * A retire that Core does not carry out now and that a later call may: the
+ * agent is being built, or has work in flight.
+ */
+const NOT_NOW = -32052;
+/** What a retire that was taken answers. */
+const RETIRED = { identity: LOCAL, cleanup_warning: null };
+/**
+ * How a retire of the gateway's agent of such a wire is refused: as an
+ * internal error, whose message ends with the mob's reason. The message is
+ * no contract: the rows hold its ending to tell this refusal from any other
+ * internal error.
+ */
+const REFUSED = -32603;
+const STAYS_BUILT = "a member wired to a placed member stays live while that wiring exists";
+/** The reason a retire of the placed agent itself is refused with. */
+const HOST_OWNED = "a placed member's materialization is owned by its member host";
+
+/** The name the placed agent has as a peer of the local one. */
+const PLACED_PEER = `${MOB_ID}/researcher/${PLACED}`;
+
+const FROM_LOCAL = "wire-from-clerk-3d1f";
+const FROM_PLACED = "wire-from-outpost-8a27";
+
+/**
+ * The host's topology: the one wire between the local agent and the placed
+ * one, while the row has it on.
+ */
+class TheWire implements TopologyProvider {
+  on = false;
+
+  async computeEdges() {
+    return this.on ? [{ a: LOCAL, b: PLACED }] : [];
+  }
+}
+
+/**
+ * The gateway and its mob, the stand-in model, the roster the host declares,
+ * and the wire the host's topology names.
+ */
+interface WireScene {
+  runtime: MetaRuntime;
+  model: StandInModel;
+  roster: PlacedRoster;
+  /** The row's scratch directory: the gateway logs into `gateway.log` under it. */
+  dir: string;
+  /** The id the mob knows the bound member host by. */
+  hostId: string;
+  /** Whom the mob lists each agent as wired to. */
+  wired(): Promise<Record<string, string[]>>;
+  /**
+   * The host's topology names the wire and the gateway applies it: the
+   * wiring call answers and names the wire as made, and the mob lists it on
+   * both agents.
+   */
+  makeTheWire(): Promise<void>;
+  /** A message to the local agent runs its turn: the model is asked with it. */
+  aTurnOfTheLocalAgent(token: string): Promise<void>;
+  /** Have `agent` call its `peers` tool, and resolve the peers the tool listed. */
+  thePeersOf(agent: string, key: string): Promise<Array<{ name: string; peer_id: string }>>;
+}
+
+/**
+ * Run `run` over a gateway and a bound member host with one local agent and
+ * one placed agent, not wired yet. The placed agent is built by a message of
+ * its own.
+ */
+async function withAGatewayAndAPlacedAgent(
+  run: (scene: WireScene) => Promise<void>,
+): Promise<void> {
+  await inScratch(async (dir) => {
+    const model = await StandInModel.start();
+    const host = new MemberHost(join(dir, "member-host"));
+    try {
+      host.setConfig(standInConfigToml(model.baseUrl));
+      host.start();
+      const descriptor = await host.descriptor();
+      const roster = new PlacedRoster();
+      const wire = new TheWire();
+      await withGatewayAndModel(
+        dir,
+        model.baseUrl,
+        roster,
+        { skill: true, topology: wire },
+        async (runtime) => {
+          const mob = runtime.mobHandle();
+          const bound = await mob.bindHost(descriptor);
+          roster.placement = bound.hostId;
+          const reconciled = (await runtime.reconcileIdentity()) as {
+            outcomes: Record<string, { error?: unknown }>;
+          };
+          const placed = reconciled.outcomes[PLACED];
+          assert.ok(placed, JSON.stringify(reconciled));
+          assert.equal(placed.error ?? null, null, JSON.stringify(placed));
+          await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
+          await model.theTurnThatReports(PLACED_TOKEN);
+
+          const wired = async (): Promise<Record<string, string[]>> =>
+            Object.fromEntries(
+              (await mob.listMembers()).map((member) => [
+                member.agentIdentity,
+                [...member.wiredTo].sort(),
+              ]),
+            );
+          await run({
+            runtime,
+            model,
+            roster,
+            dir,
+            hostId: bound.hostId,
+            wired,
+            async makeTheWire() {
+              wire.on = true;
+              const report = await mob.reconcileEdges();
+              assert.equal(report.isComplete, true, JSON.stringify(report));
+              assert.deepEqual(report.wiredEdges, [{ a: LOCAL, b: PLACED }]);
+              assert.deepEqual(await wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
+            },
+            async aTurnOfTheLocalAgent(token) {
+              await runtime.send(LOCAL, `Report ${token} in one word.`);
+              await model.theTurnThatReports(token);
+            },
+            async thePeersOf(agent, key) {
+              await runtime.send(agent, `LIST-PEERS key=${key}`);
+              const answer = JSON.parse(await model.theResultOf(`call-${key}`)) as {
+                peers: Array<{ name: string; peer_id: string }>;
+              };
+              return answer.peers;
+            },
+          });
+        },
+      );
+    } finally {
+      try {
+        await host.stop();
+      } finally {
+        await model.close();
+      }
+    }
+  });
+}
+
+/**
+ * Retire `identity` and resolve what the gateway answered: the result, or
+ * the refusal. A retire that Core does not carry out now is asked again for
+ * up to `withinMs`.
+ */
+async function theRetireOf(
+  runtime: MetaRuntime,
+  identity: string,
+  withinMs = 60_000,
+): Promise<unknown> {
+  const deadline = Date.now() + withinMs;
+  for (;;) {
+    try {
+      return await runtime.retire(identity);
+    } catch (error) {
+      assert.ok(error instanceof RpcError, String(error));
+      if (error.code !== NOT_NOW || Date.now() >= deadline) return error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+describe("a wire between a placed agent and an agent of the gateway", () => {
+  it(
+    "the gateway's agent of such a wire is not retired while the wire stands",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(async (scene) => {
+        // With no wire the retire is taken, and the agent's next message
+        // runs its turn.
+        await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+        assert.deepEqual(await theRetireOf(scene.runtime, LOCAL), RETIRED);
+        await scene.aTurnOfTheLocalAgent("clerk-before-the-wire-7b4d");
+
+        // With the wire the retire is refused, and says why.
+        await scene.makeTheWire();
+        const refusal = await theRetireOf(scene.runtime, LOCAL);
+        assert.ok(refusal instanceof RpcError, JSON.stringify(refusal));
+        assert.equal(refusal.code, REFUSED);
+        assert.ok(refusal.message.endsWith(STAYS_BUILT), refusal.message);
+        // A second call is answered the same: nothing was half done.
+        const again = await theRetireOf(scene.runtime, LOCAL);
+        assert.ok(again instanceof RpcError, JSON.stringify(again));
+        assert.deepEqual([again.code, again.message], [refusal.code, refusal.message]);
+
+        // The agent is as it was: the mob lists it with its wire, and a
+        // message to it runs its turn.
+        assert.deepEqual(await scene.wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
+        await scene.aTurnOfTheLocalAgent("clerk-after-the-refusal-2c9e");
+
+        // The placed agent's own retire is refused the same way: its member
+        // host owns its build.
+        const placed = await theRetireOf(scene.runtime, PLACED);
+        assert.ok(placed instanceof RpcError, JSON.stringify(placed));
+        assert.equal(placed.code, REFUSED);
+        assert.ok(placed.message.endsWith(HOST_OWNED), placed.message);
+      });
+    },
+  );
+
+  it(
+    "the gateway's agent at rest is built when it is wired to a placed agent",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(async (scene) => {
+        // The local agent is put to rest: with no wire its retire is taken.
+        await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+        assert.deepEqual(await theRetireOf(scene.runtime, LOCAL), RETIRED);
+
+        // The wire is made, and nothing is sent to the local agent. A retire
+        // of an agent at rest is taken, since there is nothing to release;
+        // this one is refused as the retire of a built agent with such a
+        // wire is: the wiring built the agent.
+        await scene.makeTheWire();
+        const refusal = await theRetireOf(scene.runtime, LOCAL, 90_000);
+        assert.ok(refusal instanceof RpcError, JSON.stringify(refusal));
+        assert.equal(refusal.code, REFUSED);
+        assert.ok(refusal.message.endsWith(STAYS_BUILT), refusal.message);
+      });
+    },
+  );
+
+  it(
+    "the wire goes when the roster names the placed agent no longer",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(async (scene) => {
+        await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+        await scene.makeTheWire();
+        const refusal = await theRetireOf(scene.runtime, LOCAL);
+        assert.ok(refusal instanceof RpcError, JSON.stringify(refusal));
+
+        // The roster names the placed agent no longer, and is reconciled:
+        // the placed agent is retired and the wire goes with it. The
+        // topology still names the wire.
+        scene.roster.placement = null;
+        const reconciled = (await scene.runtime.reconcileIdentity()) as {
+          outcomes: Record<string, { error?: unknown }>;
+        };
+        assert.deepEqual(Object.keys(reconciled.outcomes), [LOCAL]);
+        assert.equal(reconciled.outcomes[LOCAL].error ?? null, null, JSON.stringify(reconciled));
+        assert.deepEqual(await scene.wired(), { [LOCAL]: [] });
+
+        // A retire of the gateway's agent is taken again, and its next
+        // message runs its turn.
+        assert.deepEqual(await theRetireOf(scene.runtime, LOCAL), RETIRED);
+        await scene.aTurnOfTheLocalAgent("clerk-after-the-wire-9f02");
+      });
+    },
+  );
+
+  it(
+    "the wire delivers in neither direction on a gateway with no address for its agents",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(async (scene) => {
+        const { runtime, model } = scene;
+        await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+        await scene.makeTheWire();
+
+        // The local agent lists the placed one, at the member host's
+        // address. The placed agent lists nobody: its host was never sent
+        // the local agent's route.
+        const localPeers = await scene.thePeersOf(LOCAL, "local-peers-0");
+        assert.deepEqual(
+          localPeers.map((peer) => peer.name),
+          [PLACED_PEER],
+        );
+        assert.deepEqual(await scene.thePeersOf(PLACED, "placed-peers-0"), []);
+
+        // Local to placed: the member host takes the connection and does
+        // not acknowledge a sender its agent does not trust. The send ends
+        // as an outcome that is not known, and nothing reaches the placed
+        // agent.
+        await runtime.send(
+          LOCAL,
+          `SEND-PEER peer_id=${localPeers[0].peer_id} body=${FROM_LOCAL} key=send-local-0`,
+        );
+        assert.match(
+          await model.theResultOf("call-send-local-0"),
+          /peer delivery outcome is ambiguous/,
+        );
+        assert.equal(await model.delivered(FROM_LOCAL, 15_000), false);
+
+        // Placed to local: the placed agent holds no route to the local
+        // agent, whatever id it is given.
+        const localId = (await runtime.mobHandle().peerInfo(LOCAL)).peer_id;
+        await runtime.send(
+          PLACED,
+          `SEND-PEER peer_id=${localId} body=${FROM_PLACED} key=send-placed-0`,
+        );
+        assert.match(
+          await model.theResultOf("call-send-placed-0"),
+          /peer_not_found_or_not_trusted/,
+        );
+        assert.equal(await model.delivered(FROM_PLACED, 15_000), false);
+
+        // The gateway says what is owed, and to which agent's route.
+        const log = readFileSync(join(scene.dir, "gateway.log"), "utf8");
+        assert.match(log, /route-install drain left obligation pending/);
+        assert.ok(log.includes(`local member '${LOCAL}'`));
+      });
     },
   );
 });

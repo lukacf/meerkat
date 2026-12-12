@@ -38184,11 +38184,11 @@ function addChildren(props, children) {
     }
   }
 }
-function productionCreate(_2, jsx146, jsxs130) {
+function productionCreate(_2, jsx146, jsxs131) {
   return create2;
   function create2(_3, type, props, key) {
     const isStaticChildren = Array.isArray(props.children);
-    const fn = isStaticChildren ? jsxs130 : jsx146;
+    const fn = isStaticChildren ? jsxs131 : jsx146;
     return key ? fn(type, props, key) : fn(type, props);
   }
 }
@@ -78419,7 +78419,7 @@ var import_react78 = __toESM(require("react"));
 // src/panels/ConfirmAction.tsx
 var import_react77 = __toESM(require("react"));
 var import_jsx_runtime104 = require("react/jsx-runtime");
-function ConfirmAction({ title, description, testId, onConfirm, onCancel }) {
+function ConfirmAction({ title, description, testId, applyTestId, onConfirm, onCancel }) {
   const titleId = import_react77.default.useId();
   const descriptionId = import_react77.default.useId();
   const cancel = import_react77.default.useRef(null);
@@ -78451,7 +78451,7 @@ function ConfirmAction({ title, description, testId, onConfirm, onCancel }) {
         /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("p", { id: descriptionId, children: description }),
         /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)("div", { className: "cc-btn-row", children: [
           /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Button, { ref: cancel, "data-testid": "".concat(testId, "-cancel"), onClick: onCancel, children: "Cancel" }),
-          /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Button, { variant: "danger", "data-testid": "".concat(testId, "-apply"), onClick: onConfirm, children: title })
+          /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Button, { variant: "danger", "data-testid": applyTestId ?? "".concat(testId, "-apply"), onClick: onConfirm, children: title })
         ] })
       ]
     }
@@ -82014,7 +82014,8 @@ function shortTitle(title) {
 function versionsModel(chain, openId, derivedFrom, titles, now3) {
   const nodes = [];
   const edges = [];
-  const sources = derivedFrom.filter((id, index3) => id !== openId && derivedFrom.indexOf(id) === index3 && !chain.some((record15) => record15.id === id));
+  const versionIds = new Set(chain.map((record15) => record15.id));
+  const sources = [...new Set(derivedFrom)].filter((id) => id !== openId && !versionIds.has(id));
   const openIndex = Math.max(0, chain.findIndex((record15) => record15.id === openId));
   const offset = sources.length > 0 && openIndex === 0 ? 1 : 0;
   const realm = chain[openIndex]?.scope.realm ?? chain[0]?.scope.realm ?? "";
@@ -82090,7 +82091,8 @@ function VersionsGraph({
   model,
   openId,
   onOpen,
-  testId
+  testId,
+  range
 }) {
   const realms = import_react80.default.useMemo(
     () => new Map(model.nodes.map((node2) => [node2.id, node2.data?.realm ?? ""])),
@@ -82104,6 +82106,28 @@ function VersionsGraph({
     plural(model.versions, "version"),
     model.sources > 0 ? "".concat(plural(model.sources, "record"), " merged in") : null
   );
+  if (range) {
+    return /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("div", { className: "memory-versions memory-versions--strip", "data-testid": testId, role: "group", "aria-label": "Versions: ".concat(summary), children: model.nodes.slice(range.start, range.end).map((node2) => /* @__PURE__ */ (0, import_jsx_runtime107.jsxs)(
+      "button",
+      {
+        type: "button",
+        className: "memory-versions__step",
+        "data-testid": "memory-versions-node:".concat(node2.id),
+        "data-current": node2.id === openId || void 0,
+        "data-kind": node2.kind,
+        "data-tone": node2.tone,
+        "aria-label": node2.ariaLabel,
+        "aria-pressed": node2.id === openId,
+        title: node2.title,
+        onClick: () => open(node2.id),
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "memory-versions__dot", "aria-hidden": "true" }),
+          node2.label
+        ]
+      },
+      node2.id
+    )) });
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("div", { className: "memory-versions", "data-testid": testId, children: /* @__PURE__ */ (0, import_jsx_runtime107.jsx)(
     GraphView,
     {
@@ -82141,6 +82165,7 @@ function QuarantineDecisionBlock({
   const nameOf = useNameOf();
   const rationaleId = import_react81.default.useId();
   const [rationale, setRationale] = import_react81.default.useState("");
+  const [discarding, setDiscarding] = import_react81.default.useState(false);
   const [pending, setPending] = import_react81.default.useState(null);
   const [failure2, setFailure] = import_react81.default.useState(null);
   const rationaleProblem = quarantineRationaleProblem(rationale);
@@ -82149,7 +82174,7 @@ function QuarantineDecisionBlock({
   const owner = record15.scope.scope === "identity" ? "".concat(nameOf(record15.scope.identity) || record15.scope.identity, "'s memory") : "this memory";
   const reason = record15.status.status === "quarantined" ? record15.status.reason : void 0;
   async function decide(verdict) {
-    if (rationaleProblem !== null) return;
+    if (blocked) return;
     setPending(verdict);
     setFailure(null);
     try {
@@ -82195,27 +82220,42 @@ function QuarantineDecisionBlock({
           "data-testid": "memory-quarantine-tombstone",
           title: "Tombstone: keeps only a deletion marker; the record is never recalled.",
           disabled: blocked,
-          onClick: () => void decide("tombstone"),
+          onClick: () => setDiscarding(true),
           children: pending === "tombstone" ? "Discarding\u2026" : "Discard"
         }
       )
     ] }),
+    discarding ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+      ConfirmAction,
+      {
+        testId: "memory-discard",
+        title: "Discard record",
+        description: "\u201C".concat(record15.title || "Untitled record", "\u201D will be deleted from ").concat(owner, " for good. Any pending move of this record to team memory will be cancelled."),
+        onCancel: () => setDiscarding(false),
+        onConfirm: () => {
+          setDiscarding(false);
+          void decide("tombstone");
+        }
+      }
+    ) : null,
     notice ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(Notice, { tone: "crit", testId: "memory-quarantine-error", children: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(QuarantineNoticeText, { notice }) }) : null
   ] });
 }
 function RecordRemovalBlock({
   action,
+  title,
   onConfirm
 }) {
   const [confirming, setConfirming] = import_react81.default.useState(false);
   const [pending, setPending] = import_react81.default.useState(false);
   const [failure2, setFailure] = import_react81.default.useState(null);
   async function run() {
+    if (pending) return;
+    setConfirming(false);
     setPending(true);
     setFailure(null);
     try {
       await onConfirm();
-      setConfirming(false);
     } catch (err) {
       setFailure(errorMessage(err));
     } finally {
@@ -82224,35 +82264,27 @@ function RecordRemovalBlock({
   }
   return /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)("section", { className: "memory-review", "data-testid": "memory-record-".concat(action), children: [
     /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("p", { className: "memory-review__note", children: REMOVAL_NOTE[action] }),
-    /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("div", { className: "cc-btn-row memory-review__actions", children: confirming ? /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(import_jsx_runtime108.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
-        Button,
-        {
-          variant: "danger",
-          "data-testid": "memory-record-".concat(action, "-confirm"),
-          disabled: pending,
-          onClick: () => void run(),
-          children: pending ? "Working\u2026" : action === "remove" ? "Remove from shared memory" : "Purge for good"
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
-        Button,
-        {
-          "data-testid": "memory-record-".concat(action, "-cancel"),
-          disabled: pending,
-          onClick: () => setConfirming(false),
-          children: "Cancel"
-        }
-      )
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("div", { className: "cc-btn-row memory-review__actions", children: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
       Button,
       {
         variant: "danger",
         "data-testid": "memory-record-".concat(action, "-start"),
+        disabled: pending,
         onClick: () => setConfirming(true),
-        children: action === "remove" ? "Remove" : "Purge content"
+        children: pending ? "Working\u2026" : action === "remove" ? "Remove" : "Purge content"
       }
     ) }),
+    confirming ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+      ConfirmAction,
+      {
+        testId: "memory-record-".concat(action),
+        applyTestId: "memory-record-".concat(action, "-confirm"),
+        title: action === "remove" ? "Remove from shared memory" : "Purge for good",
+        description: "\u201C".concat(title || "Untitled record", "\u201D \u2014 ").concat(REMOVAL_NOTE[action]),
+        onCancel: () => setConfirming(false),
+        onConfirm: () => void run()
+      }
+    ) : null,
     failure2 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(Notice, { tone: "crit", testId: "memory-record-".concat(action, "-error"), children: failure2 }) : null
   ] });
 }
@@ -82293,7 +82325,11 @@ function Biography({
   const evidence = provenance?.evidence || [];
   const verification = provenance?.verification;
   const usage = record15.usage;
-  const lane = lineageLane(chain, record15.id);
+  const lane = import_react81.default.useMemo(() => lineageLane(chain, record15.id), [chain, record15.id]);
+  const currentVersion = lane.findIndex((entry) => entry.current);
+  const [versionPage, setVersionPage] = import_react81.default.useState(() => Math.floor(Math.max(currentVersion, 0) / 8));
+  const versionRange = pageRange(lane.length, 8, versionPage);
+  const uses = import_react81.default.useMemo(() => injections.map((injection, index3) => ({ injection, index: index3 })), [injections]);
   const touchingRuns = dreamRunsTouching(dreams, record15.id);
   const verdicts = auditVerdicts.filter((verdict) => verdict.record_id === record15.id);
   const [evidenceState, setEvidenceState] = import_react81.default.useState(null);
@@ -82307,6 +82343,8 @@ function Biography({
     () => versionsModel(lane.map((entry) => entry.record), record15.id, record15.derived_from ?? [], recordTitles, now3),
     [lane, record15.id, record15.derived_from, recordTitles, now3]
   );
+  const compactVersions = currentVersion < 0 || versions.versions > 3 || versions.sources > 1 || versions.versions > 2 && versions.sources > 0;
+  const merged = import_react81.default.useMemo(() => versions.nodes.slice(versions.versions), [versions]);
   const useBins = import_react81.default.useMemo(
     () => binCounts2(injections.map((injection) => injection.at_ms), now3, USE_DAYS, DAY_MS4),
     [injections, now3]
@@ -82405,7 +82443,7 @@ function Biography({
           record15.id
         ) : null,
         record15.purged === true ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(Notice, { testId: "memory-record-purged", className: "memory-detail__notice", children: "The content of this record was purged. Its place in the record's history is kept." }) : null,
-        onRemoveShared && canRemoveSharedRecord(record15) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RecordRemovalBlock, { action: "remove", onConfirm: () => onRemoveShared(record15) }, "remove:".concat(record15.id)) : onPurgeRecord && canPurgeRecord(record15) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RecordRemovalBlock, { action: "purge", onConfirm: () => onPurgeRecord(record15) }, "purge:".concat(record15.id)) : null,
+        onRemoveShared && canRemoveSharedRecord(record15) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RecordRemovalBlock, { action: "remove", title: record15.title || "", onConfirm: () => onRemoveShared(record15) }, "remove:".concat(record15.id)) : onPurgeRecord && canPurgeRecord(record15) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RecordRemovalBlock, { action: "purge", title: record15.title || "", onConfirm: () => onPurgeRecord(record15) }, "purge:".concat(record15.id)) : null,
         record15.description && !(record15.body ?? "").trim().startsWith(record15.description.trim()) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("p", { className: "memory-detail__description", children: record15.description }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("div", { className: "memory-detail__body", "data-testid": "memory-detail-body", children: record15.body }),
         record15.tags && record15.tags.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("div", { className: "memory-detail__tags", children: record15.tags.map((tag) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("span", { className: "memory-tag", children: tag }, tag)) }) : null,
@@ -82467,24 +82505,39 @@ function Biography({
               ]
             }
           ),
-          lane.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(
+          lane.length > 0 || merged.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(
             StoryStep,
             {
               step: "versions",
               label: "Versions",
               testId: "memory-detail-lineage",
-              meta: lane.length > 1 ? plural(lane.length, "version") : "Only version",
+              meta: lane.length > 0 ? plural(lane.length, "version") : void 0,
               children: [
-                versions.nodes.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                versionRange.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)("div", { className: "memory-chain__pages", children: [
+                  currentVersion >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                    Button,
+                    {
+                      size: "sm",
+                      variant: "ghost",
+                      "data-testid": "memory-current-version",
+                      "aria-label": "Show open version ".concat(currentVersion + 1),
+                      onClick: () => setVersionPage(Math.floor(currentVersion / versionRange.size)),
+                      children: "Show v".concat(currentVersion + 1)
+                    }
+                  ) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RangePager, { range: versionRange, label: "versions", onChange: setVersionPage })
+                ] }) : null,
+                versions.nodes.length > 1 && (!compactVersions || lane.length > 1) ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
                   VersionsGraph,
                   {
                     model: versions,
+                    range: compactVersions ? versionRange : void 0,
                     openId: record15.id,
                     testId: "memory-biography-versions",
                     onOpen: (realm, id) => onSelectRecord(realm, id)
                   }
                 ) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RowList, { className: "memory-chain", children: lane.map(({ record: entry, current }, index3) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RowList, { className: "memory-chain", children: lane.slice(versionRange.start, versionRange.end).map(({ record: entry, current }, index3) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
                   ListRow,
                   {
                     className: "memory-chain__row",
@@ -82495,10 +82548,8 @@ function Biography({
                       "data-current": current ? "true" : void 0,
                       "data-dimmed": current ? void 0 : "true"
                     },
-                    onActivate: () => {
-                      if (!current) onSelectRecord(realmOfRecord(entry), entry.id);
-                    },
-                    lead: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("span", { className: "memory-chain__index", children: "v".concat(index3 + 1) }),
+                    onActivate: current ? void 0 : () => onSelectRecord(realmOfRecord(entry), entry.id),
+                    lead: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("span", { className: "memory-chain__index", children: "v".concat(versionRange.start + index3 + 1) }),
                     title: entry.title || "Untitled record",
                     titleAttr: entry.title || void 0,
                     meta: /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(import_jsx_runtime108.Fragment, { children: [
@@ -82508,7 +82559,30 @@ function Biography({
                     ] })
                   },
                   entry.id
-                )) })
+                )) }),
+                compactVersions && !!merged.length ? /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)("details", { className: "memory-chain__sources", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("summary", { children: "".concat(plural(merged.length, "record"), " merged into ").concat(currentVersion >= 0 ? "v" + (currentVersion + 1) : "this record") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                    MemoryRows,
+                    {
+                      items: merged,
+                      label: "sources",
+                      testId: "memory-source-search",
+                      describe: (source) => "".concat(recordTitles.get(source.id) ?? "", " ").concat(source.id),
+                      children: (source) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                        ListRow,
+                        {
+                          testId: "memory-source:".concat(source.id),
+                          dense: true,
+                          title: recordTitles.get(source.id) ?? source.id,
+                          titleAttr: source.title,
+                          onActivate: () => onSelectRecord(detail.realm, source.id)
+                        },
+                        source.id
+                      )
+                    }
+                  )
+                ] }) : null
               ]
             }
           ) : null,
@@ -82567,22 +82641,36 @@ function Biography({
                     /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RelativeTime, { value: lastGivenAt })
                   ] }) : null
                 ] }) : "No usage recorded yet." }),
-                injections.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RowList, { className: "memory-detail__rows", children: injections.map((injection, index3) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
-                  ListRow,
+                injections.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                  MemoryRows,
                   {
-                    dense: true,
-                    testId: "memory-detail-injection:".concat(index3),
-                    lead: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("span", { className: "memory-given", "data-surface": injection.surface, "aria-hidden": "true" }),
-                    title: /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(import_jsx_runtime108.Fragment, { children: [
-                      "Given to ",
-                      /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(AgentName, { id: injection.identity, link: true }),
-                      " ".concat(injectionMoment(injection.surface))
-                    ] }),
-                    titleAttr: injection.session_key ? "Session ".concat(injection.session_key) : void 0,
-                    meta: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RelativeTime, { value: injection.at_ms })
-                  },
-                  "inj-".concat(index3)
-                )) }) : /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("p", { className: "memory-caption", children: "This record has not been given to an agent yet." })
+                    items: uses,
+                    label: "uses",
+                    testId: "memory-injection-search",
+                    describe: ({ injection }) => [
+                      nameOf(injection.identity),
+                      injection.identity,
+                      injectionMoment(injection.surface),
+                      injection.session_key
+                    ].join(" "),
+                    children: ({ injection, index: index3 }) => /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(
+                      ListRow,
+                      {
+                        dense: true,
+                        testId: "memory-detail-injection:".concat(index3),
+                        lead: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("span", { className: "memory-given", "data-surface": injection.surface, "aria-hidden": "true" }),
+                        title: /* @__PURE__ */ (0, import_jsx_runtime108.jsxs)(import_jsx_runtime108.Fragment, { children: [
+                          "Given to ",
+                          /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(AgentName, { id: injection.identity, link: true }),
+                          " ".concat(injectionMoment(injection.surface))
+                        ] }),
+                        titleAttr: injection.session_key ? "Session ".concat(injection.session_key) : void 0,
+                        meta: /* @__PURE__ */ (0, import_jsx_runtime108.jsx)(RelativeTime, { value: injection.at_ms })
+                      },
+                      "inj-".concat(index3)
+                    )
+                  }
+                ) : /* @__PURE__ */ (0, import_jsx_runtime108.jsx)("p", { className: "memory-caption", children: "This record has not been given to an agent yet." })
               ]
             }
           ),
@@ -84824,26 +84912,44 @@ function MemoryPanel({
   const [density, setDensity] = usePanelDensity("memory");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("memory");
   const [decisionNotice, setDecisionNotice] = import_react91.default.useState(null);
+  const mounted = import_react91.default.useRef(false);
+  import_react91.default.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const detailEpoch = import_react91.default.useRef(0);
+  import_react91.default.useLayoutEffect(() => () => {
+    detailEpoch.current++;
+  }, [
+    detail?.realm,
+    detail?.record.id,
+    detail?.record.content_hash
+  ]);
   const decideQuarantine = onDecideQuarantine ? async (record15, verdict, rationale) => {
     if (!detail) return;
     const realm = detail.realm;
+    const epoch2 = detailEpoch.current;
     const result = await onDecideQuarantine(realm, record15, verdict, rationale);
-    refreshAfterWrite();
+    if (!refreshAfterWrite(epoch2)) return;
     setDecisionNotice(quarantineDecisionSummary(result));
     onSelectRecord(realm, result.successor?.memory_id ?? record15.id);
   } : void 0;
   const removeShared = onRemoveSharedRecord ? async (record15) => {
     if (!detail) return;
     const realm = detail.realm;
+    const epoch2 = detailEpoch.current;
     await onRemoveSharedRecord(realm, record15);
-    refreshAfterWrite();
+    if (!refreshAfterWrite(epoch2)) return;
     onSelectRecord(realm, record15.id);
   } : void 0;
   const purgeRecord = onPurgeRecord ? async (record15) => {
     if (!detail) return;
     const realm = detail.realm;
+    const epoch2 = detailEpoch.current;
     await onPurgeRecord(realm, record15);
-    refreshAfterWrite();
+    if (!refreshAfterWrite(epoch2)) return;
     onSelectRecord(realm, record15.id);
   } : void 0;
   const [filter, setFilter] = import_react91.default.useState({});
@@ -84971,10 +85077,12 @@ function MemoryPanel({
     if (!onQueryRecords) return;
     void pager.loadMore({ filter, paged, baseRecords: records, baseCursor: nextCursor });
   }
-  function refreshAfterWrite() {
+  function refreshAfterWrite(epoch2) {
+    if (!mounted.current) return false;
     setLattice(null);
     latticeRanForRef.current = null;
     void pager.applyFilter(pager.appliedFilter());
+    return epoch2 === detailEpoch.current;
   }
   function openRecordsFiltered(next) {
     setRefinement(NO_REFINEMENT);
@@ -84988,10 +85096,12 @@ function MemoryPanel({
     setTab(tile.targetTab);
   }
   function closeDetail() {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onClearDetail();
   }
   function selectRecord(realm, memoryId) {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onSelectRecord(realm, memoryId);
   }
@@ -85219,7 +85329,8 @@ function MemoryPanel({
       decisionNotice,
       onRemoveShared: removeShared,
       onPurgeRecord: purgeRecord
-    }
+    },
+    JSON.stringify([detail.realm, detail.record.id, detail.record.content_hash])
   ) : detailLoading ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)("div", { className: "memory-drawer-loading", children: /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(LoadingState, { label: "Loading record", rows: 5 }) }) : null;
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(PanelShell, { className: "memory-panel", testId: "memory-panel", density, showTechnicalIds, children: [
     /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
@@ -109873,7 +109984,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f72c610fe232".trim() : "";
+  const named = true ? "25a2690e1eb3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

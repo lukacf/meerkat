@@ -824,6 +824,16 @@
 /* ── Biography (the drawer) ──────────────────────────────────────────── */
 
 .memory-drawer-loading { padding: 16px 0; }
+.memory-detail .cc-drawer__body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.memory-detail .cc-drawer__body > * { min-width: 0; }
+.memory-detail .record-pages__filters { padding-inline: 0; top: var(--_cc-drawer-offset, 0px); }
+.memory-detail .record-pages__filters ~ * button { scroll-margin-block-start: calc(var(--_cc-drawer-offset, 0px) + 52px); }
+.memory-detail__tags .memory-tag { height: auto; min-height: 18px; max-width: 100%; padding-block: 2px; }
 .memory-detail__facts {
   display: flex;
   flex-wrap: wrap;
@@ -866,13 +876,13 @@
   border-radius: var(--_cc-radius-md);
   background: color-mix(in srgb, var(--_cc-warning) 7%, var(--_cc-surface-card));
 }
-.memory-review__head { display: flex; align-items: center; gap: 8px; }
+.memory-review__head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .memory-review__title { margin: 0; font-size: var(--_cc-fs-card); font-weight: 600; color: var(--_cc-foreground); }
 .memory-review__reason { margin: 0; font-size: 12.5px; color: var(--_cc-warning-ink); }
 .memory-review__note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--_cc-foreground-muted); }
 .memory-review__label { font-size: var(--_cc-panel-fs-meta); color: var(--_cc-foreground-meta); }
 .memory-quarantine__rationale { width: 100%; max-width: 520px; }
-.memory-review__actions { gap: 8px; }
+.memory-review__actions { flex-wrap: wrap; gap: 8px; }
 .memory-notice-ids { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; }
 .memory-notice-ids__item { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .memory-notice-ids__label { font-size: 11px; color: var(--_cc-foreground-meta); }
@@ -959,12 +969,65 @@
 
 /* VERSIONS: the small left-to-right graph and its list twin. */
 /* The versions graph is the kit's GraphView, drawn flat in the story. */
+.memory-chain__pages {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.memory-chain__sources { min-width: 0; color: var(--_cc-foreground-muted); }
+.memory-chain__sources > summary { cursor: pointer; font-size: 12px; padding-block: 6px; }
 .memory-versions { margin: 2px 0 6px; }
+.memory-versions--strip { display: flex; }
+.memory-versions__step {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 0 3px;
+  background: none;
+  border: none;
+  border-radius: var(--_cc-radius-sm);
+  color: var(--_cc-foreground-meta);
+  font: 11px var(--_cc-font-mono);
+  cursor: pointer;
+}
+.memory-versions__step::before {
+  content: "";
+  position: absolute;
+  inset: 10px 0 auto;
+  border-top: 1px solid var(--_cc-viz-edge-strong);
+}
+.memory-versions__step:first-child::before { left: 50%; }
+.memory-versions__step:last-child::before { right: 50%; }
+.memory-versions__step:hover { background: var(--_cc-surface-hover); }
+.memory-versions__step:focus-visible { outline: 2px solid var(--_cc-focus-ring); }
+.memory-versions__step[aria-pressed="true"] { color: var(--_cc-accent-ink); font-weight: 600; cursor: default; }
+.memory-versions__dot {
+  position: relative;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid var(--_cc-viz-ink);
+  background: var(--_cc-surface-card);
+  box-sizing: border-box;
+}
+.memory-versions__step[data-kind="agent"] .memory-versions__dot { background: var(--_cc-viz-ink); }
+.memory-versions__step[data-tone="warn"] .memory-versions__dot { border-color: var(--_cc-warning); }
+.memory-versions__step[aria-pressed="true"] .memory-versions__dot {
+  box-shadow: 0 0 0 2px var(--_cc-surface-card), 0 0 0 4px var(--_cc-member-accent);
+}
 .memory-versions .cc-viz-graph {
   min-height: 0;
   background: transparent;
 }
+.memory-chain .memory-chain__row { grid-template-columns: 24px minmax(0, 1fr) auto auto; }
 .memory-chain__index {
+  white-space: nowrap;
   font-family: var(--_cc-font-mono);
   font-size: var(--_cc-panel-fs-mono);
   color: var(--_cc-foreground-meta);

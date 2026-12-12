@@ -5,6 +5,8 @@
 import React from "react";
 
 import type { ConversationTimelineEntry } from "@console-core";
+import { ConfirmAction } from "../ConfirmAction";
+import { RangePager, pageRange } from "../../../../packages/console-components/src/panel-kit/page-controls";
 import { CopyButton } from "../../../../packages/console-components/src/copy-button";
 import type {
   MemoryAuditVerdictEntry,
@@ -41,6 +43,7 @@ import {
 import {
   FluidSparkline,
   KindMark,
+  MemoryRows,
   QuarantineNoticeText,
   statusMarkTone,
   useNameOf,
@@ -103,6 +106,7 @@ function QuarantineDecisionBlock({
   const nameOf = useNameOf();
   const rationaleId = React.useId();
   const [rationale, setRationale] = React.useState("");
+  const [discarding, setDiscarding] = React.useState(false);
   const [pending, setPending] = React.useState<MemoryQuarantineVerdict | null>(null);
   const [failure, setFailure] = React.useState<QuarantineNotice | null>(null);
   const rationaleProblem = quarantineRationaleProblem(rationale);
@@ -114,7 +118,7 @@ function QuarantineDecisionBlock({
       : "this memory";
   const reason = record.status.status === "quarantined" ? record.status.reason : undefined;
   async function decide(verdict: MemoryQuarantineVerdict): Promise<void> {
-    if (rationaleProblem !== null) return;
+    if (blocked) return;
     setPending(verdict);
     setFailure(null);
     try {
@@ -162,11 +166,20 @@ function QuarantineDecisionBlock({
           data-testid="memory-quarantine-tombstone"
           title="Tombstone: keeps only a deletion marker; the record is never recalled."
           disabled={blocked}
-          onClick={() => void decide("tombstone")}
+          onClick={() => setDiscarding(true)}
         >
           {pending === "tombstone" ? "Discarding…" : "Discard"}
         </Button>
       </div>
+      {discarding ? (
+        <ConfirmAction
+          testId="memory-discard"
+          title="Discard record"
+          description={`“${record.title || "Untitled record"}” will be deleted from ${owner} for good. Any pending move of this record to team memory will be cancelled.`}
+          onCancel={() => setDiscarding(false)}
+          onConfirm={() => { setDiscarding(false); void decide("tombstone"); }}
+        />
+      ) : null}
       {notice ? (
         <Notice tone="crit" testId="memory-quarantine-error">
           <QuarantineNoticeText notice={notice} />
@@ -182,20 +195,23 @@ function QuarantineDecisionBlock({
 /// undone. A refusal or denial is shown in place.
 function RecordRemovalBlock({
   action,
+  title,
   onConfirm,
 }: {
   action: "remove" | "purge";
+  title: string;
   onConfirm: () => Promise<void>;
 }): React.JSX.Element {
   const [confirming, setConfirming] = React.useState(false);
   const [pending, setPending] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
   async function run(): Promise<void> {
+    if (pending) return;
+    setConfirming(false);
     setPending(true);
     setFailure(null);
     try {
       await onConfirm();
-      setConfirming(false);
     } catch (err) {
       setFailure(errorMessage(err));
     } finally {
@@ -206,34 +222,25 @@ function RecordRemovalBlock({
     <section className="memory-review" data-testid={`memory-record-${action}`}>
       <p className="memory-review__note">{REMOVAL_NOTE[action]}</p>
       <div className="cc-btn-row memory-review__actions">
-        {confirming ? (
-          <>
-            <Button
-              variant="danger"
-              data-testid={`memory-record-${action}-confirm`}
-              disabled={pending}
-              onClick={() => void run()}
-            >
-              {pending ? "Working…" : action === "remove" ? "Remove from shared memory" : "Purge for good"}
-            </Button>
-            <Button
-              data-testid={`memory-record-${action}-cancel`}
-              disabled={pending}
-              onClick={() => setConfirming(false)}
-            >
-              Cancel
-            </Button>
-          </>
-        ) : (
-          <Button
-            variant="danger"
-            data-testid={`memory-record-${action}-start`}
-            onClick={() => setConfirming(true)}
-          >
-            {action === "remove" ? "Remove" : "Purge content"}
-          </Button>
-        )}
+        <Button
+          variant="danger"
+          data-testid={`memory-record-${action}-start`}
+          disabled={pending}
+          onClick={() => setConfirming(true)}
+        >
+          {pending ? "Working…" : action === "remove" ? "Remove" : "Purge content"}
+        </Button>
       </div>
+      {confirming ? (
+        <ConfirmAction
+          testId={`memory-record-${action}`}
+          applyTestId={`memory-record-${action}-confirm`}
+          title={action === "remove" ? "Remove from shared memory" : "Purge for good"}
+          description={`“${title || "Untitled record"}” — ${REMOVAL_NOTE[action]}`}
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => void run()}
+        />
+      ) : null}
       {failure ? (
         <Notice tone="crit" testId={`memory-record-${action}-error`}>
           {failure}
@@ -310,7 +317,11 @@ export function Biography({
   const evidence = provenance?.evidence || [];
   const verification = provenance?.verification;
   const usage = record.usage;
-  const lane = lineageLane(chain, record.id);
+  const lane = React.useMemo(() => lineageLane(chain, record.id), [chain, record.id]);
+  const currentVersion = lane.findIndex(entry => entry.current);
+  const [versionPage, setVersionPage] = React.useState(() => Math.floor(Math.max(currentVersion, 0) / 8));
+  const versionRange = pageRange(lane.length, 8, versionPage);
+  const uses = React.useMemo(() => injections.map((injection, index) => ({ injection, index })), [injections]);
   const touchingRuns = dreamRunsTouching(dreams, record.id);
   const verdicts = auditVerdicts.filter((verdict) => verdict.record_id === record.id);
   const [evidenceState, setEvidenceState] = React.useState<EvidenceState | null>(null);
@@ -333,6 +344,8 @@ export function Biography({
     () => versionsModel(lane.map((entry) => entry.record), record.id, record.derived_from ?? [], recordTitles, now),
     [lane, record.id, record.derived_from, recordTitles, now],
   );
+  const compactVersions = currentVersion < 0 || versions.versions > 3 || versions.sources > 1 || (versions.versions > 2 && versions.sources > 0);
+  const merged = React.useMemo(() => versions.nodes.slice(versions.versions), [versions]);
   const useBins = React.useMemo(
     () => binCounts(injections.map((injection) => injection.at_ms), now, USE_DAYS, DAY_MS),
     [injections, now],
@@ -485,9 +498,9 @@ export function Biography({
       ) : null}
 
       {onRemoveShared && canRemoveSharedRecord(record) ? (
-        <RecordRemovalBlock key={`remove:${record.id}`} action="remove" onConfirm={() => onRemoveShared(record)} />
+        <RecordRemovalBlock key={`remove:${record.id}`} action="remove" title={record.title || ""} onConfirm={() => onRemoveShared(record)} />
       ) : onPurgeRecord && canPurgeRecord(record) ? (
-        <RecordRemovalBlock key={`purge:${record.id}`} action="purge" onConfirm={() => onPurgeRecord(record)} />
+        <RecordRemovalBlock key={`purge:${record.id}`} action="purge" title={record.title || ""} onConfirm={() => onPurgeRecord(record)} />
       ) : null}
 
       {record.description && !(record.body ?? "").trim().startsWith(record.description.trim()) ? (
@@ -589,23 +602,38 @@ export function Biography({
           ) : null}
         </StoryStep>
 
-        {lane.length > 0 ? (
+        {lane.length > 0 || merged.length > 0 ? (
           <StoryStep
             step="versions"
             label="Versions"
             testId="memory-detail-lineage"
-            meta={lane.length > 1 ? plural(lane.length, "version") : "Only version"}
+            meta={lane.length > 0 ? plural(lane.length, "version") : undefined}
           >
-            {versions.nodes.length > 1 ? (
+            {versionRange.total > 1 ? (
+              <div className="memory-chain__pages">
+                {currentVersion >= 0 ? (
+                  <Button
+                    size="sm" variant="ghost" data-testid="memory-current-version"
+                    aria-label={`Show open version ${currentVersion + 1}`}
+                    onClick={() => setVersionPage(Math.floor(currentVersion / versionRange.size))}
+                  >
+                    {`Show v${currentVersion + 1}`}
+                  </Button>
+                ) : null}
+                <RangePager range={versionRange} label="versions" onChange={setVersionPage} />
+              </div>
+            ) : null}
+            {versions.nodes.length > 1 && (!compactVersions || lane.length > 1) ? (
               <VersionsGraph
                 model={versions}
+                range={compactVersions ? versionRange : undefined}
                 openId={record.id}
                 testId="memory-biography-versions"
                 onOpen={(realm, id) => onSelectRecord(realm, id)}
               />
             ) : null}
             <RowList className="memory-chain">
-              {lane.map(({ record: entry, current }, index) => (
+              {lane.slice(versionRange.start, versionRange.end).map(({ record: entry, current }, index) => (
                 <ListRow
                   key={entry.id}
                   className="memory-chain__row"
@@ -616,10 +644,8 @@ export function Biography({
                     "data-current": current ? "true" : undefined,
                     "data-dimmed": current ? undefined : "true",
                   }}
-                  onActivate={() => {
-                    if (!current) onSelectRecord(realmOfRecord(entry), entry.id);
-                  }}
-                  lead={<span className="memory-chain__index">{`v${index + 1}`}</span>}
+                  onActivate={current ? undefined : () => onSelectRecord(realmOfRecord(entry), entry.id)}
+                  lead={<span className="memory-chain__index">{`v${versionRange.start + index + 1}`}</span>}
                   title={entry.title || "Untitled record"}
                   titleAttr={entry.title || undefined}
                   meta={
@@ -638,6 +664,22 @@ export function Biography({
                 />
               ))}
             </RowList>
+            {compactVersions && !!merged.length ? (
+              <details className="memory-chain__sources">
+                <summary>{`${plural(merged.length, "record")} merged into ${currentVersion >= 0 ? "v" + (currentVersion + 1) : "this record"}`}</summary>
+                <MemoryRows items={merged} label="sources" testId="memory-source-search"
+                  describe={source => `${recordTitles.get(source.id) ?? ""} ${source.id}`}>
+                  {source => (
+                    <ListRow
+                      key={source.id} testId={`memory-source:${source.id}`} dense
+                      title={recordTitles.get(source.id) ?? source.id}
+                      titleAttr={source.title}
+                      onActivate={() => onSelectRecord(detail.realm, source.id)}
+                    />
+                  )}
+                </MemoryRows>
+              </details>
+            ) : null}
           </StoryStep>
         ) : null}
 
@@ -693,8 +735,13 @@ export function Biography({
             )}
           </p>
           {injections.length > 0 ? (
-            <RowList className="memory-detail__rows">
-              {injections.map((injection, index) => (
+            <MemoryRows
+              items={uses} label="uses" testId="memory-injection-search"
+              describe={({ injection }) => [
+                nameOf(injection.identity), injection.identity, injectionMoment(injection.surface), injection.session_key,
+              ].join(" ")}
+            >
+              {({ injection, index }) => (
                 <ListRow
                   key={`inj-${index}`}
                   dense
@@ -710,8 +757,8 @@ export function Biography({
                   titleAttr={injection.session_key ? `Session ${injection.session_key}` : undefined}
                   meta={<RelativeTime value={injection.at_ms} />}
                 />
-              ))}
-            </RowList>
+              )}
+            </MemoryRows>
           ) : (
             <p className="memory-caption">This record has not been given to an agent yet.</p>
           )}

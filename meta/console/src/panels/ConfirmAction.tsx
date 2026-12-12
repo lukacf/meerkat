@@ -4,10 +4,11 @@ import { useModalDialog } from "../../../packages/console-components/src/panel-k
 
 /** A native modal keeps the rest of the console inert, even in a split.
  * The safe choice is the initial focus. Escape returns to the opener. */
-export function ConfirmAction({ title, description, testId, onConfirm, onCancel }: {
+export function ConfirmAction({ title, description, testId, applyTestId, onConfirm, onCancel }: {
   title: string;
   description: string;
   testId: string;
+  applyTestId?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -35,7 +36,7 @@ export function ConfirmAction({ title, description, testId, onConfirm, onCancel 
       <p id={descriptionId}>{description}</p>
       <div className="cc-btn-row">
         <Button ref={cancel} data-testid={`${testId}-cancel`} onClick={onCancel}>Cancel</Button>
-        <Button variant="danger" data-testid={`${testId}-apply`} onClick={onConfirm}>{title}</Button>
+        <Button variant="danger" data-testid={applyTestId ?? `${testId}-apply`} onClick={onConfirm}>{title}</Button>
       </div>
     </dialog>
   );

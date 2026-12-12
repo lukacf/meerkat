@@ -331,6 +331,64 @@ describe("Memory panel v2", () => {
     expect(cleared.length).toBe(1);
   });
 
+  it("opens a long history at the selected version and can reach every merged source", () => {
+    const chain = Array.from({ length: 32 }, (_, i) => record({ id: `memo-${i}`, title: `Revision ${i + 1}` }));
+    const sources = Array.from({ length: 43 }, (_, i) => `origin-${i}`);
+    const opened: string[] = [];
+    const view = renderPanel({
+      detail: { realm: "ops", record: { ...chain[31]!, body: "Version 32", derived_from: sources }, chain, injections: [] },
+      onSelectRecord: (realm, id) => opened.push(`${realm}/${id}`),
+    });
+    const nodes = () => view.getByTestId("memory-biography-versions").querySelectorAll('[data-testid^="memory-versions-node:"]');
+    expect(nodes().length).toBe(8);
+    expect(view.getByTestId("memory-versions-node:memo-31").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(view.getByLabelText("Select range of versions"), { target: { value: "0" } });
+    expect(view.queryByTestId("memory-chain:memo-31") === null).toBe(true);
+    fireEvent.click(view.getByTestId("memory-versions-node:memo-0"));
+    expect(opened).toEqual(["ops/memo-0"]);
+    fireEvent.click(view.getByTestId("memory-current-version"));
+    expect(text(view, "memory-chain:memo-31")).toContain("Revision 32");
+    fireEvent.change(view.getByTestId("memory-source-search"), { target: { value: "origin-42" } });
+    fireEvent.click(view.getByTestId("memory-source:origin-42"));
+    expect(opened).toEqual(["ops/memo-0", "ops/origin-42"]);
+  });
+
+  it("lists merged sources without inventing a version when the chain is unavailable", () => {
+    const view = renderPanel({
+      detail: { realm: "ops", record: { ...tip, body: "Body", derived_from: ["early"] }, chain: [], injections: [] },
+    });
+    expect(text(view, "memory-detail-lineage")).toContain("merged into this record");
+    expect(text(view, "memory-source:early")).toContain("early");
+    expect(view.queryByTestId("memory-current-version") === null).toBe(true);
+  });
+
+  it("keeps the rationale through Escape and waits for confirmation before discarding", async () => {
+    const attempts: string[] = [];
+    let closed = false;
+    const view = renderPanel({
+      detail: {
+        realm: "ops", record: { ...quarantined, body: "Body", content_hash: "abc" }, chain: [], injections: [],
+      },
+      onClearDetail: () => { closed = true; },
+      onDecideQuarantine: async (_realm, _record, verdict, rationale) => {
+        attempts.push(`${verdict}: ${rationale}`);
+        throw new Error("Write failed");
+      },
+    });
+    const discard = view.getByTestId("memory-quarantine-tombstone");
+    fireEvent.change(view.getByTestId("memory-quarantine-rationale"), { target: { value: "Duplicate" } });
+    fireEvent.click(discard);
+    expect(view.getByRole("alertdialog").textContent).toContain(quarantined.title);
+    fireEvent.keyDown(view.getByTestId("memory-discard-cancel"), { key: "Escape" });
+    expect(view.queryByTestId("memory-discard-apply") === null).toBe(true);
+    expect(closed).toBe(false);
+    expect(attempts).toEqual([]);
+    fireEvent.click(discard);
+    await act(async () => { fireEvent.click(view.getByTestId("memory-discard-apply")); });
+    expect(attempts).toEqual(["tombstone: Duplicate"]);
+    expect(text(view, "memory-quarantine-error").length).toBeGreaterThan(0);
+  });
+
   it("counts memory given from the ledger rows it lists, in the server's wire shape", async () => {
     // The record read's injections as the server serializes them
     // (InjectionLogEntry): no session key on a build row, at_ms in epoch ms.

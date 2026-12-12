@@ -292,12 +292,24 @@ export function MemoryPanel({
   // The outcome of the last quarantine decision, shown on the Biography it
   // navigated to (the released record after a release, the origin otherwise).
   const [decisionNotice, setDecisionNotice] = React.useState<QuarantineNotice | null>(null);
+  // A slow decision can land after the reader closed the drawer or
+  // opened another record. It must not navigate away from the new one.
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const detailEpoch = React.useRef(0);
+  React.useLayoutEffect(() => () => { detailEpoch.current++; }, [
+    detail?.realm, detail?.record.id, detail?.record.content_hash,
+  ]);
   const decideQuarantine = onDecideQuarantine
     ? async (record: MemoryFullRecord, verdict: MemoryQuarantineVerdict, rationale: string | undefined): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         const result = await onDecideQuarantine(realm, record, verdict, rationale);
-        refreshAfterWrite();
+        if (!refreshAfterWrite(epoch)) return;
         setDecisionNotice(quarantineDecisionSummary(result));
         onSelectRecord(realm, result.successor?.memory_id ?? record.id);
       }
@@ -308,8 +320,9 @@ export function MemoryPanel({
     ? async (record: MemoryFullRecord): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         await onRemoveSharedRecord(realm, record);
-        refreshAfterWrite();
+        if (!refreshAfterWrite(epoch)) return;
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -317,8 +330,9 @@ export function MemoryPanel({
     ? async (record: MemoryFullRecord): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         await onPurgeRecord(realm, record);
-        refreshAfterWrite();
+        if (!refreshAfterWrite(epoch)) return;
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -497,13 +511,15 @@ export function MemoryPanel({
     void pager.loadMore({ filter, paged, baseRecords: records, baseCursor: nextCursor });
   }
 
-  function refreshAfterWrite(): void {
+  function refreshAfterWrite(epoch: number): boolean {
+    if (!mounted.current) return false;
     // The host refreshes the overview and first page after a write. Retire
     // older search results and reload the current filter, which may have
     // changed while the write was in flight.
     setLattice(null);
     latticeRanForRef.current = null;
     void pager.applyFilter(pager.appliedFilter());
+    return epoch === detailEpoch.current;
   }
 
   function openRecordsFiltered(next: MemoryRecordsFilter): void {
@@ -522,11 +538,13 @@ export function MemoryPanel({
   }
 
   function closeDetail(): void {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onClearDetail();
   }
 
   function selectRecord(realm: string | undefined, memoryId: string): void {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onSelectRecord(realm, memoryId);
   }
@@ -767,6 +785,7 @@ export function MemoryPanel({
 
   const drawer = detail ? (
     <Biography
+      key={JSON.stringify([detail.realm, detail.record.id, detail.record.content_hash])}
       detail={detail}
       dreams={dreams}
       auditVerdicts={auditVerdicts}

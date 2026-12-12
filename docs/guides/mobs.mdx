@@ -4379,9 +4379,36 @@ members.
 Placement does not transfer mob authority to the member host. The controlling
 host remains the sole owner of roster, topology, placement, route obligations,
 grants, merged observation, and teardown. The member host owns realm-local
-execution, session history, credentials, compaction, and memory. A remote
-member therefore uses its host's realm even when the controller has a realm
-with the same name.
+execution, session history, credentials, compaction, memory and blobs. A
+remote member therefore uses its host's realm even when the controller has a
+realm with the same name.
+
+A placed member is meant to differ from a local one as little as it can. In
+this release it differs in the following, beyond the refusals listed under
+[Placed-member portability](#placed-member-portability). These are limits of
+this release, not the design.
+
+- **A status read does not read its session.** `mob/member_status` answers
+  `output_preview` null and `tokens_used` 0 for a placed member, and no
+  `preview_unavailable` says that they were not read: for such a member the
+  two mean "not read here", not a member that has said nothing. The status
+  carries no `progress` and no `resolved_capabilities`, and
+  `peer_connectivity` is not applicable. What it does carry is where the
+  member runs and whether its host answers: `placement`,
+  `control_reachability`, `comms_reachability`, `last_seen_ms` and
+  `freshness_reason`. The member's token usage is in its events.
+- **Hooks are not carried.** The portable spec has no hook, so the
+  controlling realm's hooks do not run for a placed member.
+- **Its schedules are its member host's.** Its schedule tools write the
+  schedule store of that host's realm, and that host fires them. The
+  controlling realm does not hold them, and nothing carries a schedule from
+  one realm to the other.
+- **Approvals do not cross hosts.** A governed input to a placed member is
+  refused (`UnsupportedForMode`), and the member host forwards no approval
+  to the controlling host.
+- **The host's run-start reads leave it out.** `members_holding_run_starts`,
+  `member_holds_run_starts` and `members_with_pending_resumed_runs` never
+  list a placed member: its session lives on its host.
 
 From 0.9.15: do not use a reasoning effort level on a placed member if you
 may ever go back to 0.9.14. While the member's host runs 0.9.14, the
@@ -4426,6 +4453,13 @@ A placed member's mob operator tools (`spawn_member`, `list_members`,
 admits each one against the operator authority it recorded when it compiled
 the member. A session build hook on the member host does not change that
 authority.
+
+The operator tools are all a placed member gets of the mob tools. On the
+member host this repository ships, the agent-facing mob tools (`delegate`,
+`fork_off`, `council`, `mob_create`, `mob_spawn_member` and the rest of that
+surface) are not mounted for it, though its profile sets `tools.mob` as a
+local member's does. Nothing refuses the placement for it: the member is
+built without them.
 
 A placed member whose profile enables mob tools and that has no ceiling keeps
 manage scope over its mob, including the privileged spawn arguments: it can
@@ -4511,6 +4545,13 @@ the bound host advertises the required capability and the MCP declaration does
 not carry secret environment or header values. The same admission ladder
 fails closed when the host lacks required autonomous-member, durable-session,
 tracked-cancel, protocol-v4, memory-store, or MCP capability.
+
+No capability stands for shell, schedule, image generation or web search. A
+host declares none of them and the admission checks none, so a profile that
+sets them is placed whatever its host can do with them: what the member then
+has of them is what that host's own configuration and credentials give.
+Nothing refuses the placement for it. Check the member host before you place
+such a profile.
 
 Operator surface boundaries are intentional:
 

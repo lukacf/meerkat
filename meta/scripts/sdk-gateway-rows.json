@@ -36,7 +36,7 @@
     },
     "test_mob_hosts_real_gateway.py": {
       "class": "needs_more",
-      "reason": "Seventeen of its twenty rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
+      "reason": "Twenty-three of its twenty-six rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
     }
   },
   "typescript": {
@@ -50,7 +50,7 @@
     },
     "mob-hosts-real-gateway.test.ts": {
       "class": "needs_more",
-      "reason": "Seventeen of its twenty rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
+      "reason": "Twenty-one of its twenty-four rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
     }
   }
 }

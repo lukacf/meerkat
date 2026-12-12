@@ -442,7 +442,18 @@ pub(super) async fn capture_member_lineage_in(
                 let Some(candidate_record) = candidate.record().await else {
                     continue;
                 };
-                if candidate_record.session_id.as_deref() == Some(bound_session) {
+                // The parent is the member of the session the lineage is
+                // bound to, told as a frame's member is: by its roster row,
+                // or, for a member placed on another host, by the session
+                // MobMachine binds it to.
+                if super::record_of_session_member(
+                    &candidate.resolved,
+                    candidate_record.clone(),
+                    bound_session,
+                )
+                .await
+                .is_some()
+                {
                     confirmed = Some((
                         candidate_record.clone(),
                         candidate.resolved.member.role.to_string(),

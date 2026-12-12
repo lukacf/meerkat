@@ -1774,15 +1774,41 @@ was refused or is unfinished, has `null` for all of them.
   bound host's `hostId`) is built there at the next `reconcileIdentity()`,
   with that host's own Meerkat configuration, and `send` runs its turn
   there. It is meant to differ from a local agent as little as it can, and
-  this release has four limits. It is offered its profile's tools and not
+  this release has limits. These meet a host that builds one. It is offered
+  its profile's tools and not
   yet this process's: an agent customizer is still asked for it and reads
   `spec.placement`, and the tools it registers go to local agents only. It
   is offered no `ask_user` and no `alert_user` yet, which a local agent of
   its profile is. It does not get agent memory yet. And an agent whose
   profile sets `tools.mob` is not placed yet: `reconcileIdentity()` answers
   it `refused`, with
-  `placed_member_mob_tools_unsupported` in the error's message. See
-  [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host).
+  `placed_member_mob_tools_unsupported` in the error's message. The others
+  show later: a member status read of it carries no preview and a token
+  count of 0 (its session is not read), the gateway's gating does not see
+  its tool calls, and the Console
+  neither shows that it is placed nor delivers a person's message to it (the
+  send is refused); and a placed agent and a local agent that are wired to
+  each other cannot message each other, though the wiring succeeds and shows
+  as wired. See
+  [An agent placed on a member host](/api/rpc#an-agent-placed-on-a-member-host)
+  for the whole list.
+- **A work order for a placed agent.** An agent on a member host has no
+  WorkGraph of its own. It is offered the four work order tools
+  (`workgraph_order_pending`, `workgraph_order_get`, `workgraph_order_accept`,
+  `workgraph_order_decline`) when its profile sets `placed_work_orders = true`
+  in the mob's definition and its host was started with
+  `rkat mob host --member-work-orders`, which the bind reports as
+  `bound.capabilities.memberWorkOrders`. The host's side is the calls of
+  [Work orders](#work-orders): `workgraphExchangesApply` with the placed
+  agent as an acceptor pins its seat, `workgraphOrdersOffer` hands it an
+  order, and after the agent's own turn accepted it `workgraphOrdersGet`
+  reads it `accepted`. Without the key the agent is offered no order tool,
+  the declaration reports it not pinned (`no_live_seat`) and an offer to it
+  rejects with code `-32061` (`authority_not_live`); on a host started
+  without the option, or with the gateway's WorkGraph switched off
+  (`.workgraph(false)`), an agent of such a profile is answered `refused` by
+  `reconcileIdentity()`. See
+  [A work order for a placed agent](/api/rpc#a-work-order-for-a-placed-agent).
 - **Access.** The calls reach what the gateway's own connection may already
   do with the mob and no more. What the mob answers rejects with the
   `RpcError` the gateway answered, with the mob's code, data and message. A

@@ -993,8 +993,9 @@ and send your findings to the lead with send_message when you are done.
 A profile whose skills resolve to no text falls back to the host's configured
 default prompt, which is Meerkat's generic "You are an autonomous agent..."
 unless the realm config overrides it; either way it knows nothing about the
-mob or the member's role. The mob comms and WorkGraph operating skills are
-preloaded separately and survive any prompt override, so a role prompt does not
+mob or the member's role. The mob comms skill and the operating skill of the
+tools the member holds (WorkGraph or tasks) are preloaded separately and
+survive any prompt override, so a role prompt does not
 have to repeat them.
 
 <Note>

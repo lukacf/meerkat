@@ -211,6 +211,32 @@ async fn mob_communication_core_renders_without_workgraph_and_the_full_text_with
     );
 }
 
+/// The task workflow text is preloaded only to members that hold no
+/// WorkGraph tool: it names no WorkGraph.
+#[tokio::test]
+async fn task_workflow_renders_without_workgraph() {
+    let _ = meerkat::SESSION_VERSION;
+    let engine = DefaultSkillEngine::new(EmbeddedSkillSource::new(), vec![capability("builtins")]);
+    let rendered = engine
+        .resolve_and_render(&[builtin_skill_key("task-workflow")])
+        .await
+        .expect("render task-workflow");
+    let [task] = rendered.as_slice() else {
+        panic!("one rendered section expected: {rendered:?}");
+    };
+    assert!(
+        task.rendered_body
+            .contains("Use builtin task tools for lightweight project work tracking"),
+        "the task workflow section keeps its rules: {}",
+        task.rendered_body
+    );
+    assert!(
+        !task.rendered_body.contains("WorkGraph"),
+        "the task workflow section must name no WorkGraph: {}",
+        task.rendered_body
+    );
+}
+
 #[cfg(not(feature = "comms"))]
 #[test]
 fn skills_only_linkage_keeps_comms_capability_not_compiled() {

@@ -654,21 +654,23 @@ pub(crate) async fn build_agent_config_reading(
 }
 
 /// Which tools of a built-in tool family a member holds, as its build sees
-/// them: the names the access policy the factory gates on (the profile's
+/// them: the names that the access policy the factory gates on (the profile's
 /// declared restriction conjoined with the launch policy) and the inherited
-/// tool filter leave visible.
+/// tool filter, composed as the tool scope composes them
+/// ([`meerkat_core::ToolScope::compose`]), leave visible.
 ///
 /// Read-only intent decides per call on each dispatcher's declaration, so it
-/// leaves every name visible here; a grant-gated tool is mounted closed and
-/// counts as held. Whether the host serves a family at all is decided later,
-/// in the factory, and is not seen here.
-struct MemberToolHolding<'a> {
-    policy: Option<meerkat_core::ToolFilter>,
-    inherited: Option<&'a meerkat_core::ToolFilter>,
+/// leaves every name visible here. A tool grant gate is not read: a family
+/// whose switch is off counts as not held even where the gate mounts it
+/// closed for a later grant, and a family whose switch is on counts as held
+/// although the gate keeps it closed. Whether the host serves a family at all
+/// is decided later, in the factory, and is not seen here.
+struct MemberToolHolding {
+    visible: meerkat_core::ComposedToolFilter,
 }
 
-impl<'a> MemberToolHolding<'a> {
-    fn of(config: &'a AgentBuildConfig) -> Self {
+impl MemberToolHolding {
+    fn of(config: &AgentBuildConfig) -> Self {
         let launch = config.tool_access_policy.clone();
         let effective = match &config.declared_tool_restriction {
             Some(restriction) => restriction.conjoin_with_launch_policy(launch),
@@ -676,18 +678,20 @@ impl<'a> MemberToolHolding<'a> {
         };
         // A policy that does not compose or resolve fails the member's build
         // in the factory with its own typed error; the preload choice then
-        // reads the switches alone.
+        // reads the switches and the inherited filter alone.
         let policy = effective
             .ok()
             .flatten()
             .and_then(|policy| meerkat_core::ToolExecutionPolicy::resolve(policy).ok())
-            .map(|policy| policy.static_visibility_filter());
+            .map(|policy| policy.static_visibility_filter())
+            .unwrap_or_default();
+        let inherited = config
+            .initial_tool_visibility_state
+            .as_ref()
+            .map(|authority| authority.filter().clone())
+            .unwrap_or_default();
         Self {
-            policy,
-            inherited: config
-                .initial_tool_visibility_state
-                .as_ref()
-                .map(|authority| authority.filter()),
+            visible: meerkat_core::ToolScope::compose(&[policy, inherited]),
         }
     }
 
@@ -699,10 +703,7 @@ impl<'a> MemberToolHolding<'a> {
             && meerkat::tool_family_switch_names(family)
                 .unwrap_or_default()
                 .into_iter()
-                .any(|name| {
-                    self.policy.as_ref().is_none_or(|filter| filter.allows(name))
-                        && self.inherited.is_none_or(|filter| filter.allows(name))
-                })
+                .any(|name| self.visible.allows(name))
     }
 }
 
@@ -4602,6 +4603,79 @@ pub(crate) mod tests {
             ],
             "WorkGraph denied, task tools held"
         );
+    }
+
+    /// R7: an inherited tool filter is read too: an inherited allow list
+    /// without a WorkGraph name gives the core text; with one WorkGraph name
+    /// the full text and the WorkGraph workflow.
+    #[tokio::test]
+    async fn test_an_inherited_filter_decides_what_a_member_holds() {
+        let def = sample_definition();
+        // A spawn that inherits its parent's tools opens every category
+        // first; the inherited filter then decides alone.
+        let mut profile = lead_profile_with(true, true, Vec::new());
+        open_profile_tool_categories_for_inherited_filter(&mut profile);
+        let workgraph = family_names("workgraph");
+        let kept = workgraph.first().expect("a WorkGraph tool").clone();
+        let task_tool = family_names("tasks")
+            .first()
+            .expect("a task tool")
+            .clone();
+        let comms = family_names("comms");
+        let comms_tool = comms.first().expect("a comms tool").clone();
+        for (allowed, expected) in [
+            (
+                vec![comms_tool.clone()],
+                vec!["mob-communication-core".to_string()],
+            ),
+            (
+                vec![comms_tool.clone(), kept.clone()],
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string(),
+                ],
+            ),
+            (
+                vec![comms_tool.clone(), task_tool.clone()],
+                vec![
+                    "mob-communication-core".to_string(),
+                    "task-workflow".to_string(),
+                ],
+            ),
+        ] {
+            let names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            let inherited = witnessed_filter(
+                meerkat_core::tool_scope::ToolFilter::Allow(allowed.iter().cloned().collect()),
+                &names,
+            )
+            .await;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &profile,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: Some(inherited),
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+            assert_eq!(
+                preloaded_skill_names(&config),
+                expected,
+                "an inherited allow list of {allowed:?}"
+            );
+        }
     }
 
     /// Controls: a member that still holds one tool of the family keeps the

@@ -1102,6 +1102,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Console without sign-in to its operator, as before. Held by rows of the
   Console's own suite and two rows of the Python SDK's member host suite,
   against a real gateway and a real `rkat mob host`.
+- Member hosts: a bind asked of a mob that is not running is refused with
+  the mob's invalid state transition. `meta/mob_hosts/bind` (`bind_host`,
+  `bindHost`) of a host the mob had not bound answered an internal error
+  when the mob was not running (a mob of the host stopped with
+  `meta/mobs/lifecycle`, for one); the text quoted the mob's state machine,
+  the host's id and its address. It now answers a message that begins
+  `invalid state transition:` and names the mob's state
+  (`Stopped -> Running` for a stopped mob), as Meerkat's `mob/bind_host`
+  does. The code is unchanged (`-32602`, no data), and nothing of the bind
+  is recorded, as before: the host is not listed, no revoke is owed, and a
+  mob without an owner is given none. The method came with 0.9.22, which
+  has this defect. Held by a row of the gateway's own suite.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime

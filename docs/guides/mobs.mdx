@@ -4291,6 +4291,19 @@ and can be made again, and a destroy of a mob with a bound host that is down
 answers incomplete, naming the host's refused revoke, and goes through once the
 host answers.
 
+A mob that is not running takes no new bind. `bind-host` of a host the mob has
+not bound is refused (`invalid state transition: Stopped -> Running`, or
+`Completed -> Running`) before anything of the bind is recorded or sent, and
+the descriptor's token stays unused. Resume a stopped mob, or reset a completed
+one, and bind then. A bind asked while a stop is still waiting for a member's
+turn is refused the same way and reads `invalid state transition: Running ->
+Running`: the stop has closed the mob to new work although it still runs. The
+mob is stopped once that wait ends, so resume it and bind then. Repeating the
+bind of a host that is already bound is answered on a stopped mob as on a
+running one, with one exception: a bound host that now declares another
+capability record than the recorded one is refused, because a mob takes a bound
+host's new record only while it runs.
+
 A first bind that the host refuses changes nothing either: the descriptor's
 token is not the host's current one, or the host is already bound for this
 mob's id by another supervisor. The command fails with the host's rejection,

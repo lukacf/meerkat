@@ -107337,6 +107337,258 @@ async fn test_bind_host_uncertain_outcome_reply_names_the_command_and_the_stop()
     assert_eq!(stub.bind_requests.read().await.len(), 1);
 }
 
+/// What a refused bind must leave behind: the host was sent no bind frame,
+/// MobMachine tracks no bind window and reserved no binding generation for
+/// it, and no durable host authority record exists.
+async fn assert_refused_bind_left_nothing(
+    handle: &MobHandle,
+    stub: &HostDaemonStub,
+    mob_id: &MobId,
+    runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+    after: &str,
+) {
+    assert!(
+        stub.bind_requests.read().await.is_empty(),
+        "{after}: the host was sent no bind frame"
+    );
+    let host_id = host_dsl::HostId::from(stub.peer_id.to_string());
+    let state = handle
+        .query_machine_state()
+        .await
+        .expect("query machine state");
+    assert!(
+        !state.mob_hosts.contains(&host_id) && !state.host_bind_phase.contains_key(&host_id),
+        "{after}: the machine tracks no bind window for the host"
+    );
+    assert!(
+        !state
+            .host_binding_generation_highwater
+            .contains_key(&host_id),
+        "{after}: no binding generation was reserved for the host"
+    );
+    assert!(
+        runtime_metadata
+            .list_mob_host_authorities(mob_id)
+            .await
+            .expect("load host authority records")
+            .is_empty(),
+        "{after}: no durable host authority record was written"
+    );
+}
+
+/// A stopped mob takes no new bind. MobMachine opens a bind window only
+/// while the mob runs and no lifecycle step has closed it, so the bind is
+/// refused with that answer before anything is reserved, written or sent,
+/// and the same request binds once the mob is resumed.
+#[tokio::test]
+async fn a_stopped_mob_refuses_the_bind_of_a_host_it_has_not_bound() {
+    let _serial = lock_real_comms_tests();
+    let (handle, mob_id, runtime_metadata) = create_host_ceremony_mob("bind-host-stopped").await;
+    let stub = spawn_host_daemon_stub("bind-stopped", None).await;
+    handle.stop().await.expect("stop the mob");
+
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a stopped mob takes no new bind");
+    assert!(
+        matches!(
+            &error,
+            MobError::InvalidTransition {
+                from: MobState::Stopped,
+                to: MobState::Running,
+            }
+        ),
+        "the bind is refused as a command a stopped mob does not take; got {error:?}"
+    );
+    assert_refused_bind_left_nothing(
+        &handle,
+        &stub,
+        &mob_id,
+        &runtime_metadata,
+        "the bind a stopped mob refused",
+    )
+    .await;
+
+    handle.resume().await.expect("resume the mob");
+    let report = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("the same request binds once the mob runs");
+    assert_eq!(report.host_id, stub.peer_id.to_string());
+}
+
+/// A completed mob takes no new bind either: the same answer, and nothing
+/// left behind.
+#[tokio::test]
+async fn a_completed_mob_refuses_the_bind_of_a_host_it_has_not_bound() {
+    let _serial = lock_real_comms_tests();
+    let (handle, mob_id, runtime_metadata) = create_host_ceremony_mob("bind-host-completed").await;
+    let stub = spawn_host_daemon_stub("bind-completed", None).await;
+    handle.complete().await.expect("complete the mob");
+
+    let error = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect_err("a completed mob takes no new bind");
+    assert!(
+        matches!(
+            &error,
+            MobError::InvalidTransition {
+                from: MobState::Completed,
+                to: MobState::Running,
+            }
+        ),
+        "the bind is refused as a command a completed mob does not take; got {error:?}"
+    );
+    assert_refused_bind_left_nothing(
+        &handle,
+        &stub,
+        &mob_id,
+        &runtime_metadata,
+        "the bind a completed mob refused",
+    )
+    .await;
+}
+
+/// A stop waits for the turns it interrupted, and the mob runs and serves
+/// commands until they end. The stop has closed the mob to new work by then,
+/// so a bind asked in that wait is refused as MobMachine refuses a member
+/// operation there: nothing is reserved, written or sent, and the stop
+/// completes.
+#[tokio::test]
+async fn a_bind_while_a_stop_awaits_a_turn_is_refused_and_the_stop_completes() {
+    use crate::runtime::actor::stop_idle_wait_probe;
+
+    /// Bounds a hang only: a passing row never waits for it.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    let _serial = lock_real_comms_tests();
+    let definition = with_unique_mob_id(sample_definition(), "bind-host-stop-waits");
+    let mob_id = definition.id.clone();
+    let storage = MobStorage::in_memory();
+    let runtime_metadata = storage.runtime_metadata.clone();
+    let service = Arc::new(MockSessionService::new());
+    let _ = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(definition, storage)
+        .with_session_service(service.clone())
+        .create()
+        .await
+        .expect("create mob");
+    let stub = spawn_host_daemon_stub("bind-stop-waits", None).await;
+
+    // An autonomous member whose turn keeps winding down after its stop
+    // interrupt: the stop waits for that turn, and the mob runs meanwhile.
+    let winding = AgentIdentity::from("bind-host-stop-waits-turn");
+    let mut spec = SpawnMemberSpec::new("worker", winding.as_str());
+    spec.runtime_mode = Some(crate::MobRuntimeMode::AutonomousHost);
+    handle
+        .spawn_spec(spec)
+        .await
+        .expect("spawn the autonomous member");
+    let winding_session = handle
+        .resolve_bridge_session_id(&winding)
+        .await
+        .expect("a session-backed autonomous member");
+    service.set_session_active(&winding_session, true).await;
+    service
+        .hold_wind_down_after_interrupt(&winding_session)
+        .await;
+    let stop = {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.stop().await.map(|_| ()) })
+    };
+    tokio::time::timeout(
+        BOUND,
+        stop_idle_wait_probe::all_waiting(std::slice::from_ref(&winding_session)),
+    )
+    .await
+    .expect("premise: the stop awaits the member's end of turn");
+
+    let error = tokio::time::timeout(BOUND, handle.bind_host(stub.bind_request()))
+        .await
+        .expect("the bind is answered while the stop waits")
+        .expect_err("a mob whose stop has begun takes no new bind");
+    assert!(
+        matches!(
+            &error,
+            MobError::InvalidTransition {
+                from: MobState::Running,
+                to: MobState::Running,
+            }
+        ),
+        "the bind is refused as a member operation is while a stop waits; got {error:?}"
+    );
+    let waiting = tokio::time::timeout(BOUND, handle.status())
+        .await
+        .expect("the status read answers within the bound");
+    assert!(
+        matches!(waiting, Ok(MobState::Running)),
+        "the bind was answered inside the stop's wait: {waiting:?}"
+    );
+    assert_refused_bind_left_nothing(
+        &handle,
+        &stub,
+        &mob_id,
+        &runtime_metadata,
+        "the bind refused while a stop waits",
+    )
+    .await;
+
+    service.set_session_active(&winding_session, false).await;
+    tokio::time::timeout(BOUND, stop)
+        .await
+        .expect("the stop answers within the bound")
+        .expect("the stop task")
+        .expect("the mob stops");
+    let status = tokio::time::timeout(BOUND, handle.status())
+        .await
+        .expect("the status read answers within the bound");
+    assert!(
+        matches!(status, Ok(MobState::Stopped)),
+        "the stop completes after the refused bind: {status:?}"
+    );
+}
+
+/// Control: the repeat of a bind a stopped mob already holds is a replay. It
+/// moves no machine fact and is answered as on a running mob.
+#[tokio::test]
+async fn a_stopped_mob_answers_the_repeat_of_a_bind_it_holds() {
+    let _serial = lock_real_comms_tests();
+    let (handle, _mob_id, _runtime_metadata) =
+        create_host_ceremony_mob("bind-host-stopped-replay").await;
+    let stub = spawn_host_daemon_stub("bind-stopped-replay", None).await;
+    let first = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("bind host");
+    handle.stop().await.expect("stop the mob");
+
+    let replay = handle
+        .bind_host(stub.bind_request())
+        .await
+        .expect("a stopped mob answers the repeat of a bind it holds");
+    assert_eq!(replay.host_id, first.host_id);
+    assert_eq!(replay.epoch, first.epoch);
+    assert_eq!(
+        stub.bind_requests.read().await.len(),
+        2,
+        "the repeat is replayed to the host"
+    );
+    let state = handle
+        .query_machine_state()
+        .await
+        .expect("query machine state");
+    assert_eq!(
+        state
+            .host_bind_phase
+            .get(&host_dsl::HostId::from(stub.peer_id.to_string()))
+            .copied(),
+        Some(host_dsl::HostBindPhase::Bound),
+        "the host stays bound"
+    );
+}
+
 /// W4.3: `revoke_host` clears every machine host fact, deletes the durable
 /// host authority record under the transition witness, and removes the
 /// host's recipient trust; a fresh bind after revoke succeeds.

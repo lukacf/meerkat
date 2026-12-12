@@ -41,7 +41,7 @@ Then create `config/mob.toml`:
 id = "typescript-quickstart"
 
 [profiles.worker]
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 runtime_mode = "turn_driven"
 external_addressable = true
 
@@ -1822,8 +1822,9 @@ was refused or is unfinished, has `null` for all of them.
   candidate launch refuses `bindHost` and `revokeHost` with
   `AnnouncementRefusedError` (`-32047`, `kind` `candidate_launch`) and still
   answers `hosts()`. The Console serves none of the three.
-- **A refusal changes nothing on the host, and the mob keeps running.** Its
-  agents and their sessions are as they were. Read `code` and `data`:
+- **A refusal changes nothing on the host, and a mob that runs keeps
+  running.** Its agents and their sessions are as they were. Read `code` and
+  `data`:
   - `-32026` with `data` `{host: hostId}`: the request made no connection to
     the host's address, and nothing was sent. After a bind the host is
     listed as `requested` until `revokeHost` clears it; bind again once the
@@ -1841,6 +1842,15 @@ was refused or is unfinished, has `null` for all of them.
   - `-32602` with no data, for a bind the host rejected: the token is not
     the host's or was already used, or another mob of the same id holds the
     host. The host is listed as `requested`; `revokeHost` clears it.
+  - `-32602` with no data and a message that begins
+    `invalid state transition:`: the mob is not running (a mob of the host
+    stopped with `mobs.lifecycle(mobId, "stop")`, for one) and takes no new
+    bind. The message then names the mob's state (`Stopped -> Running`,
+    `Completed -> Running`, or `Running -> Running` when a stop has begun
+    and still waits for a member's turn), so match its beginning and not
+    the whole text. Nothing of the bind is recorded: `hosts()` does not list
+    the host, and there is nothing for `revokeHost` to clear. Resume a
+    stopped mob, then bind.
   - `-32028`: the host has since ended the binding the mob's `requested`
     entry was made against. `revokeHost` the entry, then bind again.
   - Binding a host that is already bound to this mob answers the same

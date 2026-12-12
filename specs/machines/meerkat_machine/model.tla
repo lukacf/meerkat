@@ -16750,6 +16750,7 @@ RecoverInputLifecycleIdle(input_id, arg_phase, terminal_kind, superseded_by, agg
     /\ (IF ((arg_phase = "Consumed") /\ (terminal_kind = Some("Consumed")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Superseded") /\ (terminal_kind = Some("Superseded")) /\ (superseded_by # None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Coalesced") /\ (terminal_kind = Some("Coalesced")) /\ (superseded_by = None) /\ (aggregate_id # None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Abandoned") /\ (terminal_kind = Some("Abandoned")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason # None)) THEN TRUE ELSE ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned") /\ (terminal_kind = None) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None))))))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+    /\ (IF (arg_phase # "Staged") THEN TRUE ELSE (run_id # None))
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ input_phases' = MapSet(input_phases, input_id, arg_phase)
@@ -16789,6 +16790,7 @@ RecoverInputLifecycleAttached(input_id, arg_phase, terminal_kind, superseded_by,
     /\ (IF ((arg_phase = "Consumed") /\ (terminal_kind = Some("Consumed")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Superseded") /\ (terminal_kind = Some("Superseded")) /\ (superseded_by # None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Coalesced") /\ (terminal_kind = Some("Coalesced")) /\ (superseded_by = None) /\ (aggregate_id # None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Abandoned") /\ (terminal_kind = Some("Abandoned")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason # None)) THEN TRUE ELSE ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned") /\ (terminal_kind = None) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None))))))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+    /\ (IF (arg_phase # "Staged") THEN TRUE ELSE (run_id # None))
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ input_phases' = MapSet(input_phases, input_id, arg_phase)
@@ -16828,6 +16830,7 @@ RecoverInputLifecycleRunning(input_id, arg_phase, terminal_kind, superseded_by, 
     /\ (IF ((arg_phase = "Consumed") /\ (terminal_kind = Some("Consumed")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Superseded") /\ (terminal_kind = Some("Superseded")) /\ (superseded_by # None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Coalesced") /\ (terminal_kind = Some("Coalesced")) /\ (superseded_by = None) /\ (aggregate_id # None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Abandoned") /\ (terminal_kind = Some("Abandoned")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason # None)) THEN TRUE ELSE ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned") /\ (terminal_kind = None) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None))))))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+    /\ (IF (arg_phase # "Staged") THEN TRUE ELSE (run_id # None))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ input_phases' = MapSet(input_phases, input_id, arg_phase)
@@ -16867,6 +16870,7 @@ RecoverInputLifecycleRetired(input_id, arg_phase, terminal_kind, superseded_by, 
     /\ (IF ((arg_phase = "Consumed") /\ (terminal_kind = Some("Consumed")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Superseded") /\ (terminal_kind = Some("Superseded")) /\ (superseded_by # None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Coalesced") /\ (terminal_kind = Some("Coalesced")) /\ (superseded_by = None) /\ (aggregate_id # None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Abandoned") /\ (terminal_kind = Some("Abandoned")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason # None)) THEN TRUE ELSE ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned") /\ (terminal_kind = None) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None))))))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+    /\ (IF (arg_phase # "Staged") THEN TRUE ELSE (run_id # None))
     /\ phase' = "Retired"
     /\ model_step_count' = model_step_count + 1
     /\ input_phases' = MapSet(input_phases, input_id, arg_phase)
@@ -16906,6 +16910,7 @@ RecoverInputLifecycleStopped(input_id, arg_phase, terminal_kind, superseded_by, 
     /\ (IF ((arg_phase = "Consumed") /\ (terminal_kind = Some("Consumed")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Superseded") /\ (terminal_kind = Some("Superseded")) /\ (superseded_by # None) /\ (aggregate_id = None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Coalesced") /\ (terminal_kind = Some("Coalesced")) /\ (superseded_by = None) /\ (aggregate_id # None) /\ (abandon_reason = None)) THEN TRUE ELSE (IF ((arg_phase = "Abandoned") /\ (terminal_kind = Some("Abandoned")) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason # None)) THEN TRUE ELSE ((arg_phase # "Consumed") /\ (arg_phase # "Superseded") /\ (arg_phase # "Coalesced") /\ (arg_phase # "Abandoned") /\ (terminal_kind = None) /\ (superseded_by = None) /\ (aggregate_id = None) /\ (abandon_reason = None))))))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (abandon_attempt_count = attempt_count))
     /\ (IF (abandon_reason # Some("MaxAttemptsExhausted")) THEN TRUE ELSE (attempt_count >= max_stage_attempts))
+    /\ (IF (arg_phase # "Staged") THEN TRUE ELSE (run_id # None))
     /\ phase' = "Stopped"
     /\ model_step_count' = model_step_count + 1
     /\ input_phases' = MapSet(input_phases, input_id, arg_phase)

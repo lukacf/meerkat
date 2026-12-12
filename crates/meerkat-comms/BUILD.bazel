@@ -63,6 +63,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -106,6 +107,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -152,6 +154,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -213,6 +216,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -274,6 +278,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -335,6 +340,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -396,6 +402,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -457,6 +464,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -518,6 +526,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -578,6 +587,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],

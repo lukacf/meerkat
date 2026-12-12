@@ -67,7 +67,7 @@ Sources, in order:
    `builtin-utilities-workflow`, `skill-discovery-workflow`,
    `mcp-server-setup`, `memory-retrieval`, `schedule-workflow`,
    `workgraph-workflow`, `work-orders`, `multi-agent-comms`,
-   `mob-communication`, `hook-authoring`, `meerkat-platform`,
+   `mob-communication`, `mob-communication-core`, `hook-authoring`, `meerkat-platform`,
    `meerkat-cli-reference` (each when its component is compiled in).
 2. `[[skills.repositories]]` entries of the composed realm config, in order.
 3. `<context-root>/.rkat/skills/` when present (searched recursively for

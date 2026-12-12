@@ -172,6 +172,21 @@ inventory::submit! {
     }
 }
 
+// The mob communication text for a member that holds no WorkGraph tool: the
+// text above without its WorkGraph passages (tests/embedded_skill_registration.rs
+// holds the two files together). The member's build chooses between them.
+inventory::submit! {
+    meerkat_skills::SkillRegistration {
+        id: "mob-communication-core",
+        name: "Mob Communication",
+        description: "How to communicate with peers in a collaborative mob (comms only)",
+        scope: meerkat_core::skills::SkillScope::Builtin,
+        requires_capabilities: &["comms"],
+        body: include_str!("../skills/mob-communication-core/SKILL.md"),
+        extensions: &[],
+    }
+}
+
 /// Link anchor for binaries that need the comms-owned embedded skill
 /// declarations without enabling the full facade `comms` tool surface.
 ///

@@ -48,7 +48,9 @@ and must answer:
 (c) the project skill, which the capability filter drops when `sessions` is
     not registered.
 (d) rkat-rpc only: a mob member it spawns carries the built-in
-    `mob-communication` skill, which every member build preloads. A member
+    `mob-communication-core` skill, which a member build preloads when the
+    member holds no WorkGraph tool (a holder is given `mob-communication`).
+    A member
     build drops a preload it cannot resolve with a warning in the server's
     log and goes on, so on a binary without registrations a member runs
     without its mob instructions and nothing fails. The check starts rkat-rpc
@@ -510,8 +512,10 @@ def ask_rkat_mcp(binary: Path, scratch: Path) -> tuple[dict, dict]:
         server.close()
 
 
-# The one skill every mob member build preloads (crates/meerkat-mob/src/build.rs).
-MEMBER_SKILL = "mob-communication"
+# The skill the member this check spawns is preloaded: its profile enables
+# comms only, so it holds no WorkGraph tool and is given the mob communication
+# text without the WorkGraph passages (crates/meerkat-mob/src/build.rs).
+MEMBER_SKILL = "mob-communication-core"
 # Binaries on which the check spawns a mob member: the server the SDKs start.
 MEMBER_SURFACES = ("rkat-rpc",)
 MEMBER_MODEL = "registration-check-model"
@@ -573,7 +577,8 @@ def member_prompt(binary: Path, scratch: Path) -> str:
     No provider secret and no request off the machine: the member's model is
     a self-hosted alias whose server is a loopback port this check holds and
     whose auth method is `none`. The profile enables comms only, so the
-    member build preloads the built-in `mob-communication` skill and no other.
+    member build preloads the built-in `mob-communication-core` skill and no
+    other.
     """
     model_server = http.server.HTTPServer(("127.0.0.1", 0), _NoModel)
     threading.Thread(target=model_server.serve_forever, daemon=True).start()

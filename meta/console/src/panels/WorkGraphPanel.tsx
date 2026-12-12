@@ -531,6 +531,7 @@ function ItemRow({
   selected,
   onOpen,
   blockers,
+  ready,
   waitsUnseen,
   bindings,
   canManage,
@@ -543,6 +544,7 @@ function ItemRow({
   selected?: boolean;
   onOpen?: (itemId: string) => void;
   blockers?: string[];
+  ready?: boolean;
   /// The runtime says the item waits, on an item the panel does not hold.
   waitsUnseen?: boolean;
   bindings: WorkGraphWireBinding[];
@@ -575,7 +577,8 @@ function ItemRow({
       titleAttr={item.description || item.title || undefined}
       subtitle={isWorkGraphTerminal(status)
         ? undefined
-        : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : undefined}
+        : ready && status === "in_progress" ? "Lease expired · Ready to reclaim"
+          : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : undefined}
       meta={(
         <>
           {/* The status word comes first so a narrow pane, which keeps only
@@ -717,6 +720,7 @@ function GoalCard({
         ) : null}
         <span className="workgraph-goal__chips">
           <PriorityChip priority={item.priority} />
+          {status === "in_progress" && model.items.get(itemId)?.ready ? <StatusPill tone="ok">Ready to reclaim</StatusPill> : null}
           <StatusPill tone={statusTone(status)}>{workGraphStatusWord(status)}</StatusPill>
         </span>
         {actions ? <span className="workgraph-goal__actions">{actions}</span> : null}
@@ -746,6 +750,7 @@ function GoalCard({
               selected={selectedId === row.itemId}
               onOpen={onOpen}
               blockers={blockers.get(row.itemId)}
+              ready={model.items.get(row.itemId)?.ready}
               waitsUnseen={model.items.get(row.itemId)?.waitsUnseen}
               bindings={bindingsOf(row.itemId)}
               canManage={canManage}
@@ -1061,6 +1066,11 @@ export function WorkGraphPanel({
     setViewChoice(mode);
   };
   const [criticalChoice, setCriticalChoice] = React.useState<boolean | null>(workGraphCriticalPathMemory);
+  const reclaimable = React.useMemo(() => {
+    let count = 0;
+    for (const entry of model.items.values()) if (entry.ready && entry.status === "in_progress") count++;
+    return count;
+  }, [model]);
   const chainLength = model.criticalPath.itemIds.length;
   const highlightCriticalPath = criticalChoice ?? chainLength >= 2;
   const setHighlightCriticalPath = (on: boolean) => {
@@ -1515,6 +1525,7 @@ export function WorkGraphPanel({
                   selected={selected === group.root.itemId}
                   onOpen={openItem}
                   blockers={blockers.get(group.root.itemId)}
+                  ready={model.items.get(group.root.itemId)?.ready}
                   waitsUnseen={model.items.get(group.root.itemId)?.waitsUnseen}
                   bindings={[]}
                   canManage={canManage}
@@ -1867,7 +1878,9 @@ export function WorkGraphPanel({
             label="Ready"
             tone="ok"
             value={counts.ready}
-            foot={counts.ready ? "can start now" : "nothing can start yet"}
+            foot={reclaimable
+              ? `${counts.ready - reclaimable} open · ${reclaimable} to reclaim`
+              : counts.ready ? "can start now" : "nothing can start yet"}
             title={model.readySource === "server"
               ? "Counts loaded items that the runtime reports as ready and for which the snapshot records no blockers. Panel filters do not change this count."
               : undefined}

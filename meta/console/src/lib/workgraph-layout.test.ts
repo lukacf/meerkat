@@ -104,6 +104,23 @@ test("without ready ids the client rule applies: open, unblocked, children done,
   assert.deepEqual(ready, ["plain", "due-past"]);
 });
 
+test("without ready ids an in-progress item needs an expired lease as well as a clear path", () => {
+  const claimed = (id: string, expiry: number, hasOwner = true) => item(id, new Date(NOW - 10000).toISOString(), {
+    status: "in_progress", claim: {
+      owner: hasOwner ? { key: { id: "agent-a", kind: "identity" } } : undefined,
+      lease_expires_at: new Date(expiry).toISOString(),
+    },
+  });
+  const items = [
+    claimed("expired", NOW), claimed("existing", NOW + 1000), claimed("blocked", NOW - 1), claimed("no owner", NOW - 1, false),
+  ];
+  const edges = [{ kind: "blocks", from_id: "existing", to_id: "blocked" }];
+  const model = buildWorkGraphModel({ items, edges, now: NOW });
+  assert.deepEqual([...model.items.values()].filter(item => item.ready).map(item => item.id), ["expired"]);
+  const server = buildWorkGraphModel({ items, edges, now: NOW, readyItemIds: [] });
+  assert.equal(server.counts.ready, 0);
+});
+
 test("an item waits on one that is not shown only where the ready ids leave an open item out", () => {
   const items = [
     item("started", at(0), { status: "in_progress", machine_state: { unresolved_blocker_count: 1 } }),

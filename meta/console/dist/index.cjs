@@ -62281,7 +62281,12 @@ function workGraphBlockerResolved(blocker) {
   return Boolean(blocker) && workGraphItemStatus(blocker) === "completed";
 }
 function clientReady(item, unresolved, children, now3) {
-  if (workGraphItemStatus(item) !== "open" || unresolved > 0) return false;
+  if (unresolved > 0) return false;
+  const status = workGraphItemStatus(item);
+  if (status === "in_progress") {
+    const expiry = Date.parse(item.claim?.lease_expires_at ?? "");
+    if (!item.claim?.owner?.key?.id || !Number.isFinite(expiry) || expiry > now3) return false;
+  } else if (status !== "open") return false;
   if (children.some((child) => workGraphItemStatus(child) !== "completed")) return false;
   for (const value of [item.due_at, item.not_before, item.snoozed_until]) {
     if (!value) continue;
@@ -62507,7 +62512,7 @@ function buildWorkGraphModel(input) {
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
-    const ready = readySet ? readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
+    const ready = readySet ? (status === "open" || status === "in_progress") && readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
     const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
@@ -62685,14 +62690,16 @@ function workGraphCardMeta(entry, model, options) {
   return joinMeta(
     priority,
     blockedBy,
+    entry.ready && entry.status === "in_progress" ? "Ready to reclaim" : "",
     who,
-    !blockedBy && entry.ready ? "Ready" : "",
+    !blockedBy && entry.ready && entry.status === "open" ? "Ready" : "",
     under ? "Under ".concat(under) : "",
     workGraphAge(entry.item.created_at, options.now)
   );
 }
 function hoverText(entry, ownerName) {
   const lines = [entry.title, "Status: ".concat(workGraphStatusWord(entry.status))];
+  if (entry.ready && entry.status === "in_progress") lines.push("Lease expired \xB7 Ready to reclaim");
   if (ownerName) lines.push("Owner: ".concat(ownerName));
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
@@ -96423,7 +96430,7 @@ var CHIP_WORDS = {
   failed: "Failed"
 };
 function chipMatches(chip, entry) {
-  if (chip === "ready") return entry.status === "open" && entry.ready;
+  if (chip === "ready") return entry.ready;
   return entry.status === chip;
 }
 function applyWorkGraphFilter(model, filter, options = {}) {
@@ -96998,7 +97005,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "workgraph-drawer__facts", children: [
           priority ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Chip, { tone: priority, variant: "outline", children: humanizeEnum(item?.priority) }) : null,
-          entry?.ready && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Chip, { tone: "ok", mark: true, children: "Ready" }) : null,
+          entry?.ready && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Chip, { tone: "ok", mark: true, children: status === "in_progress" ? "Ready to reclaim" : "Ready" }) : null,
           entry?.critical ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Chip, { tone: "live", variant: "quiet", children: "On the critical path" }) : null,
           item?.created_at ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "workgraph-drawer__created", children: [
             "created ",
@@ -97648,6 +97655,7 @@ function ItemRow2({
   selected,
   onOpen,
   blockers,
+  ready,
   waitsUnseen,
   bindings,
   canManage,
@@ -97678,7 +97686,7 @@ function ItemRow2({
       lead: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusSquare, { status, size: 12 }),
       title: item.title || "Untitled work item",
       titleAttr: item.description || item.title || void 0,
-      subtitle: isWorkGraphTerminal(status) ? void 0 : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
+      subtitle: isWorkGraphTerminal(status) ? void 0 : ready && status === "in_progress" ? "Lease expired \xB7 Ready to reclaim" : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
       meta: /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
         /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
@@ -97775,6 +97783,7 @@ function GoalCard({
           ] }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "workgraph-goal__chips", children: [
             /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PriorityChip, { priority: item.priority }),
+            status === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
           ] }),
           actions ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
@@ -97799,6 +97808,7 @@ function GoalCard({
             selected: selectedId === row.itemId,
             onOpen,
             blockers: blockers.get(row.itemId),
+            ready: model.items.get(row.itemId)?.ready,
             waitsUnseen: model.items.get(row.itemId)?.waitsUnseen,
             bindings: bindingsOf(row.itemId),
             canManage,
@@ -98046,6 +98056,11 @@ function WorkGraphPanel({
     setViewChoice(mode);
   };
   const [criticalChoice, setCriticalChoice] = import_react109.default.useState(workGraphCriticalPathMemory);
+  const reclaimable = import_react109.default.useMemo(() => {
+    let count3 = 0;
+    for (const entry of model.items.values()) if (entry.ready && entry.status === "in_progress") count3++;
+    return count3;
+  }, [model]);
   const chainLength = model.criticalPath.itemIds.length;
   const highlightCriticalPath = criticalChoice ?? chainLength >= 2;
   const setHighlightCriticalPath = (on) => {
@@ -98402,6 +98417,7 @@ function WorkGraphPanel({
           selected: selected === group.root.itemId,
           onOpen: openItem,
           blockers: blockers.get(group.root.itemId),
+          ready: model.items.get(group.root.itemId)?.ready,
           waitsUnseen: model.items.get(group.root.itemId)?.waitsUnseen,
           bindings: [],
           canManage,
@@ -98745,7 +98761,7 @@ function WorkGraphPanel({
           label: "Ready",
           tone: "ok",
           value: counts.ready,
-          foot: counts.ready ? "can start now" : "nothing can start yet",
+          foot: reclaimable ? "".concat(counts.ready - reclaimable, " open \xB7 ").concat(reclaimable, " to reclaim") : counts.ready ? "can start now" : "nothing can start yet",
           title: model.readySource === "server" ? "Counts loaded items that the runtime reports as ready and for which the snapshot records no blockers. Panel filters do not change this count." : void 0,
           testId: "workgraph-glance:ready"
         }
@@ -110188,7 +110204,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7cd1725bc18e".trim() : "";
+  const named = true ? "8deb3117db90".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

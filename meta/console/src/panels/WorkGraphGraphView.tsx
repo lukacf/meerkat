@@ -665,7 +665,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
     >
       <div className="workgraph-drawer__facts">
         {priority ? <Chip tone={priority} variant="outline">{humanizeEnum(item?.priority)}</Chip> : null}
-        {entry?.ready && !isWorkGraphTerminal(status) ? <Chip tone="ok" mark>Ready</Chip> : null}
+        {entry?.ready && !isWorkGraphTerminal(status) ? <Chip tone="ok" mark>{status === "in_progress" ? "Ready to reclaim" : "Ready"}</Chip> : null}
         {entry?.critical ? <Chip tone="live" variant="quiet">On the critical path</Chip> : null}
         {item?.created_at ? (
           <span className="workgraph-drawer__created">created <RelativeTime value={item.created_at} /></span>

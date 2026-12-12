@@ -8,7 +8,7 @@ import type { WorkGraphModel, WorkGraphModelItem } from "./workgraph-layout";
 /// pure functions over the model both views draw from. A filter only narrows
 /// the model: nothing here can show an item the read did not return.
 
-/// The statuses a chip narrows to. "ready" is an open item that can start now.
+/// Readiness can overlap work in progress when its claim lease expires.
 export type WorkGraphStatusChip = "in_progress" | "blocked" | "ready" | "completed" | "cancelled" | "failed";
 
 /// The chips of unfinished work, always offered.
@@ -137,7 +137,7 @@ export function workGraphChipWord(chip: WorkGraphStatusChip): string {
 }
 
 function chipMatches(chip: WorkGraphStatusChip, entry: WorkGraphModelItem): boolean {
-  if (chip === "ready") return entry.status === "open" && entry.ready;
+  if (chip === "ready") return entry.ready;
   return entry.status === chip;
 }
 

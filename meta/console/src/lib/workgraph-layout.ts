@@ -338,7 +338,8 @@ export function workGraphBlockerResolved(blocker: WorkGraphWireItem | undefined)
   return Boolean(blocker) && workGraphItemStatus(blocker) === "completed";
 }
 
-/// Open, nothing unresolved before it, every child completed, and its time
+/// Open or eligible to reclaim, nothing unresolved before it, every child
+/// completed, and its time
 /// window open (due_at, not_before and snoozed_until all past): the
 /// client's copy of the server's readiness, for snapshots without
 /// ready_item_ids.
@@ -348,7 +349,13 @@ function clientReady(
   children: readonly WorkGraphWireItem[],
   now: number,
 ): boolean {
-  if (workGraphItemStatus(item) !== "open" || unresolved > 0) return false;
+  if (unresolved > 0) return false;
+  const status = workGraphItemStatus(item);
+  if (status === "in_progress") {
+    // The lifecycle machine allows a claim again once its lease expires.
+    const expiry = Date.parse(item.claim?.lease_expires_at ?? "");
+    if (!item.claim?.owner?.key?.id || !Number.isFinite(expiry) || expiry > now) return false;
+  } else if (status !== "open") return false;
   if (children.some((child) => workGraphItemStatus(child) !== "completed")) return false;
   for (const value of [item.due_at, item.not_before, item.snoozed_until]) {
     if (!value) continue;
@@ -625,7 +632,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     // a claim, or at a host's readiness sweep), so it can be older than the
     // links, while the set is judged from every item and link at the read.
     const ready = readySet
-      ? readySet.has(id) && unresolvedBlockerIds.length === 0
+      ? (status === "open" || status === "in_progress") && readySet.has(id) && unresolvedBlockerIds.length === 0
       : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now);
     // An open item waits and nothing held here says on what. Said only on
     // the runtime's word at the read: the ready ids leave the item out,
@@ -633,8 +640,8 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     // the items, its children done, its time window open at the time of the
     // read). It then waits on an item that is not among the items here:
     // over the working set one that failed or was cancelled (which still
-    // blocks), or one the read did not reach. The ready ids say nothing of
-    // an item in progress or blocked, and the blocker count an item stores
+    // blocks), or one the read did not reach. An in-progress item may instead
+    // have a live lease. The blocker count an item stores
     // is what the runtime counted when it last checked that item, not what
     // holds now: neither is read here, and nothing is said for them.
     const waitsUnseen = readySet !== null
@@ -921,8 +928,9 @@ export function workGraphCardMeta(
   return joinMeta(
     priority,
     blockedBy,
+    entry.ready && entry.status === "in_progress" ? "Ready to reclaim" : "",
     who,
-    !blockedBy && entry.ready ? "Ready" : "",
+    !blockedBy && entry.ready && entry.status === "open" ? "Ready" : "",
     under ? `Under ${under}` : "",
     workGraphAge(entry.item.created_at, options.now),
   );
@@ -930,6 +938,7 @@ export function workGraphCardMeta(
 
 function hoverText(entry: WorkGraphModelItem, ownerName: string): string {
   const lines = [entry.title, `Status: ${workGraphStatusWord(entry.status)}`];
+  if (entry.ready && entry.status === "in_progress") lines.push("Lease expired · Ready to reclaim");
   if (ownerName) lines.push(`Owner: ${ownerName}`);
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");

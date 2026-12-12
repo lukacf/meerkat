@@ -3041,9 +3041,9 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     if (collapsed || inactive || typeof window === "undefined") return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing) return;
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu], [aria-modal=true]")) return;
+      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=menu], [aria-modal=true], .cc-drawer, .cc-drawer-layout__drawer")) return;
       const input = searchRef.current;
       if (!input) return;
       event.preventDefault();

@@ -1091,6 +1091,46 @@ describe("filter bar", () => {
     expect(document.activeElement === view.getByTestId("filter-search")).toBe(true);
   });
 
+  it("uses the current list and drawer before any other search in the panel", () => {
+    const search = (label: string) => <FilterBar search={{ label, value: "", onChange: () => {}, testId: label }} />;
+    const view = render(
+      <div className="cc-panel">
+        <fieldset disabled>{search("disabled")}</fieldset>
+        <div hidden>{search("hidden")}</div>
+        <div aria-hidden="true">{search("inert")}</div>
+        {search("work items")}
+        <button data-testid="item">Open</button>
+        <section className="cc-section">
+          <button data-testid="section">Details</button>
+          <div>{search("people")}</div>
+          <div>{search("roles")}<button data-testid="person">Inspect</button></div>
+        </section>
+        <aside className="cc-drawer-layout__drawer">
+          <button data-testid="back">Back</button>
+          <section className="cc-drawer">
+            {search("dependencies")}
+            <div>{search("holders")}<button data-testid="holder">Another</button></div>
+          </section>
+        </aside>
+        <div className="cc-drawer"><button data-testid="other">Close</button></div>
+        <div role="dialog"><button data-testid="dialog">Accept</button></div>
+        <div role="textbox" tabIndex={0} data-testid="textbox" />
+      </div>,
+    );
+    for (const [from, to] of [["person", "roles"], ["section", "people"], ["holder", "holders"],
+      ["back", "dependencies"], ["item", "work items"], ["other", "other"], ["dialog", "dialog"],
+      ["textbox", "textbox"]]) {
+      const current = view.getByTestId(from);
+      current.focus();
+      fireEvent.keyDown(current, { key: "/" });
+      expect(document.activeElement, from).toBe(view.getByTestId(to));
+    }
+    const current = view.getByTestId("item");
+    current.focus();
+    fireEvent.keyDown(current, { key: "/", keyCode: 229 });
+    expect(document.activeElement).toBe(current);
+  });
+
   it("takes each chip's key as its React key, never spread into the chip", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {

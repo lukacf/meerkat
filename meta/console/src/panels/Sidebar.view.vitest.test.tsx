@@ -166,6 +166,16 @@ describe("Roster view menu (A5)", () => {
     expect(focused()).toBe("other-field");
     other.blur();
 
+    const drawer = document.createElement("button");
+    drawer.className = "cc-drawer";
+    view.container.append(drawer);
+    drawer.focus();
+    fireEvent.keyDown(drawer, { key: "/" });
+    expect(document.activeElement).toBe(drawer);
+    drawer.remove();
+    fireEvent.keyDown(document.body, { key: "/", keyCode: 229 });
+    expect(focused()).not.toBe("sidebar-search");
+
     // A panel's own search takes "/" by preventing the default.
     const claim = (event: KeyboardEvent) => event.preventDefault();
     document.body.addEventListener("keydown", claim);

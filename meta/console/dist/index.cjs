@@ -33030,19 +33030,26 @@ function FilterBar({
   (0, import_react19.useEffect)(() => {
     const root4 = rootRef.current;
     if (!root4 || !hasSearch) return void 0;
-    const scope = root4.closest(".cc-panel") ?? root4.ownerDocument;
+    const area = (node2) => node2.closest(".cc-drawer-layout__drawer") ?? node2.closest(".cc-drawer, .cc-panel") ?? node2.ownerDocument;
+    const scope = area(root4);
+    const listeners2 = /* @__PURE__ */ new Set([scope, root4]);
+    if (root4.parentElement) listeners2.add(root4.parentElement);
+    const section = root4.closest(".cc-section, .cc-drawer__section");
+    if (section) listeners2.add(section);
     const onKeyDown = (event) => {
       const key = event;
-      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey || key.defaultPrevented || key.isComposing) return;
+      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey || key.defaultPrevented || key.isComposing || key.keyCode === 229) return;
       const target = key.target;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
+      if (!target?.closest || area(target) !== scope || target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=menu], [aria-modal=true]")) return;
       const input = root4.querySelector(".cc-filterbar__search input");
-      if (!input || input.disabled || input.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      if (!input || input.matches(":disabled") || input.closest("[inert], [hidden], [aria-hidden=true]") || input.checkVisibility?.({ visibilityProperty: true }) === false) return;
       key.preventDefault();
       input.focus();
     };
-    scope.addEventListener("keydown", onKeyDown);
-    return () => scope.removeEventListener("keydown", onKeyDown);
+    for (const listener of listeners2) listener.addEventListener("keydown", onKeyDown);
+    return () => {
+      for (const listener of listeners2) listener.removeEventListener("keydown", onKeyDown);
+    };
   }, [hasSearch]);
   return /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)(
     "div",
@@ -104717,9 +104724,9 @@ var Sidebar = import_react120.default.memo(function Sidebar2({
   import_react120.default.useEffect(() => {
     if (collapsed || inactive || typeof window === "undefined") return void 0;
     const onKeyDown = (event) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing) return;
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const target = event.target;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu], [aria-modal=true]")) return;
+      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=menu], [aria-modal=true], .cc-drawer, .cc-drawer-layout__drawer")) return;
       const input = searchRef.current;
       if (!input) return;
       event.preventDefault();
@@ -111454,7 +111461,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "26ec77fd081f".trim() : "";
+  const named = true ? "3e2debf9550e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -99,19 +99,32 @@ export function FilterBar({
   useEffect(() => {
     const root = rootRef.current;
     if (!root || !hasSearch) return undefined;
-    const scope: HTMLElement | Document = root.closest<HTMLElement>(".cc-panel") ?? root.ownerDocument;
+    // Let the key bubble out from the list being read. Its own search
+    // gets first refusal, even if a different filter mounted first. A
+    // drawer and the panel behind it are separate search areas.
+    const area = (node: Element) => node.closest(".cc-drawer-layout__drawer")
+      ?? node.closest(".cc-drawer, .cc-panel") ?? node.ownerDocument;
+    const scope = area(root);
+    const listeners = new Set<EventTarget>([scope, root]);
+    if (root.parentElement) listeners.add(root.parentElement);
+    const section = root.closest(".cc-section, .cc-drawer__section");
+    if (section) listeners.add(section);
     const onKeyDown = (event: Event) => {
       const key = event as KeyboardEvent;
-      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey || key.defaultPrevented || key.isComposing) return;
+      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey || key.defaultPrevented || key.isComposing || key.keyCode === 229) return;
       const target = key.target as HTMLElement | null;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
+      if (!target?.closest || area(target) !== scope || target.isContentEditable
+        || target.closest("input, textarea, select, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=menu], [aria-modal=true]")) return;
       const input = root.querySelector<HTMLInputElement>(".cc-filterbar__search input");
-      if (!input || input.disabled || input.checkVisibility?.({ visibilityProperty: true }) === false) return;
+      if (!input || input.matches(":disabled") || input.closest("[inert], [hidden], [aria-hidden=true]")
+        || input.checkVisibility?.({ visibilityProperty: true }) === false) return;
       key.preventDefault();
       input.focus();
     };
-    scope.addEventListener("keydown", onKeyDown);
-    return () => scope.removeEventListener("keydown", onKeyDown);
+    for (const listener of listeners) listener.addEventListener("keydown", onKeyDown);
+    return () => {
+      for (const listener of listeners) listener.removeEventListener("keydown", onKeyDown);
+    };
   }, [hasSearch]);
   return (
     <div

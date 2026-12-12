@@ -1270,13 +1270,13 @@ tools.
 
 ```toml
 # Default: three providers + Copilot backend; no persistent realm/comms/MCP/skills/memory/live activation
-meerkat = "=0.9.22"
+meerkat = "=0.9.23"
 
 # Single provider, minimal
-meerkat = { version = "=0.9.22", default-features = false, features = ["anthropic"] }
+meerkat = { version = "=0.9.23", default-features = false, features = ["anthropic"] }
 
 # Add persistence + memory + comms + live channels
-meerkat = { version = "=0.9.22", features = [
+meerkat = { version = "=0.9.23", features = [
     "jsonl-store", "session-store", "session-compaction",
     "memory-store-session", "comms", "mcp", "skills",
     "openai-realtime", "live", "live-webrtc"
@@ -1307,7 +1307,7 @@ surfaces. The default `rkat` feature set includes `memory-store` and
 builds:
 
 ```bash
-cargo install rkat --version "=0.9.22" --no-default-features --features "anthropic,openai,session-store,mcp"
+cargo install rkat --version "=0.9.23" --no-default-features --features "anthropic,openai,session-store,mcp"
 ```
 
 Disabled features return typed errors (e.g. `SessionError::PersistenceDisabled`) — no panics.

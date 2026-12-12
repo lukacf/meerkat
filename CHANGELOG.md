@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.23] - 2026-12-12
+
 ### Breaking
 
 - **Rust hosts that write `GeminiProviderTag` in full, or match it field by
@@ -442,9 +444,20 @@ them.
   API route only. What changes: a
   session that names no model, where no `[agent] model`, no `[models] openai`
   and no `default_model` of a binding the request names applies, runs
-  `gpt-6.3-astra` when the OpenAI API route serves it: an API key against
-  OpenAI's API, or against an OpenAI-compatible endpoint of your own set as
-  that route's `base_url`. Where no OpenAI route is configured or found in
+  `gpt-6.3-astra` when its first OpenAI route is the API route: an API key
+  against OpenAI's API, or against an OpenAI-compatible endpoint of your own
+  set as that route's `base_url`. A session's first OpenAI route is the route
+  of the binding its request names or, where it names none, the one the build
+  tries first: the OpenAI binding of the session's realm, else of the nearest
+  parent realm that has one, else of `global`, else the route found in the
+  environment. Where the request names no binding and the first route's
+  credential does not resolve (a credential command the host refuses ends the
+  build with that refusal instead), the build goes on to the next route of the
+  chain, and the route that then serves the session is asked for the first
+  route's default: a GitHub Copilot, ChatGPT sign-in or Azure OpenAI route
+  behind an API key route that does not resolve is asked for `gpt-6.3-astra`.
+  What this entry says of a session on one of those three routes holds where
+  that route is its first. Where no OpenAI route is configured or found in
   the environment, the resolution names the same model. The fallback web
   search helper on the API route runs it, the catalog answer (`rkat models`,
   `models/catalog`, `GET /models/catalog`, `meerkat_models_catalog`) states
@@ -2959,23 +2972,33 @@ them.
   whether the provider answers the two forms differently.)
 
 - The OpenAI default on the API route: a deployment that names no model for
-  its OpenAI sessions (no `--model`, no `[agent] model`, no
-  `[models] openai`, no `default_model` on a binding its requests name) and
-  is served by an OpenAI API key runs `gpt-6.3-astra` after the upgrade,
-  where it ran `gpt-6-astra`. To stay on the previous model, pass
-  `--model gpt-6-astra` or set `[models] openai = "gpt-6-astra"`; both are
-  read before the catalog default. If the API route's `base_url` is an
-  endpoint of your own, it is asked for `gpt-6.3-astra` unless you name the
-  model it serves. Sessions that exist keep their recorded model. Nothing
-  changes on a GitHub Copilot route, on the ChatGPT sign-in route or on
-  Azure OpenAI, where a session that names no model keeps running
-  `gpt-6-astra`; name `gpt-6.3-astra` there to run it where the account
-  offers it. After going back to 0.9.22 the default is `gpt-6-astra` on
-  every route again; a session created on 0.9.23 on the API route without a
-  named model has recorded `gpt-6.3-astra`, which 0.9.22's catalog does not
-  list. (The routes' defaults and the precedence are pinned by rows; going
-  back was read from the source, not run on a stored realm.) See "The OpenAI
-  default model on the API route" in `docs/guides/upgrading.mdx`.
+  its OpenAI sessions (no `--model`, no `[agent] model`, no `[models] openai`,
+  no `default_model` on a binding its requests name) and whose first OpenAI
+  route is an API key route runs `gpt-6.3-astra` after the upgrade, where it
+  ran `gpt-6-astra`. To stay on the previous model, pass `--model gpt-6-astra`
+  or set `[models] openai = "gpt-6-astra"`; both are read before the catalog
+  default. If the API route's `base_url` is an endpoint of your own, it is
+  asked for `gpt-6.3-astra` unless you name the model it serves. A realm chain
+  that has another OpenAI route behind an API key route needs the same care:
+  when the API key does not resolve, the later route serves the session and is
+  asked for `gpt-6.3-astra`, the first route's default (see Breaking). Name
+  the model, or set `[models] openai` to a model that route serves; a
+  binding's `default_model` is read only for a request that names the binding.
+  Sessions that exist keep their recorded model. Nothing changes where the
+  first OpenAI route is a GitHub Copilot route, the ChatGPT sign-in route or
+  Azure OpenAI: a session that names no model keeps running `gpt-6-astra`
+  there; name `gpt-6.3-astra` there to run it where the account offers it.
+  After going back to 0.9.22 the default is `gpt-6-astra` on every route
+  again; a session created on 0.9.23 without a named model, whose first OpenAI
+  route was the API route, has recorded `gpt-6.3-astra`, which 0.9.22's
+  catalog does not list. (The routes' defaults and the precedence are pinned
+  by rows. A later route asked for the first route's default was run for Azure
+  OpenAI behind an API key route, and for an API key route behind a ChatGPT
+  sign-in or GitHub Copilot route, which is asked for `gpt-6-astra`; for a
+  GitHub Copilot or ChatGPT sign-in route as the later one it was read from
+  the source. Going back was read from the source, not run on a stored realm.)
+  See "The OpenAI default model on the API route" in
+  `docs/guides/upgrading.mdx`.
 
 - Mobs whose members hold no WorkGraph tool, when going back to 0.9.22. A
   member built on this release without a WorkGraph tool is preloaded
@@ -63597,7 +63620,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.22...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.23...HEAD
+[0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21
 [0.9.20]: https://github.com/lukacf/meerkat/compare/v0.9.19...v0.9.20

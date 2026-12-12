@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.23
+
 ### Added
 
 - `DecisionPresentation`, with `DecisionApproverAudience`,

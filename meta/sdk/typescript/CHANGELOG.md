@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.23
+
 ### Added
 
 - `DecisionPresentation`: what a host showed of a durable decision, as a

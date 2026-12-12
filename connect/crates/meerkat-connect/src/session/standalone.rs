@@ -212,7 +212,7 @@ impl ResumedStandalone {
             .or(options.build.auth_binding.clone());
         let model = crate::realm::resolve_session_model(
             &startup.config,
-            &startup.storage.locator.realm,
+            &startup.storage.locator,
             options.model,
         )
         .map_err(|error| ConnectError::native("Resolve continuation model", error))?;
@@ -908,12 +908,9 @@ impl SessionStartup {
             .model
             .auth_binding
             .or(options.build.auth_binding.clone());
-        let model = crate::realm::resolve_session_model(
-            &self.config,
-            &self.storage.locator.realm,
-            options.model,
-        )
-        .map_err(|e| ConnectError::native("Resolve governed setup model", e))?;
+        let model =
+            crate::realm::resolve_session_model(&self.config, &self.storage.locator, options.model)
+                .map_err(|e| ConnectError::native("Resolve governed setup model", e))?;
         options.build.realm_id = Some(self.storage.locator.realm.clone());
         options.build.provider = Some(model.provider);
         options.build.auth_binding = model.auth_binding;

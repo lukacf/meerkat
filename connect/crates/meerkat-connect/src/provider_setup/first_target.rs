@@ -136,7 +136,12 @@ fn check_preserved_realm_fields(
 }
 
 impl TargetReview {
-    fn verify(&self, config: &Config, realm: &meerkat_core::RealmId) -> Result<(), ConnectError> {
+    fn verify(
+        &self,
+        config: &Config,
+        locator: &meerkat_core::RealmLocator,
+    ) -> Result<(), ConnectError> {
+        let realm = &locator.realm;
         let target = resolve_explicit_auth_binding_target(config, &self.target.auth_binding)
             .map_err(|error| {
                 ConnectError::native("Resolve reviewed first-target identity", error)
@@ -155,11 +160,13 @@ impl TargetReview {
             ));
         }
         validate_api_key_target(config, &target)?;
-        let selected = crate::realm::resolve_session_model(config, realm, self.request.clone())
-            .map_err(|error| ConnectError::native("Resolve reviewed first-target model", error))?;
+        let selected = crate::realm::resolve_session_model(config, locator, self.request.clone())
+            .map_err(|error| {
+            ConnectError::native("Resolve reviewed first-target model", error)
+        })?;
         let ordinary = crate::realm::resolve_session_model(
             config,
-            realm,
+            locator,
             CreateSessionModelResolutionRequest::default(),
         )
         .map_err(|error| {
@@ -195,7 +202,7 @@ impl TargetReview {
 
     pub(super) async fn refresh(&self, startup: &mut SessionStartup) -> Result<(), ConnectError> {
         let config = crate::realm::read_config(&startup.storage).await?;
-        self.verify(&config, &startup.storage.locator.realm)?;
+        self.verify(&config, &startup.storage.locator)?;
         // Preserve the exact startup, factory, stage and native auth lease. The
         // first controller later consumes this freshly read builder config.
         startup.config = config;
@@ -237,7 +244,7 @@ async fn prepare(
     }
     let selected = crate::realm::resolve_session_model(
         &current,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         original_request.clone(),
     )
     .map_err(|error| ConnectError::native("Resolve first-target requested model", error))?;
@@ -248,7 +255,7 @@ async fn prepare(
     }
     let ordinary = crate::realm::resolve_session_model(
         &current,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         CreateSessionModelResolutionRequest::default(),
     )
     .map_err(|error| ConnectError::native("Resolve prior ordinary realm model", error))?;
@@ -307,7 +314,7 @@ async fn prepare(
         model: selected.model,
         provider: selected.provider,
     };
-    review.verify(&effective, &startup.storage.locator.realm)?;
+    review.verify(&effective, &startup.storage.locator)?;
     if own_document(startup).await? != own {
         return Err(invalid(
             "The native document changed while the first target was being prepared. Review setup again; nothing was saved by this operation.",
@@ -373,7 +380,7 @@ async fn save<I: Future<Output = io::Result<()>>, W: Write>(
             // retry, roll back, collect a secret or open a controller here.
             let reconciled = crate::realm::read_config(&startup.storage).await;
             let present = reconciled.as_ref().is_ok_and(|config|
-                prepared.review.verify(config, &startup.storage.locator.realm).is_ok());
+                prepared.review.verify(config, &startup.storage.locator).is_ok());
             let notice = writeln!(output, "Saving the native model target failed and may be partial. Reviewed target currently confirmed: {}. No credential was requested and no retry was started.", if present { "yes" } else { "no" })
                 .and_then(|()| output.flush())
                 .map_err(|error| ConnectError::native("Write first-target partial outcome", error));
@@ -413,7 +420,7 @@ pub(super) async fn present<I: Future<Output = io::Result<()>>, W: Write>(
         .map_err(|error| ConnectError::native("Require protected first-target terminal", error))?;
     let selected = crate::realm::resolve_session_model(
         &startup.config,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         original_request.clone(),
     )
     .map_err(|error| ConnectError::native("Resolve first-target model", error))?;

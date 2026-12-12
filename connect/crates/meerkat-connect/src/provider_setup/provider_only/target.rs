@@ -102,7 +102,7 @@ pub(super) async fn catalog(startup: &mut SessionStartup) -> Result<Vec<Choice>,
             };
             if crate::realm::resolve_session_model(
                 &startup.config,
-                &startup.storage.locator.realm,
+                &startup.storage.locator,
                 request,
             )
             .is_err()
@@ -378,7 +378,7 @@ pub(super) async fn prepare(
         validate_api_key_target(&effective, &target)?;
     }
     let request = choice.request(reference);
-    crate::realm::resolve_session_model(&effective, realm, request.clone())
+    crate::realm::resolve_session_model(&effective, &startup.storage.locator, request.clone())
         .map_err(|e| ConnectError::native("Resolve provider preview model", e))?;
     if own(startup).await? != original {
         return Err(invalid("Provider configuration changed during preview"));

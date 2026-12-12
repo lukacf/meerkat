@@ -110,7 +110,7 @@ async fn current(
     }
     let selected = crate::realm::resolve_session_model(
         &startup.config,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         request.clone(),
     )
     .map_err(|e| ConnectError::native("Revalidate provider model", e))?;

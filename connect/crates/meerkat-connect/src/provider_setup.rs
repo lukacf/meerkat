@@ -256,7 +256,7 @@ pub(crate) async fn ready_for_open(
 ) -> Result<bool, ConnectError> {
     let resolution = crate::realm::resolve_session_model(
         &startup.config,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         request.clone(),
     )
     .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
@@ -343,9 +343,7 @@ where
         present_provider_setup_inner(startup, model, choose_model, input, output, interrupt)
             .await?;
     selected
-        .map(|request| {
-            retain_model_selection(&startup.config, &startup.storage.locator.realm, request)
-        })
+        .map(|request| retain_model_selection(&startup.config, &startup.storage.locator, request))
         .transpose()
 }
 
@@ -355,10 +353,10 @@ where
 // credential candidates, currentness and token contents remain native-owned.
 fn retain_model_selection(
     config: &meerkat_core::Config,
-    realm: &meerkat_core::RealmId,
+    locator: &meerkat_core::RealmLocator,
     mut request: CreateSessionModelResolutionRequest,
 ) -> Result<CreateSessionModelResolutionRequest, ConnectError> {
-    let selected = crate::realm::resolve_session_model(config, realm, request.clone())
+    let selected = crate::realm::resolve_session_model(config, locator, request.clone())
         .map_err(|error| ConnectError::native("Retain setup model selection", error))?;
     request.model = Some(selected.model);
     request.provider = Some(selected.provider);
@@ -390,7 +388,7 @@ where
     };
     let resolution = crate::realm::resolve_session_model(
         &startup.config,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         original.clone(),
     )
     .map_err(|e| ConnectError::native("Resolve native model selection", e))?;
@@ -450,7 +448,7 @@ where
     choices.retain(|reference| {
         match crate::realm::resolve_session_model(
             &startup.config,
-            &startup.storage.locator.realm,
+            &startup.storage.locator,
             request_for(reference),
         ) {
             Ok(selected) => selected.auth_binding.as_ref() == Some(reference),
@@ -498,7 +496,7 @@ where
         let request = request_for(reference);
         let selected = match crate::realm::resolve_session_model(
             &startup.config,
-            &startup.storage.locator.realm,
+            &startup.storage.locator,
             request.clone(),
         ) {
             Ok(selected) => selected,

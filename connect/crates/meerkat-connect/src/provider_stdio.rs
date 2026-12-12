@@ -34,7 +34,7 @@ async fn refresh_choice(startup: &mut SessionStartup, choice: &Choice) -> Result
         .map_err(|error| ConnectError::native("Refresh reviewed credential owner", error))?;
     let resolution = crate::realm::resolve_session_model(
         &config,
-        &startup.storage.locator.realm,
+        &startup.storage.locator,
         choice.request.clone(),
     )
     .map_err(|error| ConnectError::native("Refresh reviewed provider model", error))?;
@@ -74,7 +74,7 @@ pub(crate) async fn present(
         };
         let selected = match crate::realm::resolve_session_model(
             &startup.config,
-            &startup.storage.locator.realm,
+            &startup.storage.locator,
             request.clone(),
         ) {
             // Core's account affinity runs a shared credential account's route

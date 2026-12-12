@@ -367,7 +367,7 @@ impl Ready {
         config.tools.mcp_servers = vec![self.selected.config.clone()];
         let model = crate::realm::resolve_session_model(
             &config,
-            &self.capture.storage.locator.realm,
+            &self.capture.storage.locator,
             self.capture.model.clone(),
         )
         .map_err(|_| contract::unavailable())?;

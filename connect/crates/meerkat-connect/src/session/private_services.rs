@@ -115,7 +115,7 @@ impl SessionStartup {
         .map_err(|error| ConnectError::native("Stage next-service controller review", error))?;
         let outcome = async {
             current(admission)?;
-            let model = crate::realm::resolve_session_model(&self.config, &self.storage.locator.realm, model.clone())
+            let model = crate::realm::resolve_session_model(&self.config, &self.storage.locator, model.clone())
                 .map_err(|error| ConnectError::native("Resolve next-service controller", error))?;
             let build = SessionBuildOptions {
                 realm_id: Some(self.storage.locator.realm.clone()),
@@ -266,12 +266,11 @@ impl SessionStartup {
     ) -> Result<ConnectSession, ConnectError> {
         self.config = crate::realm::read_config(&self.storage).await?;
         self.config.tools.mcp_servers = vec![helper.clone()];
-        let model = crate::realm::resolve_session_model(
-            &self.config,
-            &self.storage.locator.realm,
-            options.model,
-        )
-        .map_err(|error| ConnectError::native("Resolve governed private setup model", error))?;
+        let model =
+            crate::realm::resolve_session_model(&self.config, &self.storage.locator, options.model)
+                .map_err(|error| {
+                    ConnectError::native("Resolve governed private setup model", error)
+                })?;
         options.build.realm_id = Some(self.storage.locator.realm.clone());
         options.build.provider = Some(model.provider);
         options.build.auth_binding = model.auth_binding;

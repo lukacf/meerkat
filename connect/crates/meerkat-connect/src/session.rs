@@ -491,9 +491,8 @@ impl ConnectSession {
             .model
             .auth_binding
             .or(options.build.auth_binding.clone());
-        let model =
-            crate::realm::resolve_session_model(&config, &storage.locator.realm, options.model)
-                .map_err(|e| ConnectError::native("resolve setup model", e))?;
+        let model = crate::realm::resolve_session_model(&config, &storage.locator, options.model)
+            .map_err(|e| ConnectError::native("resolve setup model", e))?;
         options.build.realm_id = Some(storage.locator.realm.clone());
         options.build.provider = Some(model.provider);
         if let Some(binding) = model.auth_binding {

@@ -144,19 +144,21 @@ pub(crate) fn own_config_runtime(
     ))
 }
 
-/// Resolve a session's model for a session of `realm`, the realm its build
-/// then runs in. Where the request names no model and no auth binding, the
-/// route that realm's chain serves the session on states the default
+/// Resolve a session's model for the session stored at `locator`, whose
+/// realm is the realm the session's build then runs in. Where the request
+/// names no model and no auth binding, the route that realm's chain serves
+/// the session on states the default
 /// (`meerkat::resolve_create_session_model_in_realm`); a request that names
 /// an auth binding is resolved by that binding alone. Every model resolution
-/// of this crate goes through here, so that none reads the routes of the
-/// reserved `global` realm for a session of another realm.
+/// of this crate goes through here and hands over the storage locator its
+/// session is built from, so that none reads the routes of the reserved
+/// `global` realm, or of any other realm, for that session.
 pub(crate) fn resolve_session_model(
     config: &Config,
-    realm: &meerkat_core::RealmId,
+    locator: &meerkat_core::RealmLocator,
     request: meerkat::CreateSessionModelResolutionRequest,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model_in_realm(config, request, Some(realm))
+    meerkat::resolve_create_session_model_in_realm(config, request, Some(&locator.realm))
 }
 
 #[cfg(test)]
@@ -166,11 +168,11 @@ mod session_model_tests {
     use meerkat_core::provider_matrix::OpenAiBackendKind;
     use meerkat_core::{Provider, RealmId};
 
-    /// A session of a realm whose only OpenAI binding is a GitHub Copilot
-    /// route, while the reserved `global` realm holds no route, takes the
-    /// Copilot route's default when it names no model: a session's model is
-    /// resolved in the realm the session builds in. The resolution selects
-    /// no auth binding.
+    /// A session stored in a realm whose only OpenAI binding is a GitHub
+    /// Copilot route, while the reserved `global` realm holds no route,
+    /// takes the Copilot route's default when it names no model: a session's
+    /// model is resolved in the realm of its storage locator, the realm the
+    /// session builds in. The resolution selects no auth binding.
     #[test]
     fn a_session_model_is_resolved_in_the_realm_the_session_builds_in() {
         let config = Config::from_persisted_toml(
@@ -190,7 +192,10 @@ credential_account = "github_copilot"
         )
         .unwrap()
         .0;
-        let team = RealmId::parse("team").unwrap();
+        let team = meerkat_core::RealmLocator {
+            state_root: PathBuf::from("state"),
+            realm: RealmId::parse("team").unwrap(),
+        };
         let resolved = resolve_session_model(
             &config,
             &team,
@@ -209,8 +214,8 @@ credential_account = "github_copilot"
     /// the realm the session builds in. None calls the facade's realm-less
     /// resolver, which reads the routes of the reserved `global` realm, and
     /// the realm-taking resolver is called in one place only,
-    /// [`resolve_session_model`], which hands it the session's realm. Test
-    /// files and test directories are not read.
+    /// [`resolve_session_model`], which hands it the realm of the session's
+    /// storage locator. Test files and test directories are not read.
     #[test]
     fn no_production_source_resolves_a_session_model_outside_its_realm() {
         fn visit(
@@ -256,7 +261,8 @@ credential_account = "github_copilot"
             found,
             vec![(source.join("realm.rs").display().to_string(), 0, 1)],
             "production sources that call a model resolver, as (file, realm-less calls, \
-             realm-taking calls): only realm.rs may, once, with the session's realm"
+             realm-taking calls): only realm.rs may, once, with the realm of the session's \
+             storage locator"
         );
     }
 }

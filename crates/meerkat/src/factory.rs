@@ -15714,9 +15714,12 @@ mod tests {
     }
 
     #[test]
-    fn astra_is_global_and_openai_default_but_explicit_models_win() {
+    fn gpt_6_3_astra_is_global_and_openai_default_but_explicit_models_win() {
         let config = Config::default();
-        assert_eq!(resolve_create_session_default_model(&config), "gpt-6-astra");
+        assert_eq!(
+            resolve_create_session_default_model(&config),
+            "gpt-6.3-astra"
+        );
         for provider in [None, Some(Provider::OpenAI)] {
             let resolved = resolve_create_session_model(
                 &config,
@@ -15726,7 +15729,7 @@ mod tests {
                 },
             )
             .expect("default resolution");
-            assert_eq!(resolved.model, "gpt-6-astra");
+            assert_eq!(resolved.model, "gpt-6.3-astra");
             assert_eq!(resolved.provider, Provider::OpenAI);
         }
         for pin in ["gpt-5.5", "gpt-5.6-sol"] {

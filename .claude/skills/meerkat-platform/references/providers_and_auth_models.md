@@ -20,7 +20,7 @@ rkat --default-model claude-opus-5-5         # persist a default, then plain `rk
 ```
 
 - With no `--model`, `--provider`, `--auth-binding` or configured default, the
-  model is `gpt-6-astra` (OpenAI). Meerkat never picks a provider from the
+  model is `gpt-6.3-astra` (OpenAI). Meerkat never picks a provider from the
   keys that happen to be set: with only an Anthropic key, a plain
   `rkat run "hi"` fails for lack of OpenAI credentials.
 - Env key names and precedence, subscriptions (`rkat auth login`) and
@@ -53,7 +53,9 @@ model and provider the same way:
 4. Else `[agent] model`.
 5. Else the first non-empty `[models] anthropic`, `openai`, `gemini` (in that
    order).
-6. Else the global default `gpt-6-astra`.
+6. Else the global default `gpt-6.3-astra`, or the own default of the OpenAI
+   route that serves the session (`gpt-6-astra` on GitHub Copilot, ChatGPT
+   sign-in and Azure routes).
 
 Rules:
 
@@ -75,9 +77,9 @@ Rules:
 
 | Scope | 0.9.1 default |
 |---|---|
-| No hints at all (global default) | `gpt-6-astra` |
+| No hints at all (global default) | `gpt-6.3-astra` (0.9.23; `gpt-6-astra` before) |
 | Anthropic | `claude-opus-5-5` |
-| OpenAI | `gpt-6-astra` |
+| OpenAI | `gpt-6.3-astra` on the API route (0.9.23); `gpt-6-astra` on GitHub Copilot, ChatGPT sign-in and Azure routes |
 | Gemini | `gemini-4-neon` (paid Gemini API tiers; on the free tier select `gemini-4-hydrogen` (0.9.15) or `gemini-3.8-flash`, for example `[models] gemini = "gemini-3.8-flash"`) |
 | Self-hosted | `[self_hosted] default_model`, or the only configured alias |
 | Image generation (OpenAI / Gemini) | `gpt-image-2.6-sunburst` / `gemini-nano-banana-2.1` |
@@ -97,7 +99,7 @@ gemini = "gemini-3.8-flash"
 `rkat --default-model <MODEL>` validates the id against the effective
 registry and patches only `agent.model` in the scope's config (unknown ids
 are refused with the list of known models). A catalog entry is Meerkat's capability contract,
-not account entitlement: if `gpt-6-astra` is not enabled for your account,
+not account entitlement: if `gpt-6.3-astra` is not enabled for your account,
 choose another model (for example `gpt-5.5`).
 
 ## Model catalog
@@ -151,12 +153,12 @@ contains dots), it runs as a model id with no catalog row, without the
 
 | OpenAI | Tier | Context / output | Reasoning effort |
 |---|---|---|---|
-| `gpt-6-astra` (default) | R | 1.05M (922K input) / 128K | low..max |
+| `gpt-6-astra` (default on Copilot, ChatGPT sign-in and Azure routes) | R | 1.05M (922K input) / 128K | low..max |
 | `gpt-6-sol`, `gpt-6-luna` | S | 1.05M (922K input) / 128K | none..max |
 | `gpt-6.1-sol` | S | 1.05M (922K input) / 128K | low..max |
 | `gpt-6.1-terra` | S | 1.05M (922K input) / 128K | none..max |
 | `gpt-6.2-astra`, `gpt-6.2-sol` | S | 1.05M (922K input) / 128K | low..max |
-| `gpt-6.3-astra` (0.9.23) | R | 1.05M (922K input) / 128K | low..max |
+| `gpt-6.3-astra` (0.9.23; default) | R | 1.05M (922K input) / 128K | low..max |
 | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6` (GPT-5.6 Sol) | S | 1.05M / 128K | none..max |
 | `gpt-5.5`, `gpt-5.5-pro` | R | 1.05M / 128K | none..xhigh |
 | `gpt-5.4` | S | 1.05M / 128K | none..xhigh |
@@ -612,7 +614,7 @@ content filters).
 
 | Symptom | Cause and fix |
 |---|---|
-| Plain `rkat run` asks for OpenAI credentials, or ignores a login | The global default is `gpt-6-astra`. Pass `-m`, `-p` or `--auth-binding global:<binding>`, or set `rkat --default-model`. |
+| Plain `rkat run` asks for OpenAI credentials, or ignores a login | The global default is `gpt-6.3-astra`. Pass `-m`, `-p` or `--auth-binding global:<binding>`, or set `rkat --default-model`. |
 | `cannot infer provider from model '<id>'` | Not in the registry. Fix the id (`rkat models`) or add `[models.<id>]` / `[self_hosted.models.<alias>]`. |
 | `model profile '<p>:<m>' is unavailable` | A provider hint with an unregistered model; declare it under `[models.<id>]`. |
 | `provider_error_kind` `quota_exhausted` or `policy_stop` | Non-retryable: the turn fails on the first answer. Quota: HTTP 402, a 429 naming exhausted quota or a spend cap (`insufficient_quota`, an Anthropic usage limit), or Gemini `429 RESOURCE_EXHAUSTED` whose `QuotaFailure` names a daily (`...PerDay...`) window or a zero quota; per-minute Gemini limits stay retryable rate limits. Top up or wait for the reset. Policy: the provider stopped the conversation for review (`misalignment_policy_violation`); it never triggers retry or model fallback. |

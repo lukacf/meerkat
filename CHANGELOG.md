@@ -1002,22 +1002,24 @@ them.
   checks recognise the notice in both forms, the one line and the two lines
   an earlier Core writes.
 
-- Three stock texts say what a tool the model was not given means. The mob
-  communication skill (`mob-communication`) and the comms tools' usage
-  text, which a system prompt gains wherever the comms tools are composed,
-  each gain the same two sentences: "A tool named here that your tool list
-  does not show is not available to you: do not call it. A call your
-  policy refuses stays refused: do not retry it; say in your reply what
-  you could not do." Both texts name comms tools, and a session can be
-  given either text without every tool it names: a tool filter, or the
-  allow or deny list of an execution policy, hides a tool by name, and a
-  read-only policy leaves a send listed and refuses the call. The
-  WorkGraph workflow skill (`workgraph-workflow`) told every reader to use
-  the builtin `task_*` tools; its rule now begins "If your tools include
-  the builtin `task_*` tools", since a session with WorkGraph tools need
-  not hold the task tools. Only the three texts change: no tool, listing,
-  filter or refusal is different. A system prompt this release composes
-  holds the new sentences wherever one of the three texts is part of it.
+- The comms skills and the comms tools' usage text say what a tool the
+  model was not given means, and the WorkGraph workflow skill names the
+  task tools only for a session that holds them. The skills
+  `mob-communication` and `multi-agent-comms` and the usage text, which a
+  system prompt gains wherever the comms tools are composed, each gain the
+  same two sentences: "A tool named here that your tool list does not show
+  is not available to you: do not call it. A call your policy refuses
+  stays refused: do not retry it; say in your reply what you could not
+  do." Each of them names comms tools, and a session can be given it
+  without every tool it names: a tool filter, or the allow or deny list of
+  an execution policy, hides a tool by name, and a read-only policy leaves
+  a send listed and refuses the call. The WorkGraph workflow skill
+  (`workgraph-workflow`) told every reader to use the builtin `task_*`
+  tools; its rule now begins "If your tools include the builtin `task_*`
+  tools", since a session with WorkGraph tools need not hold the task
+  tools. Only these texts change: no tool, listing, filter or refusal is
+  different. A system prompt this release composes holds the new wording
+  wherever one of them is part of it.
 
 - WorkGraph waits: a holder that a claim names by the session owner key of a
   mob member's session is woken as that member (see Fixed), which changes

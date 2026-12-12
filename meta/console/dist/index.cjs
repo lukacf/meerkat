@@ -110074,6 +110074,8 @@ function MetaDock({
   onCloseTab,
   onCreateTab,
   onFocusPanel,
+  maximized,
+  onMaximize,
   onSplitPanel,
   onClosePanel,
   onResizeSplit,
@@ -110097,7 +110099,10 @@ function MetaDock({
   });
   import_react126.default.useLayoutEffect(() => {
     keyHandler.current = (event) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      const modifier = event.metaKey || event.ctrlKey;
+      const restore = maximized && !modifier && !event.shiftKey && event.key === "Escape";
+      if (!modifier && !restore) return;
       const root4 = dockRef.current;
       if (!root4 || root4.closest("[inert]")) return;
       const target = event.target;
@@ -110110,7 +110115,11 @@ function MetaDock({
       if (target instanceof view.HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu], .cc-popover"))) return;
       if (root4.ownerDocument.querySelector("[aria-modal=true]")) return;
       const key = event.key.toLowerCase();
-      if (key === "k" && !event.shiftKey) {
+      if (onMaximize && focusedId && (restore || key === "enter" && event.shiftKey)) {
+        if (restore && target instanceof view.Element && target !== doc.body && !root4.contains(target)) return;
+        event.preventDefault();
+        onMaximize(maximized ? null : focusedId);
+      } else if (key === "k" && !event.shiftKey) {
         const picker = root4.querySelector(".pane.is-focused .pane__title");
         if (!picker || picker.getAttribute("aria-expanded") === "true") return;
         event.preventDefault();
@@ -110140,7 +110149,7 @@ function MetaDock({
     view?.addEventListener("keydown", listener);
     return () => view?.removeEventListener("keydown", listener);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", "data-maximized": maximized || void 0, children: [
     /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       WorkspaceTabs,
       {
@@ -110153,7 +110162,7 @@ function MetaDock({
         onCreateTab
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || void 0, role: "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || maximized || void 0, role: maximized ? "region" : "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       DockLayout,
       {
         node: activeTab.layout,
@@ -110166,6 +110175,8 @@ function MetaDock({
         sidebarButtons,
         renderPanelBody,
         onFocusPanel,
+        maximized,
+        onMaximize,
         onSplitPanel,
         onClosePanel,
         onResizeSplit,
@@ -110261,6 +110272,8 @@ function PaneView({
   visibleControls,
   customPanels,
   sidebarButtons,
+  maximized,
+  onMaximize,
   onFocusPanel,
   onSplitPanel,
   onClosePanel,
@@ -110278,6 +110291,8 @@ function PaneView({
   const target = panel.target;
   const subId = target?.kind === "agent-chat" ? target.identity || target.memberId : target?.kind === "identity-inspect" ? target.identity : void 0;
   const icon = paneTargetIcon(target);
+  const expanded = isFocused && maximized;
+  const expandLabel = expanded ? "Restore layout" : "Maximize pane";
   return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(
     "div",
     {
@@ -110338,6 +110353,24 @@ function PaneView({
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "pane__spacer" }),
+          onMaximize ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+            IconButton,
+            {
+              label: expandLabel,
+              title: shortcutHint(expandLabel, "Enter", true),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Icon, { name: expanded ? "i-collapse" : "i-expand" }),
+              size: "sm",
+              reveal: !isFocused,
+              className: "pane__btn pane__maximize",
+              "data-testid": "pane-maximize:".concat(panelId),
+              "aria-keyshortcuts": isFocused ? "Control+Shift+Enter Meta+Shift+Enter" : void 0,
+              onClick: (event) => {
+                event.stopPropagation();
+                if (!isFocused) onFocusPanel(panelId);
+                onMaximize(expanded ? null : panelId);
+              }
+            }
+          ) : null,
           /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
             IconButton,
             {
@@ -111461,7 +111494,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3e2debf9550e".trim() : "";
+  const named = true ? "b0aa8f571b67".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -115464,6 +115497,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mode: "console"
     })
   });
+  const [maximizedPane, setMaximizedPane] = import_react132.default.useState(null);
+  const maximized = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
+  import_react132.default.useLayoutEffect(() => {
+    if (maximizedPane && !maximized) setMaximizedPane(null);
+  }, [maximizedPane, maximized]);
   const currentDockLayoutStorageKey = import_react132.default.useMemo(
     () => dockLayoutStorageKey(sendScope),
     [sendScope]
@@ -119459,11 +119497,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             displayChosen: Object.keys(display.chosen).length > 0,
             onChooseDisplay: display.choose,
             onResetDisplay: display.reset,
-            sidebarCollapsed,
-            railCollapsed,
+            sidebarCollapsed: maximized || sidebarCollapsed,
+            railCollapsed: maximized || railCollapsed,
             railVisible,
-            onToggleSidebar: layout.toggleSidebar,
-            onToggleRail: layout.toggleRail
+            onToggleSidebar: maximized ? () => {
+              setMaximizedPane(null);
+              if (sidebarCollapsed) layout.toggleSidebar();
+            } : layout.toggleSidebar,
+            onToggleRail: maximized ? () => {
+              setMaximizedPane(null);
+              if (railCollapsed) layout.toggleRail();
+            } : layout.toggleRail
           }
         ),
         /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
@@ -119473,6 +119517,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             className: "shell",
             "data-console-workbench": "root",
             "data-layout": layout.layout,
+            "data-maximized": maximized || void 0,
             "data-drawer": layout.drawer ?? void 0,
             "data-rail-visible": railVisible,
             "data-sidebar-collapsed": sidebarCollapsed ? "true" : "false",
@@ -119492,7 +119537,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 Sidebar,
                 {
                   onExpand: layout.toggleSidebar,
-                  inactive: layout.drawer === "rail",
+                  inactive: maximized || layout.drawer === "rail",
                   agents: sidebarAgents,
                   selectedMemberId: focusedMemberId,
                   recentActivity: timelineScope.activity.recent(),
@@ -119555,6 +119600,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelDensityDefaultProvider, { density: display.settings.density, children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
                   MetaDock,
                   {
+                    maximized,
+                    onMaximize: setMaximizedPane,
                     viewState: dock.viewState,
                     agents,
                     renderPanelBody,

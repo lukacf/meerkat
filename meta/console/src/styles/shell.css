@@ -71,6 +71,10 @@
   .shell:not([data-layout="phone"]) { --side-track: 0px; --side-divider: 0px; }
 }
 
+/* Maximizing does not resize or unmount the side panels. Transport,
+   notices and the top bar remain available above the workspace. */
+.shell[data-maximized] { grid-template-columns: 0 0 minmax(0, 1fr) 0 0; }
+.shell[data-maximized] > :is(.sidebar, .shell__sizes, .rail) { display: none; }
 .shell > .sidebar { grid-area: sidebar; }
 /* Prevent sticky headers and composers in the work area from painting over
    the scrim or a side drawer, even when they have their own z-index. */

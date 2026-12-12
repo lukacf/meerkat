@@ -3428,6 +3428,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mode: "console" as const,
     }),
   });
+  // Expanding a pane is temporary. Keep the saved sidebar, rail and split
+  // dimensions intact, including when a compact workspace changes size.
+  const [maximizedPane, setMaximizedPane] = React.useState<string | null>(null);
+  const maximized = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
+  React.useLayoutEffect(() => {
+    if (maximizedPane && !maximized) setMaximizedPane(null);
+  }, [maximizedPane, maximized]);
+
   const currentDockLayoutStorageKey = React.useMemo(
     () => dockLayoutStorageKey(sendScope),
     [sendScope],
@@ -8678,17 +8686,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         displayChosen={Object.keys(display.chosen).length > 0}
         onChooseDisplay={display.choose}
         onResetDisplay={display.reset}
-        sidebarCollapsed={sidebarCollapsed}
-        railCollapsed={railCollapsed}
+        sidebarCollapsed={maximized || sidebarCollapsed}
+        railCollapsed={maximized || railCollapsed}
         railVisible={railVisible}
-        onToggleSidebar={layout.toggleSidebar}
-        onToggleRail={layout.toggleRail}
+        onToggleSidebar={maximized ? () => {
+          setMaximizedPane(null);
+          if (sidebarCollapsed) layout.toggleSidebar();
+        } : layout.toggleSidebar}
+        onToggleRail={maximized ? () => {
+          setMaximizedPane(null);
+          if (railCollapsed) layout.toggleRail();
+        } : layout.toggleRail}
       />
       <div
         ref={layout.attach}
         className="shell"
         data-console-workbench="root"
         data-layout={layout.layout}
+        data-maximized={maximized || undefined}
         data-drawer={layout.drawer ?? undefined}
         data-rail-visible={railVisible}
         data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
@@ -8698,7 +8713,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           aria-label="Close side panel" onClick={layout.dismiss} />}
         <DesignSidebar
           onExpand={layout.toggleSidebar}
-          inactive={layout.drawer === "rail"}
+          inactive={maximized || layout.drawer === "rail"}
           agents={sidebarAgents}
           selectedMemberId={focusedMemberId}
           recentActivity={timelineScope.activity.recent()}
@@ -8749,6 +8764,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           {/* Panels without a density of their own follow the Display density (B21). */}
           <PanelDensityDefaultProvider density={display.settings.density}>
           <MetaDock
+            maximized={maximized}
+            onMaximize={setMaximizedPane}
             viewState={dock.viewState}
             agents={agents}
             renderPanelBody={renderPanelBody}

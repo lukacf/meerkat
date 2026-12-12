@@ -28,6 +28,8 @@ interface MetaDockProps {
   onCloseTab: (tabId: string) => void;
   onCreateTab: () => void;
   onFocusPanel: (panelId: string) => void;
+  maximized?: boolean;
+  onMaximize?: (panelId: string | null) => void;
   onSplitPanel: (panelId: string, direction: ConsoleDockPanelSplitDirection) => void;
   onClosePanel: (panelId: string) => void;
   onResizeSplit: (splitId: string, ratio: number) => void;
@@ -224,6 +226,8 @@ export function MetaDock({
   onCloseTab,
   onCreateTab,
   onFocusPanel,
+  maximized,
+  onMaximize,
   onSplitPanel,
   onClosePanel,
   onResizeSplit,
@@ -250,7 +254,10 @@ export function MetaDock({
   const keyHandler = React.useRef<(event: KeyboardEvent) => void>(() => {});
   React.useLayoutEffect(() => {
     keyHandler.current = (event) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
+      const modifier = event.metaKey || event.ctrlKey;
+      const restore = maximized && !modifier && !event.shiftKey && event.key === "Escape";
+      if (!modifier && !restore) return;
       const root = dockRef.current;
       if (!root || root.closest("[inert]")) return;
       const target = event.target;
@@ -266,7 +273,11 @@ export function MetaDock({
       )) return;
       if (root.ownerDocument.querySelector("[aria-modal=true]")) return;
       const key = event.key.toLowerCase();
-      if (key === "k" && !event.shiftKey) {
+      if (onMaximize && focusedId && (restore || (key === "enter" && event.shiftKey))) {
+        if (restore && target instanceof view.Element && target !== doc.body && !root.contains(target)) return;
+        event.preventDefault();
+        onMaximize(maximized ? null : focusedId);
+      } else if (key === "k" && !event.shiftKey) {
         const picker = root.querySelector<HTMLButtonElement>(".pane.is-focused .pane__title");
         if (!picker || picker.getAttribute("aria-expanded") === "true") return;
         event.preventDefault();
@@ -298,7 +309,7 @@ export function MetaDock({
   }, []);
 
   return (
-    <div className="mkdock" data-testid="mkdock">
+    <div className="mkdock" data-testid="mkdock" data-maximized={maximized || undefined}>
       <WorkspaceTabs
         tabs={tabs}
         activeId={activeTab?.id}
@@ -310,7 +321,7 @@ export function MetaDock({
         onCloseTab={onCloseTab}
         onCreateTab={onCreateTab}
       />
-      <div className="dock" ref={dockRef} data-compact-split={compact || undefined} role="tabpanel" id={workspaceId} aria-label={activeTab?.title || "Workspace"}>
+      <div className="dock" ref={dockRef} data-compact-split={compact || maximized || undefined} role={maximized ? "region" : "tabpanel"} id={workspaceId} aria-label={activeTab?.title || "Workspace"}>
         <div ref={surface} className="dock__surface">
           {activeTab && (
             <DockLayout
@@ -324,6 +335,8 @@ export function MetaDock({
               sidebarButtons={sidebarButtons}
               renderPanelBody={renderPanelBody}
               onFocusPanel={onFocusPanel}
+              maximized={maximized}
+              onMaximize={onMaximize}
               onSplitPanel={onSplitPanel}
               onClosePanel={onClosePanel}
               onResizeSplit={onResizeSplit}
@@ -338,7 +351,7 @@ export function MetaDock({
 
 interface DockLayoutProps extends Pick<MetaDockProps,
   "viewState" | "agents" | "renderPanelBody" |
-  "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onResizeSplit" | "onOpenTargetInPanel"
+  "maximized" | "onMaximize" | "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onResizeSplit" | "onOpenTargetInPanel"
 > {
   node: ConsoleDockNode;
   sizes: Map<ConsoleDockNode, Size>;
@@ -412,7 +425,7 @@ function DockLayout({ node, size, sizes, onResizeSplit, ...props }: DockLayoutPr
 
 interface PaneViewProps extends Pick<MetaDockProps,
   "viewState" | "agents" | "renderPanelBody" |
-  "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onOpenTargetInPanel"
+  "maximized" | "onMaximize" | "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onOpenTargetInPanel"
 > {
   panelId: string;
 }
@@ -433,7 +446,7 @@ const StablePane = React.memo(PaneView);
 
 function PaneView({
   panelId, viewState, agents, renderPanelBody, visibleControls, customPanels, sidebarButtons,
-  onFocusPanel, onSplitPanel, onClosePanel, onOpenTargetInPanel,
+  maximized, onMaximize, onFocusPanel, onSplitPanel, onClosePanel, onOpenTargetInPanel,
 }: PaneViewProps): React.JSX.Element | null {
   // Every hook before the first return.
   const [menu, setMenu] = React.useState<"all" | "agents" | null>(null);
@@ -453,6 +466,8 @@ function PaneView({
       ? target.identity
       : undefined;
   const icon = paneTargetIcon(target);
+  const expanded = isFocused && maximized;
+  const expandLabel = expanded ? "Restore layout" : "Maximize pane";
 
   return (
     <div
@@ -501,6 +516,23 @@ function PaneView({
           }}
         />
         <span className="pane__spacer" />
+        {onMaximize ? (
+          <IconButton
+            label={expandLabel}
+            title={shortcutHint(expandLabel, "Enter", true)}
+            icon={<Icon name={expanded ? "i-collapse" : "i-expand"} />}
+            size="sm"
+            reveal={!isFocused}
+            className="pane__btn pane__maximize"
+            data-testid={`pane-maximize:${panelId}`}
+            aria-keyshortcuts={isFocused ? "Control+Shift+Enter Meta+Shift+Enter" : undefined}
+            onClick={(event) => {
+              event.stopPropagation();
+              if (!isFocused) onFocusPanel(panelId);
+              onMaximize(expanded ? null : panelId);
+            }}
+          />
+        ) : null}
         <IconButton
           label="Split right"
           title={shortcutHint("Split right", "D")}

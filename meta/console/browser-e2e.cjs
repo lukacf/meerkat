@@ -1544,9 +1544,33 @@ async function runWorkspaceKeyboardProof() {
     assert.ok(Number(await columns.getAttribute("aria-valuenow")) > 50);
     assert.ok(await page.locator(".dock").evaluate(node => node.scrollWidth === node.clientWidth));
 
+    // Maximizing is temporary. Neither the pane nor the other column
+    // should unmount when the workspace grows to fill the shell.
+    const chatPane = page.locator(".pane").first();
+    const chatInput = chatPane.getByTestId("chat-composer:identity:luka");
+    const editor = await chatInput.elementHandle();
+    const ratio = await columns.getAttribute("aria-valuenow");
+    await chatPane.getByRole("button", { name: "Maximize pane" }).click();
+    const restore = chatPane.getByRole("button", { name: "Restore layout" });
+    await restore.waitFor();
+    assert.equal(await page.locator(".pane:visible").count(), 1);
+    assert.equal(await page.getByTestId("sidebar-root").isVisible(), false);
+    assert.equal(await page.getByTestId("signals-rail").isVisible(), false);
+    assert.ok((await chatPane.boundingBox()).width >= 1438);
+    await restore.click();
+    await columns.waitFor();
+    assert.equal(await columns.getAttribute("aria-valuenow"), ratio);
+    assert.equal(await page.locator(".pane:visible").count(), 2);
+    assert.ok(await chatInput.evaluate((node, before) => node === before, editor));
+    assert.equal(await chatInput.inputValue(), "Keep this draft");
+    await title.press("Control+Shift+Enter");
+    await restore.waitFor();
+    await title.press("Escape");
+    await columns.waitFor();
+    await editor.dispose();
+
     // Nest a horizontal divider in the second column. Resizing and
     // closing it must leave the other column and its draft intact.
-    const chatPane = page.locator(".pane").first();
     const first = await chatPane.boundingBox();
     const other = page.locator(".pane").nth(1);
     await other.locator(".pane__bar").hover();

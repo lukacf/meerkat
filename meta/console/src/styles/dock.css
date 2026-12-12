@@ -424,6 +424,10 @@
 
 /* Keep the split and its drafts mounted on a phone. Only the focused pane
    takes up space until the user's saved arrangement fits again. */
+.mkdock[data-maximized] .workspace-bar { display: none; }
+.mkdock[data-maximized] .dock { padding: 0; }
+.mkdock[data-maximized] .pane { margin: 0; border: 0; border-radius: 0; }
+.mkdock[data-maximized] .pane__maximize { color: var(--_cc-member-accent); }
 .dock[data-compact-split] .split,
 .dock[data-compact-split] .pane:not(.is-focused) { display: none; }
 .dock[data-compact-split] .dock__slot { display: contents; }

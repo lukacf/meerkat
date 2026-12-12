@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 
 import { AccessPanel, type AccessPreviewResult } from "./AccessPanel";
+import { familiesFor } from "./access-model";
 import type { ConsoleAccessConfig } from "../types";
 
 // The seeded preview's access: enforced, an anonymous console that manages
@@ -73,6 +74,48 @@ describe("the access matrix", () => {
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:group:contractors:message");
     fireEvent.keyDown(document.activeElement!, { key: "End" });
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:group:contractors:admin");
+  });
+
+  it("keeps a single keyboard stop across 520 people, searches off-page rows and checks the right person", async () => {
+    const subjects = Array.from({ length: 520 }, (_, i) => `user-${i.toString().padStart(3, "0")}`);
+    const rules = [{ id: "shared", effect: "allow" as const, actions: ["agent.send"], subjects },
+      { id: "blocked", effect: "deny" as const, actions: ["agent.send"], groups: ["contractors"] }];
+    const input = props({ readOnly: true, config: { ...CONFIG, rules,
+      groups: { contractors: { members: [subjects[519]!, subjects[519]!] } } } });
+    render(<AccessPanel {...input} />);
+    const table = screen.getByRole("grid");
+    expect(table.getAttribute("aria-rowcount")).toBe("524");
+    const cells = () => table.querySelectorAll("button[data-cell]");
+    const first = screen.getByTestId("access-matrix-cell:admins:view");
+    expect(cells().length).toBe(12 * familiesFor(ACTIONS).length);
+    act(() => first.focus());
+    const key = (key: string, ctrlKey = false) => {
+      fireEvent.keyDown(document.activeElement!, { key, ctrlKey });
+      expect(table.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
+      return document.activeElement?.getAttribute("data-testid");
+    };
+    expect(key("PageDown")).toBe("access-matrix-cell:person:user-010:view");
+    expect(key("ArrowUp")).toBe("access-matrix-cell:person:user-009:view");
+    expect(key("ArrowDown")).toBe("access-matrix-cell:person:user-010:view");
+    expect(key("End", true)).toBe("access-matrix-cell:everyone:admin");
+    expect(document.activeElement?.closest("tr")?.getAttribute("aria-rowindex")).toBe("524");
+    expect(key("Home", true)).toBe("access-matrix-cell:admins:view");
+
+    const search = screen.getByTestId("access-matrix-search");
+    fireEvent.change(search, { target: { value: "user-519" } });
+    const target = screen.getByTestId("access-matrix-cell:person:user-519:message");
+    expect(target.getAttribute("data-state")).toBe("denied");
+    expect(table.getAttribute("aria-rowcount")).toBe("2");
+    expect(table.textContent).toContain("in contractors");
+    await act(async () => { target.focus(); fireEvent.click(target); });
+    expect(input.onPreview).toHaveBeenCalledWith("user-519", "agent.send", undefined);
+    fireEvent.click(screen.getByTestId("access-check-close"));
+    expect(document.activeElement).toBe(target);
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(cells()).toHaveLength(0);
+    expect(screen.getByText("No matching people or groups")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(table.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
   });
 
   it("checks a cell with the runtime as someone the row stands for, and shows the verified answers", async () => {

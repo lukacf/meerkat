@@ -77318,7 +77318,7 @@ function filterWords(items, query, describe3) {
     return words3.every((word) => label2.includes(word));
   });
 }
-function useRecordPages(items, describe3, { size, label: label2, testId }) {
+function useRecordPages(items, describe3, { size, label: label2, testId, placeholder }) {
   const [query, setQuery] = import_react74.default.useState("");
   const [page, setPage] = import_react74.default.useState(0);
   const section = import_react74.default.useRef(null);
@@ -77344,12 +77344,12 @@ function useRecordPages(items, describe3, { size, label: label2, testId }) {
     {
       className: "record-pages__filters",
       ariaLabel: label2,
-      search: { label: "Search ".concat(label2), value: query, onChange: (value) => change(0, value), testId },
+      search: { label: "Search ".concat(label2), placeholder, value: query, onChange: (value) => change(0, value), testId },
       children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime101.jsx)(RangePager, { range, label: label2, onChange: change }) : /* @__PURE__ */ (0, import_jsx_runtime101.jsx)("span", { className: "record-pages__count", role: "status", children: query ? plural(matches.length, "match", "matches") : "".concat(matches.length, " ").concat(label2) })
     }
   ) : null;
   const visible = import_react74.default.useMemo(() => matches.slice(range.start, range.end), [matches, range.start, range.end]);
-  return { section, filters, range, reveal, matches, visible };
+  return { section, filters, range, reveal, matches, visible, query, goToPage: setPage };
 }
 
 // src/panels/gating-model.ts
@@ -78783,9 +78783,17 @@ function matrixRows(config2) {
   for (const [name2] of groups) rows2.push({ id: "group:".concat(name2), kind: "group", label: name2, groups: [name2], signedIn: true });
   const named = /* @__PURE__ */ new Set();
   for (const rule of config2.rules ?? []) for (const subject of rule.subjects ?? []) if (subject && subject !== "*") named.add(subject);
+  const memberships = /* @__PURE__ */ new Map();
+  for (const [name2, group] of groups) {
+    for (const subject of new Set(group.members ?? [])) {
+      if (!named.has(subject)) continue;
+      const memberOf = memberships.get(subject) ?? [];
+      memberOf.push(name2);
+      memberships.set(subject, memberOf);
+    }
+  }
   for (const subject of [...named].sort()) {
-    const memberOf = groups.filter(([, group]) => (group.members ?? []).includes(subject)).map(([name2]) => name2);
-    rows2.push({ id: "person:".concat(subject), kind: "person", label: subject, subject, groups: memberOf, signedIn: true });
+    rows2.push({ id: "person:".concat(subject), kind: "person", label: subject, subject, groups: memberships.get(subject) ?? [], signedIn: true });
   }
   rows2.push({ id: "everyone", kind: "everyone", label: "Everyone", groups: [], signedIn: false });
   return rows2;
@@ -79170,6 +79178,9 @@ function partialWords(actions) {
 }
 var TOOLS_ASSIGN_NOT_CHECKED = "Not checked per tool";
 var TOOLS_ASSIGN_NOT_CHECKED_WHY = "A check of this permission needs a tool, and this check names none. The line beside it is computed from the rules.";
+function describePrincipal(row) {
+  return "".concat(row.label, " ").concat(row.kind, " ").concat(row.groups.join(" "));
+}
 var AccessMatrix = import_react78.default.memo(function AccessMatrix2({
   config: config2,
   rows: rows2,
@@ -79178,72 +79189,127 @@ var AccessMatrix = import_react78.default.memo(function AccessMatrix2({
   onCheck
 }) {
   const rules = import_react78.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
+  const { section, filters, matches, visible, range, query, goToPage } = useRecordPages(rows2, describePrincipal, {
+    size: 12,
+    label: "people and groups",
+    testId: "access-matrix-search",
+    placeholder: "Name or group"
+  });
+  const cells = import_react78.default.useMemo(() => visible.map((row) => {
+    const applicable = row.kind === "admins" ? [] : rules.filter((rule) => ruleApplies(rule, row));
+    return families.map((family) => cellVerdict(applicable, row, family));
+  }), [visible, rules, families]);
   const [focus, setFocus] = import_react78.default.useState([0, 0]);
+  const activeRow = focus[0] >= range.start && focus[0] < range.end ? focus[0] : range.start;
+  const activeColumn = Math.min(families.length - 1, focus[1]);
   const tableRef = import_react78.default.useRef(null);
+  const scroll = import_react78.default.useRef(null);
+  const pending = import_react78.default.useRef(false);
   const noteId = import_react78.default.useId();
   const groups = config2.groups ?? {};
+  import_react78.default.useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [range.start, query]);
+  import_react78.default.useLayoutEffect(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    const button = tableRef.current?.querySelector('button[tabindex="0"]');
+    button?.focus({ preventScroll: true });
+    scroll.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [focus, range.start]);
   const move = (row, column) => {
-    const next = [Math.min(rows2.length - 1, Math.max(0, row)), Math.min(families.length - 1, Math.max(0, column))];
-    setFocus(next);
-    tableRef.current?.querySelector('[data-cell="'.concat(next[0], ":").concat(next[1], '"]'))?.focus();
+    const next = Math.min(matches.length - 1, Math.max(0, row));
+    pending.current = true;
+    goToPage(Math.floor(next / range.size));
+    setFocus([next, Math.min(families.length - 1, Math.max(0, column))]);
   };
   const onKeyDown = (event, row, column) => {
     const steps = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-    if (event.key in steps) {
+    if (event.key === "PageDown" || event.key === "PageUp") {
+      event.preventDefault();
+      move(row + (event.key === "PageUp" ? -range.size : range.size), column);
+    } else if (event.key in steps) {
       event.preventDefault();
       move(row + steps[event.key][0], column + steps[event.key][1]);
     } else if (event.key === "Home") {
       event.preventDefault();
-      move(event.ctrlKey ? 0 : row, 0);
+      move(event.ctrlKey || event.metaKey ? 0 : row, 0);
     } else if (event.key === "End") {
       event.preventDefault();
-      move(event.ctrlKey ? rows2.length - 1 : row, families.length - 1);
+      move(event.ctrlKey || event.metaKey ? matches.length - 1 : row, families.length - 1);
     }
   };
   if (!families.length) {
     return /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(EmptyState, { inline: true, title: "This runtime lists no permissions to show." });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "access-matrix", "data-testid": "access-matrix", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "access-matrix__scroll", children: /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("table", { className: "access-matrix__table", role: "grid", "aria-label": "Who can do what", "aria-describedby": noteId, ref: tableRef, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("caption", { className: "cc-visually-hidden", children: "Who can do what, computed from the rules. Each cell checks itself with the runtime." }),
-      /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("tr", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("th", { scope: "col", className: "access-matrix__corner", children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "cc-visually-hidden", children: "Who" }) }),
-        families.map((family) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("th", { scope: "col", className: "access-matrix__family", title: family.actions.map(accessActionLabel).join(", "), children: family.label }, family.id))
-      ] }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("tbody", { children: rows2.map((row, rowIndex) => {
-        const members = row.kind === "group" ? (groups[row.groups[0]]?.members ?? []).length : null;
-        const sub = row.kind === "admins" ? "can do everything" : row.kind === "group" ? plural(members ?? 0, "member") : row.kind === "person" ? row.groups.length ? "in ".concat(row.groups.join(", ")) : "named in a rule" : "signed in or not";
-        return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("tr", { "data-row": row.id, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("th", { scope: "row", className: "access-matrix__who", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-matrix__who-name", title: row.label, children: row.kind === "group" ? "".concat(row.label, " group") : row.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-matrix__who-sub", children: sub })
-          ] }),
-          families.map((family, columnIndex) => {
-            const verdict = cellVerdict(rules, row, family);
-            const key = "".concat(row.id, ":").concat(family.id);
-            const words3 = verdict.state === "some" ? "".concat(CELL_WORDS.some, ": ").concat(verdict.actions.filter((action) => action.state === "all" || action.state === "some").length, " of ").concat(verdict.actions.length, " permissions").concat(partialWords(verdict.actions)) : CELL_WORDS[verdict.state];
-            const label2 = "".concat(row.kind === "group" ? "".concat(row.label, " group") : row.label, ", ").concat(family.label, ": ").concat(words3);
-            return /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("td", { role: "gridcell", className: "access-matrix__cell", "data-state": verdict.state, "aria-selected": selected === key, children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-              "button",
+  return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "access-matrix record-pages", "data-testid": "access-matrix", ref: section, children: [
+    filters,
+    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "access-matrix__scroll", ref: scroll, children: /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(
+      "table",
+      {
+        className: "access-matrix__table",
+        role: "grid",
+        "aria-label": "Who can do what",
+        "aria-rowcount": matches.length + 1,
+        "aria-describedby": noteId,
+        ref: tableRef,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("caption", { className: "cc-visually-hidden", children: "Who can do what, computed from the rules. Each cell checks itself with the runtime." }),
+          /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("tr", { "aria-rowindex": 1, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("th", { scope: "col", className: "access-matrix__corner", children: "Who" }),
+            families.map((family, index3) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+              "th",
               {
-                type: "button",
-                className: cx("access-matrix__button", selected === key && "is-selected"),
-                "data-cell": "".concat(rowIndex, ":").concat(columnIndex),
-                "data-testid": "access-matrix-cell:".concat(row.id, ":").concat(family.id),
-                "data-state": verdict.state,
-                "aria-label": label2,
-                title: label2,
-                tabIndex: focus[0] === rowIndex && focus[1] === columnIndex ? 0 : -1,
-                onFocus: () => setFocus([rowIndex, columnIndex]),
-                onKeyDown: (event) => onKeyDown(event, rowIndex, columnIndex),
-                onClick: () => onCheck({ row: row.id, family: family.id }),
-                children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(CellMark, { state: verdict.state })
-              }
-            ) }, family.id);
-          })
-        ] }, row.id);
-      }) })
-    ] }) }),
+                scope: "col",
+                className: "access-matrix__family",
+                "data-active": index3 === activeColumn || void 0,
+                title: family.actions.map(accessActionLabel).join(", "),
+                children: family.label
+              },
+              family.id
+            ))
+          ] }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("tbody", { children: visible.map((row, index3) => {
+            const rowIndex = range.start + index3;
+            const members = row.kind === "group" ? (groups[row.groups[0]]?.members ?? []).length : null;
+            const sub = row.kind === "admins" ? "can do everything" : row.kind === "everyone" ? "signed in or not" : row.kind === "group" ? plural(members ?? 0, "member") : row.groups.length > 1 ? plural(row.groups.length, "group") : row.groups.length ? "in ".concat(row.groups[0]) : "named in a rule";
+            return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("tr", { "data-row": row.id, "aria-rowindex": rowIndex + 2, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("th", { scope: "row", className: "access-matrix__who", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-matrix__who-name", title: row.label, children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(NumberedName, { children: row.label }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-matrix__who-sub", title: row.kind === "person" ? row.groups.join(", ") : void 0, children: sub })
+              ] }),
+              families.map((family, columnIndex) => {
+                const verdict = cells[index3][columnIndex];
+                const key = "".concat(row.id, ":").concat(family.id);
+                const words3 = verdict.state === "some" ? "".concat(CELL_WORDS.some, ": ").concat(verdict.actions.filter((action) => action.state === "all" || action.state === "some").length, " of ").concat(verdict.actions.length, " permissions").concat(partialWords(verdict.actions)) : CELL_WORDS[verdict.state];
+                const label2 = "".concat(row.kind === "group" ? "".concat(row.label, " group") : row.label, ", ").concat(family.label, ": ").concat(words3);
+                return /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("td", { role: "gridcell", className: "access-matrix__cell", "data-state": verdict.state, "aria-selected": selected === key, children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+                  "button",
+                  {
+                    type: "button",
+                    className: cx("access-matrix__button", selected === key && "is-selected"),
+                    "data-cell": "".concat(rowIndex, ":").concat(columnIndex),
+                    "data-testid": "access-matrix-cell:".concat(row.id, ":").concat(family.id),
+                    "data-state": verdict.state,
+                    "aria-label": label2,
+                    title: label2,
+                    tabIndex: activeRow === rowIndex && activeColumn === columnIndex ? 0 : -1,
+                    onFocus: () => {
+                      if (focus[0] !== rowIndex || focus[1] !== columnIndex) setFocus([rowIndex, columnIndex]);
+                    },
+                    onKeyDown: (event) => onKeyDown(event, rowIndex, columnIndex),
+                    onClick: () => onCheck({ row: row.id, family: family.id }),
+                    children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(CellMark, { state: verdict.state })
+                  }
+                ) }, family.id);
+              })
+            ] }, row.id);
+          }) })
+        ]
+      }
+    ) }),
+    !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(EmptyState, { inline: true, title: "No matching people or groups" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "access-matrix__foot", children: [
       /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { className: "access-matrix__legend", "aria-hidden": "true", children: ["all", "some", "none", "denied"].map((state) => /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("span", { className: "access-matrix__legend-item", children: [
         /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(CellMark, { state }),
@@ -79956,24 +80022,35 @@ function AccessPanel({
     ] })
   ] }) : null;
   const tabBody = /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(PanelBody, { tabPanel: { idBase: tabIds, tab: tab2 }, className: "access-panel__body", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("p", { className: "access-panel__intro", children: "Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts." }),
+    tab2 === "overview" ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+      PanelSection,
+      {
+        label: "Enforcement",
+        padded: true,
+        action: canEdit ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+          Button,
+          {
+            "data-testid": "access-toggle-enabled",
+            onClick: () => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), (base) => onSetEnabled(true, base)),
+            children: enabled ? "Disable enforcement" : "Enable enforcement"
+          }
+        ) : null,
+        children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("p", { className: "access-panel__text", children: enabled ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything." : "Access control is set up but not enforced. Turning it on needs at least one admin." })
+      }
+    ) : null,
+    tab2 === "overview" && config2 ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PanelSection, { label: "Who can do what", testId: "access-matrix-section", children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+      AccessMatrix,
+      {
+        config: config2,
+        families,
+        rows: rows2,
+        selected: check2 ? "".concat(check2.row.id, ":").concat(check2.family.id) : null,
+        onCheck: setCheck
+      }
+    ) }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("fieldset", { className: "access-panel__fieldset", disabled: tab2 === "preview" ? !current : tab2 === "groups" ? !current || saving : !canEdit, children: [
       tab2 === "overview" ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(import_jsx_runtime105.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-          PanelSection,
-          {
-            label: "Enforcement",
-            padded: true,
-            action: canEdit ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-              Button,
-              {
-                "data-testid": "access-toggle-enabled",
-                onClick: () => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), (base) => onSetEnabled(true, base)),
-                children: enabled ? "Disable enforcement" : "Enable enforcement"
-              }
-            ) : null,
-            children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("p", { className: "access-panel__text", children: enabled ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything." : "Access control is set up but not enforced. Turning it on needs at least one admin." })
-          }
-        ),
         /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(
           PanelSection,
           {
@@ -80234,18 +80311,8 @@ function AccessPanel({
           }
         ) : null
       ] }) : null
-    ] }),
-    tab2 === "overview" && config2 ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PanelSection, { label: "Who can do what", testId: "access-matrix-section", children: /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
-      AccessMatrix,
-      {
-        config: config2,
-        families,
-        rows: rows2,
-        selected: check2 ? "".concat(check2.row.id, ":").concat(check2.family.id) : null,
-        onCheck: setCheck
-      }
-    ) }) : null
-  ] });
+    ] })
+  ] }, tab2);
   return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(PanelShell, { className: "access-panel", testId: "access-panel", density, showTechnicalIds, children: [
     /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
       PanelHeader,
@@ -80261,14 +80328,16 @@ function AccessPanel({
         divider: false
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("p", { className: "access-panel__intro", children: "Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts." }),
     /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
       PanelTabs,
       {
         ariaLabel: "Console access sections",
         idBase: tabIds,
         active: tab2,
-        onSelect: setTab,
+        onSelect: (next) => {
+          if (next !== tab2) setCheck(null);
+          setTab(next);
+        },
         tabs: ["overview", "groups", "rules", "preview"].map((candidate) => ({
           id: candidate,
           label: TAB_LABELS[candidate],
@@ -111162,7 +111231,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "15d870d52b2d".trim() : "";
+  const named = true ? "331ad6707761".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

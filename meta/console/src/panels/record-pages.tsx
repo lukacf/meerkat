@@ -17,7 +17,7 @@ export function filterWords<T>(items: readonly T[], query: string, describe: (it
  * also contain unrelated notices or decisions above and below that list. */
 export function useRecordPages<T>(
   items: readonly T[], describe: (item: T) => string,
-  { size, label, testId }: { size: number; label: string; testId: string },
+  { size, label, testId, placeholder }: { size: number; label: string; testId: string; placeholder?: string },
 ) {
   const [query, setQuery] = React.useState("");
   const [page, setPage] = React.useState(0);
@@ -44,7 +44,7 @@ export function useRecordPages<T>(
   const filters = items.length > 8 || query ? (
     <FilterBar
       className="record-pages__filters" ariaLabel={label}
-      search={{ label: `Search ${label}`, value: query, onChange: value => change(0, value), testId }}
+      search={{ label: `Search ${label}`, placeholder, value: query, onChange: value => change(0, value), testId }}
     >
       {range.total > 1 ? (
         <RangePager range={range} label={label} onChange={change} />
@@ -56,5 +56,5 @@ export function useRecordPages<T>(
     </FilterBar>
   ) : null;
   const visible = React.useMemo(() => matches.slice(range.start, range.end), [matches, range.start, range.end]);
-  return { section, filters, range, reveal, matches, visible };
+  return { section, filters, range, reveal, matches, visible, query, goToPage: setPage };
 }

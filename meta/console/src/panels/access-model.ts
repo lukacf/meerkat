@@ -277,9 +277,19 @@ export function matrixRows(config: ConsoleAccessConfig): AccessPrincipal[] {
   for (const [name] of groups) rows.push({ id: `group:${name}`, kind: "group", label: name, groups: [name], signedIn: true });
   const named = new Set<string>();
   for (const rule of config.rules ?? []) for (const subject of rule.subjects ?? []) if (subject && subject !== "*") named.add(subject);
+  // Index only the named rows. Retain configuration order and one
+  // membership per group, even when a list repeats the same person.
+  const memberships = new Map<string, string[]>();
+  for (const [name, group] of groups) {
+    for (const subject of new Set(group.members ?? [])) {
+      if (!named.has(subject)) continue;
+      const memberOf = memberships.get(subject) ?? [];
+      memberOf.push(name);
+      memberships.set(subject, memberOf);
+    }
+  }
   for (const subject of [...named].sort()) {
-    const memberOf = groups.filter(([, group]) => (group.members ?? []).includes(subject)).map(([name]) => name);
-    rows.push({ id: `person:${subject}`, kind: "person", label: subject, subject, groups: memberOf, signedIn: true });
+    rows.push({ id: `person:${subject}`, kind: "person", label: subject, subject, groups: memberships.get(subject) ?? [], signedIn: true });
   }
   rows.push({ id: "everyone", kind: "everyone", label: "Everyone", groups: [], signedIn: false });
   return rows;

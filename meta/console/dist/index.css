@@ -22615,7 +22615,7 @@ button.agent-connections__peer:focus-visible {
   flex: none;
   margin: 0;
   max-width: 88ch;
-  padding: 0 var(--_cc-panel-pad-x) 10px;
+  padding: 10px var(--_cc-panel-pad-x) 0;
   font-size: 12px;
   line-height: 1.5;
   color: var(--ink-muted);
@@ -22865,6 +22865,7 @@ button.agent-connections__peer:focus-visible {
   font-weight: 600;
 }
 .access-panel__workspace {
+  container: access-workspace / size;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -22881,16 +22882,29 @@ button.agent-connections__peer:focus-visible {
   color: var(--_cc-foreground-muted);
 }
 .access-matrix {
+  container: access-matrix / inline-size;
   min-width: 0;
   padding: 0 var(--_cc-panel-pad-x) 4px;
 }
+.access-matrix.record-pages .record-pages__filters {
+  position: static;
+  padding: 0 0 8px;
+  border-bottom: 0;
+}
 .access-matrix__scroll {
-  min-width: 0;
-  overflow-x: auto;
+  --_who: clamp(128px, 28cqi, 248px);
+  --_family: 32px;
+  overflow: auto;
+  max-height: clamp(142px, 54cqh, 482px);
+  scroll-padding: var(--_family) 0 0 var(--_who);
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  isolation: isolate;
 }
 .access-matrix__table {
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
-  border-collapse: collapse;
   font-size: var(--_cc-panel-fs-body);
 }
 .access-matrix__table th,
@@ -22898,43 +22912,71 @@ button.agent-connections__peer:focus-visible {
   padding: 0;
   border-bottom: 1px solid var(--_cc-viz-grid);
 }
+.access-matrix__table tbody tr:last-child > * {
+  border-bottom: none;
+}
 .access-matrix__table thead th {
-  padding: 6px 4px 6px;
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: var(--_family);
+  padding-inline: 8px;
+  background: var(--_cc-surface-soft);
   font-size: var(--_cc-panel-fs-label);
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--_cc-foreground-meta);
   white-space: nowrap;
 }
-.access-matrix__corner {
-  width: 30%;
+.access-matrix__table :is(.access-matrix__corner, .access-matrix__who) {
+  position: sticky;
+  left: 0;
+  width: var(--_who);
+  min-width: var(--_who);
+  max-width: var(--_who);
+  padding-inline: 10px;
   text-align: left;
+  border-right: 1px solid var(--_cc-border-soft);
+}
+.access-matrix__table .access-matrix__corner {
+  z-index: 3;
 }
 .access-matrix__family {
   text-align: center;
 }
-.access-matrix__who {
-  padding: 6px 12px 6px 0 !important;
-  text-align: left;
+.access-matrix__table .access-matrix__who {
+  z-index: 1;
+  padding-block: 5px;
+  background: var(--_cc-surface-card);
   font-weight: 400;
 }
-.access-matrix__who-name {
+.access-matrix__table tr:is(:focus-within, :hover) .access-matrix__who,
+.access-matrix__table:focus-within .access-matrix__family[data-active] {
+  background: var(--_cc-surface-hover);
+  color: var(--_cc-foreground);
+}
+.access-matrix__who-name,
+.access-matrix__who-sub {
   display: block;
-  max-width: 28ch;
+  max-width: calc(var(--_who) - 21px);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+.access-matrix__who-name {
   font-weight: 500;
   color: var(--_cc-foreground);
 }
 .access-matrix__who-sub {
-  display: block;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }
 .access-matrix__cell {
   text-align: center;
+}
+.access-matrix .access-matrix__cell .access-matrix__button {
+  scroll-margin-block: 4px;
 }
 .access-matrix__button {
   display: inline-flex;
@@ -22966,6 +23008,7 @@ button.agent-connections__peer:focus-visible {
   width: 14px;
   height: 14px;
   overflow: visible;
+  stroke: none;
 }
 .access-matrix__mark[data-state=all] circle {
   fill: var(--_cc-positive);
@@ -23167,12 +23210,24 @@ button.agent-connections__peer:focus-visible {
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
-@container cc-panel (max-width: 559px) {
-  .access-matrix__corner {
-    width: auto;
+@container cc-panel (max-width: 350px) {
+  .access-panel .cc-tab {
+    padding-inline: 8px;
   }
-  .access-matrix__who-name {
-    max-width: 16ch;
+}
+@container access-matrix (max-width: 375px) {
+  .access-matrix__scroll {
+    --_who: clamp(94px, 41cqi, 145px);
+  }
+  .access-matrix__table :is(.access-matrix__corner, .access-matrix__who) {
+    padding-inline: 6px;
+  }
+  .access-matrix__who-name,
+  .access-matrix__who-sub {
+    max-width: calc(var(--_who) - 13px);
+  }
+  .access-matrix__table thead th {
+    padding-inline: 6px;
   }
 }
 .access-check__answer {

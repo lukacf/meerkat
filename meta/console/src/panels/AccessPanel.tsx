@@ -9,6 +9,8 @@ import type {
   ConsoleAccessStatus,
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
+import { useRecordPages } from "./record-pages";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
@@ -56,6 +58,7 @@ import {
   effectiveRules,
   familiesFor,
   matrixRows,
+  ruleApplies,
   ruleCoverage,
   ruleNamesToolsAssign,
   rulePermissions,
@@ -599,6 +602,10 @@ interface CheckedCell {
   family: string;
 }
 
+function describePrincipal(row: AccessPrincipal) {
+  return `${row.label} ${row.kind} ${row.groups.join(" ")}`;
+}
+
 const AccessMatrix = React.memo(function AccessMatrix({
   config,
   rows,
@@ -613,63 +620,94 @@ const AccessMatrix = React.memo(function AccessMatrix({
   onCheck: (cell: CheckedCell) => void;
 }): React.JSX.Element {
   const rules = React.useMemo(() => effectiveRules(config.rules ?? []), [config.rules]);
+  const { section, filters, matches, visible, range, query, goToPage } = useRecordPages(rows, describePrincipal, {
+    size: 12, label: "people and groups", testId: "access-matrix-search", placeholder: "Name or group",
+  });
+  const cells = React.useMemo(() => visible.map(row => {
+    const applicable = row.kind === "admins" ? [] : rules.filter(rule => ruleApplies(rule, row));
+    return families.map(family => cellVerdict(applicable, row, family));
+  }), [visible, rules, families]);
   const [focus, setFocus] = React.useState<[number, number]>([0, 0]);
+  const activeRow = focus[0] >= range.start && focus[0] < range.end ? focus[0] : range.start;
+  const activeColumn = Math.min(families.length - 1, focus[1]);
   const tableRef = React.useRef<HTMLTableElement | null>(null);
+  const scroll = React.useRef<HTMLDivElement>(null);
+  const pending = React.useRef(false);
   const noteId = React.useId();
   const groups = config.groups ?? {};
+  React.useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [range.start, query]);
+  React.useLayoutEffect(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    const button = tableRef.current?.querySelector<HTMLButtonElement>('button[tabindex="0"]');
+    button?.focus({ preventScroll: true });
+    // Bring the column labels along if the whole matrix was scrolled
+    // above or below the panel, then reveal the individual cell.
+    scroll.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [focus, range.start]);
   const move = (row: number, column: number) => {
-    const next: [number, number] = [Math.min(rows.length - 1, Math.max(0, row)), Math.min(families.length - 1, Math.max(0, column))];
-    setFocus(next);
-    tableRef.current?.querySelector<HTMLButtonElement>(`[data-cell="${next[0]}:${next[1]}"]`)?.focus();
+    const next = Math.min(matches.length - 1, Math.max(0, row));
+    pending.current = true;
+    goToPage(Math.floor(next / range.size));
+    setFocus([next, Math.min(families.length - 1, Math.max(0, column))]);
   };
   const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, row: number, column: number) => {
     const steps: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-    if (event.key in steps) {
+    if (event.key === "PageDown" || event.key === "PageUp") {
+      event.preventDefault();
+      move(row + (event.key === "PageUp" ? -range.size : range.size), column);
+    } else if (event.key in steps) {
       event.preventDefault();
       move(row + steps[event.key][0], column + steps[event.key][1]);
     } else if (event.key === "Home") {
       event.preventDefault();
-      move(event.ctrlKey ? 0 : row, 0);
+      move(event.ctrlKey || event.metaKey ? 0 : row, 0);
     } else if (event.key === "End") {
       event.preventDefault();
-      move(event.ctrlKey ? rows.length - 1 : row, families.length - 1);
+      move(event.ctrlKey || event.metaKey ? matches.length - 1 : row, families.length - 1);
     }
   };
   if (!families.length) {
     return <EmptyState inline title="This runtime lists no permissions to show." />;
   }
   return (
-    <div className="access-matrix" data-testid="access-matrix">
-      <div className="access-matrix__scroll">
-        <table className="access-matrix__table" role="grid" aria-label="Who can do what" aria-describedby={noteId} ref={tableRef}>
+    <div className="access-matrix record-pages" data-testid="access-matrix" ref={section}>
+      {filters}
+      <div className="access-matrix__scroll" ref={scroll}>
+        <table className="access-matrix__table" role="grid" aria-label="Who can do what"
+          aria-rowcount={matches.length + 1} aria-describedby={noteId} ref={tableRef}>
           <caption className="cc-visually-hidden">Who can do what, computed from the rules. Each cell checks itself with the runtime.</caption>
           <thead>
-            <tr>
-              <th scope="col" className="access-matrix__corner"><span className="cc-visually-hidden">Who</span></th>
-              {families.map((family) => (
-                <th key={family.id} scope="col" className="access-matrix__family" title={family.actions.map(accessActionLabel).join(", ")}>
+            <tr aria-rowindex={1}>
+              <th scope="col" className="access-matrix__corner">Who</th>
+              {families.map((family, index) => (
+                <th key={family.id} scope="col" className="access-matrix__family" data-active={index === activeColumn || undefined}
+                  title={family.actions.map(accessActionLabel).join(", ")}>
                   {family.label}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, rowIndex) => {
+            {visible.map((row, index) => {
+              const rowIndex = range.start + index;
               const members = row.kind === "group" ? (groups[row.groups[0]]?.members ?? []).length : null;
               const sub = row.kind === "admins" ? "can do everything"
+                : row.kind === "everyone" ? "signed in or not"
                 : row.kind === "group" ? plural(members ?? 0, "member")
-                  : row.kind === "person" ? (row.groups.length ? `in ${row.groups.join(", ")}` : "named in a rule")
-                    : "signed in or not";
+                : row.groups.length > 1 ? plural(row.groups.length, "group")
+                : row.groups.length ? `in ${row.groups[0]}` : "named in a rule";
               return (
-                <tr key={row.id} data-row={row.id}>
+                <tr key={row.id} data-row={row.id} aria-rowindex={rowIndex + 2}>
                   <th scope="row" className="access-matrix__who">
-                    <span className="access-matrix__who-name" title={row.label}>
-                      {row.kind === "group" ? `${row.label} group` : row.label}
-                    </span>
-                    <span className="access-matrix__who-sub">{sub}</span>
+                    <span className="access-matrix__who-name" title={row.label}><NumberedName>{row.label}</NumberedName></span>
+                    <span className="access-matrix__who-sub" title={row.kind === "person" ? row.groups.join(", ") : undefined}>{sub}</span>
                   </th>
                   {families.map((family, columnIndex) => {
-                    const verdict = cellVerdict(rules, row, family);
+                    const verdict = cells[index]![columnIndex]!;
                     const key = `${row.id}:${family.id}`;
                     const words = verdict.state === "some"
                       ? `${CELL_WORDS.some}: ${verdict.actions.filter((action) => action.state === "all" || action.state === "some").length} of ${verdict.actions.length} permissions${partialWords(verdict.actions)}`
@@ -685,8 +723,10 @@ const AccessMatrix = React.memo(function AccessMatrix({
                           data-state={verdict.state}
                           aria-label={label}
                           title={label}
-                          tabIndex={focus[0] === rowIndex && focus[1] === columnIndex ? 0 : -1}
-                          onFocus={() => setFocus([rowIndex, columnIndex])}
+                          tabIndex={activeRow === rowIndex && activeColumn === columnIndex ? 0 : -1}
+                          onFocus={() => {
+                            if (focus[0] !== rowIndex || focus[1] !== columnIndex) setFocus([rowIndex, columnIndex]);
+                          }}
                           onKeyDown={(event) => onKeyDown(event, rowIndex, columnIndex)}
                           onClick={() => onCheck({ row: row.id, family: family.id })}
                         >
@@ -701,6 +741,7 @@ const AccessMatrix = React.memo(function AccessMatrix({
           </tbody>
         </table>
       </div>
+      {!matches.length ? <EmptyState inline title="No matching people or groups" /> : null}
       <div className="access-matrix__foot">
         <span className="access-matrix__legend" aria-hidden="true">
           {(["all", "some", "none", "denied"] as CellState[]).map((state) => (
@@ -1468,28 +1509,47 @@ export function AccessPanel({
   ) : null;
 
   const tabBody = (
-    <PanelBody tabPanel={{ idBase: tabIds, tab }} className="access-panel__body">
+    <PanelBody key={tab} tabPanel={{ idBase: tabIds, tab }} className="access-panel__body">
+      <p className="access-panel__intro">
+        Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts.
+      </p>
+      {tab === "overview" ? (
+        <PanelSection
+          label="Enforcement"
+          padded
+          action={canEdit ? (
+            <Button
+              data-testid="access-toggle-enabled"
+              onClick={() => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), base => onSetEnabled(true, base))}
+            >
+              {enabled ? "Disable enforcement" : "Enable enforcement"}
+            </Button>
+          ) : null}
+        >
+          <p className="access-panel__text">
+            {enabled
+              ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything."
+              : "Access control is set up but not enforced. Turning it on needs at least one admin."}
+          </p>
+        </PanelSection>
+      ) : null}
+      {/* The matrix reads the rules and checks with the owner, which a
+          read-only or refreshing session may do too: it stays outside the
+          edit fieldset. */}
+      {tab === "overview" && config ? (
+        <PanelSection label="Who can do what" testId="access-matrix-section">
+          <AccessMatrix
+            config={config}
+            families={families}
+            rows={rows}
+            selected={check ? `${check.row.id}:${check.family.id}` : null}
+            onCheck={setCheck}
+          />
+        </PanelSection>
+      ) : null}
       <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : !canEdit}>
         {tab === "overview" ? (
           <>
-            <PanelSection
-              label="Enforcement"
-              padded
-              action={canEdit ? (
-                <Button
-                  data-testid="access-toggle-enabled"
-                  onClick={() => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), base => onSetEnabled(true, base))}
-                >
-                  {enabled ? "Disable enforcement" : "Enable enforcement"}
-                </Button>
-              ) : null}
-            >
-              <p className="access-panel__text">
-                {enabled
-                  ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything."
-                  : "Access control is set up but not enforced. Turning it on needs at least one admin."}
-              </p>
-            </PanelSection>
             <PanelSection
               label="Admins"
               count={admins.length}
@@ -1762,20 +1822,6 @@ export function AccessPanel({
           </PanelSection>
         ) : null}
       </fieldset>
-      {/* The matrix reads the rules and checks with the owner, which a
-          read-only or refreshing session may do too: it stays outside the
-          edit fieldset. */}
-      {tab === "overview" && config ? (
-        <PanelSection label="Who can do what" testId="access-matrix-section">
-          <AccessMatrix
-            config={config}
-            families={families}
-            rows={rows}
-            selected={check ? `${check.row.id}:${check.family.id}` : null}
-            onCheck={setCheck}
-          />
-        </PanelSection>
-      ) : null}
     </PanelBody>
   );
 
@@ -1796,14 +1842,11 @@ export function AccessPanel({
         menu={menu}
         divider={false}
       />
-      <p className="access-panel__intro">
-        Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts.
-      </p>
       <PanelTabs<Tab>
         ariaLabel="Console access sections"
         idBase={tabIds}
         active={tab}
-        onSelect={setTab}
+        onSelect={next => { if (next !== tab) setCheck(null); setTab(next); }}
         tabs={(["overview", "groups", "rules", "preview"] as Tab[]).map((candidate) => ({
           id: candidate,
           label: TAB_LABELS[candidate],

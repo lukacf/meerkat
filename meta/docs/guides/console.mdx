@@ -2683,7 +2683,15 @@ authorizes mob-level observation but does not grant `agent.view` for every
 agent. To observe everything, a principal needs both `mob.observe` and an
 applicable `agent.view` grant.
 
-In **Console access**, open **Groups** and choose **Inspect access** beside a
+In **Console access**, **Who can do what** summarizes the current rules for
+admins, each group, people named by a rule and everyone. Search by name
+or group. Use arrow keys to navigate, Page Up or Page Down to move by a
+page, and Ctrl+Home or Ctrl+End to jump to the first or last match.
+Select a cell to check the permissions with the runtime. The drawer
+shows the exact person and agent used for that check. Use **Check again**
+for a fresh answer.
+
+Open **Groups** and choose **Inspect access** beside a
 member to prefill that exact subject in **Preview**. Select an action and
 optional agent, then choose **Evaluate** to ask the access controller. The
 shortcut does not evaluate automatically or change policy, and remains

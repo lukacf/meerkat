@@ -7836,9 +7836,14 @@ can: the "not yet" entries below are limits of this release, not the design.
 - **Not yet: the Console.** The Console lists a placed agent, and its
   timeline holds the frames of the agent's turns. It does not show that
   the agent is placed, it does not load the agent's earlier conversation,
-  and it shows no inline app of the agent's tools (MCP Apps). The agent's
-  timeline begins with one frame of kind `replay_unavailable`, which says
-  that its earlier conversation could not be replayed. The identity
+  and it shows no inline app of the agent's tools (MCP Apps). The gateway
+  does not replay such an agent's earlier history: the first read of the
+  agent's identity record (the identity listing, or
+  `meta/console/inspect_identity`, which the Console's Details pane asks)
+  writes one frame of kind `replay_unavailable` into its timeline in place
+  of it, where the timeline stands at that read. It is a frame of the
+  timeline, neither the `-32013` error nor the stream's event of that
+  name. The identity
   listing ([`meta/console/list_identities`](#meta/console/list_identities))
   holds a placed agent twice in this release, once by its member's row and
   once by its registration; the Console's own page shows it once. A

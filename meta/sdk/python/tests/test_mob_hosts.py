@@ -269,6 +269,22 @@ def test_a_host_that_states_no_tracked_cancel_has_none():
     assert capabilities.live_endpoint == "ws://127.0.0.1:1"
 
 
+def test_a_host_that_declared_member_work_orders_is_read_with_it():
+    """A member host states ``member_work_orders`` only when its operator
+    declared it. A host that states nothing has none, a stated one is read
+    from a capability record and from a listed host, and a value that is no
+    boolean is a contract mismatch."""
+    assert MobHostCapabilities.from_dict(CAPABILITIES).member_work_orders is False
+
+    declared = {**CAPABILITIES, "member_work_orders": True}
+    assert MobHostCapabilities.from_dict(declared).member_work_orders is True
+    host = MobHostStatus.from_dict({**BOUND_HOST, "capabilities": declared})
+    assert host.bound and host.capabilities.member_work_orders is True
+
+    with pytest.raises(ContractMismatchError):
+        MobHostCapabilities.from_dict({**CAPABILITIES, "member_work_orders": "yes"})
+
+
 def test_a_host_whose_engine_version_is_empty_is_still_read():
     """The wire states only that the version is a string. A host that
     reports an empty one is read with it, so that one such host does not

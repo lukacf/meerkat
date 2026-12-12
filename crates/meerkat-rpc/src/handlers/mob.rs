@@ -304,6 +304,7 @@ fn profile_from_wire(profile: WireMobProfile) -> Result<Profile, meerkat_core::S
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: tools.grant_gated.into(),
+            placed_work_orders: tools.placed_work_orders,
         },
         peer_description: profile.peer_description,
         external_addressable: profile.external_addressable,
@@ -801,6 +802,11 @@ pub struct MobSpawnParams {
     /// (bound host, capabilities, portability) is machine-owned.
     #[serde(default)]
     pub placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 pub async fn handle_spawn(
@@ -849,6 +855,9 @@ pub async fn handle_spawn(
     }
     if let Some(placement) = params.placement {
         spec.placement = Some(meerkat_mob::machines::mob_machine::HostId::from(placement));
+    }
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
     }
     if params.inherited_tool_filter.is_some() {
         return invalid_params(
@@ -910,6 +919,11 @@ pub struct MobSpawnSpecParams {
     pub placement: Option<WireHostRef>,
     #[serde(default)]
     pub auth_binding: Option<WireAuthBindingRef>,
+    /// Whether the phases of this member's kickoff are told to its wired
+    /// peers (maps to SpawnMemberSpec::kickoff_notices). Omitted means
+    /// `wired_peers`.
+    #[serde(default)]
+    pub kickoff_notices: Option<meerkat_mob::KickoffNotices>,
 }
 
 fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMemberSpec, String> {
@@ -930,6 +944,9 @@ fn spawn_many_spec_from_params(params: &MobSpawnSpecParams) -> Result<SpawnMembe
         .clone()
         .map(|host| meerkat_mob::machines::mob_machine::HostId::from(host.0));
     spec.auth_binding = params.auth_binding.clone().map(Into::into);
+    if let Some(kickoff_notices) = params.kickoff_notices {
+        spec.kickoff_notices = kickoff_notices;
+    }
     Ok(spec)
 }
 
@@ -3309,13 +3326,16 @@ pub async fn handle_mob_turn_start(
         session_events: mob_params.session_events,
     };
 
-    super::turn::start_turn_with_params(
+    // A member's turn answers the run result only: what its build left out
+    // is on the member's event stream and in no answer of the mob surface.
+    super::turn::start_turn_with_params_answering(
         id,
         turn_params,
         runtime,
         notification_sink,
         runtime_adapter,
         request_context,
+        super::turn::TurnAnswerShape::MobMember,
     )
     .await
 }
@@ -4204,6 +4224,163 @@ mod tests {
         }
     }
 
+    /// The `placed_work_orders` key of a profile's tool table as a JSON
+    /// value holds it: `Some(true)` where it is set, `None` where the table
+    /// has no such key.
+    fn placed_work_orders_of(profile: &serde_json::Value) -> Option<bool> {
+        profile["tools"]
+            .get("placed_work_orders")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    /// A spawn's override profile keeps `tools.placed_work_orders` across the
+    /// wire form, both ways, and a profile that does not state it writes no
+    /// key. The wire carries the key and no more: which placed members get
+    /// the work order tools is read from the role's profile in the mob's
+    /// definition, never from a spawn's own profile.
+    #[test]
+    fn override_profile_keeps_the_placed_work_orders_key_across_the_wire() {
+        for stated in [Some(true), None] {
+            let mut sent = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true }
+            });
+            if stated.is_some() {
+                sent["tools"]["placed_work_orders"] = serde_json::json!(true);
+            }
+            let wire: WireMobProfile =
+                serde_json::from_value(sent).expect("the wire profile takes the key");
+            let profile = profile_from_wire(wire).expect("decode");
+            assert_eq!(
+                placed_work_orders_of(&serde_json::to_value(&profile).expect("serialize")),
+                stated,
+                "the profile read from the wire states what the wire stated"
+            );
+            assert_eq!(
+                placed_work_orders_of(
+                    &serde_json::to_value(meerkat_mob::profile_to_wire(&profile)).expect("encode")
+                ),
+                stated,
+                "the wire profile writes the key only where the profile states it"
+            );
+        }
+    }
+
+    /// `mob/create` takes a definition whose profile states
+    /// `tools.placed_work_orders`, and the mob that is created holds each
+    /// profile as it was stated: the key where the definition set it, and no
+    /// key where it did not.
+    #[tokio::test]
+    async fn mob_create_keeps_a_profiles_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let raw = raw_params(serde_json::json!({
+            "definition": {
+                "id": "rpc-placed-work-orders",
+                "profiles": {
+                    "keeper": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true, "placed_work_orders": true }
+                    },
+                    "clerk": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true }
+                    }
+                }
+            }
+        }));
+        let response = handle_create(Some(RpcId::Num(1)), Some(&raw), &state).await;
+        assert!(
+            response.error.is_none(),
+            "a definition whose profile states the key is taken: {:?}",
+            response.error
+        );
+        let handle = state
+            .handle_for(&MobId::from("rpc-placed-work-orders"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["keeper"]),
+            Some(true),
+            "the mob holds the key the definition stated: {}",
+            held["profiles"]["keeper"]
+        );
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["clerk"]),
+            None,
+            "a profile that does not state the key holds none: {}",
+            held["profiles"]["clerk"]
+        );
+    }
+
+    /// A realm profile written with `tools.placed_work_orders` through
+    /// `mob/profile/create` or `mob/profile/update` is answered and read back
+    /// with the key, and one written without it shows no such key.
+    #[tokio::test]
+    async fn realm_profile_verbs_keep_and_show_the_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let profile = |stated: bool| {
+            let mut profile = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tools": { "comms": true }
+            });
+            if stated {
+                profile["tools"]["placed_work_orders"] = serde_json::json!(true);
+            }
+            profile
+        };
+        let answer = |response: RpcResponse, what: &str| -> serde_json::Value {
+            assert!(
+                response.error.is_none(),
+                "{what} was refused: {:?}",
+                response.error
+            );
+            serde_json::from_str(response.result.expect("a result").get()).expect("the result")
+        };
+
+        for (name, stated) in [("order-taker", true), ("plain", false)] {
+            let raw = raw_params(serde_json::json!({ "name": name, "profile": profile(stated) }));
+            let created = answer(
+                handle_profile_create(Some(RpcId::Num(1)), Some(&raw), &state).await,
+                "the create",
+            );
+            assert_eq!(
+                placed_work_orders_of(&created["profile"]),
+                stated.then_some(true),
+                "{name}: the create answers the profile as it was written: {created}"
+            );
+            let raw = raw_params(serde_json::json!({ "name": name }));
+            let read = answer(
+                handle_profile_get(Some(RpcId::Num(2)), Some(&raw), &state).await,
+                "the read",
+            );
+            assert_eq!(
+                placed_work_orders_of(&read["profile"]),
+                stated.then_some(true),
+                "{name}: the read shows the key only where it is set: {read}"
+            );
+        }
+
+        // An update sets the key on a profile that had none, and takes it
+        // away again.
+        for (revision, stated) in [(1_u64, true), (2, false)] {
+            let raw = raw_params(serde_json::json!({
+                "name": "plain",
+                "profile": profile(stated),
+                "expected_revision": revision,
+            }));
+            let updated = answer(
+                handle_profile_update(Some(RpcId::Num(3)), Some(&raw), &state).await,
+                "the update",
+            );
+            assert_eq!(
+                placed_work_orders_of(&updated["profile"]),
+                stated.then_some(true),
+                "the update answers the profile as it was written: {updated}"
+            );
+        }
+    }
+
     fn rpc_destroy_test_definition(mob_id: &MobId) -> MobDefinition {
         let mut profiles = BTreeMap::new();
         profiles.insert(
@@ -4930,6 +5107,106 @@ mod tests {
         assert_eq!(handler.profile, wire.profile);
         assert_eq!(handler.agent_identity, wire.agent_identity);
         assert_eq!(handler.auto_wire_parent, wire.auto_wire_parent);
+    }
+
+    /// `kickoff_notices` is a member of both spawn request types in both
+    /// representations: the handler's types and the contract types (which
+    /// feed `params.json` and the SDKs) take its two values and refuse any
+    /// other, and a contract value that does not state it writes no key.
+    #[test]
+    fn spawn_params_take_kickoff_notices_in_both_representations() {
+        let single = |stated: Option<&str>| {
+            let mut value = serde_json::json!({
+                "mob_id": "m1",
+                "profile": "worker",
+                "agent_identity": "w1",
+            });
+            if let Some(stated) = stated {
+                value["kickoff_notices"] = serde_json::json!(stated);
+            }
+            value
+        };
+        let spec = |stated: Option<&str>| {
+            let mut value = single(stated);
+            value
+                .as_object_mut()
+                .expect("an object")
+                .remove("mob_id")
+                .expect("the single request names its mob");
+            value
+        };
+
+        for stated in ["wired_peers", "off"] {
+            let taken = [
+                serde_json::from_value::<MobSpawnParams>(single(Some(stated)))
+                    .map(|_| ())
+                    .map_err(|error| format!("handler MobSpawnParams: {error}")),
+                serde_json::from_value::<MobSpawnSpecParams>(spec(Some(stated)))
+                    .map(|_| ())
+                    .map_err(|error| format!("handler MobSpawnSpecParams: {error}")),
+                serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(Some(stated)))
+                    .and_then(serde_json::to_value)
+                    .map(|written| assert_eq!(written["kickoff_notices"], stated, "{written}"))
+                    .map_err(|error| format!("contract MobSpawnParams: {error}")),
+                serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(Some(stated)))
+                    .and_then(serde_json::to_value)
+                    .map(|written| assert_eq!(written["kickoff_notices"], stated, "{written}"))
+                    .map_err(|error| format!("contract MobSpawnSpecParams: {error}")),
+            ];
+            let refused: Vec<&String> = taken
+                .iter()
+                .filter_map(|taken| taken.as_ref().err())
+                .collect();
+            assert!(
+                refused.is_empty(),
+                "kickoff_notices {stated:?} is taken by every spawn request type: {refused:?}"
+            );
+        }
+
+        let other = [
+            serde_json::from_value::<MobSpawnParams>(single(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<MobSpawnSpecParams>(spec(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(Some("sometimes")))
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(Some(
+                "sometimes",
+            )))
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        ];
+        for refusal in &other {
+            let refusal = refusal
+                .as_ref()
+                .expect_err("a value outside the two is refused");
+            assert!(
+                refusal.contains("unknown variant `sometimes`"),
+                "the refusal names the value: {refusal}"
+            );
+        }
+
+        let unstated = [
+            serde_json::to_value(
+                serde_json::from_value::<meerkat_contracts::MobSpawnParams>(single(None))
+                    .expect("a request that states nothing is taken"),
+            )
+            .expect("the contract request serializes"),
+            serde_json::to_value(
+                serde_json::from_value::<meerkat_contracts::MobSpawnSpecParams>(spec(None))
+                    .expect("a spec that states nothing is taken"),
+            )
+            .expect("the contract spec serializes"),
+        ];
+        for written in &unstated {
+            assert!(
+                written.get("kickoff_notices").is_none(),
+                "a request that states nothing writes no key: {written}"
+            );
+        }
     }
 
     #[test]
@@ -5727,6 +6004,51 @@ mod tests {
             ErrorCode::ScopeDenied.jsonrpc_code(),
             "descriptor parse failure must not launder into ScopeDenied"
         );
+    }
+
+    /// A bind on a mob that is not running is refused with the mob's typed
+    /// state refusal: an ordinary INVALID_PARAMS error whose message is the
+    /// refusal's own text, with no data, and with nothing of the machine's
+    /// rejection or of the request in it.
+    #[tokio::test]
+    async fn bind_host_on_a_stopped_mob_renders_the_typed_state_refusal() {
+        let (state, mob_id) =
+            grant_test_state_and_mob(meerkat_mob::MobControlPrincipal::Owner, "rpc-bind-stopped")
+                .await;
+        state.mob_stop(&mob_id).await.expect("stop the mob");
+
+        let address = "tcp://127.0.0.1:1";
+        let raw = raw_params(serde_json::json!({
+            "mob_id": mob_id.as_str(),
+            "descriptor": {
+                "kind": "host",
+                "address": address,
+                "identity": {
+                    "kind": "ed25519_public_key",
+                    // The public key of RFC 8032's first Ed25519 test vector.
+                    "public_key": "ed25519:11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=",
+                },
+                "bootstrap_token": "token",
+            },
+        }));
+        let response = handle_bind_host(Some(RpcId::Num(3)), Some(&raw), &state).await;
+        assert!(response.result.is_none());
+        let error = response.error.expect("a stopped mob refuses the bind");
+        assert_eq!(
+            error.code,
+            crate::error::INVALID_PARAMS,
+            "the state refusal keeps the code the internal text was answered with"
+        );
+        assert_eq!(
+            error.message, "invalid state transition: Stopped -> Running",
+            "the message is the refusal's own text"
+        );
+        assert!(
+            !error.message.contains("DSL authority") && !error.message.contains(address),
+            "nothing of the machine's rejection or of the request is quoted: {}",
+            error.message
+        );
+        assert!(error.data.is_none(), "the refusal carries no data");
     }
 
     // ─── Phase 7 (T-A4): scope matrix over the new methods ──────────────

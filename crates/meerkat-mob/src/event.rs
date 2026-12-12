@@ -358,6 +358,9 @@ impl<'de> Deserialize<'de> for MemberRef {
 // `MemberSpawned` may also carry the internal `dispatch_admission_lineage`
 // marker of a member whose lineage runs under a host's tool dispatch
 // admission; a reader that predates it ignores it. A stored `MemberSpawned`
+// may also carry the internal `kickoff_notices` choice of a member whose
+// spawn asked that its kickoff be told to no peer; a reader that predates it
+// ignores it and sends that member's kickoff notices. A stored `MemberSpawned`
 // may also carry the internal `instruction_lineage_root` of a fork-derived
 // member (the first member of its fork family, for operator instructions);
 // a reader that predates it ignores it, and the member reads there as one
@@ -1432,6 +1435,18 @@ pub struct MemberSpawnedEvent {
     /// journals written before it decode it as `false`.
     #[serde(skip, default)]
     pub(crate) dispatch_admission_lineage: bool,
+    /// Whether this incarnation's kickoff phases are told to its wired peers
+    /// ([`crate::KickoffNotices`]): the host's choice at the spawn that
+    /// seated it, which a respawn's successor and a rotation's next
+    /// incarnation keep. The roster reads it from the row, live and on
+    /// replay, and the mob actor reads the roster where it realizes a
+    /// kickoff notice. MobMachine holds no copy, and no kickoff phase and no
+    /// recovery step reads it. Stored only by the internal event codec, and
+    /// only when it is not the default; a reader that predates it ignores it
+    /// and sends the notices, and journals written before it decode it as
+    /// the default.
+    #[serde(skip, default)]
+    pub(crate) kickoff_notices: crate::KickoffNotices,
     /// The fork lineage root of a fork-derived member, for operator
     /// instructions: the first member of the fork family this incarnation
     /// belongs to, exactly as its seat recorded it in MobMachine
@@ -1497,6 +1512,7 @@ impl MemberSpawnedEvent {
             seat_session: None,
             approval_branch: None,
             dispatch_admission_lineage: false,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             instruction_lineage_root: None,
             seat_lineage: None,
         }
@@ -1524,6 +1540,17 @@ impl MemberSpawnedEvent {
     /// admission.
     pub(crate) fn dispatch_admission_lineage(&self) -> bool {
         self.dispatch_admission_lineage
+    }
+
+    pub(crate) fn with_kickoff_notices(mut self, kickoff_notices: crate::KickoffNotices) -> Self {
+        self.kickoff_notices = kickoff_notices;
+        self
+    }
+
+    /// Whether this incarnation's kickoff phases are told to its wired
+    /// peers.
+    pub(crate) fn kickoff_notices(&self) -> crate::KickoffNotices {
+        self.kickoff_notices
     }
 
     pub(crate) fn with_instruction_lineage_root(mut self, root: Option<AgentIdentity>) -> Self {
@@ -2524,6 +2551,15 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
         kind.insert("dispatch_admission_lineage".to_string(), Value::Bool(true));
     }
     if let Some(member_spawned) = event.kind.member_spawned()
+        && !member_spawned.kickoff_notices().tells_wired_peers()
+        && let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut)
+    {
+        kind.insert(
+            "kickoff_notices".to_string(),
+            serde_json::to_value(member_spawned.kickoff_notices())?,
+        );
+    }
+    if let Some(member_spawned) = event.kind.member_spawned()
         && let Some(root) = member_spawned.instruction_lineage_root()
         && let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut)
     {
@@ -3008,6 +3044,19 @@ pub(crate) fn decode_stored_journal_row(
         .map(serde_json::from_value::<bool>)
         .transpose()?
         .unwrap_or(false);
+    // A value this build cannot read is the default: the notices are sent.
+    let spawned_kickoff_notices = value
+        .get_mut("kind")
+        .and_then(Value::as_object_mut)
+        .and_then(|kind| {
+            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
+                kind.remove("kickoff_notices")
+            } else {
+                None
+            }
+        })
+        .and_then(|stored| serde_json::from_value::<crate::KickoffNotices>(stored).ok())
+        .unwrap_or_default();
     let spawned_instruction_lineage_root = value
         .get_mut("kind")
         .and_then(Value::as_object_mut)
@@ -3348,6 +3397,11 @@ pub(crate) fn decode_stored_journal_row(
         && let Some(member_spawned) = event.kind.member_spawned_mut()
     {
         member_spawned.dispatch_admission_lineage = true;
+    }
+    if !spawned_kickoff_notices.tells_wired_peers()
+        && let Some(member_spawned) = event.kind.member_spawned_mut()
+    {
+        member_spawned.kickoff_notices = spawned_kickoff_notices;
     }
     if let Some(root) = spawned_instruction_lineage_root
         && let Some(member_spawned) = event.kind.member_spawned_mut()
@@ -4415,6 +4469,113 @@ mod tests {
         }
     }
 
+    /// The host's choice for a member's kickoff notices is internal to the
+    /// spawn row: stored by the event codec only, and only when it is not
+    /// the default; absent from the public event; decoded as the default
+    /// from a journal written before it and from a value this build does
+    /// not know. Roster replay reads it for the member's incarnation, and a
+    /// later seat row of the member that carries none replaces it. The key
+    /// changes no schema version, so a reader that predates it reads the
+    /// row as an ordinary member row.
+    #[test]
+    fn test_stored_kickoff_notices_roundtrip_and_stay_internal() {
+        let sid = SessionId::from_uuid(Uuid::nil());
+        let identity = AgentIdentity::from("quiet-helper");
+        let spawned = |generation: u64, kickoff_notices: crate::KickoffNotices| MobEvent {
+            cursor: generation,
+            timestamp: Utc::now(),
+            mob_id: MobId::from("test-mob"),
+            kind: MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    Generation::new(generation),
+                    FenceToken::new(generation + 1),
+                    AgentRuntimeId::new(identity.clone(), Generation::new(generation)),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(sid.clone())))
+                .with_kickoff_notices(kickoff_notices),
+            ),
+        };
+        let key = "kickoff_notices";
+        let quiet = spawned(1, crate::KickoffNotices::Off);
+        let public = serde_json::to_value(&quiet).expect("public event payload");
+        assert!(
+            public["kind"].get(key).is_none(),
+            "the public event never carries {key}"
+        );
+
+        let encoded = encode_stored_mob_event(&quiet).expect("encode");
+        let mut stored: serde_json::Value = serde_json::from_slice(&encoded).expect("parse");
+        assert_eq!(stored["event"]["kind"][key], serde_json::json!("off"));
+        // The same row with the default: the same event, the choice put back.
+        let mut plain = quiet.clone();
+        if let MobEventKind::MemberSpawned(spawned) = &mut plain.kind {
+            spawned.kickoff_notices = crate::KickoffNotices::WiredPeers;
+        }
+        let plain_stored: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&plain).expect("encode"))
+                .expect("parse");
+        assert!(
+            plain_stored["event"]["kind"].get(key).is_none(),
+            "the default is not written"
+        );
+        assert_eq!(
+            stored["schema_version"], plain_stored["schema_version"],
+            "the key changes no schema version"
+        );
+        let mut without_the_key = stored.clone();
+        without_the_key["event"]["kind"]
+            .as_object_mut()
+            .expect("the stored kind")
+            .remove(key);
+        assert_eq!(
+            without_the_key, plain_stored,
+            "the stored row differs from the member's ordinary row by the one key and nothing else"
+        );
+
+        let decoded = decode_stored_mob_event(&encoded).expect("decode");
+        assert_eq!(notices(&decoded.kind), crate::KickoffNotices::Off);
+        let roster = crate::roster::Roster::project(std::slice::from_ref(&decoded));
+        assert_eq!(
+            roster.kickoff_notices(&identity),
+            crate::KickoffNotices::Off,
+            "roster replay keeps the member's choice"
+        );
+        let reseated = spawned(2, crate::KickoffNotices::WiredPeers);
+        let roster = crate::roster::Roster::project(&[decoded, reseated]);
+        assert_eq!(
+            roster.kickoff_notices(&identity),
+            crate::KickoffNotices::WiredPeers,
+            "a later seat row of the member that carries none replaces it"
+        );
+
+        stored["event"]["kind"]
+            .as_object_mut()
+            .expect("the stored kind")
+            .remove(key);
+        let legacy = serde_json::to_vec(&stored).expect("encode without the key");
+        assert_eq!(
+            notices(&decode_stored_mob_event(&legacy).expect("decode").kind),
+            crate::KickoffNotices::WiredPeers,
+            "a journal written before {key} decodes it as the default"
+        );
+        stored["event"]["kind"][key] = serde_json::json!("a value of a later release");
+        let later = serde_json::to_vec(&stored).expect("encode a later value");
+        assert_eq!(
+            notices(&decode_stored_mob_event(&later).expect("decode").kind),
+            crate::KickoffNotices::WiredPeers,
+            "a value this build cannot read is the default: the notices are sent"
+        );
+
+        fn notices(kind: &MobEventKind) -> crate::KickoffNotices {
+            match kind {
+                MobEventKind::MemberSpawned(spawned) => spawned.kickoff_notices(),
+                other => panic!("unexpected kind {other:?}"),
+            }
+        }
+    }
+
     /// The fork lineage root of a fork-derived member, for operator
     /// instructions, is stored by the event codec only, absent from the
     /// public event and from the stored row of a member that is not
@@ -4930,6 +5091,7 @@ mod tests {
                 effective_profile_override: None,
                 effective_model_override: None,
                 definition_wiring: crate::DefinitionWiring::Applies,
+                kickoff_notices: crate::KickoffNotices::WiredPeers,
                 kickoff_prompt: Some("pick up where you left off".into()),
                 objective_id: None,
                 seat_build_inputs: None,
@@ -4971,6 +5133,36 @@ mod tests {
         );
         let decoded = decode_stored_mob_event(&encoded).expect("decode").kind;
         assert_eq!(decoded.retirement_rotation(), Some(&record));
+
+        // The member's recorded kickoff notices ride the record's successor
+        // only when they are not the default; a record written before the
+        // key reads as the default, and a record that carries it is read
+        // and written back with it.
+        assert!(
+            stored["event"]["kind"]["rotation"]["successor"]
+                .get("kickoff_notices")
+                .is_none(),
+            "the default kickoff notices are not written"
+        );
+        let mut quiet = stored.clone();
+        quiet["event"]["kind"]["rotation"]["successor"]["kickoff_notices"] =
+            serde_json::json!("off");
+        let quiet = decode_stored_mob_event(&serde_json::to_vec(&quiet).expect("encode"))
+            .expect("a record with the key decodes");
+        assert_eq!(
+            quiet
+                .kind
+                .retirement_rotation()
+                .map(|record| record.successor.kickoff_notices),
+            Some(crate::KickoffNotices::Off)
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&quiet).expect("encode"))
+                .expect("parse");
+        assert_eq!(
+            rewritten["event"]["kind"]["rotation"]["successor"]["kickoff_notices"],
+            serde_json::json!("off")
+        );
 
         // A reader that predates the field parses the row and ignores it.
         let older_reader: MobEvent = serde_json::from_value(stored["event"].clone())
@@ -6814,6 +7006,7 @@ mod tests {
                 tool_category_overrides: meerkat_core::ToolCategoryOverrides::default(),
                 application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                 mob_tool_authority_context: None,
+                work_orders: false,
                 auth_binding: None,
                 budget_limits: None,
                 runtime_mode: WireMobRuntimeMode::AutonomousHost,

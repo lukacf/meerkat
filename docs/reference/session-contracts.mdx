@@ -86,6 +86,44 @@ Create has a commit boundary:
 
 Committed create failure must not be silently rewritten to “cancelled” or cleaned up as unpublished work.
 
+### Labels
+
+A create may name labels: a map of string keys to string values (`labels`
+on `session/create`, `POST /sessions` and `meerkat_run`, `--label` on
+`rkat run`). They are the session's own.
+
+- The session's document holds them from its build on, so every save
+  carries them. `list(query)` answers them, and a query's `labels` select by
+  them: a session is returned when it holds every pair the query names. That
+  holds before the session's first run, after its runs and after a restart,
+  on both store profiles and through the host store interface. `read(id)`
+  answers them for a live and for a stored session.
+- A later build of the session that names labels gives the session those in
+  place of the ones it had: the whole set is replaced, not merged. A build
+  that names none, or an empty set, leaves them as they are, and the session
+  built that way answers them in its read. Of the stock surfaces,
+  `rkat run --resume` with `--label` and every build of a mob member name
+  labels at a later build; a session resumed over JSON-RPC, REST or MCP is
+  built without naming any. A mob member's session cannot be resumed that
+  way: `rkat run --resume` refuses a session that was built as a mob member,
+  so the labels a resume names never take the place of a member's `mob_id`
+  and `agent_identity`.
+- A fork child starts without labels: `fork_session_at` and
+  `fork_session_replace` copy the transcript of the session they fork, not
+  its labels. A mob that seats a fork child builds it under the child's own
+  labels.
+- No call removes a session's labels, and nothing sets them apart from a
+  build that names them.
+
+A session created with labels by a release from 0.8.11 through 0.9.22 has
+none stored: those releases kept a session's labels on its live handle only,
+so the list answered none once the session had been saved and a label query
+did not return it. Such a session is given labels again only by a build that
+names them (a mob member's next build does; `rkat run --resume --label` does).
+A session resumed over JSON-RPC, REST or MCP stays without labels; a host
+that needs the label there creates the session again. A session created by
+0.8.10 or earlier kept its labels.
+
 ### start_turn
 
 `start_turn(id, req)` executes a new turn on an existing session.
@@ -285,8 +323,66 @@ executor; this does not promise rollback of effects already executed.
 ### read and list
 
 - `read(id)` and `list(query)` are non-blocking with respect to in-flight turns.
+- A `read` of a session whose turn is running, and the question whether a
+  session is live (`has_live_session`), are answered from the session's
+  committed state and from what its live session last published. Neither
+  waits for the turn.
 - Persistent services can include durable sessions from the realm backend.
 - Presence in `list()` is not the same as “live session exists”; runtime-owned seams must answer liveness.
+- A caller that asks about one session reads that session. The persistent
+  service's `session_summary(id)` answers what `list` answers for the one
+  session, from the session's own catalog entry, and `None` where `list`
+  leaves the session out (archived, or its runtime retired or destroyed).
+  JSON-RPC's `session/read`, and the lookup of a session's owner that its
+  router makes before a session-scoped method, use it and no longer list
+  every session.
+
+#### Reads of a session while one of its saves is outstanding
+
+Over a [host store](/reference/host-store-spi) a save changes Core's memory
+of the session first and holds the session until the host has answered. A
+read of that session meanwhile is answered as follows.
+
+1. A read is never told a state the host did not hold.
+2. While a save's call is outstanding, the session's status answers at once
+   the state before that save, and from the moment the host has answered the
+   save's batch, that save's state. The status is the session's entry as
+   `list` gives it (`session_summary(id)`) and the lifecycle record its
+   runtime reads. That holds for every kind of save and in every state of
+   the session, also for a session that has not been loaded since the
+   process started and for one whose stored document is damaged. A status
+   read answers its state or the error it meets; it never waits for the
+   save.
+3. A read built from the session's document answers in the same way, the
+   state before the save and then that save's, once the document is in
+   memory: `read(id)`, which JSON-RPC's `session/read` also makes,
+   `read_history`, the transcript revisions and the instruction activation
+   records. A session's document is in memory from the session's first use
+   in the process until the session is archived. When a save is the first
+   use, it loads the document from the host before it sends its batch, and
+   such a read waits for that load and not for the batch.
+4. Once a save's call has returned successfully, every read that begins
+   after it answers that save's state or a later one. After a save that
+   failed, or whose outcome is unknown, every read of the session answers
+   the session's typed refusal until the realm is reopened, not its earlier
+   state; a read that was waiting for the session at that moment answers
+   the refusal too.
+5. After a crash the host holds the state the last read reported or a later
+   one, never an older one. A later one can be the save that was outstanding
+   at that read, or one that began after it.
+
+What these reads report is therefore the session's last committed state,
+which can be one save behind the session: a turn's messages are counted in
+the session's entry once the save that commits them has landed.
+
+Still waiting for saves in flight: `list(query)` and every other read that
+answers for every session of the realm, which wait until no save of the
+realm is between its change of memory and the host's answer; and a read with
+an argument of its own (one input's state, one receipt). While one session's
+save has failed, `list(query)` refuses and a read of another session still
+answers. See
+[Reads While A Save Is In Flight](/reference/host-store-spi#reads-while-a-save-is-in-flight)
+for what Core keeps to answer this way.
 
 ### read_history
 
@@ -906,8 +1002,9 @@ commit, the compaction included, as the session's committed base and
 restarts the run's provisional tail on top of it, so round commits continue
 after any number of compactions. A crash between the compaction and that
 commit continues the run from its previous commit, and the compaction runs
-again. A later failure of a re-based run consumes its inputs instead of
-requeueing them, because they are already part of committed history.
+again. A later failure of a re-based run never requeues its inputs, because
+they are already part of committed history: they end with the run, as the
+recovery rules below say.
 A crash after an intra-run checkpoint continues the run (see below); before
 0.9.5 it closed the run as interrupted.
 
@@ -941,21 +1038,47 @@ the committed authority is preserved.
   before it continued, refused by a durable worker's resume gate, or kept by
   a requeue stop past its max age. The abandonment of its inputs commits
   first, then the tail is closed as interrupted, never discarded. A run that
-  fails and whose inputs are queued for another attempt discards its tail
-  before they requeue, so it starts over from its inputs; a cursor tail left
-  behind with requeued inputs is closed as interrupted, and the inputs its
-  cursor binds are consumed with it, so they do not run twice.
-  One failure is settled in the process, without a start: a resumed run that
-  fails ahead of the session service in a way the runtime would replay for
-  an ordinary run, or whose request is refused with nothing applied. Its
+  fails before it committed work of its own, and whose inputs are queued for
+  another attempt, discards its tail before they requeue, so it starts over
+  from its inputs; a cursor tail left behind with requeued inputs is closed
+  as interrupted, and the inputs its cursor binds are consumed with it, so
+  they do not run twice.
+  One kind of failure is settled in the process, without a start: a failure
+  the runtime would answer for a fresh run by queueing its inputs for another
+  attempt, of a run that must not be run again. That is a run whose
+  provisional tail holds committed work of the run (a tool round, whose call
+  may have run, on either store profile, or the record of a WholeBlob
+  re-base, which put the run's inputs into the committed body), and a
+  resumed run, whatever it committed; a resumed run whose request is refused
+  with nothing applied is settled the same way. The session service keeps
+  such a tail and answers no stop, and the runtime asks the store the same
+  question before it settles the run. A tail document that does not decode
+  counts as holding committed work, and a HeadCanonical checkpoint of which
+  the store cannot say whether it is applied counts as applied. The run's
   inputs are not queued for another attempt. In the
-  commit of the run's terminal every input its cursor binds ends abandoned
+  commit of the run's terminal every input of the run ends abandoned
   with the stored reason `resumed_run_failed` and keeps the failed run's
-  receipt, and then the tail is closed as interrupted. For those inputs this
+  receipt, and then the tail is closed as interrupted. The reason keeps its
+  name: since this change it also ends the inputs of a run that was not
+  resumed. For those inputs this
   is an exception to the close described here and below: they are ended
-  first, as a stop ends them, and not consumed with the tail. Before this
-  change the failure queued them again and the run's input was dispatched
-  again; now `session/input_status` reads `abandoned`
+  first, as a stop ends them, and not consumed with the tail. A steer that
+  joined the run and is in what the run saved (a round commit listed it, or
+  the save the run wrote as it ended holds it) is consumed with the tail.
+  Up to 0.9.22 only a resumed run that failed ahead of the session service,
+  or whose request was refused with nothing applied, was settled this way
+  (since 0.9.20). Such a failure of a fresh run queued its inputs again: on
+  a WholeBlob store the run started over without its committed rounds, and
+  on a HeadCanonical store the registration was marked for a reload with
+  the inputs not ended. A resumed run's failure inside the session service
+  stopped the runtime on a WholeBlob store and marked the registration for
+  a reload on a HeadCanonical one. A re-based run's failure there ended its
+  inputs consumed, or stopped the runtime where the run's last committed
+  round still owed its calls or the failure required a reload. A store on
+  which an earlier release left such a run unsettled is settled by the next
+  start as before: the tail is closed as interrupted and the inputs it
+  binds are consumed with it.
+  Now `session/input_status` reads `abandoned`
   for both the state and the terminal outcome, with the failed run as
   `last_run_id`, and `session/recall_input` answers `already_terminal` with
   `abandoned`. The status carries no reason, and its history shows no
@@ -969,7 +1092,11 @@ the committed authority is preserved.
   "Not dispatched again" is about the runtime and this input. A caller's
   own retry is new work: a flow that allows step retries
   (`max_step_retries` above 0) dispatches a failed step again, as a new
-  input, when the failure is reported to it.
+  input, when the failure is reported to it. Three failures of a re-based
+  run still stop the runtime, with the run's tail kept for the next start:
+  one that requires a reload of the session's runtime, one after a re-base
+  whose outcome the store could not settle, and one of a run whose tail the
+  store does not show as holding committed work or cannot be asked about.
 - A completed tail (single run, `EndTurn` terminal, structurally coherent) is
   committed as a recovered run boundary in one atomic store transaction:
   recovered snapshot, boundary receipt, and input terminalization land
@@ -1215,6 +1342,22 @@ write keeps running and keeps the gate until the store answers, so the input
 may still be admitted: resubmit it with the same idempotency key, or read it
 after the reload. Sessions without durable state, and stores that declare no
 deadline, admit as before.
+
+An admission whose store write could not begin is written again in place.
+Where the store answers `RuntimeStoreError::WriteNotBegun`, nothing of the
+batch was written, and the admission writes the same rows again without
+authenticating the input again: at most twice more, and not once its
+deadline has passed (an attempt that starts as the deadline fires can still
+run). The SQLite runtime store answers it where the write transaction's
+`BEGIN IMMEDIATE` found the database busy for its whole busy wait of 60
+seconds, and its deadline is 120 seconds from the start of the write, so
+there the admission gets one further attempt: a database that is busy for
+60 to 120 seconds admits the input, and one that stays busy longer has the
+admission refused at the deadline as above. Resubmit the input with the same
+idempotency key, as for any admission past its deadline. A store that
+answers at once gets both further attempts; if the write still has not
+begun, the session needs a reload (`admission_commit`), as it does at once
+after any other failed admission write.
 
 Writes that no deadline covers still hold the session's gate until the store
 answers: registration, unregister, control writes, recovery, the runtime

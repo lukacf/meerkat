@@ -329,7 +329,19 @@ pub struct OperationSource {
 /// Typed mirror of [`meerkat_core::Provider`] for use inside DSL bridging
 /// types. Closed 5-variant enum; the seam carries the discriminant directly
 /// rather than a JSON-encoded string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum Provider {
     #[default]
     Anthropic,
@@ -348,7 +360,18 @@ pub enum Provider {
 /// transitions where slug validation has already happened at the
 /// boundary). Domain-side `AuthBindingRef` carries the typed atoms
 /// (`RealmId` / `BindingId` / `ProfileId`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct AuthBindingRef {
     pub realm_id: String,
     pub binding_id: String,
@@ -364,7 +387,18 @@ pub struct AuthBindingRef {
 /// at the persistence boundary (arbitrary provider-specific options), so it
 /// rides on a stable JSON-serialization field inside the DSL — never parsed
 /// back as a discriminant inside any guard or transition.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct SessionLlmIdentity {
     pub model: String,
     pub provider: Provider,
@@ -380,7 +414,18 @@ pub struct SessionLlmIdentity {
 /// Typed mirror of [`meerkat_core::SessionToolVisibilityState`] —
 /// structural projection using typed `ToolFilter` / `ToolVisibilityWitness`
 /// mirrors plus ordered name sets for deterministic Ord/Hash.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct SessionToolVisibilityState {
     pub capability_base_filter: ToolFilter,
     pub inherited_base_filter: ToolFilter,
@@ -398,7 +443,19 @@ pub struct SessionToolVisibilityState {
 /// Typed mirror of
 /// `meerkat_runtime::SessionLlmCapabilitySurface` - structural
 /// projection of the boolean capability matrix plus optional call timeout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct SessionLlmCapabilitySurface {
     pub supports_temperature: bool,
     pub supports_thinking: bool,
@@ -432,7 +489,18 @@ pub enum SessionLlmCapabilitySurfaceStatus {
 /// `meerkat_runtime::SessionToolVisibilityDelta` - structural
 /// projection using typed `ToolFilter` mirrors plus the two boolean change
 /// flags. Replaces the former `format!("{id:?}")` Debug-stringified wrapper.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct SessionToolVisibilityDelta {
     pub previous_capability_base_filter: ToolFilter,
     pub current_capability_base_filter: ToolFilter,
@@ -9795,6 +9863,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             },
             // The answer to `ClassifyCompletionNoticeOwed`.
             CompletionNoticeOwedClassified { owed: bool },
+            // A user turn start took the place of a turn the channel still
+            // recorded as open, and that held turn's interaction was
+            // abandoned (`ObserveLiveProviderTurnStartedOverHeldTurn`, the
+            // only arm that emits it, beside `LiveProviderTurnStarted`). It
+            // names the turn that started; the held interaction is in
+            // `live_abandoned_interactions`. At the end of the list, so no
+            // published effect moves.
+            LiveHeldProviderTurnAbandoned {
+                channel_id: String,
+                superseding_interaction_id: String,
+                superseding_provider_turn_ref: String,
+            },
         }
 
         // =====================================================================
@@ -10107,6 +10187,9 @@ macro_rules! meerkat_catalog_machine_dsl {
         // answer from its own transition.
         disposition InputAcknowledgeResolved => local seam SurfaceResultAlignment,
         disposition CompletionNoticeOwedClassified => local seam SurfaceResultAlignment,
+        // The runtime's turn-start observation reads it from its own
+        // transition, as it reads `LiveProviderTurnStarted`.
+        disposition LiveHeldProviderTurnAbandoned => local seam OwnerRealizationOnly,
 
         // =====================================================================
         // Helpers
@@ -35041,6 +35124,107 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // A provider holds one user turn open per channel. The start of a
+        // fresh turn on a channel that still records another turn open says
+        // that the held turn has ended, although its end never reached this
+        // machine: an end told while the runtime is stopped is refused, and
+        // nothing tells it again. This arm takes the new start and abandons
+        // the held turn's interaction. Abandoned, not finished: no assistant
+        // answer is awaited for it. The held turn's own end, arriving late,
+        // is refused by `provider_turn_is_exact`, and a replayed start of the
+        // held turn is no fresh turn (`interaction_unique`).
+        //
+        // Two states stay refused as before. A held turn whose interaction
+        // carries a delegation is not superseded: abandoning that
+        // interaction would cancel or leave behind work the user asked for
+        // (`AbandonLiveInteractionWithDelegationCancellation` decides the
+        // first), which a turn start does not decide. And an interaction
+        // other than the held turn's own that is active on the channel is
+        // not this arm's to replace; the invariant
+        // `live_provider_turn_occupancy_has_exact_interaction` excludes that
+        // state, and the guards on the held turn's interaction restate it
+        // here so that the arm reads no absent value on its own terms.
+        //
+        // Exclusive with `ObserveLiveProviderTurnStarted` on
+        // `live_provider_turn_by_channel.contains_key(channel_id)`.
+        transition ObserveLiveProviderTurnStartedOverHeldTurn {
+            per_phase [Idle, Attached, Running]
+            on input ObserveLiveProviderTurnStarted {
+                channel_id, runtime_id, fence_token, generation,
+                interaction_id, provider_turn_ref
+            }
+            guard "identities_present" { interaction_id != "" && provider_turn_ref != "" }
+            guard "runtime_binding_matches" {
+                self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
+            }
+            guard "fence_binding_matches" {
+                self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
+            }
+            guard "generation_binding_matches" {
+                self.live_execution_generation_by_channel.get_copied(channel_id) == Some(generation)
+            }
+            guard "interaction_unique" {
+                !self.live_interaction_channel_by_id.contains_key(interaction_id)
+                && !self.live_abandoned_interactions.contains(interaction_id)
+                && !self.live_provider_interaction_by_turn.contains_key(provider_turn_ref)
+                && !self.live_provider_turn_channel_by_ref.contains_key(provider_turn_ref)
+            }
+            guard "channel_holds_a_provider_turn" {
+                self.live_provider_turn_by_channel.contains_key(channel_id)
+            }
+            guard "held_turn_has_an_interaction" {
+                self.live_provider_interaction_by_turn.contains_key(
+                    self.live_provider_turn_by_channel.get_cloned(channel_id).get("value"))
+            }
+            guard "no_other_interaction_is_active" {
+                !self.live_active_interaction_by_channel.contains_key(channel_id)
+                || self.live_active_interaction_by_channel.get_cloned(channel_id)
+                    == self.live_provider_interaction_by_turn.get_cloned(
+                        self.live_provider_turn_by_channel.get_cloned(channel_id).get("value"))
+            }
+            guard "held_interaction_has_no_delegation" {
+                !self.live_delegation_operation_by_interaction.contains_key(
+                    self.live_provider_interaction_by_turn.get_cloned(
+                        self.live_provider_turn_by_channel.get_cloned(channel_id).get("value")).get("value"))
+            }
+            update {
+                // First, while the channel still names the held turn.
+                self.live_abandoned_interactions.insert(
+                    self.live_provider_interaction_by_turn.get_cloned(
+                        self.live_provider_turn_by_channel.get_cloned(channel_id).get("value")).get("value")
+                );
+                if self.live_result_delivery_operation_by_channel.contains_key(channel_id) {
+                    self.live_result_speech_suppressed_operations.insert(
+                        self.live_result_delivery_operation_by_channel
+                            .get_cloned(channel_id).get("value")
+                    );
+                }
+                self.live_interaction_channel_by_id.insert(interaction_id, channel_id);
+                self.live_active_interaction_by_channel.insert(channel_id, interaction_id);
+                self.live_awaiting_assistant_interaction_by_channel.remove(channel_id);
+                self.live_provider_turn_by_channel.insert(channel_id, provider_turn_ref);
+                self.live_provider_interaction_by_turn.insert(provider_turn_ref, interaction_id);
+                self.live_provider_turn_channel_by_ref.insert(provider_turn_ref, channel_id);
+                if !self.live_conversation_started_channels.contains_key(channel_id) {
+                    self.live_conversation_started_channels.insert(
+                        channel_id,
+                        LiveConversationStartCause::UserTurn
+                    );
+                }
+            }
+            to Idle
+            emit LiveProviderTurnStarted {
+                channel_id: channel_id,
+                interaction_id: interaction_id,
+                provider_turn_ref: provider_turn_ref
+            }
+            emit LiveHeldProviderTurnAbandoned {
+                channel_id: channel_id,
+                superseding_interaction_id: interaction_id,
+                superseding_provider_turn_ref: provider_turn_ref
+            }
+        }
+
         // Prefer an exact awaiting foreground interaction. Without one, typed
         // provider output owns a fresh assistant-only interaction; neither a
         // user turn nor causal context-consumption evidence is invented.
@@ -35397,6 +35581,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_delegation_interaction_by_operation.get_cloned(operation_id) == Some(interaction_id)
                 && self.live_delegation_provider_turn_by_operation.get_cloned(operation_id) == Some(provider_turn_correlation)
             }
+            guard "interaction_not_abandoned" { !self.live_abandoned_interactions.contains(interaction_id) }
             guard "canonical_final_transcript_confirmed" {
                 self.live_delegation_reconciliation_by_operation.get_copied(operation_id)
                     == Some(LiveDelegationReconciliation::Confirmed)

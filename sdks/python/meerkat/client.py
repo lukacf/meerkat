@@ -49,7 +49,13 @@ else:
 from . import _release_archive, _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
-from .events import RealtimeMessageOrigin, Usage, _parse_usage
+from .events import (
+    RealtimeMessageOrigin,
+    Usage,
+    _parse_skill_key,
+    _parse_skill_resolution_failure_reason,
+    _parse_usage,
+)
 from .guidance import SessionGuidanceStatus, parse_session_guidance_status
 from .instructions import (
     InstructionTarget,
@@ -232,6 +238,7 @@ from .generated.types import (
     WireMemberLaunchMode,
     WireMemberProgressSnapshot,
     WireMobBackendKind,
+    WireMobKickoffNotices,
     WireMobProfile,
     WireMobRuntimeMode,
     WireProjectionProvenance,
@@ -371,6 +378,7 @@ from .types import (
     SessionTranscriptRewriteResult,
     SkillQuarantineDiagnostic,
     SkillRef,
+    SkillResolutionFailure,
     SkillRuntimeDiagnostics,
     SourceHealthSnapshot,
     StoredMobProfile,
@@ -988,6 +996,57 @@ def _literal_values(literal_type: Any) -> frozenset[Any]:
     for member in get_args(literal_type):
         values |= _literal_values(member)
     return frozenset(values)
+
+
+# The vocabularies the history validators accept for system notices and user
+# rows. They are written out so the validators read as the contract, and
+# tests/test_system_notice_vocabulary.py holds each equal to the generated
+# vocabulary (SystemNoticeKind, the type tags of SystemNoticeBlock,
+# SystemNoticeDirection, the kind tags of WireTranscriptSource, WireStopReason,
+# TranscriptUserRole), so a value Core adds fails that test until it is added
+# here.
+_SYSTEM_NOTICE_KINDS: frozenset[str] = frozenset({
+    "generic",
+    "comms",
+    "external_event",
+    "mcp_pending",
+    "mcp",
+    "background_job",
+    "tool_scope",
+    "tool_scope_warning",
+    "auth_reauth_required",
+    "tool_process_recovery",
+})
+_SYSTEM_NOTICE_BLOCK_TYPES: frozenset[str] = frozenset({
+    "comms",
+    "external_event",
+    "tool_config",
+    "mcp",
+    "background_job",
+    "auth",
+    "runtime_notice",
+    "tool_process_interrupted",
+    "fork_boundary",
+    "unknown",
+})
+_SYSTEM_NOTICE_DIRECTIONS: frozenset[str] = frozenset({"incoming", "outgoing", "internal"})
+_TRANSCRIPT_SOURCE_KINDS: frozenset[str] = frozenset({"spoken", "spoken_unmeasured", "unknown"})
+_WIRE_STOP_REASONS: frozenset[str] = frozenset({
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "content_filter",
+    "cancelled",
+    "refusal",
+    "pause_turn",
+    "context_window_exceeded",
+})
+_TRANSCRIPT_USER_ROLES: frozenset[str] = frozenset({
+    "conversational",
+    "compaction_summary",
+    "injected_context",
+})
 
 
 # `delivery` on every peer `comms/send` receipt is the generated
@@ -4397,7 +4456,18 @@ class MeerkatClient:
         override_profile: WireMobProfile | dict[str, Any] | None = None,
         model_override: str | None = None,
         auth_binding: WireAuthBindingRef | dict[str, str] | None = None,
+        kickoff_notices: WireMobKickoffNotices | None = None,
     ) -> MobSpawnResult:
+        """Spawn a member of a mob.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers: ``"wired_peers"`` (what a spawn that
+        leaves it ``None`` does, as before) or ``"off"``. With ``"off"`` no
+        peer is sent a kickoff notice; the first message is still recorded
+        with the membership and run once, and the member's own status holds
+        the kickoff's phase. A server older than this member refuses a
+        request that states it.
+        """
         params: dict[str, Any] = {
             "mob_id": mob_id,
             "profile": profile,
@@ -4420,6 +4490,7 @@ class MeerkatClient:
             "override_profile": override_profile,
             "model_override": model_override,
             "auth_binding": auth_binding,
+            "kickoff_notices": kickoff_notices,
         }.items():
             if value is not None:
                 params[key] = _wire_value(value)
@@ -7091,7 +7162,9 @@ class MeerkatClient:
     ) -> dict[str, Any]:
         """Declarative reconcile: converge roster to the desired spec list.
 
-        Wraps `mob/reconcile`.
+        Wraps `mob/reconcile`. A mob that does not run (stopped, completed
+        or destroyed) refuses it with an error, as it refuses a spawn, and
+        spawns or retires nothing; resume a stopped mob first.
         """
         params: dict[str, Any] = {"mob_id": mob_id, "desired": desired}
         if options is not None:
@@ -8362,16 +8435,7 @@ class MeerkatClient:
     def _validate_system_notice_block(raw: Any, context: str) -> None:
         block = MeerkatClient._require_dict(raw, "system notice block", context)
         block_type = MeerkatClient._require_string_field(block, "type", context)
-        if block_type not in {
-            "comms",
-            "external_event",
-            "tool_config",
-            "mcp",
-            "background_job",
-            "auth",
-            "runtime_notice",
-            "unknown",
-        }:
+        if block_type not in _SYSTEM_NOTICE_BLOCK_TYPES:
             raise MeerkatError(
                 "INVALID_RESPONSE",
                 f"{context}: unsupported system-notice block {block_type!r}",
@@ -8398,7 +8462,7 @@ class MeerkatClient:
                 "direction",
                 context,
             )
-            if direction not in {"incoming", "outgoing", "internal"}:
+            if direction not in _SYSTEM_NOTICE_DIRECTIONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported comms direction {direction!r}",
@@ -8502,6 +8566,24 @@ class MeerkatClient:
             MeerkatClient._require_present_string_field(block, "category", context)
             MeerkatClient._validate_nullable_response_string(block, "detail", context)
             validate_content()
+        elif block_type == "tool_process_interrupted":
+            MeerkatClient._require_present_string_field(block, "run_id", context)
+            MeerkatClient._validate_nullable_response_string(block, "tool_call_id", context)
+            # Core decodes a variant it does not know as unknown, so only the
+            # tag is required here: a newer kind is not a malformed row.
+            for field in ("spawner", "cessation", "disposition"):
+                tagged = MeerkatClient._require_dict(
+                    block.get(field), field, f"{context}: {field}"
+                )
+                MeerkatClient._require_string_field(tagged, "kind", f"{context}: {field}")
+        elif block_type == "fork_boundary":
+            for field in ("child_session_id", "summary"):
+                MeerkatClient._require_present_string_field(block, field, context)
+            for field in ("fork", "source_system_prompt"):
+                MeerkatClient._require_string_field(block, field, context)
+            MeerkatClient._require_dict(block.get("source"), "source", f"{context}: source")
+            tools = MeerkatClient._require_dict(block.get("tools"), "tools", f"{context}: tools")
+            MeerkatClient._require_string_field(tools, "comparison", f"{context}: tools")
         else:
             MeerkatClient._validate_nullable_response_string(block, "summary", context)
 
@@ -8688,7 +8770,7 @@ class MeerkatClient:
                     "debug",
                     f"{data_context}: source",
                 )
-            elif source_kind != "spoken":
+            elif source_kind not in _TRANSCRIPT_SOURCE_KINDS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript source {source_kind!r}",
@@ -8804,17 +8886,7 @@ class MeerkatClient:
             MeerkatClient._require_present_string_field(row, "content", context)
         elif role == "system_notice":
             kind = MeerkatClient._require_string_field(row, "kind", context)
-            if kind not in {
-                "generic",
-                "comms",
-                "external_event",
-                "mcp_pending",
-                "mcp",
-                "background_job",
-                "tool_scope",
-                "tool_scope_warning",
-                "auth_reauth_required",
-            }:
+            if kind not in _SYSTEM_NOTICE_KINDS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported system-notice kind {kind!r}",
@@ -8850,12 +8922,12 @@ class MeerkatClient:
                     "INVALID_RESPONSE",
                     f"{context}: content must be a string or block list",
                 )
-            transcript_role = row.get("transcript_role")
-            if transcript_role is not None and transcript_role not in {
-                "conversational",
-                "compaction_summary",
-                "injected_context",
-            }:
+            transcript_role = None
+            if row.get("transcript_role") is not None:
+                transcript_role = MeerkatClient._require_string_field(
+                    row, "transcript_role", context
+                )
+            if transcript_role is not None and transcript_role not in _TRANSCRIPT_USER_ROLES:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript_role {transcript_role!r}",
@@ -8877,22 +8949,14 @@ class MeerkatClient:
                     block,
                     f"{context}: blocks[{index}]",
                 )
-            stop_reason = MeerkatClient._require_string_field(
-                row,
-                "stop_reason",
-                context,
-            )
-            if stop_reason not in {
-                "end_turn",
-                "tool_use",
-                "max_tokens",
-                "stop_sequence",
-                "content_filter",
-                "cancelled",
-                "refusal",
-                "pause_turn",
-                "context_window_exceeded",
-            }:
+            # A nonterminal snapshot (a voice turn still speaking) carries no
+            # stop reason; the wire type has it optional.
+            stop_reason = None
+            if row.get("stop_reason") is not None:
+                stop_reason = MeerkatClient._require_string_field(
+                    row, "stop_reason", context
+                )
+            if stop_reason is not None and stop_reason not in _WIRE_STOP_REASONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported stop_reason {stop_reason!r}",
@@ -9065,6 +9129,14 @@ class MeerkatClient:
                 "tracked_input_cancel",
                 context,
             )
+        # A host that declared nothing leaves the member out.
+        member_work_orders = False
+        if "member_work_orders" in capabilities:
+            member_work_orders = MeerkatClient._require_bool_field(
+                capabilities,
+                "member_work_orders",
+                context,
+            )
         return WireHostCapabilityFlags(
             approval_forwarding=MeerkatClient._require_bool_field(
                 capabilities,
@@ -9100,6 +9172,7 @@ class MeerkatClient:
             protocol_max=protocol_max,
             protocol_min=protocol_min,
             live_endpoint=live_endpoint,
+            member_work_orders=member_work_orders,
             resolvable_providers=resolvable_providers,
             tracked_input_cancel=tracked_input_cancel,
         )
@@ -10315,7 +10388,40 @@ class MeerkatClient:
             skill_diagnostics=MeerkatClient._parse_skill_diagnostics(
                 data.get("skill_diagnostics")
             ),
+            skill_resolution_failures=MeerkatClient._parse_skill_resolution_failures(
+                data.get("skill_resolution_failures"), context
+            ),
         )
+
+    @staticmethod
+    def _parse_skill_resolution_failures(
+        raw: Any, context: str
+    ) -> list[SkillResolutionFailure] | None:
+        """The skills an answer says its session's build left out.
+
+        The answer names them in ``skill_resolution_failures``, beside the
+        run result, on a call that did not take the turn's events.  ``None``
+        when the answer has no such member: nothing was reported.
+        """
+        if raw is None:
+            return None
+        rows = MeerkatClient._require_list_field(
+            {"skill_resolution_failures": raw}, "skill_resolution_failures", context
+        )
+        failures: list[SkillResolutionFailure] = []
+        for index, row in enumerate(rows):
+            entry = MeerkatClient._require_dict(
+                row, f"skill_resolution_failures[{index}]", context
+            )
+            # The two members of the `skill_resolution_failed` event, read
+            # as the event's own parser reads them.
+            failures.append(
+                SkillResolutionFailure(
+                    skill_key=_parse_skill_key(entry.get("skill_key")),
+                    reason=_parse_skill_resolution_failure_reason(entry.get("reason")),
+                )
+            )
+        return failures or None
 
     @staticmethod
     def _parse_session_history(data: Any) -> SessionHistory:

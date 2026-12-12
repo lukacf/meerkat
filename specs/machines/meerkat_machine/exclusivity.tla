@@ -10899,6 +10899,42 @@ GuardEnabled_ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence
     /\ (~((interaction_id \in DOMAIN live_interaction_channel_by_id)) /\ ~((interaction_id \in live_abandoned_interactions)) /\ ~((provider_turn_ref \in DOMAIN live_provider_interaction_by_turn)) /\ ~((provider_turn_ref \in DOMAIN live_provider_turn_channel_by_ref)))
     /\ (~((channel_id \in DOMAIN live_provider_turn_by_channel)) /\ ~((channel_id \in DOMAIN live_active_interaction_by_channel)))
 
+GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ phase = "Idle"
+    /\ ((interaction_id # "") /\ (provider_turn_ref # ""))
+    /\ ((IF (channel_id \in DOMAIN live_execution_runtime_id_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_runtime_id_by_channel THEN live_execution_runtime_id_by_channel[channel_id] ELSE "None")) ELSE None) = Some(runtime_id))
+    /\ ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation))
+    /\ (~((interaction_id \in DOMAIN live_interaction_channel_by_id)) /\ ~((interaction_id \in live_abandoned_interactions)) /\ ~((provider_turn_ref \in DOMAIN live_provider_interaction_by_turn)) /\ ~((provider_turn_ref \in DOMAIN live_provider_turn_channel_by_ref)))
+    /\ (channel_id \in DOMAIN live_provider_turn_by_channel)
+    /\ ((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn))
+    /\ ((IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE (channel_id \in DOMAIN live_provider_turn_by_channel)) /\ (IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_active_interaction_by_channel) THEN Some((IF channel_id \in DOMAIN live_active_interaction_by_channel THEN live_active_interaction_by_channel[channel_id] ELSE "None")) ELSE None) = (IF ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn) THEN Some((IF (live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn THEN live_provider_interaction_by_turn[(live_provider_turn_by_channel)[channel_id]] ELSE "None")) ELSE None))))
+    /\ (((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn)) /\ ~(((live_provider_interaction_by_turn)[(live_provider_turn_by_channel)[channel_id]] \in DOMAIN live_delegation_operation_by_interaction)))
+
+GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ phase = "Attached"
+    /\ ((interaction_id # "") /\ (provider_turn_ref # ""))
+    /\ ((IF (channel_id \in DOMAIN live_execution_runtime_id_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_runtime_id_by_channel THEN live_execution_runtime_id_by_channel[channel_id] ELSE "None")) ELSE None) = Some(runtime_id))
+    /\ ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation))
+    /\ (~((interaction_id \in DOMAIN live_interaction_channel_by_id)) /\ ~((interaction_id \in live_abandoned_interactions)) /\ ~((provider_turn_ref \in DOMAIN live_provider_interaction_by_turn)) /\ ~((provider_turn_ref \in DOMAIN live_provider_turn_channel_by_ref)))
+    /\ (channel_id \in DOMAIN live_provider_turn_by_channel)
+    /\ ((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn))
+    /\ ((IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE (channel_id \in DOMAIN live_provider_turn_by_channel)) /\ (IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_active_interaction_by_channel) THEN Some((IF channel_id \in DOMAIN live_active_interaction_by_channel THEN live_active_interaction_by_channel[channel_id] ELSE "None")) ELSE None) = (IF ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn) THEN Some((IF (live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn THEN live_provider_interaction_by_turn[(live_provider_turn_by_channel)[channel_id]] ELSE "None")) ELSE None))))
+    /\ (((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn)) /\ ~(((live_provider_interaction_by_turn)[(live_provider_turn_by_channel)[channel_id]] \in DOMAIN live_delegation_operation_by_interaction)))
+
+GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ phase = "Running"
+    /\ ((interaction_id # "") /\ (provider_turn_ref # ""))
+    /\ ((IF (channel_id \in DOMAIN live_execution_runtime_id_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_runtime_id_by_channel THEN live_execution_runtime_id_by_channel[channel_id] ELSE "None")) ELSE None) = Some(runtime_id))
+    /\ ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation))
+    /\ (~((interaction_id \in DOMAIN live_interaction_channel_by_id)) /\ ~((interaction_id \in live_abandoned_interactions)) /\ ~((provider_turn_ref \in DOMAIN live_provider_interaction_by_turn)) /\ ~((provider_turn_ref \in DOMAIN live_provider_turn_channel_by_ref)))
+    /\ (channel_id \in DOMAIN live_provider_turn_by_channel)
+    /\ ((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn))
+    /\ ((IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE (channel_id \in DOMAIN live_provider_turn_by_channel)) /\ (IF ~((channel_id \in DOMAIN live_active_interaction_by_channel)) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_active_interaction_by_channel) THEN Some((IF channel_id \in DOMAIN live_active_interaction_by_channel THEN live_active_interaction_by_channel[channel_id] ELSE "None")) ELSE None) = (IF ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn) THEN Some((IF (live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn THEN live_provider_interaction_by_turn[(live_provider_turn_by_channel)[channel_id]] ELSE "None")) ELSE None))))
+    /\ (((channel_id \in DOMAIN live_provider_turn_by_channel) /\ ((live_provider_turn_by_channel)[channel_id] \in DOMAIN live_provider_interaction_by_turn)) /\ ~(((live_provider_interaction_by_turn)[(live_provider_turn_by_channel)[channel_id]] \in DOMAIN live_delegation_operation_by_interaction)))
+
 GuardEnabled_ObserveLiveAssistantTurnStartedIdle(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id) ==
     /\ phase = "Idle"
     /\ (assistant_turn_ref # "")
@@ -11062,6 +11098,7 @@ GuardEnabled_AuthorizeLiveDelegationWorkerStartIdle(channel_id, runtime_id, fenc
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (((IF (interaction_id \in DOMAIN live_interaction_channel_by_id) THEN Some((IF interaction_id \in DOMAIN live_interaction_channel_by_id THEN live_interaction_channel_by_id[interaction_id] ELSE "None")) ELSE None) = Some(channel_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_interaction_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_interaction_by_operation THEN live_delegation_interaction_by_operation[operation_id] ELSE "None")) ELSE None) = Some(interaction_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_provider_turn_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_provider_turn_by_operation THEN live_delegation_provider_turn_by_operation[operation_id] ELSE "None")) ELSE None) = Some(provider_turn_correlation)))
+    /\ ~((interaction_id \in live_abandoned_interactions))
     /\ ((IF (operation_id \in DOMAIN live_delegation_reconciliation_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_reconciliation_by_operation THEN live_delegation_reconciliation_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Confirmed"))
     /\ (~((operation_id \in DOMAIN live_delegation_worker_identity_by_operation)) /\ ~((operation_id \in DOMAIN live_delegation_worker_phase_by_operation)))
     /\ ((IF (operation_id \in DOMAIN live_delegation_schedule_state_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_schedule_state_by_operation THEN live_delegation_schedule_state_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Created"))
@@ -11074,6 +11111,7 @@ GuardEnabled_AuthorizeLiveDelegationWorkerStartAttached(channel_id, runtime_id, 
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (((IF (interaction_id \in DOMAIN live_interaction_channel_by_id) THEN Some((IF interaction_id \in DOMAIN live_interaction_channel_by_id THEN live_interaction_channel_by_id[interaction_id] ELSE "None")) ELSE None) = Some(channel_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_interaction_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_interaction_by_operation THEN live_delegation_interaction_by_operation[operation_id] ELSE "None")) ELSE None) = Some(interaction_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_provider_turn_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_provider_turn_by_operation THEN live_delegation_provider_turn_by_operation[operation_id] ELSE "None")) ELSE None) = Some(provider_turn_correlation)))
+    /\ ~((interaction_id \in live_abandoned_interactions))
     /\ ((IF (operation_id \in DOMAIN live_delegation_reconciliation_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_reconciliation_by_operation THEN live_delegation_reconciliation_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Confirmed"))
     /\ (~((operation_id \in DOMAIN live_delegation_worker_identity_by_operation)) /\ ~((operation_id \in DOMAIN live_delegation_worker_phase_by_operation)))
     /\ ((IF (operation_id \in DOMAIN live_delegation_schedule_state_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_schedule_state_by_operation THEN live_delegation_schedule_state_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Created"))
@@ -11086,6 +11124,7 @@ GuardEnabled_AuthorizeLiveDelegationWorkerStartRunning(channel_id, runtime_id, f
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_fence_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_fence_by_channel THEN live_execution_fence_by_channel[channel_id] ELSE "None")) ELSE None) = Some(fence_token)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (IF ((IF (channel_id \in DOMAIN live_execution_generation_by_channel) THEN Some((IF channel_id \in DOMAIN live_execution_generation_by_channel THEN live_execution_generation_by_channel[channel_id] ELSE "None")) ELSE None) = Some(generation)) THEN TRUE ELSE (~((channel_id \in DOMAIN live_execution_runtime_id_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_fence_by_channel)) /\ ~((channel_id \in DOMAIN live_execution_generation_by_channel)) /\ (session_id # None) /\ ((IF (operation_id \in DOMAIN live_delegation_channel_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_channel_by_operation THEN live_delegation_channel_by_operation[operation_id] ELSE "None")) ELSE None) = Some(channel_id))))
     /\ (((IF (interaction_id \in DOMAIN live_interaction_channel_by_id) THEN Some((IF interaction_id \in DOMAIN live_interaction_channel_by_id THEN live_interaction_channel_by_id[interaction_id] ELSE "None")) ELSE None) = Some(channel_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_interaction_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_interaction_by_operation THEN live_delegation_interaction_by_operation[operation_id] ELSE "None")) ELSE None) = Some(interaction_id)) /\ ((IF (operation_id \in DOMAIN live_delegation_provider_turn_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_provider_turn_by_operation THEN live_delegation_provider_turn_by_operation[operation_id] ELSE "None")) ELSE None) = Some(provider_turn_correlation)))
+    /\ ~((interaction_id \in live_abandoned_interactions))
     /\ ((IF (operation_id \in DOMAIN live_delegation_reconciliation_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_reconciliation_by_operation THEN live_delegation_reconciliation_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Confirmed"))
     /\ (~((operation_id \in DOMAIN live_delegation_worker_identity_by_operation)) /\ ~((operation_id \in DOMAIN live_delegation_worker_phase_by_operation)))
     /\ ((IF (operation_id \in DOMAIN live_delegation_schedule_state_by_operation) THEN Some((IF operation_id \in DOMAIN live_delegation_schedule_state_by_operation THEN live_delegation_schedule_state_by_operation[operation_id] ELSE "None")) ELSE None) = Some("Created"))
@@ -31973,16 +32012,52 @@ Checked_BindLiveExecutionChannelRunning(arg_session_id, channel_id, runtime_id, 
     /\ ambiguous_transition' = FALSE
 
 Checked_ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
-    /\ ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
-    /\ ambiguous_transition' = FALSE
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
 
 Checked_ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
-    /\ ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
-    /\ ambiguous_transition' = FALSE
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
 
 Checked_ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
-    /\ ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
-    /\ ambiguous_transition' = FALSE
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
+
+Checked_ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref) ==
+    /\ GuardEnabled_ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    /\ IF ((GuardEnabled_ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+            /\ ambiguous_transition' = FALSE
 
 Checked_ObserveLiveAssistantTurnStartedIdle(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id) ==
     /\ ObserveLiveAssistantTurnStartedIdle(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id)
@@ -43978,6 +44053,9 @@ ExclusivityNext ==
     \/ (phase = "Idle") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
     \/ (phase = "Attached") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
     \/ (phase = "Running") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    \/ (phase = "Idle") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedOverHeldTurnIdle(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    \/ (phase = "Attached") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedOverHeldTurnAttached(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+    \/ (phase = "Running") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E interaction_id \in StringValues : \E provider_turn_ref \in StringValues : Checked_ObserveLiveProviderTurnStartedOverHeldTurnRunning(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
     \/ (phase = "Idle") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E assistant_turn_ref \in StringValues : \E candidate_interaction_id \in StringValues : Checked_ObserveLiveAssistantTurnStartedIdle(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id)
     \/ (phase = "Attached") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E assistant_turn_ref \in StringValues : \E candidate_interaction_id \in StringValues : Checked_ObserveLiveAssistantTurnStartedAttached(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id)
     \/ (phase = "Running") /\ \E channel_id \in StringValues : \E runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : \E generation \in GenerationValues : \E assistant_turn_ref \in StringValues : \E candidate_interaction_id \in StringValues : Checked_ObserveLiveAssistantTurnStartedRunning(channel_id, runtime_id, fence_token, generation, assistant_turn_ref, candidate_interaction_id)

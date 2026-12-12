@@ -978,6 +978,18 @@ pub struct SpiRealm {
     /// accepts any of them; a landed batch on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// What an adapter published of a scope's committed state for a reader
+    /// that does not take the scope ([`Self::publish_committed_view`]), by
+    /// scope. An entry is taken out wherever the scope's committed state
+    /// changes or stops being known: at every adopted batch, at every
+    /// poison, at a quarantine, and when the adapter drops the scope's body
+    /// from memory. The loss of the realm takes every entry out.
+    committed_views: StdMutex<HashMap<ScopeId, Arc<dyn Any + Send + Sync>>>,
+    /// Told whenever a view is published, and whenever a scope, or the
+    /// realm, starts to refuse its calls
+    /// ([`Self::committed_view_published`]): a read that waits for a scope
+    /// listens, and looks at the scope's view and at its refusal again.
+    view_published: tokio::sync::Notify,
     /// Which calls wait for a scope's cell or for an adapter's gate, and how
     /// those locks are let go ([`super::handoff`]).
     handoff: HandoffRecord,
@@ -1298,6 +1310,8 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            committed_views: StdMutex::new(HashMap::new()),
+            view_published: tokio::sync::Notify::new(),
             handoff: HandoffRecord::default(),
             listed: StdMutex::new(HashMap::new()),
             claimed: StdMutex::new(HashMap::new()),
@@ -1415,6 +1429,31 @@ impl SpiRealm {
         let fence = lock(&self.writer_fence);
         let state = fence.machine.state();
         state.poisoned_scopes.contains_key(&key) || state.quarantined_keys.contains(&key)
+    }
+
+    /// The refusal a call on the scope `id` answers while the scope is
+    /// poisoned or quarantined, read from the writer fence's record without
+    /// the scope's lock; `None` for a scope that takes calls. For a reader
+    /// that finds the scope taken and must not wait for the call that has
+    /// it: what the scope refuses with does not depend on that call. A
+    /// poisoned scope's refusal is the one [`Self::check_scope`] answers
+    /// under the lock. A quarantined scope's names every conflicted
+    /// incarnation as that one does, and not the live incarnation, which
+    /// only the scope's own state names.
+    pub(crate) fn scope_refusal(&self, id: &ScopeId) -> Option<SpiError> {
+        let key = codec::scope_key(id.family.tag, &id.key);
+        let classification = lock(&self.writer_fence).classification(&key, None);
+        match classification {
+            Classification::Usable => None,
+            Classification::Poisoned(cause) => Some(SpiError::ScopePoisoned {
+                scope: id.to_string(),
+                cause,
+            }),
+            Classification::Quarantined(cause) => Some(SpiError::ScopeQuarantined {
+                scope: id.to_string(),
+                cause,
+            }),
+        }
     }
 
     /// Every poisoned scope, in scope order, with its cause. A scope stays
@@ -1712,13 +1751,26 @@ impl SpiRealm {
         *lock(&self.lease_start)
     }
 
-    /// Apply `input` to the writer fence; see [`WriterFence::apply`].
+    /// Apply `input` to the writer fence; see [`WriterFence::apply`]. An
+    /// input that loses the realm takes every committed view out and wakes
+    /// the reads that wait: from then on every call refuses, and no reader
+    /// is told a scope's state.
     fn apply_fence(
         &self,
         input: FenceInput,
         loss: impl FnOnce(WriterFenceLostCause) -> String,
     ) -> Vec<FenceEffect> {
-        lock(&self.writer_fence).apply(input, loss)
+        let effects = lock(&self.writer_fence).apply(input, loss);
+        if effects
+            .iter()
+            .any(|effect| matches!(effect, FenceEffect::RealmLost { .. }))
+        {
+            // The writer fence's lock is let go: the views' lock is never
+            // held with it.
+            lock(&self.committed_views).clear();
+            self.view_published.notify_waiters();
+        }
+        effects
     }
 
     /// The refusal of a call once the realm is lost: its recorded cause.
@@ -2471,6 +2523,9 @@ impl SpiRealm {
     /// once the realm is lost, changes nothing (every call already refuses
     /// with the realm's cause after a loss).
     pub(crate) fn poison_scope(&self, state: &mut ScopeState, cause: ScopePoisonCause, text: &str) {
+        // Memory may differ from the host from here on, whatever the fence
+        // records: no reader is told the scope's state without its lock.
+        self.drop_committed_view(&state.id);
         if state.classification != Classification::Usable {
             return;
         }
@@ -2518,6 +2573,9 @@ impl SpiRealm {
             }
         }
         state.classification = classification;
+        // The writer fence has the refusal on record: a read that waits for
+        // this scope is woken to answer it, whoever holds the scope.
+        self.view_published.notify_waiters();
     }
 
     /// Renew once per renew interval while the writer runs. A failed renew
@@ -2896,6 +2954,77 @@ impl SpiRealm {
         cell
     }
 
+    /// Publish `view` as what the committed state of `state`'s scope answers
+    /// a reader that does not take the scope.
+    ///
+    /// The caller holds the scope's lock (`state`), at a moment when the
+    /// adapter's memory of the scope is its committed state: a batch was
+    /// just adopted, or no call has changed memory since the lock was
+    /// taken. What the view holds is the adapter's: of a scope whose body
+    /// is still on the host it publishes only what its memory holds without
+    /// the body. Nothing is published for a scope that refuses its calls,
+    /// and nothing once the realm is lost.
+    ///
+    /// The realm takes the view out again wherever that state changes or
+    /// stops being known (an adopted batch, a poison, a quarantine, the
+    /// loss of the realm), and the adapter where its memory of the scope
+    /// goes away ([`Self::withdraw_committed_view`]). A view a reader finds
+    /// is therefore the scope's committed state, and a scope without one is
+    /// read under its lock.
+    pub(crate) fn publish_committed_view(
+        &self,
+        state: &ScopeState,
+        view: Arc<dyn Any + Send + Sync>,
+    ) {
+        if state.classification != Classification::Usable {
+            return;
+        }
+        {
+            let mut views = lock(&self.committed_views);
+            // Asked under the views' lock. The loss of the realm clears the
+            // views after the writer fence has recorded it, so a view
+            // published around that moment is either refused here or
+            // cleared there: none outlives the loss.
+            if lock(&self.writer_fence).phase() == FencePhase::Lost {
+                return;
+            }
+            views.insert(state.id.clone(), view);
+        }
+        self.view_published.notify_waiters();
+    }
+
+    /// Told at the next view any scope of the realm gets
+    /// ([`Self::publish_committed_view`]), and when a scope, or the realm,
+    /// starts to refuse its calls. A read that waits for a scope creates
+    /// this before it looks at the scope's view and at its refusal, so that
+    /// a view published, or a refusal recorded, in between still wakes it.
+    pub(crate) fn committed_view_published(&self) -> tokio::sync::futures::Notified<'_> {
+        self.view_published.notified()
+    }
+
+    /// The view published for the scope `id`
+    /// ([`Self::publish_committed_view`]), when it has one now.
+    pub(crate) fn committed_view(&self, id: &ScopeId) -> Option<Arc<dyn Any + Send + Sync>> {
+        lock(&self.committed_views).get(id).cloned()
+    }
+
+    /// Take out the view published for `state`'s scope, whose lock the
+    /// caller holds: the adapter's memory of the scope goes away.
+    pub(crate) fn withdraw_committed_view(&self, state: &ScopeState) {
+        self.drop_committed_view(&state.id);
+    }
+
+    fn drop_committed_view(&self, id: &ScopeId) {
+        lock(&self.committed_views).remove(id);
+    }
+
+    /// Take the view of the scope `id` out without its lock: a row's way to
+    /// a scope that has none while a call holds it.
+    #[cfg(test)]
+    pub(crate) fn drop_committed_view_for_test(&self, id: &ScopeId) {
+        self.drop_committed_view(id);
+    }
+
     /// The ids of every registered scope of a family, in key order.
     #[must_use]
     pub fn ids_of(&self, family: ScopeFamily) -> Vec<ScopeId> {
@@ -2917,7 +3046,8 @@ impl SpiRealm {
     /// A wait that lasts is reported with what the record says of the scope
     /// then: the store call that holds it, when that call gave its name
     /// (`Self::lock_scopes_for`), or that it was let go and is not taken
-    /// yet.
+    /// yet; and with the call that waits, or that it gave no name, as a
+    /// call through this function does.
     pub async fn lock_scopes(&self, ids: &[ScopeId]) -> Vec<ScopeGuard> {
         self.lock_scopes_as(None, ids).await
     }
@@ -2956,7 +3086,7 @@ impl SpiRealm {
             let guard = match self.handoff.try_or_queue_scope(id, &cell, call) {
                 Ok(guard) => guard,
                 Err(queued) => {
-                    let wait = ScopeWait::new(&self.handoff, id, &cell);
+                    let wait = ScopeWait::new(&self.handoff, id, &cell, call);
                     meerkat_core::slow_await::warn_if_slow(
                         &wait,
                         "host store: wait for a scope",
@@ -3188,6 +3318,7 @@ impl SpiRealm {
         conflicted: &ScopeRef,
         version: ScopeVersion,
     ) -> SpiError {
+        self.drop_committed_view(&state.id);
         let key = codec::scope_key(state.id.family.tag, &state.id.key);
         let own = state.name.as_ref() == Some(&conflicted.name);
         if !own {
@@ -3203,6 +3334,9 @@ impl SpiRealm {
             known.remove(&(conflicted.kind, conflicted.name.as_str().to_string()));
         }
         state.classification = lock(&self.writer_fence).classification(&key, state.name.as_ref());
+        // The writer fence has the refusal on record: a read that waits for
+        // this scope is woken to answer it.
+        self.view_published.notify_waiters();
         if recorded {
             tracing::error!(
                 scope = %state.id,
@@ -4045,6 +4179,10 @@ impl SpiRealm {
     }
 
     fn adopt(&self, state: &mut ScopeState, plan: ScopePlan) {
+        // The scope's committed state changes here: a view published of the
+        // earlier one is taken out before the scope's lock is let go, and
+        // the adapter publishes the new one under the same lock.
+        self.drop_committed_view(&state.id);
         if plan.delete {
             // The cell keeps its classification: only a usable scope
             // commits, and a delete leaves it usable.
@@ -4140,6 +4278,23 @@ impl ArmedScopes {
         debug_assert!(self.guards.is_empty(), "these scopes are locked already");
         let realm = Arc::clone(&self.realm);
         self.guards = realm.lock_scopes_for(call, ids).await;
+    }
+
+    /// Lock the scope `id` into these scopes for the store call `call`
+    /// ([`SpiRealm::lock_scopes_for`]), after the ones they hold: for an
+    /// adapter that deals with each scope as soon as it has it, before it
+    /// waits for the next. The caller asks for its scopes in [`ScopeId`]
+    /// order, each once, which is what keeps two calls from waiting for
+    /// each other. A call dropped in the wait lets go what it holds as a
+    /// release does.
+    pub(crate) async fn lock_next_for(&mut self, call: &'static str, id: &ScopeId) {
+        debug_assert!(
+            self.guards.last().is_none_or(|held| held.id() < id),
+            "scopes are locked in their order, each once"
+        );
+        let realm = Arc::clone(&self.realm);
+        let mut next = realm.lock_scopes_for(call, std::slice::from_ref(id)).await;
+        self.guards.append(&mut next);
     }
 
     /// From now on a drop poisons every held scope: call it right before the

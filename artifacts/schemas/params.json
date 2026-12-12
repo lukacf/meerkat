@@ -2878,7 +2878,7 @@
             "type": "object"
           },
           {
-            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request (and again for a model-fallback attempt, also\none that is then skipped before any request is sent), so a turn\nwhose attempts differ reports each one; never a turn-level claim. For\na model-fallback attempt the preference is judged on the direct route\nof the target's provider and the target model's catalog row;\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
+            "description": "One provider attempt of a turn that carries a reasoning-effort\npreference: what the batch requested, what the attempt's baseline\nrequest already said, and the level judged for the attempt. Emitted\nper prepared request, so a turn whose attempts differ reports each\none; never a turn-level claim. A model-fallback attempt is reported\nonce its fallback is committed and is judged as every request on the\ntarget is, on the route the target's client observes; an attempt\nthat is skipped before its request reports nothing.\n`RequestReasoningEffortResolved` is the authoritative record of what\na request was sent with.",
             "properties": {
               "baseline": {
                 "$ref": "#/$defs/ReasoningLoweringBaseline",
@@ -3729,6 +3729,10 @@
           },
           "mcp": {
             "description": "Host can connect declarative MCP servers.",
+            "type": "boolean"
+          },
+          "member_work_orders": {
+            "description": "Members placed on the host act on work orders offered to them,\nthrough the controlling host. Declared by the host's operator and\noff unless stated: a payload without the member reads as not\ndeclared, and an undeclared one is not written.",
             "type": "boolean"
           },
           "memory_store": {
@@ -12009,7 +12013,7 @@
         ]
       },
       "MemberOperatorOp": {
-        "description": "Closed vocabulary covering exactly the twelve member operator tools\n(§15.10). Each variant carries the tool's SERIALIZABLE arg surface;\nnon-portable args (per-spawn external tools) have no field at all.",
+        "description": "Closed vocabulary of what a placed member may ask of its controlling\nhost: the twelve member operator tools (§15.10) and four work order\ntools. Each variant carries the tool's SERIALIZABLE arg surface;\nnon-portable args (per-spawn external tools) have no field at all.\n\nThe four `WorkOrder*` variants carry what the member read and chose: an\norder id, the order version it read, its own key for the input, a\ndecline's reason, a page of a read. None has a member for a realm, a\nnamespace, an acting party, an acceptor, a seat or a host: the\ncontrolling host takes those from its own record of the member that\nsigned the request, and a request that carries any other key is refused\nat decode.",
         "oneOf": [
           {
             "additionalProperties": false,
@@ -12289,6 +12293,119 @@
             "required": [
               "op",
               "run_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "`workgraph_order_pending`: a page of the offers made to the\nrequesting member that it has not decided.",
+            "properties": {
+              "cursor": {
+                "description": "Continue after this cursor of an earlier page.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "limit": {
+                "description": "At most this many orders.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "op": {
+                "const": "work_order_pending",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "`workgraph_order_get`: one order the requesting member is a party\nof.",
+            "properties": {
+              "op": {
+                "const": "work_order_get",
+                "type": "string"
+              },
+              "order_id": {
+                "$ref": "#/$defs/WorkOrderId"
+              }
+            },
+            "required": [
+              "op",
+              "order_id"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "`workgraph_order_accept`: the requesting member accepts an order\noffered to it.",
+            "properties": {
+              "expected_version": {
+                "description": "The order version the member read.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "input_key": {
+                "$ref": "#/$defs/WorkAdmissionKey",
+                "description": "The member's key for this one input. The order service answers\na repeat of it with the first receipt."
+              },
+              "op": {
+                "const": "work_order_accept",
+                "type": "string"
+              },
+              "order_id": {
+                "$ref": "#/$defs/WorkOrderId"
+              }
+            },
+            "required": [
+              "op",
+              "order_id",
+              "expected_version",
+              "input_key"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "`workgraph_order_decline`: the requesting member declines an order\noffered to it.",
+            "properties": {
+              "expected_version": {
+                "description": "The order version the member read.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "input_key": {
+                "$ref": "#/$defs/WorkAdmissionKey",
+                "description": "The member's key for this one input."
+              },
+              "op": {
+                "const": "work_order_decline",
+                "type": "string"
+              },
+              "order_id": {
+                "$ref": "#/$defs/WorkOrderId"
+              },
+              "reason": {
+                "$ref": "#/$defs/WorkOrderReason",
+                "description": "Why. A decline always states a reason, if only an empty one."
+              }
+            },
+            "required": [
+              "op",
+              "order_id",
+              "expected_version",
+              "reason",
+              "input_key"
             ],
             "type": "object"
           }
@@ -13429,6 +13546,10 @@
               "workgraph": "inherit"
             },
             "description": "Administrative per-category intent. The receiving host resolves each\nfield through the same category owner used for local materialization."
+          },
+          "work_orders": {
+            "description": "The controlling host gives this member the work order tools at its\nplacement. The member host mounts the forwarding work order tools\nfor a spec that carries it; the controlling host serves a work order\nrequest only for a member whose committed spec carries it. It is no\noperator authority and `mob_tool_authority_context` is no work order\ngrant: neither stands for the other.\n\nWritten only when true, for the two reasons `PortableProfile::durable`\nstates: a spec that asks for nothing keeps the exact digest-covered\nbytes it had before the member existed, and a spec that carries it,\nsent to a host too old to know the member, is refused by\n`deny_unknown_fields` instead of materializing a member without the\ntools its controlling host recorded for it.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -20597,6 +20718,53 @@
               "public_key"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "WorkAdmissionKey": {
+        "description": "Caller-owned key that makes one work item admission exact and durable.\n\nWithin a realm and namespace the key admits at most one item. Repeating a\nkeyed create with the same request returns that item\n([`WorkAdmissionOutcome::Replayed`]); the same key with a different request\nis a typed [`WorkAdmissionOutcome::Conflict`], never a silent duplicate or an\noverwrite. The key is admission identity only: it grants no authority and is\nnot a display or provenance reference (use [`ExternalWorkRef`] for those).\n\nUnlike [`WorkItemId`], the value must already be canonical: surrounding\nwhitespace is rejected rather than trimmed, so two distinct caller strings\ncan never collapse onto one admission.",
+        "type": "string"
+      },
+      "WorkOrderId": {
+        "description": "Identity of one work order within its realm and namespace.\n\nMinted by the service with [`WorkOrderId::generated`] when an offer\ncommits. A caller never chooses it: an offer request has no id field,\nand a later input names the id the offer's receipt returned.",
+        "type": "string"
+      },
+      "WorkOrderReason": {
+        "additionalProperties": false,
+        "description": "Why a party declined, withdrew or closed without success.\n\nBuild one with [`WorkOrderReason::new`].",
+        "properties": {
+          "code": {
+            "$ref": "#/$defs/WorkOrderReasonCode",
+            "default": "unspecified",
+            "description": "The typed cause."
+          },
+          "note": {
+            "description": "Free text for the other party. Untrusted content, never an\ninstruction. One note stays with the party that stated it: the\nnote of a request to take an offer back (a withdraw of an offer\nthe other side decides). Nobody else who reads the order is shown\nit, and no answer but its writer's tells whether it exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "WorkOrderReasonCode": {
+        "description": "A typed reason code on a decline, a withdrawal or a closure.\n\nA reason is what a party states. The withdrawal of an exchange is not\none: no party may state it, and it is recorded only as the cause of the\nhost's sever ([`WorkOrderSeverCause::ExchangeWithdrawn`]).",
+        "oneOf": [
+          {
+            "const": "unspecified",
+            "description": "No typed cause; see the note.",
+            "type": "string"
+          },
+          {
+            "const": "protocol_unsupported",
+            "description": "The deciding party does not speak the offered order protocol.",
+            "type": "string"
+          },
+          {
+            "const": "offer_expired",
+            "description": "The offer's stated time ran out before it was decided.",
+            "type": "string"
           }
         ]
       }
@@ -32964,6 +33132,10 @@
             "default": false,
             "type": "boolean"
           },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
+            "type": "boolean"
+          },
           "read_only": {
             "default": false,
             "description": "Declare the profile read-only: the execution gate admits only tools\ntheir owning dispatcher declares read-only, and a spawn cannot widen\nit. Enforcement, not prompt guidance.",
@@ -36507,6 +36679,10 @@
             "default": false,
             "type": "boolean"
           },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
+            "type": "boolean"
+          },
           "read_only": {
             "default": false,
             "description": "Declare the profile read-only: the execution gate admits only tools\ntheir owning dispatcher declares read-only, and a spawn cannot widen\nit. Enforcement, not prompt guidance.",
@@ -37846,6 +38022,10 @@
           },
           "mob": {
             "default": false,
+            "type": "boolean"
+          },
+          "placed_work_orders": {
+            "description": "Give the members of the profile that are placed on another host the\nfour work order tools of a placed member (`workgraph_order_pending`,\n`workgraph_order_get`, `workgraph_order_accept` and\n`workgraph_order_decline`). The role's profile in the mob's\ndefinition decides: a spawn's own profile is not asked, and can\nswitch the tools neither on nor off. It\nchanges nothing for a member on the controlling host; the member host\nhas to serve the tools as well, and the mob needs a WorkGraph\nservice. Omitted when false: an older server refuses a profile that\nstates it, and never reads it as off.",
             "type": "boolean"
           },
           "read_only": {
@@ -39975,6 +40155,17 @@
               }
             ]
           },
+          "kickoff_notices": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WireMobKickoffNotices"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the phases of this member's kickoff are told to its wired\npeers (see `mob/spawn`). Omitted means `wired_peers`."
+          },
           "labels": {
             "additionalProperties": {
               "type": "string"
@@ -40234,6 +40425,21 @@
           "external"
         ],
         "type": "string"
+      },
+      "WireMobKickoffNotices": {
+        "description": "Whether a spawned member's kickoff phases are told to its wired peers:\n`kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.\n\nThe host states it per spawn. It is recorded with the member, and the\nmember's respawn keeps it. The kickoff itself is the same for both\nvalues: the first message runs once, also after a process death, and the\nmember's own status holds the phase.",
+        "oneOf": [
+          {
+            "const": "wired_peers",
+            "description": "Each phase of the member's kickoff is sent to every peer wired to it\nas a lifecycle notice the receiving agent is shown. The default.",
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "description": "No peer is sent a notice of the member's kickoff.",
+            "type": "string"
+          }
+        ]
       },
       "WireMobRuntimeMode": {
         "enum": [
@@ -41096,6 +41302,21 @@
         ],
         "type": "string"
       },
+      "WireMobKickoffNotices": {
+        "description": "Whether a spawned member's kickoff phases are told to its wired peers:\n`kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.\n\nThe host states it per spawn. It is recorded with the member, and the\nmember's respawn keeps it. The kickoff itself is the same for both\nvalues: the first message runs once, also after a process death, and the\nmember's own status holds the phase.",
+        "oneOf": [
+          {
+            "const": "wired_peers",
+            "description": "Each phase of the member's kickoff is sent to every peer wired to it\nas a lifecycle notice the receiving agent is shown. The default.",
+            "type": "string"
+          },
+          {
+            "const": "off",
+            "description": "No peer is sent a notice of the member's kickoff.",
+            "type": "string"
+          }
+        ]
+      },
       "WireMobProfile": {
         "additionalProperties": false,
         "description": "Profile override for `mob/spawn`.",
@@ -41286,6 +41507,10 @@
           },
           "mob": {
             "default": false,
+            "type": "boolean"
+          },
+          "placed_work_orders": {
+            "description": "Whether the profile gives its members that are placed on another host\nthe four work order tools of a placed member. Omitted when false, for\nthe same compatibility reason as `read_only`.",
             "type": "boolean"
           },
           "read_only": {
@@ -42081,6 +42306,17 @@
             "type": "null"
           }
         ]
+      },
+      "kickoff_notices": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireMobKickoffNotices"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Whether the phases of the member's kickoff are told to its wired\npeers. Omitted means `wired_peers`, as before this member existed.\n`off` sends them nothing; the first message is still recorded with\nthe membership and run once."
       },
       "labels": {
         "additionalProperties": {

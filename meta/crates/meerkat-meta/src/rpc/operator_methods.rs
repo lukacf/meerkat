@@ -1183,6 +1183,43 @@ struct CompactOperation {
     operation_id: String,
 }
 
+/// What a restoring rebuild that failed left of the call's temporary
+/// threshold ([`CompactOperation::failed_restore`]).
+enum FailedRestore {
+    /// The rebuild's step took the threshold off the member's seat, and
+    /// the rebuild failed after that: at the wake of the member, or at a
+    /// read of the member it woke.
+    ThresholdOff,
+    /// The threshold may still be on a seat of the identity, and the
+    /// call's registry entry owes its removal.
+    MayRemain,
+    /// Another incarnation replaced the member, on another session or by
+    /// none: no seat carries the threshold.
+    Replaced,
+}
+
+impl FailedRestore {
+    /// What the call's answer says of the restoring rebuild that failed
+    /// with `error`. `may_still_be_on` is the end of an answer whose call
+    /// may have left its threshold on the member
+    /// ([`CompactOperation::may_still_be_on`]).
+    fn answer(&self, error: &impl std::fmt::Display, may_still_be_on: &str) -> String {
+        match self {
+            Self::ThresholdOff => format!(
+                "the temporary threshold was taken off the member, and its rebuild failed after \
+                 that ({error})"
+            ),
+            Self::MayRemain => format!(
+                "the member could not be rebuilt at its original threshold ({error}); \
+                 {may_still_be_on}"
+            ),
+            Self::Replaced => {
+                format!("the member could not be rebuilt at its original threshold ({error})")
+            }
+        }
+    }
+}
+
 impl CompactOperation {
     fn error(&self, kind: &str, stage: &str, detail: impl std::fmt::Display) -> JsonRpcResponse {
         self.error_with_data(kind, stage, detail, serde_json::Map::new())
@@ -1219,6 +1256,119 @@ impl CompactOperation {
         }
     }
 
+    /// The words every answer ends with whose call may have left its
+    /// temporary threshold on the member.
+    const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
+
+    /// The clause that goes before [`Self::MAY_STILL_BE_ON`] where the
+    /// identity records' store keeps no record of the threshold across a
+    /// restart.
+    const FORGOTTEN_AT_A_RESTART: &str = "a gateway restart forgets that its removal is owed";
+
+    /// The end of an answer whose call ends with the removal of its
+    /// temporary threshold owed: [`Self::MAY_STILL_BE_ON`], and before it,
+    /// where the identity records' store answered that it keeps no record
+    /// of the threshold across a restart (it keeps none, or only for the
+    /// life of the process), that a gateway restart forgets the removal
+    /// that is owed. A store that keeps the record across restarts, and a
+    /// store this process has not yet asked, add nothing. An answer given
+    /// while the call's operation goes on, or for an entry that owes
+    /// nothing, ends with [`Self::MAY_STILL_BE_ON`] alone: no removal is
+    /// owed there.
+    fn may_still_be_on(&self) -> String {
+        use crate::identity_first::runtime::FloorRecordKeeping;
+        use crate::runtime::RecordRetention;
+        match self.ctx.runtime.runtime().compaction_floor_record_keeping() {
+            FloorRecordKeeping::NotAsked | FloorRecordKeeping::Kept(RecordRetention::Durable) => {
+                Self::MAY_STILL_BE_ON.to_string()
+            }
+            FloorRecordKeeping::NotKept | FloorRecordKeeping::Kept(RecordRetention::Process) => {
+                format!(
+                    "{}; {}",
+                    Self::FORGOTTEN_AT_A_RESTART,
+                    Self::MAY_STILL_BE_ON
+                )
+            }
+        }
+    }
+
+    /// The call ends without having taken its temporary threshold off the
+    /// seat its first rebuild made, on the session `session_id`: its
+    /// restoring rebuild was refused, or another incarnation replaced the
+    /// member. Where the threshold may still be on a seat of the identity
+    /// (`IdentityRuntime::compaction_floor_may_remain`: Core holds a
+    /// member on that session, or cannot say) the call's entry is kept
+    /// with the removal owed, for the next call for the identity to finish
+    /// it, and the answer says so; otherwise the entry goes. Answers which.
+    async fn leave_threshold(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        session_id: &meerkat_core::SessionId,
+    ) -> bool {
+        if runtime
+            .compaction_floor_may_remain(&self.identity, session_id)
+            .await
+        {
+            self.floors
+                .owe_removal(&self.identity, &self.operation_id, self.floor);
+            true
+        } else {
+            self.floors.clear_owned(&self.identity, &self.operation_id);
+            runtime
+                .settle_compaction_floor_record(&self.floors, &self.identity)
+                .await;
+            false
+        }
+    }
+
+    /// A restoring rebuild of the call failed. Its step clears the call's
+    /// entry once it has taken the threshold off, so an entry that is gone
+    /// says the threshold is off and the rebuild failed after that. An
+    /// entry that is still there owes the removal where the threshold may
+    /// remain, and goes otherwise ([`Self::leave_threshold`]).
+    ///
+    /// The reading errs towards the words. A step that answered a failure
+    /// although Core carried it out (the member reads seated at the next
+    /// generation, without the threshold) leaves the entry in place, and so
+    /// is answered as a threshold that may remain, with the removal owed:
+    /// the next call's removal then seats the member once more than was
+    /// needed.
+    async fn failed_restore(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        session_id: &meerkat_core::SessionId,
+    ) -> FailedRestore {
+        if self.floors.get(&self.identity).is_none() {
+            FailedRestore::ThresholdOff
+        } else if self.leave_threshold(runtime, session_id).await {
+            FailedRestore::MayRemain
+        } else {
+            FailedRestore::Replaced
+        }
+    }
+
+    /// A call that another incarnation of the member superseded rebuilds
+    /// nothing; `detail` says how it was superseded, and the answer ends
+    /// with [`Self::MAY_STILL_BE_ON`] where the threshold may remain
+    /// ([`Self::leave_threshold`]).
+    async fn superseded(
+        &self,
+        runtime: &crate::identity_first::IdentityRuntime,
+        session_id: &meerkat_core::SessionId,
+        stage: &str,
+        detail: &str,
+    ) -> JsonRpcResponse {
+        if self.leave_threshold(runtime, session_id).await {
+            self.error(
+                "compact_member_superseded",
+                stage,
+                format!("{detail}; {}", self.may_still_be_on()),
+            )
+        } else {
+            self.error("compact_member_superseded", stage, detail)
+        }
+    }
+
     async fn run(self, early_tx: tokio::sync::oneshot::Sender<JsonRpcResponse>) -> JsonRpcResponse {
         let Ok(_operation_guard) = self.floors.operation_lock(&self.identity).try_lock_owned()
         else {
@@ -1228,14 +1378,48 @@ impl CompactOperation {
                 "compaction already owns this member",
             );
         };
+        let runtime = self.ctx.runtime.runtime();
+        // What a stopped process left: a compaction floor it recorded and
+        // did not take off again is owed in the registry before this call
+        // reads it.
+        runtime.owe_recorded_compaction_floors(&self.floors).await;
+        // An earlier call for the identity ended with its temporary
+        // threshold possibly still on the member, and was entitled to take
+        // it off: that removal comes first. It is a step of its own and is
+        // not left to this call's first rebuild, whose seat would replace
+        // the earlier threshold anyway: a call that fails before that
+        // rebuild, or at it, then leaves nothing of the earlier call
+        // behind.
+        if self.floors.owed_removal(&self.identity).is_some() {
+            if let Err(removal) = runtime.take_off_owed_compaction_floor(&self.identity).await {
+                return self.error(
+                    "compact_member_busy",
+                    "admission",
+                    format!(
+                        "an earlier call's temporary threshold could not be taken off the member \
+                         ({removal}); {}",
+                        self.may_still_be_on()
+                    ),
+                );
+            }
+            self.floors.settle_owed_removal(&self.identity);
+            runtime
+                .settle_compaction_floor_record(&self.floors, &self.identity)
+                .await;
+        }
+        // An entry that owes nothing belongs to a call that ended with no
+        // right to rebuild the member: its maintenance turn may still run,
+        // and its threshold is on the member's seat.
         if self.floors.get(&self.identity).is_some() {
             return self.error(
                 "compact_member_busy",
                 "admission",
-                "a prior compaction floor remains unsettled",
+                format!(
+                    "a prior compaction floor remains unsettled; {}",
+                    Self::MAY_STILL_BE_ON
+                ),
             );
         }
-        let runtime = self.ctx.runtime.runtime();
         let initial = match runtime.capture_incarnation(&self.identity).await {
             Ok(initial) => initial,
             Err(error) => return identity_error_response(self.response_id.clone(), &error),
@@ -1288,8 +1472,23 @@ impl CompactOperation {
             .await
         {
             Ok(owner) => owner,
-            Err(error) => {
-                return self.error("compact_member_rebuild_failed", "floor_install", error);
+            // The rebuild takes the threshold off the member's seat again
+            // when it fails once its first step was asked; where it could
+            // not, or cannot tell, the answer says so, and the rebuild kept
+            // this call's registry entry with the removal owed.
+            Err(failure) => {
+                return match failure.floor_left_on_seat {
+                    None => self.error(
+                        "compact_member_rebuild_failed",
+                        "floor_install",
+                        failure.error,
+                    ),
+                    Some(reason) => self.error(
+                        "compact_member_rebuild_failed",
+                        "floor_install",
+                        format!("{}; {reason}; {}", failure.error, self.may_still_be_on()),
+                    ),
+                };
             }
         };
         let key = format!("meta-compact:{}", self.operation_id);
@@ -1310,19 +1509,14 @@ impl CompactOperation {
                 admission.incarnation
             }
             Ok(_) => {
-                runtime
-                    .invalidate_superseded_compaction_floor(
-                        &self.identity,
-                        &incarnation,
-                        &self.floors,
-                        &self.operation_id,
+                return self
+                    .superseded(
+                        runtime,
+                        &session_id,
+                        "dispatch",
+                        "maintenance session changed",
                     )
                     .await;
-                return self.error(
-                    "compact_member_superseded",
-                    "dispatch",
-                    "maintenance session changed",
-                );
             }
             Err(error) if compaction_admission_is_uncertain(&error) => {
                 had_observation_failure = true;
@@ -1330,19 +1524,67 @@ impl CompactOperation {
                 if let Some(observation) = error.structured_data() {
                     data.insert("admission_observation".to_string(), observation);
                 }
+                // The early answer is the only one this caller gets, and the
+                // threshold is on the member while the operation goes on.
                 if let Some(sender) = early_tx.take() {
                     let response = self.error_with_data(
-                        "compact_member_admission_pending", "admission_pending",
-                        format!("maintenance admission outcome is unknown: {error}; original key and cleanup ownership retained without resubmission"),
+                        "compact_member_admission_pending",
+                        "admission_pending",
+                        format!(
+                            "maintenance admission outcome is unknown: {error}; original key and \
+                             cleanup ownership retained without resubmission; {}",
+                            Self::MAY_STILL_BE_ON
+                        ),
                         data,
                     );
                     let _ = sender.send(response);
                 }
                 incarnation
             }
+            // The turn was not admitted and will not run: no compaction
+            // comes, and the threshold the first rebuild seated must not
+            // outlive the call. The member is rebuilt at its original
+            // threshold before the refusal is answered, as after a turn
+            // that ended for good; the answer's stage says which it was.
             Err(error) => {
-                self.floors.clear_owned(&self.identity, &self.operation_id);
-                return self.error("compact_member_admission_failed", "dispatch", error);
+                return match runtime
+                    .rebuild_compaction_owner(
+                        &self.identity,
+                        &incarnation,
+                        None,
+                        crate::identity_first::bridge::CompactionFloorChange {
+                            registry: &self.floors,
+                            operation_id: &self.operation_id,
+                            floor: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => self.error(
+                        "compact_member_admission_failed",
+                        "profile_restored",
+                        format!("{error}; member rebuilt at its original threshold"),
+                    ),
+                    Err(crate::identity_first::runtime::CompactionRebuildError {
+                        error: restore,
+                        ..
+                    }) => match self.failed_restore(runtime, &session_id).await {
+                        // Another incarnation replaced the member: no seat
+                        // carries the threshold, and the refused admission
+                        // is answered as it always was.
+                        FailedRestore::Replaced => {
+                            self.error("compact_member_admission_failed", "dispatch", error)
+                        }
+                        left => self.error(
+                            "compact_member_rebuild_failed",
+                            "profile_restore",
+                            format!(
+                                "the maintenance turn was not admitted ({error}); {}",
+                                left.answer(&restore, &self.may_still_be_on())
+                            ),
+                        ),
+                    },
+                };
             }
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.timeout_ms);
@@ -1354,19 +1596,14 @@ impl CompactOperation {
                 runtime.capture_incarnation(&self.identity).await,
                 Ok(current) if current == observed_incarnation
             ) {
-                runtime
-                    .invalidate_superseded_compaction_floor(
-                        &self.identity,
-                        &observed_incarnation,
-                        &self.floors,
-                        &self.operation_id,
+                return self
+                    .superseded(
+                        runtime,
+                        &session_id,
+                        "terminal",
+                        "maintenance incarnation changed; no rebuild attempted",
                     )
                     .await;
-                return self.error(
-                    "compact_member_superseded",
-                    "terminal",
-                    "maintenance incarnation changed; no rebuild attempted",
-                );
             }
             let now = tokio::time::Instant::now();
             timed_out |= now >= deadline;
@@ -1374,8 +1611,15 @@ impl CompactOperation {
                 && let Some(sender) = early_tx.take()
             {
                 let response = self.error(
-                    "compact_member_timeout", "terminal_pending",
-                    format!("compact_member maintenance turn did not complete within {}ms; exact terminal is pending/unknown; runtime retains completion and profile-cleanup ownership, no retire or rebuild attempted", self.timeout_ms),
+                    "compact_member_timeout",
+                    "terminal_pending",
+                    format!(
+                        "compact_member maintenance turn did not complete within {}ms; exact \
+                         terminal is pending/unknown; runtime retains completion and \
+                         profile-cleanup ownership, no retire or rebuild attempted; {}",
+                        self.timeout_ms,
+                        Self::MAY_STILL_BE_ON
+                    ),
                 );
                 let _ = sender.send(response);
             }
@@ -1392,8 +1636,14 @@ impl CompactOperation {
                         %error, "exact compaction terminal read failed; ownership retained");
                     if let Some(sender) = early_tx.take() {
                         let response = self.error(
-                            "compact_member_observation_failed", "terminal_pending",
-                            format!("exact compaction terminal is unknown after read failure: {error}; runtime retains completion and profile-cleanup ownership, no retire or rebuild attempted"),
+                            "compact_member_observation_failed",
+                            "terminal_pending",
+                            format!(
+                                "exact compaction terminal is unknown after read failure: \
+                                 {error}; runtime retains completion and profile-cleanup \
+                                 ownership, no retire or rebuild attempted; {}",
+                                Self::MAY_STILL_BE_ON
+                            ),
                         );
                         let _ = sender.send(response);
                     }
@@ -1440,17 +1690,25 @@ impl CompactOperation {
             }
             // A terminal that does not prove the input ended on the captured
             // session restores nothing: a rebuild could act under work that
-            // still runs or runs again.
+            // still runs or runs again. The threshold stays on the member's
+            // seat, and the answer says so.
             if !compaction_terminal_is_definite(&outcome) {
-                return self.error_with_data("compact_member_completion_failed", "terminal", format!(
-                    "compact_member {deadline_detail}exact input ended as {class}; profile restoration was not authorized"
-                ), data);
+                return self.error_with_data(
+                    "compact_member_completion_failed",
+                    "terminal",
+                    format!(
+                        "compact_member {deadline_detail}exact input ended as {class}; profile \
+                         restoration was not authorized; {}",
+                        Self::MAY_STILL_BE_ON
+                    ),
+                    data,
+                );
             }
             Some((class, deadline_detail, data))
         } else {
             None
         };
-        if let Err(error) = runtime
+        if let Err(crate::identity_first::runtime::CompactionRebuildError { error, .. }) = runtime
             .rebuild_compaction_owner(
                 &self.identity,
                 &observed_incarnation,
@@ -1463,19 +1721,26 @@ impl CompactOperation {
             )
             .await
         {
-            runtime
-                .invalidate_superseded_compaction_floor(
-                    &self.identity,
-                    &observed_incarnation,
-                    &self.floors,
-                    &self.operation_id,
-                )
-                .await;
+            // The answer says what the failed rebuild left of the
+            // threshold: taken off, possibly still on the member (the
+            // removal is then owed), or on no seat because another
+            // incarnation replaced the member.
+            let left = self.failed_restore(runtime, &session_id).await;
             return match definite_failure {
-                Some((class, deadline_detail, data)) => self.error_with_data("compact_member_rebuild_failed", "profile_restore", format!(
-                    "compact_member {deadline_detail}exact input ended as {class}, and the member could not be rebuilt at its original threshold ({error}); the temporary threshold may still be on the member"
-                ), data),
-                None => self.error("compact_member_rebuild_failed", "profile_restore", error),
+                Some((class, deadline_detail, data)) => self.error_with_data(
+                    "compact_member_rebuild_failed",
+                    "profile_restore",
+                    format!(
+                        "compact_member {deadline_detail}exact input ended as {class}; {}",
+                        left.answer(&error, &self.may_still_be_on())
+                    ),
+                    data,
+                ),
+                None => self.error(
+                    "compact_member_rebuild_failed",
+                    "profile_restore",
+                    left.answer(&error, &self.may_still_be_on()),
+                ),
             };
         }
         if let Some((class, deadline_detail, data)) = definite_failure {
@@ -2534,13 +2799,14 @@ mod tests {
         /// Run one turn on `text` and answer how its exact input ended, read
         /// from the input's finalized receipt.
         async fn exact_turn_outcome(&self, text: &str) -> meerkat_runtime::CompletionOutcome {
-            use meerkat_runtime::SessionServiceRuntimeExt;
-            let owner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
-                self.concrete.as_ref(),
-                None,
-            )
-            .expect("acquire the operator fixture runtime owner")
-            .expect("persistent completion owner");
+            let admitted = self.admit_exact_turn(text).await;
+            self.exact_outcome(&admitted).await
+        }
+
+        /// Admit one turn on `text` and name its input (its session and its
+        /// idempotency key), so that how that exact input ended can be read
+        /// later ([`Self::exact_outcome`]).
+        async fn admit_exact_turn(&self, text: &str) -> (meerkat_core::SessionId, String) {
             let session = self
                 .identity_runtime
                 .status(&self.identity)
@@ -2560,19 +2826,35 @@ mod tests {
                 )
                 .await
                 .expect("exact probe admitted");
+            (session, key)
+        }
+
+        /// How the input [`Self::admit_exact_turn`] named ended, read from
+        /// its finalized receipt.
+        async fn exact_outcome(
+            &self,
+            (session, key): &(meerkat_core::SessionId, String),
+        ) -> meerkat_runtime::CompletionOutcome {
+            use meerkat_runtime::SessionServiceRuntimeExt;
+            let owner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+                self.concrete.as_ref(),
+                None,
+            )
+            .expect("acquire the operator fixture runtime owner")
+            .expect("persistent completion owner");
             tokio::time::timeout(Duration::from_secs(30), async {
                 let mut input_id = None;
                 loop {
                     if input_id.is_none() {
                         input_id = owner
-                            .input_state_by_idempotency_key(&session, &key)
+                            .input_state_by_idempotency_key(session, key)
                             .await
                             .expect("probe input read")
                             .map(|state| state.state.input_id);
                     }
                     if let Some(id) = &input_id
                         && let Some(outcome) = owner
-                            .input_terminal_completion(&session, id)
+                            .input_terminal_completion(session, id)
                             .await
                             .expect("probe terminal read")
                     {
@@ -3091,15 +3373,20 @@ comms = true
         let lease_provider = Arc::new(LocalLeaseProvider::new());
         let bridge = MobSessionBridge::with_session_service(handle.clone(), concrete.clone());
         let floors = bridge.compaction_floors();
-        let identity_runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
-            continuity_store,
-            lease_provider,
-            runtime_instance_id: "operator-verb-test".to_string(),
-            has_runtime_store: true,
-            durability_policy: DurabilityPolicy::SyncWriteThrough,
-            bridge: Some(Arc::new(bridge)),
-            default_timeout: None,
-        }));
+        // The runtime holds the verb's registry, as a gateway's composition
+        // hands it: its delivery door reads it.
+        let identity_runtime = Arc::new(
+            IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store,
+                lease_provider,
+                runtime_instance_id: "operator-verb-test".to_string(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(Arc::new(bridge)),
+                default_timeout: None,
+            })
+            .with_compaction_floors(Arc::clone(&floors)),
+        );
         if record_is_its_row {
             assert!(
                 identity_runtime
@@ -3289,6 +3576,10 @@ comms = true
         harness.teardown().await;
     }
 
+    /// The words of an answer given while the call's temporary threshold
+    /// may be on the member, as the reference documents them.
+    const THRESHOLD_MAY_REMAIN: &str = "the temporary threshold may still be on the member";
+
     /// A host customizer that refuses every build.
     struct RefusesBuilds;
 
@@ -3380,6 +3671,1818 @@ comms = true
             ),
             "Core still holds the member on the session it had, and the session does not read \
              archived: (the member's session, the session's durable source) = {after:?}"
+        );
+        harness.teardown().await;
+    }
+
+    /// Take every place the mob's session service has for sessions with live
+    /// work, and answer them: while they are held, the build of a session is
+    /// refused for the session limit, as it is when other sessions' work
+    /// holds them. The identity's own member holds none between its turns,
+    /// so its runtime is settled first. Dropping the answer gives the places
+    /// back.
+    async fn take_every_session_place(
+        harness: &OperatorVerbHarness,
+    ) -> Vec<meerkat_session::RuntimeContextAdmissionGuard> {
+        harness
+            .wait_for_runtime_settled("the member's turns before the session limit is filled")
+            .await;
+        let mut places = Vec::new();
+        while let Ok(place) = harness.concrete.reserve_create_session_admission().await {
+            assert!(
+                places.len() < 1024,
+                "the mob's session service has a limit on sessions with live work"
+            );
+            places.push(place);
+        }
+        places
+    }
+
+    /// The runtime id of the member Core holds for the harness's identity:
+    /// another one once Core has seated the member's successor.
+    async fn seated_runtime_id(harness: &OperatorVerbHarness) -> meerkat_mob::ids::AgentRuntimeId {
+        let member =
+            crate::member_comms_id::roster_member_id_for_identity(harness.identity.as_str());
+        harness
+            .runtime
+            .mob_handle()
+            .get_member(&member)
+            .await
+            .expect("Core's roster reads")
+            .expect("Core holds the member")
+            .agent_runtime_id
+    }
+
+    /// A long conversation: enough turns for a compaction to have an older
+    /// region to fold, on the profile's own threshold, so none has run.
+    async fn seed_a_long_conversation(harness: &OperatorVerbHarness) {
+        let fat = "seeded transcript ballast ".repeat(160);
+        for turn in 0..8 {
+            harness.run_turn(format!("turn {turn}: {fat}")).await;
+        }
+        assert_eq!(
+            (
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (None, 0),
+            "before the call the member follows its role's threshold and has not compacted"
+        );
+    }
+
+    /// `meta/compact_member` with the floor an operator names to force a
+    /// compaction of a long conversation.
+    async fn compact_with_a_low_floor(harness: &OperatorVerbHarness) -> Value {
+        rpc(
+            harness,
+            "meta/compact_member",
+            serde_json::json!({
+                "identity": harness.member_alias,
+                "floor_tokens": 256,
+                "timeout_ms": 30_000,
+            }),
+        )
+        .await
+    }
+
+    /// `meta/compact_member` whose first rebuild seats Core's successor with
+    /// the temporary threshold and then cannot wake it: the mob's session
+    /// service has no place for the wake's build, because every place is
+    /// taken, so Core refuses the wake and the member stays seated. The call
+    /// answers the wake's failure at stage `floor_install`, and the
+    /// threshold it installed does not outlive it: the call's registry entry
+    /// is gone and the member's seat (what a later build and a restart read)
+    /// carries no threshold. Once there is a place for it, the member's next
+    /// ordinary turn runs on the session it had and does not compact.
+    ///
+    /// RED when the failed rebuild returns with the threshold on the seat:
+    /// the seat reads 256 after a call that answered it had failed, and the
+    /// member builds with it at its next wake.
+    async fn assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(
+        harness: &OperatorVerbHarness,
+    ) {
+        seed_a_long_conversation(harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let seated_before = seated_runtime_id(harness).await;
+        let places = take_every_session_place(harness).await;
+
+        let response = compact_with_a_low_floor(harness).await;
+
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                seated_runtime_id(harness).await != seated_before,
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                true,
+                None,
+                None,
+            ),
+            "(kind, stage, whether Core seated the member's successor before its wake failed, the \
+             registry's floor, the seat's threshold after the call), with {} places taken: \
+             {response:#}",
+            places.len()
+        );
+
+        drop(places);
+        harness
+            .run_turn("a turn after the failed call".to_string())
+            .await;
+        assert_eq!(
+            (
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id,
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (session_before, None, 0),
+            "(the member's session, its seat's threshold, its compactions) after its next turn"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_first_wake_fails_leaves_no_threshold_on_the_seat() {
+        let harness = operator_verb_harness("worker:main", "operator-compact-wake-refused").await;
+        assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(&harness).await;
+        harness.teardown().await;
+    }
+
+    /// The same for an identity whose record is its row in the mob's
+    /// identity store: no host step composes such an identity's seat, and
+    /// Core is asked to remove the threshold its successor was seated with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_first_wake_fails_leaves_no_threshold_on_a_rows_seat() {
+        let harness =
+            operator_verb_harness_of_a_row("keeper", "operator-compact-wake-refused-row").await;
+        assert_a_first_rebuild_whose_wake_fails_leaves_no_threshold(&harness).await;
+        harness.teardown().await;
+    }
+
+    /// A host customizer that composes one build and refuses every later
+    /// one.
+    struct ComposesOneBuild {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::identity_first::contracts::AgentCustomizer for ComposesOneBuild {
+        async fn customize_build(
+            &self,
+            _context: &crate::identity_first::AgentBuildContext,
+            _spec: &DurableAgentSpec,
+            _draft: &mut crate::identity_first::AgentBuildDraft,
+        ) -> Result<(), crate::identity_first::CustomizerError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(crate::identity_first::CustomizerError::BuildFailed(
+                    "the host refuses the build".to_string(),
+                ))
+            }
+        }
+    }
+
+    /// `meta/compact_member` on a configured identity whose first rebuild
+    /// seats Core's successor with the temporary threshold, cannot wake it
+    /// (no place, as above), and then cannot take the threshold off the
+    /// seat again: the host composed the seat of the first rebuild and
+    /// refuses every build after it, so the step that seats the member
+    /// without the threshold is refused before Core is asked. The call
+    /// answers the wake's failure at stage `floor_install` and says the
+    /// threshold may still be on the member; its registry entry stays, and
+    /// what it owes is the removal, which the next call for the identity
+    /// asks for before anything else:
+    ///
+    /// - while the host still refuses, a later call answers busy, says the
+    ///   threshold may still be on the member and why it could not be taken
+    ///   off, and leaves the entry and the seat as they were;
+    /// - once the host composes builds again, a later call takes the
+    ///   earlier threshold off first. That removal is a step of its own, so
+    ///   that a call which fails further on leaves nothing: here its own
+    ///   first rebuild's wake still finds no place, its own threshold goes
+    ///   again, and the entry is gone although the call failed;
+    /// - with a place for the wake, a call compacts.
+    ///
+    /// RED when the failed rebuild does not try to take the threshold off
+    /// (the answer does not say it may still be on the member, and the
+    /// registry entry is gone while the seat reads 256), and when a kept
+    /// entry answers every later call busy until the process restarts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_that_cannot_take_its_threshold_off_says_so_and_a_later_call_does() {
+        const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
+        let says_it_may_still_be_on = |response: &Value| {
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(MAY_STILL_BE_ON))
+        };
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-removal-refused").await;
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        let registry = harness.floors.get(&harness.identity).map(NonZeroU64::get);
+        let seat = harness.seat_threshold().await;
+        let refused_again = compact_with_a_low_floor(&harness).await;
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                says_it_may_still_be_on(&response),
+                registry,
+                seat,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                true,
+                Some(256),
+                Some(256),
+            ),
+            "(kind, stage, whether the answer says the threshold may still be on the member, the \
+             registry's floor, the seat's threshold): {response:#}"
+        );
+        assert_eq!(
+            (
+                refused_again["error"]["data"]["kind"].as_str(),
+                says_it_may_still_be_on(&refused_again),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (Some("compact_member_busy"), true, Some(256), Some(256)),
+            "a later call while the host still refuses: (kind, whether the answer says the \
+             threshold may still be on the member, the registry's floor, the seat's threshold): \
+             {refused_again:#}"
+        );
+
+        harness.identity_runtime.set_agent_customizer(None).await;
+        let failed_further_on = compact_with_a_low_floor(&harness).await;
+        let data = &failed_further_on["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                says_it_may_still_be_on(&failed_further_on),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("floor_install"),
+                false,
+                None,
+                None,
+            ),
+            "a later call once the host composes builds again, whose own first wake finds no \
+             place: (kind, stage, whether the answer says a threshold may still be on the \
+             member, the registry's floor, the seat's threshold): {failed_further_on:#}"
+        );
+
+        drop(places);
+        let compacted = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                compacted["error"].is_null(),
+                compacted["result"]["compaction_applied"].as_bool(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, Some(true), None, None),
+            "with a place for the wake, a call compacts: (no error, compaction applied, the \
+             registry's floor, the seat's threshold): {compacted:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// A host customizer that composes every build and counts the builds it
+    /// is asked for.
+    struct CountsBuilds {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::identity_first::contracts::AgentCustomizer for CountsBuilds {
+        async fn customize_build(
+            &self,
+            _context: &crate::identity_first::AgentBuildContext,
+            _spec: &DurableAgentSpec,
+            _draft: &mut crate::identity_first::AgentBuildDraft,
+        ) -> Result<(), crate::identity_first::CustomizerError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The removal a `meta/compact_member` call left owed (its first
+    /// rebuild seated the temporary threshold and could not take it off
+    /// again, as in the row above) is tried at the member's deliveries, on
+    /// the stock bridge and a real Core:
+    ///
+    /// - a delivery while the host still refuses the seat's build is
+    ///   admitted on the seat with the threshold, and the member runs;
+    /// - a delivery that finds the member in that run asks the host for
+    ///   nothing and leaves the run and the owed removal as they are;
+    /// - the run ends on its own, completed;
+    /// - the first delivery after the runtime has recorded the run's end
+    ///   takes the threshold off before it is admitted: the registry entry
+    ///   is gone, the seat carries no threshold, and the delivery's turn
+    ///   runs on that seat and does not compact.
+    ///
+    /// RED before the delivery door tried the removal: after the delivery
+    /// that found the member without work the registry still owed 256 and
+    /// the seat still read 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_taken_off_at_the_first_delivery_that_finds_the_member_idle() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-at-delivery").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // The first delivery that finds the member without work.
+        let summaries_before = harness.summary_requests.load(Ordering::SeqCst);
+        let admission = deliver(&harness, "the first delivery after the run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery that finds the member without work: ((the registry's floor, \
+             the seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        assert_eq!(
+            harness.summary_requests.load(Ordering::SeqCst),
+            summaries_before,
+            "that turn follows the role's threshold and does not compact"
+        );
+        harness.teardown().await;
+    }
+
+    /// A member whose run has ended and that waits (an operation of its
+    /// session that is not terminal, as a wait bound for a job is; here a
+    /// background operation that runs) holds work. The removal is left
+    /// owed and the member's run ends as in the row above; then:
+    ///
+    /// - a delivery to the waiting member asks the host for nothing and
+    ///   leaves the removal owed; the delivery is admitted, its turn
+    ///   completes on the seat with the threshold, and the operation is
+    ///   still not terminal afterwards;
+    /// - once the wait has ended (the operation completes, and the runtime
+    ///   has applied the wake of that end), the next delivery takes the
+    ///   threshold off.
+    ///
+    /// RED before the bridge counted a session's operations that are not
+    /// terminal as work: the delivery to the waiting member took the
+    /// threshold off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_not_taken_off_at_a_delivery_while_the_member_waits() {
+        use meerkat_core::ops_lifecycle::{
+            CompletionCursorConsumer, OperationId, OperationKind, OperationResult, OperationSpec,
+            OpsLifecycleRegistry as _,
+        };
+
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-while-waiting").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // The member waits: the registry of operations the runtime holds
+        // for its session holds one that runs.
+        let session = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id
+            .expect("the member's session");
+        let operations = harness
+            .adapter
+            .ops_lifecycle_registry(&session)
+            .await
+            .expect("the runtime holds a registry for the member's session");
+        let wait = OperationSpec {
+            id: OperationId::new(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: session.clone(),
+            display_name: "a-wait-of-the-member".to_string(),
+            source_label: "operator-methods-rows".to_string(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        };
+        let wait_id = wait.id.clone();
+        operations
+            .register_operation(wait)
+            .expect("register the member's operation");
+        operations
+            .provisioning_succeeded(&wait_id)
+            .expect("the member's operation runs");
+        let waits = || {
+            operations
+                .list_operations()
+                .expect("the session's operations list")
+                .iter()
+                .any(|operation| operation.id == wait_id && !operation.terminal)
+        };
+        assert!(
+            waits(),
+            "the session's registry lists the member's operation as not terminal"
+        );
+
+        // A delivery while the member waits asks the host for nothing and
+        // leaves the owed removal as it is. Its turn runs on the seat with
+        // the threshold, and the operation runs on.
+        let while_waiting = deliver(&harness, "a delivery while the member waits").await;
+        let turn = harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                while_waiting.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await;
+        harness
+            .wait_for_runtime_settled("after the delivery to the waiting member")
+            .await;
+        assert_eq!(
+            (
+                host.asked.load(Ordering::SeqCst),
+                registry_and_seat(&harness).await,
+                turn.is_ok(),
+                waits(),
+            ),
+            (0, (Some(256), Some(256)), true, true),
+            "a delivery to a member that waits: (the builds the host was asked for, (the \
+             registry's floor, the seat's threshold), whether the delivery's turn completed, \
+             whether the member's operation is still not terminal): {turn:?}"
+        );
+
+        // The wait ends: the operation completes. The end of such an
+        // operation wakes its idle owner: the runtime injects that wake, and
+        // the row waits until it is applied and its run's end is recorded.
+        let injected_cursor = || {
+            operations
+                .completion_cursor(CompletionCursorConsumer::RuntimeInjected)
+                .expect("the runtime's injected cursor")
+                .unwrap_or(0)
+        };
+        let injected_before = injected_cursor();
+        operations
+            .complete_operation(
+                &wait_id,
+                OperationResult {
+                    id: wait_id.clone(),
+                    content: "done".to_string(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the member's operation completes");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if injected_cursor() > injected_before
+                    && !harness.adapter.session_has_active_inputs(&session).await
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the wake of the operation's end is injected and applied");
+        harness
+            .wait_for_runtime_settled("after the member's wait has ended")
+            .await;
+
+        // The first delivery after the wait has ended finds the member
+        // without work and takes the threshold off.
+        let admission = deliver(&harness, "the first delivery after the wait").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery after the member's wait has ended: ((the registry's floor, \
+             the seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        harness.teardown().await;
+    }
+
+    /// A member under whose session another member is seated (a delegate or
+    /// a helper of the member: an operation of its session of kind
+    /// `MobMemberChild` that is not terminal) holds work. The member's own
+    /// seat is an operation of the same kind and status in the same
+    /// registry; the session each one's source names tells them apart. The
+    /// removal is left owed and the member's run ends as in the rows above;
+    /// then:
+    ///
+    /// - the registry of the member's session lists two operations of kind
+    ///   `MobMemberChild` in `Running`: the member's own seat, whose source
+    ///   names the member's session, and the delegate's, whose source names
+    ///   the delegate's session;
+    /// - a delivery while the delegate works asks the host for nothing and
+    ///   leaves the removal owed; the delivery is admitted, its turn
+    ///   completes on the seat with the threshold, and the delegate's
+    ///   operation is still not terminal afterwards;
+    /// - once the delegate has ended (its operation is retired), the next
+    ///   delivery takes the threshold off.
+    ///
+    /// RED before the bridge told the session's own seat from a member
+    /// seated under it: the delivery took the threshold off while the
+    /// delegate worked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_is_not_taken_off_at_a_delivery_while_a_delegate_of_the_member_works()
+    {
+        use meerkat_core::ops_lifecycle::{
+            OperationId, OperationKind, OperationSource, OperationSpec, OperationStatus,
+            OpsLifecycleRegistry as _,
+        };
+
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-owed-while-delegating").await;
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        let deliver = async |harness: &OperatorVerbHarness, text: &str| {
+            harness
+                .identity_runtime
+                .send_admission_tracked(
+                    &harness.identity,
+                    None,
+                    &meerkat_core::ContentInput::Text(text.to_string()),
+                    meerkat_core::types::HandlingMode::Queue,
+                    None,
+                )
+                .await
+                .expect("the delivery is admitted")
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+            ),
+            "the call leaves its removal owed: (kind, (the registry's floor, the seat's \
+             threshold)): {response:#}"
+        );
+        drop(places);
+
+        // A delivery while the host still refuses the seat's build: the
+        // member takes it on the seat with the threshold, and its run is
+        // held at its first model call.
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        let in_flight = harness
+            .admit_exact_turn("a turn while the host still refuses the seat")
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), harness.entered.notified())
+            .await
+            .expect("the turn's model call parks at the gate");
+        assert_eq!(
+            registry_and_seat(&harness).await,
+            (Some(256), Some(256)),
+            "a delivery whose removal the host refuses: (the registry's floor, the seat's \
+             threshold)"
+        );
+
+        // The host composes builds again. A delivery that finds the member
+        // in its run asks for nothing.
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        deliver(&harness, "a delivery while the member is in a run").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst),
+                harness.in_call.load(Ordering::SeqCst),
+            ),
+            ((Some(256), Some(256)), 0, true),
+            "a delivery to a member in a run: ((the registry's floor, the seat's threshold), \
+             the builds the host was asked for, whether the run's model call is still held)"
+        );
+
+        // The run ends on its own.
+        harness.gate_armed.store(false, Ordering::SeqCst);
+        harness.release.notify_one();
+        let outcome = harness.exact_outcome(&in_flight).await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the run the deliveries met completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the run the deliveries met")
+            .await;
+
+        // A delegate of the member works. The registry of operations the
+        // runtime holds for the member's session gets the operation of a
+        // member seated under that session, with the fields the mob
+        // registers such a member with: of kind `MobMemberChild`, owned by
+        // the session that seats it, and its source (and child session)
+        // the seated member's own session, which is not the member's.
+        let session = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id
+            .expect("the member's session");
+        let operations = harness
+            .adapter
+            .ops_lifecycle_registry(&session)
+            .await
+            .expect("the runtime holds a registry for the member's session");
+        let delegate_session = meerkat_core::SessionId::new();
+        let delegate = OperationSpec {
+            id: OperationId::new(),
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: session.clone(),
+            display_name: "a-delegate-of-the-member".to_string(),
+            source_label: "mob_member".to_string(),
+            operation_source: Some(OperationSource::session_child(delegate_session.clone())),
+            child_session_id: Some(delegate_session.clone()),
+            expect_peer_channel: true,
+        };
+        let delegate_id = delegate.id.clone();
+        operations
+            .register_operation(delegate)
+            .expect("register the delegate's operation");
+        operations
+            .provisioning_succeeded(&delegate_id)
+            .expect("the delegate is seated");
+        let delegate_works = || {
+            operations
+                .list_operations()
+                .expect("the session's operations list")
+                .iter()
+                .any(|operation| operation.id == delegate_id && !operation.terminal)
+        };
+
+        // The registry now lists two operations of kind `MobMemberChild` in
+        // `Running`: the member's own seat and the delegate's. The session
+        // each one's source names tells them apart.
+        let seated = operations
+            .list_operations()
+            .expect("the session's operations list")
+            .into_iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::MobMemberChild
+                    && operation.status == OperationStatus::Running
+            })
+            .collect::<Vec<_>>();
+        let named_by = |named: &meerkat_core::SessionId| {
+            let source = OperationSource::session_child(named.clone());
+            seated
+                .iter()
+                .filter(|operation| operation.operation_source.as_ref() == Some(&source))
+                .map(|operation| operation.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            (
+                seated.len(),
+                named_by(&session).len(),
+                named_by(&delegate_session) == [delegate_id.clone()],
+            ),
+            (2, 1, true),
+            "the registry of the member's session lists two operations of kind MobMemberChild \
+             in Running, told apart by the session their source names: (how many it lists, how \
+             many of them name the member's own session, whether the one that names the \
+             delegate's session is the delegate's operation): {seated:#?}"
+        );
+
+        // A delivery while the delegate works asks the host for nothing and
+        // leaves the owed removal as it is. Its turn runs on the seat with
+        // the threshold, and the delegate's operation runs on.
+        let while_delegating = deliver(&harness, "a delivery while a delegate works").await;
+        let turn = harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                while_delegating.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await;
+        harness
+            .wait_for_runtime_settled("after the delivery while the delegate works")
+            .await;
+        assert_eq!(
+            (
+                host.asked.load(Ordering::SeqCst),
+                registry_and_seat(&harness).await,
+                turn.is_ok(),
+                delegate_works(),
+            ),
+            (0, (Some(256), Some(256)), true, true),
+            "a delivery to a member whose delegate works: (the builds the host was asked for, \
+             (the registry's floor, the seat's threshold), whether the delivery's turn \
+             completed, whether the delegate's operation is still not terminal): {turn:?}"
+        );
+
+        // The delegate ends: its operation is retired, as the mob retires
+        // the operation of a member that ends. The end of a member's
+        // operation wakes nobody: the runtime injects no input for it, as
+        // it does for the end of a wait in the row above. So there is no
+        // wake to wait for, and the row waits until the runtime holds no
+        // input and no run for the member's session.
+        operations
+            .request_retire(&delegate_id)
+            .expect("the delegate's retirement starts");
+        operations
+            .mark_retired(&delegate_id)
+            .expect("the delegate's retirement ends");
+        assert!(
+            !delegate_works(),
+            "the session's registry lists the delegate's operation as terminal"
+        );
+        harness
+            .wait_for_runtime_settled("after the delegate has ended")
+            .await;
+
+        // The first delivery after the delegate has ended finds the member
+        // without work and takes the threshold off.
+        let admission = deliver(&harness, "the first delivery after the delegate").await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                host.asked.load(Ordering::SeqCst) > 0,
+            ),
+            ((None, None), true),
+            "the first delivery after the delegate has ended: ((the registry's floor, the \
+             seat's threshold), whether the host was asked for the seat's build)"
+        );
+        harness
+            .identity_runtime
+            .wait_for_completion(
+                &harness.identity,
+                admission.completion_baseline,
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("the turn on the seat without the threshold completes");
+        harness.teardown().await;
+    }
+
+    /// What a method of a record store answers.
+    type StoreResult<T> = Result<T, crate::runtime::MetadataStoreError>;
+
+    /// A record store without the three compaction floor methods, as a
+    /// store written before they existed: it leaves them at the trait's
+    /// provided forms, which keep nothing and say so. Every other method is
+    /// an in-memory store's.
+    #[derive(Default)]
+    struct WithoutFloorMethods {
+        inner: crate::runtime::InMemoryMetadataStore,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::runtime::PersistentMetadataStore for WithoutFloorMethods {
+        async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
+            self.inner.get_subscription_cursor(mob_id).await
+        }
+
+        async fn set_subscription_cursor(&self, mob_id: &str, cursor: u64) -> StoreResult<()> {
+            self.inner.set_subscription_cursor(mob_id, cursor).await
+        }
+
+        async fn identity_tool_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<Option<crate::runtime::IdentityToolRecord>> {
+            self.inner.identity_tool_record(mob_id, identity).await
+        }
+
+        async fn set_identity_tool_record(
+            &self,
+            record: &crate::runtime::IdentityToolRecord,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_tool_record(record).await
+        }
+
+        async fn load_identity_rotation_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::IdentityRotationIntent>> {
+            self.inner.load_identity_rotation_intents(mob_id).await
+        }
+
+        async fn set_identity_rotation_intent(
+            &self,
+            intent: &crate::runtime::IdentityRotationIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_rotation_intent(intent).await
+        }
+
+        async fn clear_identity_rotation_intent(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_identity_rotation_intent(mob_id, identity)
+                .await
+        }
+
+        async fn lifecycle_projection_cursor(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Option<crate::runtime::LifecycleProjectionCursor>> {
+            self.inner.lifecycle_projection_cursor(mob_id).await
+        }
+
+        async fn set_lifecycle_projection_cursor(
+            &self,
+            cursor: &crate::runtime::LifecycleProjectionCursor,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_projection_cursor(cursor).await
+        }
+
+        async fn lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<Option<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn set_lifecycle_effect_intent(
+            &self,
+            intent: &crate::runtime::LifecycleEffectIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_effect_intent(intent).await
+        }
+
+        async fn clear_lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<()> {
+            self.inner.clear_lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn lifecycle_effect_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intents(mob_id).await
+        }
+
+        async fn record_lifecycle_effect_failure(
+            &self,
+            failure: &crate::runtime::LifecycleEffectFailure,
+        ) -> StoreResult<()> {
+            self.inner.record_lifecycle_effect_failure(failure).await
+        }
+
+        async fn lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            skip: usize,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectFailure>> {
+            self.inner
+                .lifecycle_effect_failures(mob_id, skip, limit)
+                .await
+        }
+
+        async fn prune_lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            keep: usize,
+        ) -> StoreResult<usize> {
+            self.inner
+                .prune_lifecycle_effect_failures(mob_id, keep)
+                .await
+        }
+
+        async fn release_mob_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<crate::runtime::MobRecordsRelease> {
+            self.inner.release_mob_records(mob_id).await
+        }
+    }
+
+    /// The answer of a `meta/compact_member` call that ends with its
+    /// removal owed: the host composes the build of the seat with the
+    /// threshold and refuses every build after it, and every session place
+    /// is taken, so the wake fails and the threshold cannot be taken off
+    /// again. The mob is `mob`, and the identity runtime keeps its identity
+    /// records in `records`, or in its own store for the life of the
+    /// process where `None`.
+    async fn answer_that_leaves_its_removal_owed(
+        mob: &str,
+        records: Option<Arc<dyn crate::runtime::PersistentMetadataStore>>,
+    ) -> Value {
+        let harness = operator_verb_harness("worker:main", mob).await;
+        if let Some(records) = records {
+            harness
+                .identity_runtime
+                .set_identity_records(records, mob.to_string());
+        }
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        drop(places);
+        harness.teardown().await;
+        response
+    }
+
+    /// (kind, whether the message ends with the clause on a restart and
+    /// then with the words every such answer ends with) of an answer.
+    fn kind_and_restart_clause(response: &Value) -> (Option<&str>, Option<bool>) {
+        (
+            response["error"]["data"]["kind"].as_str(),
+            response["error"]["message"].as_str().map(|message| {
+                message.ends_with(
+                    "a gateway restart forgets that its removal is owed; the temporary threshold \
+                     may still be on the member",
+                )
+            }),
+        )
+    }
+
+    /// The answer of a call that ends with its removal owed says when a
+    /// gateway restart forgets that removal. The harness's identity runtime
+    /// keeps its identity records for the life of the process, so the
+    /// answer ends with that clause and then with the words every such
+    /// answer ends with. The row for a stopped process below shows the
+    /// answer without the clause, over a store that keeps the record across
+    /// restarts.
+    ///
+    /// RED before the answer named the forgetting: it ended with the fixed
+    /// words alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_thresholds_answer_says_when_a_restart_forgets_it() {
+        let response =
+            answer_that_leaves_its_removal_owed("operator-compact-owed-forgotten", None).await;
+
+        assert_eq!(
+            kind_and_restart_clause(&response),
+            (Some("compact_member_rebuild_failed"), Some(true)),
+            "a call that leaves its removal owed, over records kept for the life of the \
+             process: (kind, whether the answer ends with the clause on a restart and the \
+             fixed words): {response:#}"
+        );
+    }
+
+    /// The same over a record store without the three compaction floor
+    /// methods, as a store written before they existed: their provided
+    /// forms keep nothing and say so, the step goes on, and the answer of a
+    /// call that ends with its removal owed carries the clause. The store
+    /// lists no record.
+    ///
+    /// RED before the answer named the forgetting: it ended with the fixed
+    /// words alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_thresholds_answer_over_a_store_without_the_floor_methods_says_so_too() {
+        const MOB: &str = "operator-compact-owed-no-floor-methods";
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> =
+            Arc::new(WithoutFloorMethods::default());
+
+        let response = answer_that_leaves_its_removal_owed(MOB, Some(Arc::clone(&records))).await;
+
+        assert_eq!(
+            (
+                kind_and_restart_clause(&response),
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+            ),
+            ((Some("compact_member_rebuild_failed"), Some(true)), 0),
+            "a call that leaves its removal owed, over a store without the compaction floor \
+             methods: ((kind, whether the answer ends with the clause on a restart and the \
+             fixed words), how many records the store lists): {response:#}"
+        );
+    }
+
+    /// The removal a `meta/compact_member` call left owed (as in the rows
+    /// above) outlives the process that owed it, on the stock bridge and a
+    /// real Core. The harness's identity runtime keeps its identity records
+    /// in a SQLite store on a file the row holds, as a gateway's composition
+    /// hands it one, and the next process opens that file again:
+    ///
+    /// - the call seats the temporary threshold and cannot take it off
+    ///   again, and its answer does not say that a gateway restart forgets
+    ///   the removal: the store keeps the record across restarts; a turn of
+    ///   the member then runs on that seat, while the host still refuses
+    ///   the seat's build, and ends;
+    /// - the store lists one record, for the identity and the threshold,
+    ///   with the head of Core's journal the step read;
+    /// - the next process is a second identity runtime, composed as the
+    ///   harness composes its own over the same mob and session service,
+    ///   with the floor registry of a bridge of its own, which holds
+    ///   nothing, the same record store, and a host that composes every
+    ///   build. Its first delivery takes the threshold off before it is
+    ///   admitted: the seat carries no threshold, the host was asked for the
+    ///   seat's build, and the store lists no record.
+    ///
+    /// RED before the runtime recorded the floor: the store listed no
+    /// record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_owed_threshold_a_stopped_process_left_is_taken_off_at_the_next_process_first_delivery()
+     {
+        const MOB: &str = "operator-compact-owed-across-a-restart";
+        const DELIVERY: &str = "the first delivery of the next process";
+        let harness = operator_verb_harness("worker:main", MOB).await;
+        let records_dir = tempfile::tempdir().expect("a directory for the identity records");
+        let records_path = records_dir.path().join("meta.sqlite");
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> = Arc::new(
+            crate::runtime::SqliteMetadataStore::open(&records_path)
+                .expect("the identity records' store opens"),
+        );
+        harness
+            .identity_runtime
+            .set_identity_records(Arc::clone(&records), MOB.to_string());
+        let registry_and_seat = async |harness: &OperatorVerbHarness| {
+            (
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            )
+        };
+        // (identity, floor) of each compaction floor record the store lists.
+        let recorded_floors = async |records: &Arc<dyn crate::runtime::PersistentMetadataStore>| {
+            records
+                .compaction_floor_records(MOB)
+                .await
+                .expect("the compaction floor records list")
+                .into_iter()
+                .map(|record| {
+                    (
+                        record.identity,
+                        record.floor.get(),
+                        record.asked_after.is_some(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        seed_a_long_conversation(&harness).await;
+        let places = take_every_session_place(&harness).await;
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(ComposesOneBuild {
+                asked: std::sync::atomic::AtomicUsize::new(0),
+            })
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                registry_and_seat(&harness).await,
+                response["error"]["message"]
+                    .as_str()
+                    .map(|message| message.contains("a gateway restart forgets")),
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                (Some(256), Some(256)),
+                Some(false),
+            ),
+            "the call leaves its removal owed, over a store that keeps the record across \
+             restarts: (kind, (the registry's floor, the seat's threshold), whether the answer \
+             says that a gateway restart forgets the removal): {response:#}"
+        );
+        drop(places);
+
+        // A turn while the host still refuses the seat's build: its delivery
+        // leaves the removal owed, the member takes it on the seat with the
+        // threshold, and the run ends on its own.
+        let outcome = harness
+            .exact_turn_outcome("a turn while the host still refuses the seat")
+            .await;
+        assert!(
+            matches!(outcome, meerkat_runtime::CompletionOutcome::Completed(_)),
+            "the turn on the seat with the threshold completes: {outcome:?}"
+        );
+        harness
+            .wait_for_runtime_settled("after the turn on the seat with the threshold")
+            .await;
+        assert_eq!(
+            (
+                registry_and_seat(&harness).await,
+                recorded_floors(&records).await,
+            ),
+            (
+                (Some(256), Some(256)),
+                vec![(harness.identity.as_str().to_string(), 256, true)],
+            ),
+            "the process that is about to stop: ((its registry's floor, the seat's threshold), \
+             (identity, floor, whether the record keeps a head of Core's journal) of each \
+             record the store lists)"
+        );
+
+        // The next process: an identity runtime composed as the harness
+        // composes its own, over the same mob and session service. Its
+        // bridge is its own, so the floor registry it shares holds nothing.
+        let continuity_store =
+            Arc::new(LocalContinuityStore::in_memory().expect("continuity store"));
+        let lease_provider = Arc::new(LocalLeaseProvider::new());
+        let bridge = MobSessionBridge::with_session_service(
+            harness.runtime.mob_handle(),
+            harness.concrete.clone(),
+        );
+        let floors = bridge.compaction_floors();
+        let successor = Arc::new(
+            IdentityRuntime::new(IdentityRuntimeConfig {
+                continuity_store,
+                lease_provider,
+                runtime_instance_id: "operator-verb-test-next-process".to_string(),
+                has_runtime_store: true,
+                durability_policy: DurabilityPolicy::SyncWriteThrough,
+                bridge: Some(Arc::new(bridge)),
+                default_timeout: None,
+            })
+            .with_compaction_floors(floors),
+        );
+        // The next process opens the record store again, from its file.
+        let reopened: Arc<dyn crate::runtime::PersistentMetadataStore> = Arc::new(
+            crate::runtime::SqliteMetadataStore::open(&records_path)
+                .expect("the next process opens the identity records' store"),
+        );
+        successor.set_identity_records(Arc::clone(&reopened), MOB.to_string());
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        successor
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        successor
+            .register(worker_spec(&harness.identity))
+            .await
+            .expect("the identity registers");
+
+        // Its first delivery, and the turn the delivery starts.
+        successor
+            .send_admission_tracked(
+                &harness.identity,
+                None,
+                &meerkat_core::ContentInput::Text(DELIVERY.to_string()),
+                meerkat_core::types::HandlingMode::Queue,
+                None,
+            )
+            .await
+            .expect("the delivery is admitted");
+        harness.wait_for_durable_turn(DELIVERY).await;
+        harness
+            .wait_for_runtime_settled("after the next process's first delivery")
+            .await;
+
+        assert_eq!(
+            (
+                harness.seat_threshold().await,
+                host.asked.load(Ordering::SeqCst) > 0,
+                recorded_floors(&reopened).await.len(),
+            ),
+            (None, true, 0),
+            "the next process's first delivery: (the seat's threshold, whether the host was \
+             asked for the seat's build, how many records the store lists)"
+        );
+        harness.teardown().await;
+    }
+
+    /// An in-memory record store whose list of the compaction floor records
+    /// fails while `lists_fail` is set: a process over it has not read the
+    /// records a stopped process left until the list reads.
+    #[derive(Default)]
+    struct FloorListFaults {
+        inner: crate::runtime::InMemoryMetadataStore,
+        lists_fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::runtime::PersistentMetadataStore for FloorListFaults {
+        async fn get_subscription_cursor(&self, mob_id: &str) -> StoreResult<Option<u64>> {
+            self.inner.get_subscription_cursor(mob_id).await
+        }
+
+        async fn set_subscription_cursor(&self, mob_id: &str, cursor: u64) -> StoreResult<()> {
+            self.inner.set_subscription_cursor(mob_id, cursor).await
+        }
+
+        async fn identity_tool_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<Option<crate::runtime::IdentityToolRecord>> {
+            self.inner.identity_tool_record(mob_id, identity).await
+        }
+
+        async fn set_identity_tool_record(
+            &self,
+            record: &crate::runtime::IdentityToolRecord,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_tool_record(record).await
+        }
+
+        async fn load_identity_rotation_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::IdentityRotationIntent>> {
+            self.inner.load_identity_rotation_intents(mob_id).await
+        }
+
+        async fn set_identity_rotation_intent(
+            &self,
+            intent: &crate::runtime::IdentityRotationIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_identity_rotation_intent(intent).await
+        }
+
+        async fn clear_identity_rotation_intent(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_identity_rotation_intent(mob_id, identity)
+                .await
+        }
+
+        async fn set_compaction_floor_record(
+            &self,
+            record: &crate::runtime::CompactionFloorRecord,
+        ) -> StoreResult<Option<crate::runtime::RecordRetention>> {
+            self.inner.set_compaction_floor_record(record).await
+        }
+
+        async fn clear_compaction_floor_record(
+            &self,
+            mob_id: &str,
+            identity: &str,
+        ) -> StoreResult<()> {
+            self.inner
+                .clear_compaction_floor_record(mob_id, identity)
+                .await
+        }
+
+        async fn compaction_floor_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::CompactionFloorRecord>> {
+            if self.lists_fail.load(Ordering::SeqCst) {
+                return Err(crate::runtime::MetadataStoreError::Io(
+                    "floor record lists fail".to_string(),
+                ));
+            }
+            self.inner.compaction_floor_records(mob_id).await
+        }
+
+        async fn lifecycle_projection_cursor(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Option<crate::runtime::LifecycleProjectionCursor>> {
+            self.inner.lifecycle_projection_cursor(mob_id).await
+        }
+
+        async fn set_lifecycle_projection_cursor(
+            &self,
+            cursor: &crate::runtime::LifecycleProjectionCursor,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_projection_cursor(cursor).await
+        }
+
+        async fn lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<Option<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn set_lifecycle_effect_intent(
+            &self,
+            intent: &crate::runtime::LifecycleEffectIntent,
+        ) -> StoreResult<()> {
+            self.inner.set_lifecycle_effect_intent(intent).await
+        }
+
+        async fn clear_lifecycle_effect_intent(
+            &self,
+            mob_id: &str,
+            key: &crate::runtime::LifecycleIntentKey,
+        ) -> StoreResult<()> {
+            self.inner.clear_lifecycle_effect_intent(mob_id, key).await
+        }
+
+        async fn lifecycle_effect_intents(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectIntent>> {
+            self.inner.lifecycle_effect_intents(mob_id).await
+        }
+
+        async fn record_lifecycle_effect_failure(
+            &self,
+            failure: &crate::runtime::LifecycleEffectFailure,
+        ) -> StoreResult<()> {
+            self.inner.record_lifecycle_effect_failure(failure).await
+        }
+
+        async fn lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            skip: usize,
+            limit: usize,
+        ) -> StoreResult<Vec<crate::runtime::LifecycleEffectFailure>> {
+            self.inner
+                .lifecycle_effect_failures(mob_id, skip, limit)
+                .await
+        }
+
+        async fn prune_lifecycle_effect_failures(
+            &self,
+            mob_id: &str,
+            keep: usize,
+        ) -> StoreResult<usize> {
+            self.inner
+                .prune_lifecycle_effect_failures(mob_id, keep)
+                .await
+        }
+
+        async fn release_mob_records(
+            &self,
+            mob_id: &str,
+        ) -> StoreResult<crate::runtime::MobRecordsRelease> {
+            self.inner.release_mob_records(mob_id).await
+        }
+    }
+
+    /// A `meta/compact_member` call can be the first thing a process does
+    /// that reads the compaction floor records a stopped process left: no
+    /// delivery read them before it. Here the list of the records fails
+    /// while the member's conversation is seeded, so every delivery's read
+    /// fails and none has been made; then the store lists a record a
+    /// stopped process left for the identity, which keeps no head of Core's
+    /// journal and so owes its removal whatever the journal holds, and the
+    /// list reads. The seat carries no threshold. The call reads the
+    /// records before it reads its registry, takes the owed threshold off
+    /// as a step of its own, which costs the member one seat and changes no
+    /// threshold, and then compacts as a call does: no error, the
+    /// compaction applied, nothing in the registry, no threshold on the
+    /// seat, and no record in the store.
+    ///
+    /// RED without the call's own read of the records: its registry owes
+    /// nothing when it starts, its first rebuild makes the read, finds the
+    /// removal owed and is refused (`compact_member_rebuild_failed` at
+    /// `floor_install`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_processes_record_is_settled_by_a_call_that_no_delivery_came_before() {
+        const MOB: &str = "operator-compact-record-met-by-a-call";
+        let harness = operator_verb_harness("worker:main", MOB).await;
+        let store = Arc::new(FloorListFaults::default());
+        store.lists_fail.store(true, Ordering::SeqCst);
+        let records: Arc<dyn crate::runtime::PersistentMetadataStore> = store.clone();
+        harness
+            .identity_runtime
+            .set_identity_records(Arc::clone(&records), MOB.to_string());
+        // Every delivery of the seeding reads the records and fails.
+        seed_a_long_conversation(&harness).await;
+
+        // What a stopped process left, and a list that reads again.
+        let left = crate::runtime::CompactionFloorRecord::new(
+            MOB,
+            harness.identity.as_str(),
+            NonZeroU64::new(256).expect("a floor"),
+            "the-stopped-process's-call",
+            1_700_000_000_000,
+        );
+        records
+            .set_compaction_floor_record(&left)
+            .await
+            .expect("the record is written");
+        store.lists_fail.store(false, Ordering::SeqCst);
+        let host = Arc::new(CountsBuilds {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(
+                Arc::clone(&host) as Arc<dyn crate::identity_first::contracts::AgentCustomizer>
+            ))
+            .await;
+        assert_eq!(
+            (
+                harness.floors.owed_removal(&harness.identity),
+                harness.seat_threshold().await,
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+            ),
+            (None, None, 1),
+            "before the call: (the removal the registry owes, the seat's threshold, how many \
+             records the store lists)"
+        );
+
+        let response = compact_with_a_low_floor(&harness).await;
+
+        let builds = host.asked.load(Ordering::SeqCst);
+        assert_eq!(
+            (
+                response["error"]["data"]["kind"].as_str(),
+                response["result"]["compaction_applied"].as_bool(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                records
+                    .compaction_floor_records(MOB)
+                    .await
+                    .expect("the compaction floor records list")
+                    .len(),
+                builds > 0,
+            ),
+            (None, Some(true), None, None, 0, true),
+            "the call that met the stopped process's record: (error kind, compaction applied, \
+             the registry's floor, the seat's threshold, how many records the store lists, \
+             whether the host was asked for a build; it was asked for {builds}): {response:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// An admission of the maintenance turn that admits nothing and answers
+    /// a refusal that is certain: the turn was not admitted and will not
+    /// run.
+    struct AdmitsNothing;
+
+    #[async_trait::async_trait]
+    impl CompactAdmission for AdmitsNothing {
+        async fn dispatch(
+            &self,
+            _runtime: &crate::identity_first::IdentityRuntime,
+            identity: &AgentIdentity,
+            _incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+            _input: &crate::identity_first::DispatchInput,
+        ) -> Result<
+            crate::identity_first::runtime::DispatchOutcome,
+            crate::identity_first::IdentityRuntimeError,
+        > {
+            Err(
+                crate::identity_first::IdentityRuntimeError::IdentityWakeRetryable {
+                    identity: identity.clone(),
+                    session_id: None,
+                    detail: "the maintenance turn is not admitted".to_string(),
+                },
+            )
+        }
+    }
+
+    /// `meta/compact_member` whose first rebuild succeeded, so that the
+    /// member is awake with the temporary threshold, and whose maintenance
+    /// turn is then not admitted, for certain. No compaction will run, and
+    /// the threshold must not outlive the call: the member is rebuilt at
+    /// its original threshold before the call answers, as after a turn
+    /// that ended for good, and the answer says so by its stage. The
+    /// member's next turn runs on the session it had and does not compact.
+    ///
+    /// RED when the refused admission answers at once: the stage is
+    /// `dispatch`, the registry entry is gone, and the seat reads 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_maintenance_turn_is_not_admitted_restores_the_profile() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-admission-refused").await;
+        seed_a_long_conversation(&harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let observer = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer,
+            admission: Arc::new(AdmitsNothing),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                message.contains("member rebuilt at its original threshold"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_admission_failed"),
+                Some("profile_restored"),
+                true,
+                None,
+                None,
+            ),
+            "(kind, stage, whether the answer says the member was rebuilt at its original \
+             threshold, the registry's floor, the seat's threshold): {message}"
+        );
+
+        harness
+            .run_turn("a turn after the failed call".to_string())
+            .await;
+        assert_eq!(
+            (
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id,
+                harness.seat_threshold().await,
+                harness.summary_requests.load(Ordering::SeqCst),
+            ),
+            (session_before, None, 0),
+            "(the member's session, its seat's threshold, its compactions) after its next turn"
         );
         harness.teardown().await;
     }
@@ -3900,7 +6003,12 @@ comms = true
     /// at its admission for that entry. Nothing proves the maintenance
     /// input ended for good on the captured session, so a rebuild, the
     /// second call's included, could act under work that still runs or runs
-    /// again.
+    /// again. Both answers are given while the threshold is on the member,
+    /// and both end with the words that say so.
+    ///
+    /// RED when either answer names no threshold: the seat reads 256 after
+    /// an answer that says only that the profile was not restored, and
+    /// after a busy answer that says only that a floor remains unsettled.
     #[tokio::test(flavor = "multi_thread")]
     async fn compact_member_restores_nothing_on_each_terminal_that_is_not_definite() {
         let classes: [SubstitutedClass; 6] = [
@@ -3964,6 +6072,9 @@ comms = true
                     data["kind"].as_str(),
                     data["completion_type"].as_str(),
                     data["stage"].as_str(),
+                    call.response["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| message.ends_with(THRESHOLD_MAY_REMAIN)),
                     call.registry,
                     call.seat,
                     second["data"]["kind"].as_str(),
@@ -3974,14 +6085,20 @@ comms = true
                     Some("compact_member_completion_failed"),
                     Some(class),
                     Some("terminal"),
+                    true,
                     Some(256),
                     Some(256),
                     Some("compact_member_busy"),
                     Some("admission"),
-                    Some("a prior compaction floor remains unsettled"),
+                    Some(
+                        "a prior compaction floor remains unsettled; the temporary threshold may \
+                         still be on the member"
+                    ),
                 ),
-                "(kind, completion type, stage, the registry's floor, the seat's threshold, the \
-                 second call's kind, stage and message): {:#}; the second call: {:#}",
+                "(kind, completion type, stage, whether the answer ends with the words that the \
+                 threshold may still be on the member, the registry's floor, the seat's \
+                 threshold, the second call's kind, stage and message): {:#}; the second call: \
+                 {:#}",
                 call.response,
                 call.second
             );
@@ -3993,10 +6110,21 @@ comms = true
     /// rebuild's failure at stage `profile_restore`, with the terminal's
     /// class and typed error, and says the temporary threshold may still be
     /// on the member. Here it is: the member is the same member on the same
-    /// session, its seat and the registry keep the floor, and a second call
-    /// is refused busy.
+    /// session, and its seat and the registry keep the floor. The registry
+    /// entry owes the removal, which the next call for the identity asks
+    /// for first: while the host still refuses, that call answers busy and
+    /// says the threshold may still be on the member, with the seat and the
+    /// entry as they were; once the host composes builds again, a call
+    /// takes the earlier threshold off and goes on as an ordinary call
+    /// (here its own maintenance turn fails too, and it restores the
+    /// profile), after which nothing is left.
+    ///
+    /// Through 0.9.22 the kept entry answered every later call busy until
+    /// the process restarted: at the commit before this change the row
+    /// passed with the second call's kind `compact_member_busy`.
     #[tokio::test(flavor = "multi_thread")]
     async fn compact_member_whose_restoring_rebuild_fails_answers_it_with_the_terminals_class() {
+        const MAY_STILL_BE_ON: &str = "the temporary threshold may still be on the member";
         let harness = held_compaction_harness("operator-restore-refused").await;
         harness.fail_maintenance.store(true, Ordering::SeqCst);
         let caller = start_held_compaction_with_timeout(&harness, 30_000);
@@ -4022,17 +6150,22 @@ comms = true
             .expect("status");
         let registry = harness.floors.get(&harness.identity).map(NonZeroU64::get);
         let seat = harness.seat_threshold().await;
+        let call_again = || {
+            rpc(
+                &harness,
+                "meta/compact_member",
+                serde_json::json!({
+                    "identity": harness.member_alias,
+                    "floor_tokens": 256,
+                    "timeout_ms": 30_000,
+                }),
+            )
+        };
+        let refused_again = call_again().await;
+        let registry_still = harness.floors.get(&harness.identity).map(NonZeroU64::get);
+        let seat_still = harness.seat_threshold().await;
         harness.identity_runtime.set_agent_customizer(None).await;
-        let second = rpc(
-            &harness,
-            "meta/compact_member",
-            serde_json::json!({
-                "identity": harness.member_alias,
-                "floor_tokens": 256,
-                "timeout_ms": 30_000,
-            }),
-        )
-        .await;
+        let second = call_again().await;
         let data = &response["error"]["data"];
         assert_eq!(
             (
@@ -4044,14 +6177,12 @@ comms = true
                     .as_str()
                     .is_some_and(|message| {
                         message.contains("exact input ended as abandoned_with_error")
-                            && message
-                                .contains("the temporary threshold may still be on the member")
+                            && message.contains(MAY_STILL_BE_ON)
                     }),
                 registry,
                 seat,
                 after.agent_runtime_id == before.agent_runtime_id,
                 after.session_id == before.session_id,
-                second["error"]["data"]["kind"].as_str(),
             ),
             (
                 Some("compact_member_rebuild_failed"),
@@ -4063,12 +6194,259 @@ comms = true
                 Some(256),
                 true,
                 true,
-                Some("compact_member_busy"),
             ),
             "(kind, completion type, stage, the typed error's kind, the message names the \
              terminal and the threshold, the registry's floor, the seat's threshold, the same \
-             member, the same session, the second call's kind): {response:#}; the second call: \
-             {second:#}"
+             member, the same session): {response:#}"
+        );
+        assert_eq!(
+            (
+                refused_again["error"]["data"]["kind"].as_str(),
+                refused_again["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(MAY_STILL_BE_ON)),
+                registry_still,
+                seat_still,
+            ),
+            (Some("compact_member_busy"), true, Some(256), Some(256)),
+            "a later call while the host still refuses: (kind, whether the answer says the \
+             threshold may still be on the member, the registry's floor, the seat's threshold): \
+             {refused_again:#}"
+        );
+        assert_eq!(
+            (
+                second["error"]["data"]["kind"].as_str(),
+                second["error"]["data"]["stage"].as_str(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (
+                Some("compact_member_completion_failed"),
+                Some("profile_restored"),
+                None,
+                None,
+            ),
+            "a later call once the host composes builds again is taken, and nothing is left \
+             after it: (kind, stage, the registry's floor, the seat's threshold): {second:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// A call whose maintenance turn completed and whose restoring rebuild
+    /// is refused: the host refuses the build the rebuild composes. The
+    /// member is the same member on the same session, with the threshold on
+    /// its seat, and the call answers the rebuild's failure at stage
+    /// `profile_restore`. The answer says the temporary threshold may still
+    /// be on the member, as the answer after a failed terminal does, and
+    /// the registry entry owes the removal: once the host composes builds
+    /// again, the next call takes the threshold off first and completes.
+    ///
+    /// RED when only the answer after a failed terminal names the
+    /// threshold: after a turn that completed, the message is the rebuild's
+    /// failure alone while the seat reads 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_that_compacted_and_cannot_restore_says_the_threshold_may_remain() {
+        let harness = held_compaction_harness("operator-restore-refused-completed").await;
+        let caller = start_held_compaction_with_timeout(&harness, 30_000);
+        wait_for_held_compaction(&harness).await;
+        let before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("status");
+        // The first rebuild is done and the maintenance turn is held: from
+        // here the host refuses every build, the restoring rebuild's too.
+        harness
+            .identity_runtime
+            .set_agent_customizer(Some(Arc::new(RefusesBuilds)
+                as Arc<dyn crate::identity_first::contracts::AgentCustomizer>))
+            .await;
+        release_compaction_and_join(&harness).await;
+        let response = caller.await.expect("caller result");
+        let after = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("status");
+        let data = &response["error"]["data"];
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                data["completion_type"].as_str(),
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message
+                        .contains("the temporary threshold may still be on the member")),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                after.agent_runtime_id == before.agent_runtime_id,
+                after.session_id == before.session_id,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("profile_restore"),
+                None,
+                true,
+                Some(256),
+                Some(256),
+                true,
+                true,
+            ),
+            "(kind, stage, completion type, whether the answer says the threshold may still be \
+             on the member, the registry's floor, the seat's threshold, the same member, the \
+             same session): {response:#}"
+        );
+
+        harness.identity_runtime.set_agent_customizer(None).await;
+        let later = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                later["error"].is_null(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, None, None),
+            "once the host composes builds again, the next call takes the earlier threshold \
+             off and completes: (no error, the registry's floor, the seat's threshold): \
+             {later:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// A reader of the maintenance turn's end that, once the turn has
+    /// ended, takes every place the mob's session service has before it
+    /// tells the call: the wake of the call's restoring rebuild then finds
+    /// no place, after the step that seats the member at its original
+    /// threshold was taken.
+    struct TakesEveryPlaceAtTheTerminal {
+        inner: Arc<meerkat_runtime::MeerkatMachine>,
+        harness: Arc<OperatorVerbHarness>,
+        places: tokio::sync::Mutex<Vec<meerkat_session::RuntimeContextAdmissionGuard>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactCompletionObserver for TakesEveryPlaceAtTheTerminal {
+        async fn observe(
+            &self,
+            session_id: &meerkat_core::SessionId,
+            key: &str,
+            input_id: &mut Option<meerkat_core::lifecycle::InputId>,
+        ) -> Result<Option<meerkat_runtime::CompletionOutcome>, meerkat_runtime::RuntimeDriverError>
+        {
+            let outcome =
+                CompactCompletionObserver::observe(self.inner.as_ref(), session_id, key, input_id)
+                    .await?;
+            if outcome.is_some() {
+                let mut places = self.places.lock().await;
+                if places.is_empty() {
+                    *places = take_every_session_place(&self.harness).await;
+                }
+            }
+            Ok(outcome)
+        }
+    }
+
+    /// A definite failed terminal whose restoring rebuild seats the member
+    /// at its original threshold and then cannot wake it: every place the
+    /// mob's session service has is taken once the maintenance turn has
+    /// ended. The call answers the rebuild's failure at stage
+    /// `profile_restore` with the terminal's class. The threshold is off:
+    /// the registry entry is gone and the seat carries none, so the answer
+    /// does not say that it may still be on the member, and with a place
+    /// for the wake the next call is taken at once and completes.
+    ///
+    /// RED when every failed restoring rebuild is answered as a threshold
+    /// that may remain: the message names a threshold no seat carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_restoring_wake_fails_does_not_say_the_threshold_remains() {
+        let harness =
+            Arc::new(operator_verb_harness("worker:main", "operator-restore-wake-refused").await);
+        seed_a_long_conversation(&harness).await;
+        harness.fail_maintenance.store(true, Ordering::SeqCst);
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let inner = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let observer = Arc::new(TakesEveryPlaceAtTheTerminal {
+            inner,
+            harness: Arc::clone(&harness),
+            places: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer: Arc::clone(&observer) as Arc<dyn CompactCompletionObserver>,
+            admission: Arc::new(IdentityCompactionAdmission),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let places_taken = observer.places.lock().await.len();
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                data["completion_type"].as_str(),
+                message.contains("the temporary threshold may still be on the member"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id
+                    == session_before,
+            ),
+            (
+                Some("compact_member_rebuild_failed"),
+                Some("profile_restore"),
+                Some("abandoned_with_error"),
+                false,
+                None,
+                None,
+                true,
+            ),
+            "(kind, stage, completion type, whether the answer says a threshold may still be on \
+             the member, the registry's floor, the seat's threshold, the same session), with \
+             {places_taken} places taken: {message}"
+        );
+
+        observer.places.lock().await.clear();
+        harness.fail_maintenance.store(false, Ordering::SeqCst);
+        let later = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                later["error"].is_null(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, None, None),
+            "with a place for the wake, the next call is taken at once and completes: (no \
+             error, the registry's floor, the seat's threshold): {later:#}"
         );
         harness.teardown().await;
     }
@@ -4432,6 +6810,15 @@ comms = true
             .expect("caller task");
         assert_eq!(response["error"]["data"]["kind"], "compact_member_timeout");
         assert_eq!(response["error"]["data"]["stage"], "terminal_pending");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(THRESHOLD_MAY_REMAIN)),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {response:#}"
+        );
         assert!(response["result"].is_null());
         assert!(harness.floors.get(&harness.identity).is_some());
         assert!(harness.in_call.load(Ordering::SeqCst));
@@ -4699,6 +7086,327 @@ comms = true
         harness.teardown().await;
     }
 
+    /// [`held_compaction_harness`] for an identity whose record is its row
+    /// in the mob's identity store.
+    async fn held_compaction_harness_of_a_row(name: &str) -> Arc<OperatorVerbHarness> {
+        let harness = Arc::new(operator_verb_harness_of_a_row("keeper", name).await);
+        let fat = "seeded transcript ballast ".repeat(160);
+        for turn in 0..4 {
+            harness.run_turn(format!("turn {turn}: {fat}")).await;
+        }
+        harness.maintenance_only.store(true, Ordering::SeqCst);
+        harness.gate_armed.store(true, Ordering::SeqCst);
+        harness
+    }
+
+    /// A compaction whose member is replaced by its successor on the same
+    /// session while the maintenance turn runs: a respawn of an agent
+    /// created at run time, whose successor takes the member's own seat,
+    /// threshold included. The respawn ends the held turn, so the call ends
+    /// in one of two ways, by what it reads first: superseded at stage
+    /// `terminal` (the member changed), or, with the ended turn read
+    /// first, its restoring rebuild refused for the member it no longer
+    /// owns (stage `profile_restore`). Either way it rebuilds nothing, as
+    /// before; the threshold its first rebuild seated is on the
+    /// successor's seat, so the answer says it may still be on the member,
+    /// and the registry entry is kept with the removal owed. The next call
+    /// for the identity takes it off first and completes.
+    ///
+    /// RED when a call that ends this way forgets its entry whatever
+    /// member Core holds: the entry is gone while the seat reads 256, and
+    /// the superseded answer names no threshold.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_superseded_on_its_own_session_says_the_threshold_may_remain() {
+        let harness = held_compaction_harness_of_a_row("operator-superseded-same-session").await;
+        // A deadline the row never reaches: only the supersession answers.
+        let caller = start_held_compaction_with_timeout(&harness, 60_000);
+        wait_for_held_compaction(&harness).await;
+        let held = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("held");
+        harness
+            .identity_runtime
+            .respawn_tracked(&harness.identity)
+            .await
+            .expect("a respawn seats the member's successor on its session");
+        crate::test_wait::poll_until(
+            "the superseded compaction answers before its turn is released",
+            crate::test_wait::STRUCTURAL_BACKSTOP,
+            async || caller.is_finished(),
+        )
+        .await;
+        release_compaction_and_join(&harness).await;
+        let response = caller.await.expect("caller");
+        let respawned = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("status");
+        let data = &response["error"]["data"];
+        assert!(
+            matches!(
+                (data["kind"].as_str(), data["stage"].as_str()),
+                (Some("compact_member_superseded"), Some("terminal"))
+                    | (
+                        Some("compact_member_rebuild_failed"),
+                        Some("profile_restore")
+                    )
+            ),
+            "the call ends superseded, or with its restoring rebuild refused: {response:#}"
+        );
+        assert_eq!(
+            (
+                response["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message
+                        .contains("the temporary threshold may still be on the member")),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                respawned.session_id == held.session_id,
+                respawned.agent_runtime_id == held.agent_runtime_id,
+            ),
+            (true, Some(256), Some(256), true, false),
+            "(whether the answer says the threshold may still be on the member, the registry's \
+             floor, the seat's threshold, the same session, the same member): {response:#}"
+        );
+
+        harness.maintenance_only.store(false, Ordering::SeqCst);
+        let later = compact_with_a_low_floor(&harness).await;
+        assert_eq!(
+            (
+                later["error"].is_null(),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+            ),
+            (true, None, None),
+            "the next call takes the earlier threshold off and completes: (no error, the \
+             registry's floor, the seat's threshold): {later:#}"
+        );
+        harness.teardown().await;
+    }
+
+    /// An admission of the maintenance turn that finds its owner replaced:
+    /// the identity is reset first, so the turn is refused, for certain, as
+    /// superseded.
+    struct ResetsBeforeItAdmits {
+        runtime: Arc<crate::identity_first::IdentityRuntime>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactAdmission for ResetsBeforeItAdmits {
+        async fn dispatch(
+            &self,
+            runtime: &crate::identity_first::IdentityRuntime,
+            identity: &AgentIdentity,
+            incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+            input: &crate::identity_first::DispatchInput,
+        ) -> Result<
+            crate::identity_first::runtime::DispatchOutcome,
+            crate::identity_first::IdentityRuntimeError,
+        > {
+            self.runtime.reset_tracked(identity).await?;
+            IdentityCompactionAdmission
+                .dispatch(runtime, identity, incarnation, input)
+                .await
+        }
+    }
+
+    /// `meta/compact_member` whose maintenance turn is not admitted because
+    /// a reset replaced the member after the first rebuild: the member Core
+    /// holds is a fresh life on another session, seated without the
+    /// threshold. The restoring rebuild is refused for the member it no
+    /// longer owns, nothing carries the threshold, and the call answers the
+    /// refused admission as it always did, with no word of a threshold and
+    /// no entry kept.
+    ///
+    /// RED when every failed restore after a refused admission is answered
+    /// as a threshold that may remain: the kind is
+    /// `compact_member_rebuild_failed` and the message names a threshold no
+    /// member carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_whose_owner_was_reset_before_its_turn_answers_the_refused_admission() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-admission-superseded").await;
+        seed_a_long_conversation(&harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let observer = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer,
+            admission: Arc::new(ResetsBeforeItAdmits {
+                runtime: harness.identity_runtime.clone(),
+            }),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                message.contains("the temporary threshold may still be on the member"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id
+                    == session_before,
+            ),
+            (
+                Some("compact_member_admission_failed"),
+                Some("dispatch"),
+                false,
+                None,
+                None,
+                false,
+            ),
+            "(kind, stage, whether the answer says a threshold may still be on the member, the \
+             registry's floor, the seat's threshold, the same session): {message}"
+        );
+        harness.teardown().await;
+    }
+
+    /// An admission of the maintenance turn that lands on another session:
+    /// the identity is reset first, and the turn is then admitted to the
+    /// member the reset seated, whatever incarnation the call captured.
+    struct AdmitsOnTheSessionAResetLeft {
+        runtime: Arc<crate::identity_first::IdentityRuntime>,
+    }
+
+    #[async_trait::async_trait]
+    impl CompactAdmission for AdmitsOnTheSessionAResetLeft {
+        async fn dispatch(
+            &self,
+            runtime: &crate::identity_first::IdentityRuntime,
+            identity: &AgentIdentity,
+            _incarnation: &crate::identity_first::runtime::CapturedIncarnation,
+            input: &crate::identity_first::DispatchInput,
+        ) -> Result<
+            crate::identity_first::runtime::DispatchOutcome,
+            crate::identity_first::IdentityRuntimeError,
+        > {
+            self.runtime.reset_tracked(identity).await?;
+            runtime
+                .dispatch_with_expected_incarnation(identity, None, None, input)
+                .await
+        }
+    }
+
+    /// `meta/compact_member` whose maintenance turn is admitted on another
+    /// session than the one its first rebuild kept: the call answers
+    /// superseded at stage `dispatch` and rebuilds nothing. The member Core
+    /// holds is the fresh life a reset seated, without the threshold, so the
+    /// answer names no threshold and no entry is kept.
+    ///
+    /// The row pins the stage `dispatch` exit, which decides as the stage
+    /// `terminal` exit does. It passes on the commits before too: an
+    /// admission cannot be made to answer another session while Core holds
+    /// the member on the captured one, so the exit's other answer has no
+    /// row here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compact_member_admitted_on_another_session_answers_superseded_at_dispatch() {
+        let harness =
+            operator_verb_harness("worker:main", "operator-compact-dispatch-superseded").await;
+        seed_a_long_conversation(&harness).await;
+        let session_before = harness
+            .identity_runtime
+            .status(&harness.identity)
+            .await
+            .expect("the identity's status")
+            .session_id;
+        let observer = meerkat_mob::MobSessionService::acquire_runtime_adapter(
+            harness.concrete.as_ref(),
+            None,
+        )
+        .expect("acquire the operator fixture runtime owner")
+        .expect("persistent owner");
+        let operation = CompactOperation {
+            ctx: harness.identity_ctx(),
+            identity: harness.identity.clone(),
+            expected_alias: None,
+            observer,
+            admission: Arc::new(AdmitsOnTheSessionAResetLeft {
+                runtime: harness.identity_runtime.clone(),
+            }),
+            floors: harness.floors.clone(),
+            floor: NonZeroU64::new(256).expect("floor"),
+            timeout_ms: 30_000,
+            response_id: serde_json::json!(1),
+            operation_id: meerkat_core::SessionId::new().to_string(),
+        };
+        let (sender, _early) = tokio::sync::oneshot::channel();
+
+        let response = harness
+            .identity_runtime
+            .run_tracked_foreground(async move { Ok(operation.run(sender).await) })
+            .await
+            .expect("the call answers");
+
+        let error = response.error.expect("the call answers a failure");
+        let message = error.message.clone();
+        let data = error.data.expect("the failure's data");
+        assert_eq!(
+            (
+                data["kind"].as_str(),
+                data["stage"].as_str(),
+                message.contains("the temporary threshold may still be on the member"),
+                harness.floors.get(&harness.identity).map(NonZeroU64::get),
+                harness.seat_threshold().await,
+                harness
+                    .identity_runtime
+                    .status(&harness.identity)
+                    .await
+                    .expect("the identity's status")
+                    .session_id
+                    == session_before,
+            ),
+            (
+                Some("compact_member_superseded"),
+                Some("dispatch"),
+                false,
+                None,
+                None,
+                false,
+            ),
+            "(kind, stage, whether the answer says a threshold may still be on the member, the \
+             registry's floor, the seat's threshold, the same session): {message}"
+        );
+        harness
+            .wait_for_runtime_settled("the maintenance turn admitted on the reset's session")
+            .await;
+        harness.teardown().await;
+    }
+
     /// A maintenance owner captured before a reset is stale: the reset ends
     /// the incarnation it captured (Core's rotation retires it and seats the
     /// next generation on a fresh session), so its delivery is refused before
@@ -4835,8 +7543,17 @@ comms = true
             .await
             .expect("bounded admission response")
             .expect("response");
+        let early = response.error.expect("error");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            early.message.ends_with(THRESHOLD_MAY_REMAIN),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {}",
+            early.message
+        );
         assert_eq!(
-            response.error.expect("error").data.expect("data")["kind"],
+            early.data.expect("data")["kind"],
             "compact_member_admission_pending"
         );
         assert!(!owner.is_finished());
@@ -4978,10 +7695,16 @@ comms = true
             .await
             .expect("bounded read error response")
             .expect("response");
-        assert_eq!(
-            response.error.expect("error").data.expect("data")["stage"],
-            "terminal_pending"
+        let early = response.error.expect("error");
+        // The early answer is the only one the caller gets, and it is given
+        // while the threshold is on the member: it says so.
+        assert!(
+            early.message.ends_with(THRESHOLD_MAY_REMAIN),
+            "the pending answer ends with the words that the threshold may still be on the \
+             member: {}",
+            early.message
         );
+        assert_eq!(early.data.expect("data")["stage"], "terminal_pending");
         assert!(harness.floors.get(&harness.identity).is_some());
         assert!(
             !owner.is_finished(),

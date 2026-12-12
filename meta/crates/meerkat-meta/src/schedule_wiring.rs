@@ -43,6 +43,7 @@ use meerkat::{
     ScheduledMobAction, ScheduledSessionAction, SessionAgentBuilder, SessionTargetBinding,
     SqliteScheduleStore, TargetBinding, TriggerSpec, UpdateScheduleRequest,
 };
+use meerkat_core::AgentToolDispatcher as _;
 use meerkat_core::service::SessionBuildOptions;
 use meerkat_mob::runtime::MobHandle;
 use meerkat_mob_mcp::{MobMcpScheduleHost, MobMcpState};
@@ -3844,63 +3845,89 @@ impl InHandReader {
     }
 }
 
-#[async_trait]
 impl crate::identity_first::runtime::DeliveryReader for InHandReader {
-    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool {
-        let fire = FireOfALane {
-            attempt: self.attempt,
-            schedule_id: &self.schedule_id,
-            occurrence_id: self.occurrence_id.as_ref(),
-        };
-        let read = match generation {
-            Some(generation) => {
-                self.read
-                    .fires
-                    .read_in_hand(
-                        InHand {
-                            generation,
-                            journal: &self.journal,
-                            admitted_before: self.admitted_before.clone(),
-                        },
-                        &fire,
-                        &self.read.schedules,
-                        &self.mob_id,
-                        &self.member,
-                    )
-                    .await
+    fn lets_through<'life0, 'async_trait>(
+        &'life0 self,
+        generation: Option<meerkat_mob::Generation>,
+    ) -> BoxedSend<'async_trait, bool>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.lets_through_boxed(generation)
+    }
+}
+
+/// The body of [`InHandReader`]'s delivery reader method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl InHandReader {
+    fn lets_through_boxed(
+        &self,
+        generation: Option<meerkat_mob::Generation>,
+    ) -> BoxedSend<'_, bool> {
+        Box::pin(async move {
+            let fire = FireOfALane {
+                attempt: self.attempt,
+                schedule_id: &self.schedule_id,
+                occurrence_id: self.occurrence_id.as_ref(),
+            };
+            let read = match generation {
+                Some(generation) => {
+                    self.read
+                        .fires
+                        .read_in_hand(
+                            InHand {
+                                generation,
+                                journal: &self.journal,
+                                admitted_before: self.admitted_before.clone(),
+                            },
+                            &fire,
+                            &self.read.schedules,
+                            &self.mob_id,
+                            &self.member,
+                        )
+                        .await
+                }
+                // Core binds the member to no session scope and tells no
+                // generation: the fire is read against the member the roster
+                // holds under the name.
+                None => {
+                    self.read
+                        .fires
+                        .read(
+                            self.attempt,
+                            &self.read.schedules,
+                            &self.schedule_id,
+                            self.occurrence_id.as_ref(),
+                            &self.mob_id,
+                            &self.member,
+                        )
+                        .await
+                }
+            };
+            let through = matches!(read, FireRead::Deliver);
+            #[cfg(test)]
+            {
+                if through {
+                    self.read
+                        .fires
+                        .read_in_hand_in_tests(&self.correlation_id)
+                        .await;
+                }
             }
-            // Core binds the member to no session scope and tells no
-            // generation: the fire is read against the member the roster
-            // holds under the name.
-            None => {
-                self.read
-                    .fires
-                    .read(
-                        self.attempt,
-                        &self.read.schedules,
-                        &self.schedule_id,
-                        self.occurrence_id.as_ref(),
-                        &self.mob_id,
-                        &self.member,
-                    )
-                    .await
-            }
-        };
-        let through = matches!(read, FireRead::Deliver);
-        #[cfg(test)]
-        {
-            if through {
-                self.read
-                    .fires
-                    .read_in_hand_in_tests(&self.correlation_id)
-                    .await;
-            }
-        }
-        *self
-            .read_as
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(read);
-        through
+            *self
+                .read_as
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(read);
+            through
+        })
     }
 }
 
@@ -4078,56 +4105,81 @@ struct EndedHolderGuardedRunnables {
     schedules: ScheduleService,
 }
 
-#[async_trait]
 impl ScheduleRunnableHost for EndedHolderGuardedRunnables {
     fn probe_runnable(&self, runnable: &HostRunnableName) -> meerkat::RunnableProbe {
         self.inner.probe_runnable(runnable)
     }
 
-    async fn run_occurrence(
+    fn run_occurrence<'life0, 'async_trait>(
+        &'life0 self,
+        invocation: HostRunnableInvocation,
+    ) -> BoxedSend<'async_trait, Result<HostRunnableOutcome, HostRunnableError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.run_occurrence_boxed(invocation)
+    }
+}
+
+/// The body of [`EndedHolderGuardedRunnables`]'s schedule runnable host method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl EndedHolderGuardedRunnables {
+    fn run_occurrence_boxed(
         &self,
         invocation: HostRunnableInvocation,
-    ) -> Result<HostRunnableOutcome, HostRunnableError> {
-        let send = (invocation.runnable.as_str()
-            == crate::console_schedules::CONSOLE_SCHEDULE_RUNNABLE)
-            .then_some(invocation.params.as_deref())
-            .flatten()
-            .and_then(|params| {
-                crate::console_schedules::ConsoleScheduledSend::from_params(params.get())
-            });
-        if let Some(send) = send {
-            if let Some(owners) = self.fires.owners.upgrade() {
-                owners
-                    .first_attempts_settled(crate::private_owners::FIRST_READ_WAIT)
-                    .await;
-            }
-            let mob_id = send.mob(&self.fires.default_mob);
-            match self
-                .fires
-                .read(
-                    FireAttempt::Fire,
-                    &self.schedules,
-                    &invocation.schedule_id,
-                    Some(&invocation.occurrence_id),
-                    mob_id.as_str(),
-                    &send.identity,
-                )
-                .await
-            {
-                FireRead::Deliver => {}
-                FireRead::Kept(detail) | FireRead::Ended(detail) | FireRead::Refused(detail) => {
-                    return Err(HostRunnableError::Failed { detail });
+    ) -> BoxedSend<'_, Result<HostRunnableOutcome, HostRunnableError>> {
+        Box::pin(async move {
+            let send = (invocation.runnable.as_str()
+                == crate::console_schedules::CONSOLE_SCHEDULE_RUNNABLE)
+                .then_some(invocation.params.as_deref())
+                .flatten()
+                .and_then(|params| {
+                    crate::console_schedules::ConsoleScheduledSend::from_params(params.get())
+                });
+            if let Some(send) = send {
+                if let Some(owners) = self.fires.owners.upgrade() {
+                    owners
+                        .first_attempts_settled(crate::private_owners::FIRST_READ_WAIT)
+                        .await;
+                }
+                let mob_id = send.mob(&self.fires.default_mob);
+                match self
+                    .fires
+                    .read(
+                        FireAttempt::Fire,
+                        &self.schedules,
+                        &invocation.schedule_id,
+                        Some(&invocation.occurrence_id),
+                        mob_id.as_str(),
+                        &send.identity,
+                    )
+                    .await
+                {
+                    FireRead::Deliver => {}
+                    FireRead::Kept(detail)
+                    | FireRead::Ended(detail)
+                    | FireRead::Refused(detail) => {
+                        return Err(HostRunnableError::Failed { detail });
+                    }
+                }
+                // Test builds only: a row can have the fire stand still here,
+                // read and let through and not yet handed to the Console's send
+                // path, and reads what the Console answered.
+                #[cfg(test)]
+                {
+                    return self.run_let_through_in_tests(invocation).await;
                 }
             }
-            // Test builds only: a row can have the fire stand still here,
-            // read and let through and not yet handed to the Console's send
-            // path, and reads what the Console answered.
-            #[cfg(test)]
-            {
-                return self.run_let_through_in_tests(invocation).await;
-            }
-        }
-        self.inner.run_occurrence(invocation).await
+            self.inner.run_occurrence(invocation).await
+        })
     }
 }
 
@@ -5337,7 +5389,6 @@ impl MobIdentityScheduleToolDispatcher {
     }
 }
 
-#[async_trait]
 impl meerkat_core::AgentToolDispatcher for MobIdentityScheduleToolDispatcher {
     fn bind_session_mob_tool_authority(
         &self,
@@ -5360,68 +5411,109 @@ impl meerkat_core::AgentToolDispatcher for MobIdentityScheduleToolDispatcher {
         self.inner.tool_catalog()
     }
 
-    async fn dispatch(
-        &self,
-        call: meerkat_core::types::ToolCallView<'_>,
-    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        self.dispatch_with_context(call, &meerkat_core::ToolDispatchContext::default())
-            .await
+    fn dispatch<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        call: meerkat_core::types::ToolCallView<'life1>,
+    ) -> BoxedSend<'async_trait, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_boxed(call)
     }
 
     /// The rewrite keeps the turn's dispatch context for the inner dispatcher,
     /// rewritten or not: the trait default would drop it and call `dispatch`.
-    async fn dispatch_with_context(
-        &self,
-        call: meerkat_core::types::ToolCallView<'_>,
-        context: &meerkat_core::ToolDispatchContext,
-    ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
-        if call.name != "meerkat_schedule_create" && call.name != "meerkat_schedule_update" {
-            return self.inner.dispatch_with_context(call, context).await;
-        }
+    fn dispatch_with_context<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        call: meerkat_core::types::ToolCallView<'life1>,
+        context: &'life2 meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'async_trait, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.dispatch_with_context_boxed(call, context)
+    }
+}
 
-        let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
-            meerkat_core::ToolError::invalid_arguments(
-                call.name,
-                format!("invalid schedule tool-call arguments JSON: {error}"),
-            )
-        })?;
-        // A stopped mob state is Meta's stopped driver: refused as
-        // temporarily unavailable, as Core refuses a stopped driver.
-        let rewritten = self
-            .rewrite_args(call.name, args)
-            .await
-            .map_err(|MobStateStopped| {
-                meerkat_core::ToolError::unavailable(
-                    call.name,
-                    meerkat_core::ToolUnavailableReason::TemporarilyUnavailable,
-                )
-            })?;
-        // A private member's schedule aimed at another member than itself,
-        // and any caller's schedule aimed at a member private to a person the
-        // caller is not private to, is refused (`schedule_target_refusal`).
-        if let Some((registry, service)) = self.reach.as_ref()
-            && let Some(refusal) =
-                schedule_target_refusal(registry, service, call.name, &rewritten, context).await
-        {
-            return Err(refusal);
-        }
-        let rewritten_raw = serde_json::value::RawValue::from_string(rewritten.to_string())
-            .map_err(|error| {
+/// The bodies of [`MobIdentityScheduleToolDispatcher`]'s tool dispatcher methods.
+///
+/// The impl above carries no `#[async_trait]`: each of its async methods is
+/// the attribute's expansion written out, and hands its body on to the
+/// method of the same name here. A body is boxed in a method without
+/// lifetime bounds, so the proof that its future is `Send` is made once for
+/// the crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl MobIdentityScheduleToolDispatcher {
+    fn dispatch_boxed<'a>(
+        &'a self,
+        call: meerkat_core::types::ToolCallView<'a>,
+    ) -> BoxedSend<'a, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>> {
+        Box::pin(async move {
+            self.dispatch_with_context(call, &meerkat_core::ToolDispatchContext::default())
+                .await
+        })
+    }
+
+    fn dispatch_with_context_boxed<'a>(
+        &'a self,
+        call: meerkat_core::types::ToolCallView<'a>,
+        context: &'a meerkat_core::ToolDispatchContext,
+    ) -> BoxedSend<'a, Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError>> {
+        Box::pin(async move {
+            if call.name != "meerkat_schedule_create" && call.name != "meerkat_schedule_update" {
+                return self.inner.dispatch_with_context(call, context).await;
+            }
+
+            let args: Value = serde_json::from_str(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(
                     call.name,
-                    format!("failed to encode rewritten schedule arguments: {error}"),
+                    format!("invalid schedule tool-call arguments JSON: {error}"),
                 )
             })?;
-        self.inner
-            .dispatch_with_context(
-                meerkat_core::types::ToolCallView {
-                    id: call.id,
-                    name: call.name,
-                    args: &rewritten_raw,
-                },
-                context,
-            )
-            .await
+            // A stopped mob state is Meta's stopped driver: refused as
+            // temporarily unavailable, as Core refuses a stopped driver.
+            let rewritten =
+                self.rewrite_args(call.name, args)
+                    .await
+                    .map_err(|MobStateStopped| {
+                        meerkat_core::ToolError::unavailable(
+                            call.name,
+                            meerkat_core::ToolUnavailableReason::TemporarilyUnavailable,
+                        )
+                    })?;
+            // A private member's schedule aimed at another member than itself,
+            // and any caller's schedule aimed at a member private to a person the
+            // caller is not private to, is refused (`schedule_target_refusal`).
+            if let Some((registry, service)) = self.reach.as_ref()
+                && let Some(refusal) =
+                    schedule_target_refusal(registry, service, call.name, &rewritten, context).await
+            {
+                return Err(refusal);
+            }
+            let rewritten_raw = serde_json::value::RawValue::from_string(rewritten.to_string())
+                .map_err(|error| {
+                    meerkat_core::ToolError::invalid_arguments(
+                        call.name,
+                        format!("failed to encode rewritten schedule arguments: {error}"),
+                    )
+                })?;
+            self.inner
+                .dispatch_with_context(
+                    meerkat_core::types::ToolCallView {
+                        id: call.id,
+                        name: call.name,
+                        args: &rewritten_raw,
+                    },
+                    context,
+                )
+                .await
+        })
     }
 }
 
@@ -5663,11 +5755,36 @@ pub fn attach_schedule_tools_with_identity_targets_reporting(
     // this process's schedule host. Firing-intent writes refuse until the
     // composition marks the host bound (Bug C stopgap) — the alternative is
     // a durably accepted schedule that silently never fires.
-    Ok(attach_schedule_tools_with_store_and_binding(
+    let attached = attach_schedule_tools_with_store_and_binding(
         builder,
         Arc::new(store),
         ScheduleFiringHostBinding::pending_in_process_host(),
-    ))
+    );
+    stand_in_the_installations_realm(&attached.service, state_dir);
+    Ok(attached)
+}
+
+/// State the realm the schedules of a gateway over `state_dir` stand in: the
+/// installation's meerkat-level realm
+/// ([`crate::storage_predecessor::resolve_installation`]), under which the
+/// gateway opens its stores. A create spec that names that realm, or none,
+/// is taken, and the session host builds it as it is stored; one that names
+/// another realm is refused when it is written and builds no session when
+/// its schedule fires ([`ScheduleService::stand_in_realm`]). Where the
+/// installation does not resolve, the service states no realm and a spec
+/// that names any realm is refused. A service over a caller's store
+/// ([`attach_schedule_tools_with_store`]) is not a gateway's: its firing
+/// rides with the injector, and no realm is stated for it here.
+fn stand_in_the_installations_realm(service: &ScheduleService, state_dir: &Path) {
+    match crate::storage_predecessor::resolve_installation(state_dir) {
+        Ok(realm) => service.stand_in_realm(Some(realm)),
+        Err(error) => tracing::warn!(
+            state_dir = %state_dir.display(),
+            error = %error,
+            "the installation's realm does not resolve; this gateway's schedule service \
+             states no realm",
+        ),
+    }
 }
 
 /// Attach the agent-facing schedule tools over a caller-supplied
@@ -5708,6 +5825,7 @@ fn attach_schedule_tools_with_store_and_binding(
             .tools
             .agent_schedules_may_create_sessions,
     );
+    keep_the_labels_only_meta_writes(&service);
     let mob_target_registry = ScheduleMobTargetRegistry::default();
     let gated = FiringHostGatedScheduleTools {
         inner: agent_schedule_tool_chain(service.clone(), mob_target_registry.clone()),
@@ -5718,6 +5836,23 @@ fn attach_schedule_tools_with_store_and_binding(
         service,
         mob_target_registry,
         firing_host_binding,
+    }
+}
+
+/// Keep the labels only Meta writes on a session
+/// ([`crate::member_comms_id::RESERVED_AUTHORITY_LABELS`]) off the create
+/// spec of every schedule of `service`. A schedule that creates a session
+/// builds it from a spec its writer chose, and Meta reads these labels as
+/// facts about a session: whose side chat it is, who created it, whom it is
+/// private to. The service then takes no write whose create spec carries
+/// one, the schedule tools over it refuse one from an agent's turn, and the
+/// fire of a schedule that holds one builds no session
+/// ([`ScheduleService::reserve_session_label`]). Every composition of the
+/// schedule tools goes through
+/// [`attach_schedule_tools_with_store_and_binding`], which calls this.
+pub(crate) fn keep_the_labels_only_meta_writes(service: &ScheduleService) {
+    for label in crate::member_comms_id::RESERVED_AUTHORITY_LABELS {
+        service.reserve_session_label(label);
     }
 }
 
@@ -8572,6 +8707,11 @@ mod follow_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[path = "schedule_wiring_writer_tests.rs"]
 mod writer_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[path = "schedule_create_spec_tests.rs"]
+mod create_spec_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]

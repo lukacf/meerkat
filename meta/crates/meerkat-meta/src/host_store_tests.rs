@@ -3289,6 +3289,117 @@ async fn identity_tool_records_and_rotations_round_trip_through_the_realm_docume
     );
 }
 
+/// An identity's compaction floor record, as Meta keeps it in a host store
+/// realm's documents, round trips: the store says that it keeps the record
+/// across restarts, a later record replaces the earlier one, records are
+/// per mob, and another host reads the record from the realm. A cleared
+/// record is gone there, clearing an absent one is no error, and a mob's
+/// release removes its record.
+///
+/// RED before the host store kept the record: it answered that it keeps
+/// none, and another host read none.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_floor_records_round_trip_through_the_realm_documents() {
+    use crate::runtime::{CompactionFloorRecord, MobRecordsRelease, RecordRetention};
+    let fixture = Fixture::new();
+    let mob_id = unique_mob_id("compaction-floor");
+    let other_mob = unique_mob_id("compaction-floor-other");
+    let session = SessionId::new();
+    let record = |mob: &str, floor: u64, operation: &str| {
+        CompactionFloorRecord::new(
+            mob,
+            ALICE,
+            std::num::NonZeroU64::new(floor).expect("a floor above zero"),
+            operation,
+            1_700_000_000_000,
+        )
+        .with_incarnation(Some("incarnation-1".to_string()))
+        .with_seat(Some(4), Some(session.clone()))
+        .with_asked_after(Some(17))
+    };
+    let kept = {
+        let provider = fixture.open(&fixture.process()).await.expect("open");
+        let store = SpiMetadataStore::new(provider.realm.documents().clone());
+        (
+            store
+                .set_compaction_floor_record(&record(&mob_id, 256, "operation-1"))
+                .await
+                .expect("record the floor"),
+            store
+                .set_compaction_floor_record(&record(&mob_id, 512, "operation-2"))
+                .await
+                .expect("record a later floor"),
+            store
+                .set_compaction_floor_record(&record(&other_mob, 256, "operation-3"))
+                .await
+                .expect("record another mob's floor"),
+        )
+    };
+
+    fixture.lapse();
+    let provider = fixture
+        .open(&fixture.process())
+        .await
+        .expect("another host opens the realm");
+    let store = SpiMetadataStore::new(provider.realm.documents().clone());
+    assert_eq!(
+        (
+            kept,
+            store
+                .compaction_floor_records(&mob_id)
+                .await
+                .expect("read the mob's records"),
+            store
+                .compaction_floor_records(&other_mob)
+                .await
+                .expect("read the other mob's records"),
+        ),
+        (
+            (
+                Some(RecordRetention::Durable),
+                Some(RecordRetention::Durable),
+                Some(RecordRetention::Durable),
+            ),
+            vec![record(&mob_id, 512, "operation-2")],
+            vec![record(&other_mob, 256, "operation-3")],
+        ),
+        "(how long each of three writes says its record is kept, the mob's records as another \
+         host reads them, the other mob's records)"
+    );
+    store
+        .clear_compaction_floor_record(&mob_id, ALICE)
+        .await
+        .expect("clear the record");
+    store
+        .clear_compaction_floor_record(&mob_id, ALICE)
+        .await
+        .expect("clearing an absent record is no error");
+    let released = store
+        .release_mob_records(&other_mob)
+        .await
+        .expect("release the other mob's records");
+    assert_eq!(
+        (
+            store
+                .compaction_floor_records(&mob_id)
+                .await
+                .expect("read the mob's records"),
+            store
+                .compaction_floor_records(&other_mob)
+                .await
+                .expect("read the other mob's records"),
+            released,
+        ),
+        (
+            Vec::new(),
+            Vec::new(),
+            MobRecordsRelease::Released { records: 1 },
+        ),
+        "(the mob's records after a clear, the other mob's records after its release, what the \
+         release says went)"
+    );
+}
+
 /// The lifecycle projection's cursor, a lifecycle effect intent and a
 /// lifecycle effect failure, as Meta keeps them in a host store realm's
 /// documents, round trip: another host reads them from the realm, lists the
@@ -3536,8 +3647,8 @@ async fn a_failover_build_never_reads_the_held_completion_marks_the_realm_keeps(
 /// A host store realm refuses every setting that would keep part of its
 /// authority elsewhere, typed, before anything runs: the state directory
 /// seams, a mob storage, the continuity pair, mob announcements, the
-/// persistent memory stack without a provider memory, and the topology
-/// control plane.
+/// persistent memory stack without a provider memory, the topology control
+/// plane, and a supplied mob spec of either composition authority.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere() {
     let scratch = tempfile::tempdir().expect("scratch");
@@ -3612,6 +3723,35 @@ async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere()
         refused.contains("topology_control() with mode Editable"),
         "{refused}"
     );
+
+    // A supplied mob spec owns its mob storage and its session services.
+    // Only a launch that supplies one can be a candidate, so a candidate
+    // launch never reaches the stores of a host store realm.
+    for (case, authority) in [
+        (
+            "candidate-spec",
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+        ),
+        (
+            "authoritative-spec",
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+        ),
+    ] {
+        let supplied = crate::mob_handle_runtime::MobBootstrapSpec::ephemeral(
+            definition(&unique_mob_id(case)),
+            meerkat_mob::MobStorage::in_memory(),
+            scratch.path().join(format!("{case}-store")),
+            4,
+            None,
+        )
+        .expect("a supplied mob spec")
+        .with_composition_authority(authority);
+        let refused = refused_configuration(fresh(case).await.mob_spec(supplied)).await;
+        assert!(
+            refused.contains("would put part of that elsewhere") && refused.contains("mob_spec()"),
+            "{case}: {refused}"
+        );
+    }
 }
 
 /// A build over a host store realm composes mob announcements, which keep

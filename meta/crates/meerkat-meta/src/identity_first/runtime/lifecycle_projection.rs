@@ -3035,6 +3035,17 @@ impl IdentityRuntime {
         }
     }
 
+    /// The incarnation of the mob whose journal the lifecycle projection
+    /// reads, once the projection is prepared
+    /// ([`Self::prepare_lifecycle_projection`]); `None` before that, and
+    /// where no projection runs.
+    pub(super) fn lifecycle_mob_incarnation(&self) -> Option<String> {
+        match self.lifecycle_projection.phase() {
+            Phase::Ready { incarnation } => Some(incarnation),
+            Phase::Unprepared | Phase::Inactive | Phase::Off { .. } => None,
+        }
+    }
+
     /// The cursor of the head of Core's member lifecycle journal, read
     /// before a step of `identity` asks Core for anything, so the step can
     /// read after a failure whether any of it reached Core

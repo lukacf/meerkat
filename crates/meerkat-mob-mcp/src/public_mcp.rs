@@ -5,8 +5,8 @@ use crate::{
 };
 use meerkat_contracts::{
     MobCreateParams, MobLifecycleParams, MobLifecycleResult, MobMemberSendParams, MobProfileInput,
-    WireAuthBindingRef, WireContentInput, WireMemberRef, WireMobBackendKind, WireMobRuntimeMode,
-    WireRuntimeBinding, WireTrustedPeerIdentity,
+    WireAuthBindingRef, WireContentInput, WireMemberRef, WireMobBackendKind, WireMobKickoffNotices,
+    WireMobRuntimeMode, WireRuntimeBinding, WireTrustedPeerIdentity,
 };
 use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
@@ -75,6 +75,12 @@ struct MeerkatMobSpawnInput {
     /// mobs ADJ-7); admission stays with the spawn-exec ladder.
     #[serde(default)]
     placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers: `wired_peers` (the default when omitted) or `off`. With `off`
+    /// the first message is still recorded and run once; no peer is sent a
+    /// kickoff notice.
+    #[serde(default)]
+    kickoff_notices: Option<WireMobKickoffNotices>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -109,6 +115,12 @@ struct MeerkatMobSpawnInputSpec {
     /// mobs ADJ-7); admission stays with the spawn-exec ladder.
     #[serde(default)]
     placement: Option<String>,
+    /// Whether the phases of the member's kickoff are told to its wired
+    /// peers: `wired_peers` (the default when omitted) or `off`. With `off`
+    /// the first message is still recorded and run once; no peer is sent a
+    /// kickoff notice.
+    #[serde(default)]
+    kickoff_notices: Option<WireMobKickoffNotices>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -799,6 +811,7 @@ pub async fn handle_public_tools_call(
                 input.additional_instructions,
                 input.auth_binding,
                 input.placement,
+                input.kickoff_notices,
             )?;
             let spawn_result = state
                 .mob_spawn_spec(&mob_id, spec)
@@ -825,6 +838,7 @@ pub async fn handle_public_tools_call(
                         spec.additional_instructions,
                         spec.auth_binding,
                         spec.placement,
+                        spec.kickoff_notices,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1607,6 +1621,7 @@ fn build_spawn_spec(
     additional_instructions: Option<Vec<String>>,
     auth_binding: Option<WireAuthBindingRef>,
     placement: Option<String>,
+    kickoff_notices: Option<WireMobKickoffNotices>,
 ) -> Result<meerkat_mob::SpawnMemberSpec, McpToolError> {
     // Caller labels and context pass the shared public metadata rule before
     // anything else of the spec is read, as on the JSON-RPC spawn methods: a
@@ -1661,7 +1676,17 @@ fn build_spawn_spec(
     // ADJ-7 passthrough: placement admissibility (bound host, portability,
     // capability) is decided by the spawn-exec ladder's typed denial causes.
     spec.placement = placement.map(meerkat_mob::machines::mob_machine::HostId::from);
+    if let Some(kickoff_notices) = kickoff_notices {
+        spec.kickoff_notices = kickoff_notices_from_wire(kickoff_notices);
+    }
     Ok(spec)
+}
+
+fn kickoff_notices_from_wire(notices: WireMobKickoffNotices) -> meerkat_mob::KickoffNotices {
+    match notices {
+        WireMobKickoffNotices::WiredPeers => meerkat_mob::KickoffNotices::WiredPeers,
+        WireMobKickoffNotices::Off => meerkat_mob::KickoffNotices::Off,
+    }
 }
 
 fn runtime_binding_from_wire(
@@ -1712,6 +1737,7 @@ mod tests {
             None,
             None,
             Some("host-peer-1".to_string()),
+            None,
         )
         .expect("placed spawn spec builds");
         assert_eq!(
@@ -1734,12 +1760,148 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("unplaced spawn spec builds");
         assert_eq!(
             unplaced.placement, None,
             "absent placement stays None (controlling-host default)"
         );
+    }
+
+    /// The public spawn tools lower `kickoff_notices` to the domain spec as
+    /// stated; an absent argument leaves the default, which tells the
+    /// member's wired peers.
+    #[test]
+    fn build_spawn_spec_threads_kickoff_notices_to_the_domain_spec() {
+        let build = |stated: Option<WireMobKickoffNotices>| {
+            build_spawn_spec(
+                "worker".to_string(),
+                "b2".to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                stated,
+            )
+            .expect("the spawn spec builds")
+            .kickoff_notices
+        };
+        assert_eq!(build(None), meerkat_mob::KickoffNotices::WiredPeers);
+        assert_eq!(
+            build(Some(WireMobKickoffNotices::WiredPeers)),
+            meerkat_mob::KickoffNotices::WiredPeers
+        );
+        assert_eq!(
+            build(Some(WireMobKickoffNotices::Off)),
+            meerkat_mob::KickoffNotices::Off
+        );
+    }
+
+    /// `kickoff_notices` is an argument of both public spawn tools: each
+    /// takes its two values, refuses any other as invalid params that name
+    /// it, and lists the property in the schema it advertises.
+    #[tokio::test]
+    async fn public_spawn_tools_take_kickoff_notices() {
+        let state = MobMcpState::new_in_memory();
+        handle_public_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "public-kickoff-notices",
+                    "profiles": {
+                        "worker": {
+                            "model": "gpt-5.4",
+                            "tools": {"comms": true}
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("create the mob");
+
+        let spawn = |identity: &str, stated: &str| {
+            json!({
+                "mob_id": "public-kickoff-notices",
+                "profile": "worker",
+                "agent_identity": identity,
+                "runtime_mode": "turn_driven",
+                "kickoff_notices": stated,
+            })
+        };
+        for (identity, stated) in [("w-default", "wired_peers"), ("w-off", "off")] {
+            let spawned =
+                handle_public_tools_call(&state, "meerkat_mob_spawn", &spawn(identity, stated))
+                    .await;
+            assert!(
+                spawned.is_ok(),
+                "meerkat_mob_spawn takes kickoff_notices {stated:?}: {spawned:?}"
+            );
+        }
+        let batch = handle_public_tools_call(
+            &state,
+            "meerkat_mob_spawn_many",
+            &json!({
+                "mob_id": "public-kickoff-notices",
+                "specs": [
+                    {
+                        "profile": "worker",
+                        "agent_identity": "w-batch-off",
+                        "runtime_mode": "turn_driven",
+                        "kickoff_notices": "off"
+                    },
+                    {
+                        "profile": "worker",
+                        "agent_identity": "w-batch-default",
+                        "runtime_mode": "turn_driven",
+                        "kickoff_notices": "wired_peers"
+                    }
+                ]
+            }),
+        )
+        .await
+        .unwrap_or_else(|refused| {
+            panic!("meerkat_mob_spawn_many takes kickoff_notices on a spec: {refused:?}")
+        });
+        let statuses: Vec<&str> = batch["results"]
+            .as_array()
+            .expect("results array")
+            .iter()
+            .map(|row| row["status"].as_str().unwrap_or("no status"))
+            .collect();
+        assert_eq!(statuses, ["spawned", "spawned"], "{batch}");
+
+        let refused =
+            handle_public_tools_call(&state, "meerkat_mob_spawn", &spawn("w-other", "sometimes"))
+                .await
+                .expect_err("a value outside the two is refused");
+        assert_eq!(refused.code, -32602, "{refused:?}");
+        assert!(
+            refused.message.contains("unknown variant `sometimes`"),
+            "the refusal names the value: {refused:?}"
+        );
+
+        for tool in ["meerkat_mob_spawn", "meerkat_mob_spawn_many"] {
+            let schema = public_tools_list()
+                .into_iter()
+                .find(|entry| entry["name"] == tool)
+                .and_then(|entry| entry.get("inputSchema").cloned())
+                .unwrap_or_else(|| panic!("{tool} is advertised with a schema"))
+                .to_string();
+            assert!(
+                schema.contains("\"kickoff_notices\"")
+                    && schema.contains("\"wired_peers\"")
+                    && schema.contains("\"off\""),
+                "{tool} advertises kickoff_notices and its two values: {schema}"
+            );
+        }
     }
 
     /// All three public-tool surfaces must agree on the exact same name set:

@@ -4,9 +4,8 @@
 //! witnessed state; no recovered initializer or runtime guard is substituted.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const INVARIANT: &str = "placed_kickoff_custody_sets_are_disjoint";
@@ -49,8 +48,8 @@ const RECORDS: &[&str] = &[
 const OBLIGATION: &str = r#"[agent_identity |-> "agentidentity_1", host_id |-> "hostid_1", host_binding_generation |-> 1, member_session_id |-> "sessionid_1", generation |-> 1, fence_token |-> 1, input_id |-> "inputid_1", objective_id |-> "alpha"]"#;
 const PREFIX: &[&str] = &[
     r#"RecoverOwnerBridgeSessionRunning("sessionid_2", FALSE, FALSE)"#,
-    r#"RecoverHostBindingRunning("hostid_1", "peersigningkey_2", "peeraddress_2", 1, 1, 4, 4, "alpha", TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, {}, FALSE, None)"#,
-    r#"RecoverCommittedPlacedSpawnRunning("placedspawnid_1", "agentidentity_1", "agentruntimeid_1", 1, 1, "hostid_1", 1, "sessionid_1", [name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1", transport |-> "Inproc"], "alpha", "AutonomousHost", FALSE, "alpha", "sessionid_2")"#,
+    r#"RecoverHostBindingRunning("hostid_1", "peersigningkey_2", "peeraddress_2", 1, 1, 4, 4, "alpha", TRUE, TRUE, TRUE, TRUE, FALSE, FALSE, {}, FALSE, None, FALSE)"#,
+    r#"RecoverCommittedPlacedSpawnRunning("placedspawnid_1", "agentidentity_1", "agentruntimeid_1", 1, 1, "hostid_1", 1, "sessionid_1", [name |-> "peername_1", peer_id |-> "peerid_1", address |-> "peeraddress_1", signing_key |-> "peersigningkey_1", transport |-> "Inproc"], "alpha", "AutonomousHost", FALSE, "alpha", "sessionid_2", FALSE)"#,
     r#"KickoffMarkPending("agentidentity_1", "alpha")"#,
 ];
 
@@ -215,7 +214,11 @@ fn capture(dir: &Path, budget: TlcRunBudget) -> TlcCapture {
     )
 }
 
-pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    source: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let dir = match verification_metadir("mob-placed-kickoff-custody-inputs", VerifyProfile::Ci) {
         Ok(dir) => dir,
         Err(error) => {
@@ -253,6 +256,7 @@ pub(super) fn run(source: &Path, schema: &MachineSchema, budget: TlcRunBudget) -
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
     use super::*;
+    use meerkat_machine_schema::MachineSchema;
     use tempfile::tempdir;
     fn source() -> std::path::PathBuf {
         super::super::repo_root()

@@ -1,9 +1,9 @@
 {
   "description": [
-    "Meta's SDK test files that reach a built rpc_gateway and are not named cases.",
+    "Meta's SDK test files that reach a built rpc_gateway and are not named cases, or are named cases in part.",
     "A named case is one a lane requires: the lane fails when the case is skipped, missing or not passing. Python names its cases in _GATEWAY_CASES (sdk/python/tests/conftest.py, required under --require-gateway-cases, which `make test-python` passes). TypeScript names its cases in the gateway check (runGatewayCases in sdk/typescript/scripts/productization.cjs, which the SDK productization row runs).",
-    "Every other test file that names the gateway variable, or the lookup that finds a built gateway, is listed here with a class and the reason it is not a named case. scripts/verify-sdk-gateway-rows.py holds both test trees to this file: a new file that reaches a gateway is named or listed, a listed file exists and still reaches one, and no file is both.",
-    "Classes. no_gateway_row: it names the variable or the lookup and starts no built gateway. own_runner: another runner, named in the reason, runs it and fails when its rows do not run. needs_more: besides the gateway it needs what the reason names, so a lane with only a gateway cannot require it. not_named_yet: it needs only a built gateway and is skipped, without a failure, where none is named; it leaves this file when its cases are named."
+    "Every other test file that names the gateway variable, or the lookup that finds a built gateway, is listed here with a class and the reason it is not a named case. scripts/verify-sdk-gateway-rows.py holds both test trees to this file: a new file that reaches a gateway is named or listed, a listed file exists and still reaches one, and a file is both only when its class is needs_more.",
+    "Classes. no_gateway_row: it names the variable or the lookup and starts no built gateway. own_runner: another runner, named in the reason, runs it and fails when its rows do not run. needs_more: besides the gateway, rows of it need what the reason names, so a lane with only a gateway cannot require them; its rows that need the gateway alone may be named cases, which a lane then requires while the other rows skip, and the reason says which rows are which. not_named_yet: it needs only a built gateway and is skipped, without a failure, where none is named; it leaves this file when its cases are named."
   ],
   "python": {
     "e2e_live/test_real_turn_surfaces.py": {
@@ -28,15 +28,19 @@
     },
     "test_identity_first_downstream_e2e.py": {
       "class": "needs_more",
-      "reason": "Nine of its ten rows make real Anthropic turns and need a provider key, which no lane supplies. The tenth, test_lazy_gateway_init_seats_every_identity_without_building_it, needs only the gateway and is not named yet."
+      "reason": "Nine of its ten rows make real Anthropic turns and need a provider key, which no lane supplies. The tenth, test_lazy_gateway_init_seats_every_identity_without_building_it, needs only the gateway and is a named case."
     },
     "test_kitchen_sink.py": {
       "class": "needs_more",
       "reason": "Its gateway rows (TestTeamIncident) make real Anthropic turns: besides the gateway they need a provider key, which no lane supplies. Its other rows test its own oracles and start no gateway."
     },
+    "test_mob_host_wires_real_gateway.py": {
+      "class": "needs_more",
+      "reason": "Each of its four rows also needs an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN): each wires an agent placed on a real member host to an agent of the gateway."
+    },
     "test_mob_hosts_real_gateway.py": {
       "class": "needs_more",
-      "reason": "Twelve of its fifteen rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are not named yet."
+      "reason": "Twenty-three of its twenty-six rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
     }
   },
   "typescript": {
@@ -50,15 +54,7 @@
     },
     "mob-hosts-real-gateway.test.ts": {
       "class": "needs_more",
-      "reason": "Twelve of its fifteen rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are not named yet."
-    },
-    "schedule-fire-gated-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its two rows pass as the gateway check runs them. Each row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its rows no longer depend on the clock."
-    },
-    "schedule-fire-restart-real-gateway.test.ts": {
-      "class": "not_named_yet",
-      "reason": "Needs only a built gateway, and its row passes as the gateway check runs it. The row depends on the wall clock: it asserts that its seed host stopped before the next stored occurrence came due, a minute after the seed. The file is named once its row no longer depends on the clock."
+      "reason": "Twenty-five of its twenty-eight rows also need an rkat built from the tree (META_MEMBER_HOST_RKAT_BIN). The other three need only the gateway and are named cases."
     }
   }
 }

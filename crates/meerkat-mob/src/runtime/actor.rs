@@ -21,6 +21,9 @@ mod dormant_seat;
 mod dormant_wiring;
 pub(super) mod explicit_resume;
 #[cfg(feature = "runtime-adapter")]
+mod held_build_gate;
+mod host_member_work_orders;
+#[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
 mod identity_entry_admission;
@@ -6006,6 +6009,26 @@ pub(super) fn lifecycle_origin_fenced(state: &mob_dsl::MobMachineState) -> bool 
         || state.placed_completion_lifecycle_intent.is_some()
 }
 
+/// What a host is told when MobMachine refuses the owner binding of a running
+/// mob that has no owner. The one guard left then is the mob's lifecycle
+/// origin: while a lifecycle operation is closing it, the mob takes no owner,
+/// and the refusal says so, as the submit path says it. Any other refusal
+/// stands as it was made.
+pub(super) fn owner_binding_refusal(
+    state: &mob_dsl::MobMachineState,
+    refusal: MobError,
+) -> MobError {
+    if !lifecycle_origin_fenced(state) {
+        return refusal;
+    }
+    MobError::LifecycleOperationPending {
+        intent: state
+            .placed_completion_lifecycle_intent
+            .map(|intent| format!("{intent:?}").to_ascii_lowercase())
+            .unwrap_or_else(|| "unknown".to_string()),
+    }
+}
+
 /// What the host's keep answers when MobMachine took it WITHOUT clearing
 /// the owner-archive cleanup, decided from two facts read from the machine:
 /// whether the mob owes the cleanup, and whether its lifecycle quiesce is
@@ -6378,6 +6401,66 @@ async fn pause_before_startup_binding_restore_if_armed(mob_id: &MobId) {
         .lock()
         .ok()
         .and_then(|mut armed| armed.remove(mob_id));
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+}
+
+/// The points of one member's Running startup binding restore at which a
+/// test can pause it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum StartupMemberRestorePausePoint {
+    /// After the start's take-over check found nothing to take over, before
+    /// the start registers the member's session.
+    AfterTakeoverCheck,
+    /// After the start registered the member's session, before it restores
+    /// the member's composition delivery.
+    BeforeCompositionRestore,
+}
+
+/// One armed pause of a member's startup restore: the restore reports
+/// reaching it, then waits for its release.
+#[cfg(test)]
+type StartupMemberRestorePause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+static PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST: std::sync::Mutex<
+    BTreeMap<(MobId, AgentIdentity, StartupMemberRestorePausePoint), StartupMemberRestorePause>,
+> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Test seam: the next actor start of `mob_id` pauses `member`'s Running
+/// startup binding restore at `point`. The receiver resolves once the
+/// restore reached the pause; sending on, or dropping, the sender releases
+/// it.
+#[cfg(test)]
+pub(super) fn pause_startup_member_restore_for_test(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+    point: StartupMemberRestorePausePoint,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    if let Ok(mut armed) = PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST.lock() {
+        armed.insert(
+            (mob_id.clone(), member.clone(), point),
+            (entered_tx, release_rx),
+        );
+    }
+    (entered_rx, release_tx)
+}
+
+#[cfg(test)]
+async fn pause_startup_member_restore_if_armed(
+    mob_id: &MobId,
+    member: &AgentIdentity,
+    point: StartupMemberRestorePausePoint,
+) {
+    let pause = PAUSE_STARTUP_MEMBER_RESTORE_FOR_TEST
+        .lock()
+        .ok()
+        .and_then(|mut armed| armed.remove(&(mob_id.clone(), member.clone(), point)));
     if let Some((entered, release)) = pause {
         let _ = entered.send(());
         let _ = release.await;
@@ -7397,10 +7480,21 @@ mod deferred_host_facts_refreshes_tests {
                 mcp: false,
                 resolvable_providers: std::collections::BTreeSet::new(),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
     }
+
+    /// The engine versions of the row's two declared records: any two that
+    /// differ. They are below every version the workspace has released, and
+    /// not near the workspace's own, on purpose. A literal that spells a
+    /// release's old or new version outside the files the release hook
+    /// projects stops that release's commit from reusing its parent's test
+    /// evidence (`scripts/release-version-pins.mjs`), and versions only move
+    /// forward, so no later release has either of these as its pair.
+    const FIRST_DECLARED: &str = "0.0.1";
+    const CHANGED_DECLARED: &str = "0.0.2";
 
     /// The log rule of a deferred refresh: a warning for the first deferral
     /// of a declared record, none for its repeats at the polls after it,
@@ -7411,26 +7505,26 @@ mod deferred_host_facts_refreshes_tests {
         let other = mob_dsl::HostId::from("host-b".to_string());
         let mut deferred = DeferredHostFactsRefreshes::default();
 
-        assert!(deferred.note(&host, &declared("0.9.22")));
-        assert!(!deferred.note(&host, &declared("0.9.22")));
-        assert!(!deferred.note(&host, &declared("0.9.22")));
+        assert!(deferred.note(&host, &declared(FIRST_DECLARED)));
+        assert!(!deferred.note(&host, &declared(FIRST_DECLARED)));
+        assert!(!deferred.note(&host, &declared(FIRST_DECLARED)));
         assert!(
-            deferred.note(&other, &declared("0.9.22")),
+            deferred.note(&other, &declared(FIRST_DECLARED)),
             "another host's first deferral is its own"
         );
         assert!(
-            deferred.note(&host, &declared("0.9.23")),
+            deferred.note(&host, &declared(CHANGED_DECLARED)),
             "the declared record changed again"
         );
-        assert!(!deferred.note(&host, &declared("0.9.23")));
+        assert!(!deferred.note(&host, &declared(CHANGED_DECLARED)));
 
         deferred.clear(&host);
         assert!(
-            deferred.note(&host, &declared("0.9.23")),
+            deferred.note(&host, &declared(CHANGED_DECLARED)),
             "after the record was taken a deferral is a first one again"
         );
         assert!(
-            !deferred.note(&other, &declared("0.9.22")),
+            !deferred.note(&other, &declared(FIRST_DECLARED)),
             "clearing one host leaves the other's"
         );
     }
@@ -8212,6 +8306,9 @@ pub(super) struct PendingSpawn {
     /// Whether the definition's wiring rules apply to the member, recorded
     /// with its membership commit and persisted with its spawn event.
     pub(super) definition_wiring: crate::DefinitionWiring,
+    /// The host's choice of whether the member's kickoff phases are told to
+    /// its wired peers, persisted with its spawn event.
+    pub(super) kickoff_notices: crate::KickoffNotices,
     /// The spawn's tool dispatch admission facts: its lineage, persisted with
     /// its spawn event and roster entry, and its build's admission presence,
     /// retained with its overlay.
@@ -9138,6 +9235,32 @@ pub(super) struct RespawnOrigin {
     old_fence_token: crate::ids::FenceToken,
 }
 
+/// How the append of a retirement's start row failed.
+enum RetirementStartAppendError {
+    /// As far as this process can tell the journal does not hold the row:
+    /// the append never ran, or it failed and the journal, read back, does
+    /// not hold it.
+    NotWritten(MobError),
+    /// The append failed and the journal could not be read back: the row
+    /// may be durable.
+    Unreconciled(MobError),
+}
+
+impl From<MobError> for RetirementStartAppendError {
+    fn from(error: MobError) -> Self {
+        Self::NotWritten(error)
+    }
+}
+
+impl From<RetirementStartAppendError> for MobError {
+    fn from(error: RetirementStartAppendError) -> Self {
+        match error {
+            RetirementStartAppendError::NotWritten(error)
+            | RetirementStartAppendError::Unreconciled(error) => error,
+        }
+    }
+}
+
 enum SpawnEnqueueOrigin {
     Ordinary {
         source: super::handle::SpawnSource,
@@ -9243,6 +9366,9 @@ struct RespawnSnapshot {
     /// Whether the definition's wiring rules apply to the member, carried to
     /// the replacement incarnation.
     definition_wiring: crate::DefinitionWiring,
+    /// The host's recorded choice for the member's kickoff notices, carried
+    /// to the replacement incarnation.
+    kickoff_notices: crate::KickoffNotices,
     /// The old member is already in a partial-retire state and respawn should
     /// retry cleanup instead of re-admitting the original Respawn transition.
     cleanup_retry: bool,
@@ -9303,6 +9429,10 @@ struct SpawnFinalizeCtx {
     /// member is recorded in its membership commit's own step and persisted
     /// with its spawn event and roster entry.
     definition_wiring: crate::DefinitionWiring,
+    /// The host's choice of whether the member's kickoff phases are told to
+    /// its wired peers, persisted with its spawn event (the roster reads it
+    /// from the row).
+    kickoff_notices: crate::KickoffNotices,
     /// The spawn's tool dispatch admission facts, for its spawn event, its
     /// roster entry and the retention map.
     dispatch_admission: super::fork_build::SpawnDispatchAdmissionFacts,
@@ -9464,6 +9594,9 @@ impl SpawnActivateState {
             fork_source,
             fork_overlay,
             definition_wiring,
+            // Stored on the spawn's row at its admission; the roster reads it
+            // from the row.
+            kickoff_notices: _,
             dispatch_admission,
             // Stored on the spawn's row and recorded in MobMachine at its
             // admission: the roster keeps no copy.
@@ -18380,12 +18513,17 @@ impl MobActor {
     }
 
     /// Map every DSL-emitted [`KickoffIntent`] to its stable lifecycle-notice
-    /// wire tag. This is a TOTAL projection: the MobMachine emits
-    /// `EmitKickoffLifecycleNotice` for every kickoff phase, so the shell
-    /// forwards every intent mechanically rather than narrowing the
-    /// machine-emitted set to `Failed`/`Cancelled`. There is no `None`-drop:
-    /// dropping a phase would silently discard a machine-owned lifecycle fact
-    /// that wired peers are entitled to observe.
+    /// wire tag. Every phase is projected: the MobMachine emits
+    /// `EmitKickoffLifecycleNotice` for every kickoff phase of every member,
+    /// and this maps each intent to its tag, so no phase is narrowed away
+    /// here (there is no `None` arm, and the set is not cut down to
+    /// `Failed`/`Cancelled`). A phase's NOTICE to peers may still be
+    /// withheld, in one place and for one reason: the host's recorded
+    /// choice for that member ([`crate::KickoffNotices::Off`], from the
+    /// spawn that seated it), which `notify_kickoff_event` reads
+    /// from the roster. That choice is not MobMachine's and changes nothing
+    /// the machine holds, emits or journals: the member's phases, their
+    /// rows and its own status are the same with it and without it.
     pub(super) fn kickoff_notice_intent(
         intent: crate::machines::mob_machine::KickoffIntent,
     ) -> &'static str {
@@ -18475,6 +18613,14 @@ impl MobActor {
             .prepare_dsl_input_transition(input, context)
             .map_err(|error| Self::kickoff_rejection_error(context, error))?;
         let effects = prepared.transition.effects().to_vec();
+        #[cfg(test)]
+        for effect in &effects {
+            kickoff_notice::record_kickoff_machine_effect_for_test(
+                &self.definition.id,
+                agent_identity,
+                kickoff_notice::kickoff_effect_shape_for_test(effect),
+            );
+        }
         let mut durable_events = Vec::new();
         let mut projected_kickoff = None;
         for effect in &effects {
@@ -19694,6 +19840,7 @@ impl MobActor {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
             "spawn_command_admission",
         )
@@ -20453,6 +20600,7 @@ impl MobActor {
             // A policy auto-spawn is a worker: it never acts for an entry.
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         };
         mob_dsl::MobMachineMutator::apply(&mut authority, begin_spawn)
             .map_err(|_| self.invalid_transition_to(MobState::Running))?;
@@ -32417,6 +32565,11 @@ impl MobActor {
                         .set_step("clear_owner_archive_cleanup");
                     let _ = reply_tx.send(self.handle_clear_owner_archive_cleanup().await);
                 }
+                MobCommand::EnsureOwnerBridgeSession { offered, reply_tx } => {
+                    self.inline_step_watchdog
+                        .set_step("ensure_owner_bridge_session");
+                    let _ = reply_tx.send(self.handle_ensure_owner_bridge_session(offered).await);
+                }
                 MobCommand::RepairOwedEdge { edge } => {
                     self.inline_step_watchdog.set_step("repair_owed_edge");
                     boxed_arm_future(|| self.repair_owed_edge(edge)).await;
@@ -33623,9 +33776,19 @@ impl MobActor {
                         let _ = reply_tx.send(Err(error));
                         return ActorLoopControl::SkipBoundary;
                     }
+                    // MobMachine admits a worker reconcile only while the mob
+                    // runs. Its refusal in any other phase is answered as a
+                    // spawn on a mob that does not run is answered.
+                    let reconcile = matches!(&*input, mob_dsl::MobMachineInput::Reconcile { .. });
                     let result = self
                         .apply_dsl_input(*input, "project_machine_input")
                         .map(|()| self.dsl_authority.state().clone());
+                    let result = match result {
+                        Err(_) if reconcile && self.state() != MobState::Running => {
+                            Err(self.invalid_transition_to(MobState::Running))
+                        }
+                        result => result,
+                    };
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::ApplyMachineInputEffects { input, reply_tx } => {
@@ -34786,11 +34949,27 @@ impl MobActor {
                     reason,
                     reply_tx,
                 } => {
-                    let result = self
-                        .release_member_run_start_hold(&agent_identity, reason)
-                        .await;
+                    // A build held for unpublished tools left the tool names
+                    // of its own grant gate to this release: they are judged
+                    // before the hold is released, and a refused gate keeps
+                    // the hold (`held_build_gate`).
+                    #[cfg(feature = "runtime-adapter")]
+                    let refused =
+                        Box::pin(self.judge_held_build_gate_at_release(&agent_identity, reason))
+                            .await;
+                    #[cfg(not(feature = "runtime-adapter"))]
+                    let refused: Option<MobError> = None;
+                    let result = match refused {
+                        Some(refused) => Err(refused),
+                        None => {
+                            self.release_member_run_start_hold(&agent_identity, reason)
+                                .await
+                        }
+                    };
                     #[cfg(feature = "runtime-adapter")]
                     if result.is_ok() {
+                        self.forget_held_build_gate_after_release(&agent_identity, reason)
+                            .await;
                         Box::pin(self.rearm_kept_kickoff_after_release(&agent_identity)).await;
                     }
                     let _ = reply_tx.send(result);
@@ -34837,7 +35016,7 @@ impl MobActor {
                     reply_tx,
                 } => {
                     let result =
-                        Box::pin(self.declare_identity_entries(declarations, change)).await;
+                        Box::pin(self.declare_and_follow_identity_entries(declarations, change)).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::SealDeclaredRoster {
@@ -37484,13 +37663,39 @@ impl MobActor {
             {
                 return Ok(RestoredOperationBinding::Deferred(recovery));
             }
+            #[cfg(test)]
+            pause_startup_member_restore_if_armed(
+                &io.mob_id,
+                &entry.agent_identity,
+                StartupMemberRestorePausePoint::AfterTakeoverCheck,
+            )
+            .await;
         }
         let adapter = Arc::clone(&io.adapter);
         let owner_session_id = generated_owner_session_id.clone();
-        let bindings = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
-            adapter
-                .prepare_local_session_bindings(owner_session_id)
-                .await
+        // A Running mob's startup never re-admits a local member's stopped
+        // registration by registering it: a host can stop the member's
+        // runtime after the take-over check above, and a registration made
+        // then would resume the stopped session while its attachment's
+        // retained handles still hold the registration. The runtime decides
+        // where it registers: a stopped attachment's residue is taken over
+        // there, exactly as the check above takes one over.
+        let takes_over_stopped_residue =
+            seam == RestoredOperationBindingSeam::ActorStartup && local_member_owner;
+        let prepared = meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
+            if takes_over_stopped_residue {
+                adapter
+                    .prepare_local_session_bindings_or_take_over_stopped_residue(
+                        owner_session_id,
+                        STARTUP_STOP_CLEANUP_JOIN_BOUND,
+                    )
+                    .await
+            } else {
+                adapter
+                    .prepare_local_session_bindings(owner_session_id)
+                    .await
+                    .map(meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings)
+            }
         })
         .await
         .map_err(|error| match error {
@@ -37504,6 +37709,29 @@ impl MobActor {
                 entry.agent_identity
             )),
         })?;
+        let bindings = match prepared {
+            meerkat_runtime::LocalBindingsOrStoppedResidue::Bindings(bindings) => bindings,
+            meerkat_runtime::LocalBindingsOrStoppedResidue::TookOverStoppedResidue => {
+                tracing::info!(
+                    mob_id = %io.mob_id,
+                    member = %entry.agent_identity,
+                    session_id = %generated_owner_session_id,
+                    "the mob start took over a member's runtime registration that stopped while the start restored it; the member is revived after the start"
+                );
+                #[cfg(test)]
+                record_startup_registration_takeover_for_test(&io.mob_id, &entry.agent_identity);
+                return Ok(RestoredOperationBinding::Deferred(StartupMemberRecovery {
+                    session_id: generated_owner_session_id,
+                    cause: StartupMemberRecoveryCause::StoppedResidue,
+                }));
+            }
+            _ => {
+                return Err(MobError::Internal(format!(
+                    "restore operation owner binding for member '{}' answered an outcome this start does not know",
+                    entry.agent_identity
+                )));
+            }
+        };
         if bindings.session_id() != &generated_owner_session_id {
             return Err(MobError::Internal(format!(
                 "restore operation owner binding returned session '{}' for member '{}' generated owner '{}'",
@@ -37517,6 +37745,15 @@ impl MobActor {
                 "restore operation owner binding lacked MeerkatMachine authority for member '{}'",
                 entry.agent_identity
             )));
+        }
+        #[cfg(test)]
+        if seam == RestoredOperationBindingSeam::ActorStartup && local_member_owner {
+            pause_startup_member_restore_if_armed(
+                &io.mob_id,
+                &entry.agent_identity,
+                StartupMemberRestorePausePoint::BeforeCompositionRestore,
+            )
+            .await;
         }
         if local_member_owner
             && Self::restore_composition_delivery(&io, &entry, &bindings).await?
@@ -39163,6 +39400,7 @@ impl MobActor {
             fork_source: entry.fork_source,
             fork_overlay: entry.fork_overlay,
             definition_wiring: entry.definition_wiring,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             dispatch_admission: Default::default(),
             instruction_lineage: Default::default(),
             seat_record: None,
@@ -39634,6 +39872,7 @@ impl MobActor {
             budget_limits,
             auto_wire_parent,
             definition_wiring,
+            kickoff_notices,
             entry_custody,
             additional_instructions,
             shell_env,
@@ -39987,6 +40226,7 @@ impl MobActor {
             fork_source: fork_source.clone(),
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -40729,6 +40969,7 @@ impl MobActor {
             fork_source,
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -40956,6 +41197,7 @@ impl MobActor {
                 fork_source: fork_source.clone(),
                 fork_overlay,
                 definition_wiring,
+                kickoff_notices,
                 dispatch_admission,
                 instruction_lineage,
                 seat_record,
@@ -41229,6 +41471,7 @@ impl MobActor {
             fork_source,
             fork_overlay,
             definition_wiring,
+            kickoff_notices,
             dispatch_admission,
             instruction_lineage,
             seat_record,
@@ -42404,6 +42647,7 @@ impl MobActor {
             budget_limits,
             auto_wire_parent,
             definition_wiring,
+            kickoff_notices,
             entry_custody,
             additional_instructions,
             shell_env,
@@ -42528,6 +42772,39 @@ impl MobActor {
         }
         if !self.definition.profiles.contains_key(&profile_name) {
             fail!(MobError::ProfileNotFound(profile_name.clone()));
+        }
+        // The host's declaration, by profile name: nothing the spawn
+        // request or the member states gives the work order tools. Either
+        // the host's builder names the profile, or the role's own profile,
+        // as the definition holds it now, sets `placed_work_orders`: the
+        // spawn's override profile is not asked.
+        let placed_work_orders = if self
+            .member_residency
+            .placed_member_work_order_profiles
+            .contains(&profile_name)
+        {
+            true
+        } else {
+            match build::current_role_profile(
+                &self.definition,
+                &profile_name,
+                self.realm_profile_store.as_ref(),
+            )
+            .await
+            {
+                Ok(role_profile) => {
+                    role_profile.is_some_and(|profile| profile.tools.placed_work_orders)
+                }
+                Err(error) => fail!(error),
+            }
+        };
+        // A placed member does not differ from a local one where the mob
+        // holds no WorkGraph service. A local member whose build enables
+        // the WorkGraph tools is refused at that build; a placed member
+        // that would be given the work order tools is refused here in the
+        // same words, before anything is compiled, recorded or sent.
+        if placed_work_orders && !self.member_residency.workgraph_service_present {
+            fail!(crate::work_order_host::placed_work_orders_without_a_workgraph());
         }
         // The digest-covered portable profile is the cold-recovery source of
         // truth. For a combined full-profile + model override, persist the
@@ -42783,6 +43060,9 @@ impl MobActor {
                 base_prompt: base_prompt.as_deref(),
                 non_portable_disabled: Vec::new(),
                 operator_authority_ceiling: operator_authority_ceiling.as_ref(),
+                // The host's declaration, read above before anything was
+                // compiled.
+                work_orders: placed_work_orders,
             },
         )
         .await
@@ -42900,6 +43180,13 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
+                // The choice for the member's profile, read above (the
+                // host's builder or the role's `placed_work_orders` key):
+                // the same fact that puts the work order tools into the
+                // member's spec. The machine refuses the spawn where the
+                // member's host did not declare member work orders, and
+                // records the member as one admitted with them otherwise.
+                member_work_orders_required: placed_work_orders,
             },
             "enqueue_spawn_remote_open",
         ) {
@@ -42945,15 +43232,10 @@ impl MobActor {
             Some(handoff) => handoff,
             None => {
                 // Denial arms accept the input, mutate nothing, and emit
-                // the typed admission verdict.
-                let admission = transition.effects().iter().find_map(|effect| match effect {
-                    mob_dsl::MobMachineEffect::SpawnMemberAdmissionResolved { admission } => {
-                        Some(*admission)
-                    }
-                    _ => None,
-                });
-                match admission {
-                        Some(admission) => fail!(MobError::SpawnMemberAdmissionDenied { admission }),
+                // their verdict: the typed admission kind, or the refusal
+                // for a host that did not declare member work orders.
+                match host_member_work_orders::remote_spawn_refusal(transition.effects()) {
+                        Some(refusal) => fail!(refusal),
                         None => fail!(MobError::Internal(
                             "BeginSpawnExec(remote) emitted neither materialization handoff nor admission verdict"
                                 .to_string(),
@@ -43436,6 +43718,12 @@ impl MobActor {
             fork_overlay: super::ForkOverlayOrigin::default(),
             // Refused above: a placed member is never exempt.
             definition_wiring: crate::DefinitionWiring::Applies,
+            // A placed member records the host's choice like a local one. Its
+            // kickoff notices are not delivered in either case: a notice
+            // from a placed member has no sender on the controlling host
+            // (`notify_kickoff_event` refuses it as a wiring error, which
+            // its callers log). With the option off nothing is attempted.
+            kickoff_notices,
             // Refused above: a placed member carries no dispatch admission
             // and no lineage that needs one.
             dispatch_admission: Default::default(),
@@ -43749,6 +44037,7 @@ impl MobActor {
                 fork_source,
                 fork_overlay,
                 definition_wiring,
+                kickoff_notices,
                 dispatch_admission,
                 instruction_lineage,
                 seat_record,
@@ -43961,6 +44250,7 @@ impl MobActor {
                                 fork_source: fork_source.clone(),
                                 fork_overlay,
                                 definition_wiring,
+                                kickoff_notices,
                                 dispatch_admission,
                                 instruction_lineage,
                                 seat_record,
@@ -44075,6 +44365,7 @@ impl MobActor {
                                 fork_source: fork_source.clone(),
                                 fork_overlay,
                                 definition_wiring,
+                                kickoff_notices,
                                 dispatch_admission,
                                 instruction_lineage,
                                 seat_record,
@@ -44219,6 +44510,9 @@ impl MobActor {
             // A policy auto-spawn is built from the definition:
             // `SpawnMemberSpec::new` leaves the definition's wiring rules on.
             definition_wiring: _,
+            // And its kickoff notices on: only a host's own spawn states
+            // otherwise.
+            kickoff_notices: _,
             // Nor entry custody: a policy auto-spawn is a worker.
             entry_custody: _,
             additional_instructions,
@@ -44548,6 +44842,8 @@ impl MobActor {
             fork_overlay: super::ForkOverlayOrigin::default(),
             // Built from the definition: its wiring rules apply.
             definition_wiring: crate::DefinitionWiring::Applies,
+            // No host stated otherwise for a policy auto-spawn.
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             // Fresh, and built under the admission the host's customizer
             // installed for it (none without a customizer): a fork of it
             // follows that build.
@@ -44997,6 +45293,7 @@ impl MobActor {
                 // when its spec carried entry custody.
                 entry_custody: ctx.entry_custody,
                 created_custody: ctx.created_custody,
+                member_work_orders_required: false,
             },
             "start_spawn_activation_begin_spawn_exec",
         );
@@ -45627,6 +45924,9 @@ impl MobActor {
             spawned.fork_source = ctx.fork_source.clone();
             spawned.fork_overlay = ctx.fork_overlay;
             spawned.definition_wiring = ctx.definition_wiring;
+            // Durable: the host's choice for this member's kickoff notices,
+            // which the roster reads from the row.
+            spawned.kickoff_notices = ctx.kickoff_notices;
             spawned.approval_branch = ctx.approval_branch.clone();
             // Durable: the fork lineage root MobMachine holds for the placed
             // member (recorded above for a fork seat), so replay records it
@@ -46006,6 +46306,11 @@ impl MobActor {
         // Durable: replay records an exempt member in MobMachine again, and
         // its roster entry keeps it for its respawn.
         spawned_event.definition_wiring = ctx.definition_wiring;
+        // Durable: the host's choice of whether this member's kickoff phases
+        // are told to its wired peers. The roster reads it from the row, live
+        // and on replay, and the member's respawn and rotation keep it.
+        // MobMachine holds no copy: nothing about the kickoff depends on it.
+        spawned_event.kickoff_notices = ctx.kickoff_notices;
         // Durable: the approval branch's typed creation source, which replay
         // records on its roster entry, so its opening adopts it and nothing
         // wires, unwires or respawns it after a restart either.
@@ -56247,9 +56552,7 @@ impl MobActor {
         self.reattempt_deferred_member_custody(&agent_identity)
             .await
             .map_err(MobRespawnError::from)?;
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&agent_identity, &snapshot)?;
-        }
+        self.admit_respawn(&agent_identity, &snapshot)?;
         // The successor's profile is checked before anything is retired, so
         // a refusal keeps the member as it is. The placed lane checks it
         // again when the successor spawns.
@@ -56559,6 +56862,30 @@ impl MobActor {
         }
     }
 
+    /// The admission of a respawn that retires the incarnation `snapshot`
+    /// names. A fresh-life respawn is MobMachine's to admit
+    /// ([`Self::admit_fresh_life_respawn`]). A respawn of a member that is
+    /// already retiring finishes that retirement, and MobMachine has no
+    /// respawn admission for it. It is admitted where MobMachine admits its
+    /// replacement ([`Self::require_member_operation_eligible`]: the mob
+    /// runs, is not being destroyed, and no lifecycle step has closed it to
+    /// member operations). Elsewhere it cannot end well: MobMachine stages
+    /// no replacement there, and the abandonment a failed respawn ends in
+    /// has no arm in a stopped or completed mob. It is refused before
+    /// anything is driven, with that question's answer.
+    #[allow(clippy::result_large_err)] // the respawn's typed refusal is its answer
+    fn admit_respawn(
+        &self,
+        agent_identity: &AgentIdentity,
+        snapshot: &RespawnSnapshot,
+    ) -> Result<(), super::handle::MobRespawnError> {
+        if !snapshot.cleanup_retry {
+            return self.admit_fresh_life_respawn(agent_identity, snapshot);
+        }
+        self.require_member_operation_eligible()
+            .map_err(super::handle::MobRespawnError::from)
+    }
+
     async fn handle_respawn(
         &mut self,
         agent_identity: AgentIdentity,
@@ -56718,6 +57045,7 @@ impl MobActor {
                 ),
                 fork_job: entry.fork_job,
                 definition_wiring: entry.definition_wiring,
+                kickoff_notices: roster.kickoff_notices(&agent_identity),
                 cleanup_retry,
             }
         };
@@ -56780,6 +57108,11 @@ impl MobActor {
                 // belongs to the identity, as its spawner does: the successor
                 // keeps the one its predecessor recorded.
                 replacement_spec.definition_wiring = snapshot.definition_wiring;
+                // So does the host's choice for the member's kickoff notices:
+                // it was made when the identity was seated, and a successor
+                // spec's own value is not read. Seating the identity anew
+                // (a retirement and a spawn) is what changes it.
+                replacement_spec.kickoff_notices = snapshot.kickoff_notices;
                 // A placed member's successor keeps the operator authority
                 // its predecessor recorded, unless the request sets a ceiling
                 // of its own. It is read before the customizer, which sees it
@@ -56981,9 +57314,7 @@ impl MobActor {
             )));
         }
 
-        if !snapshot.cleanup_retry {
-            self.admit_fresh_life_respawn(&original_identity, &snapshot)?;
-        }
+        self.admit_respawn(&original_identity, &snapshot)?;
         Ok(self
             .start_respawn_retirement(original_identity, replacement_spec, snapshot)
             .await)
@@ -59548,6 +59879,90 @@ impl MobActor {
         Ok(OwnerArchiveCleanupClear::Cleared)
     }
 
+    /// The host gives the mob the owner of its placed members' operations
+    /// ([`super::handle::MobHandle::ensure_owner_bridge_session`]).
+    ///
+    /// The owner the mob has stands, whoever bound it: the call answers it
+    /// and writes nothing. A mob without one takes `offered`: MobMachine
+    /// decides the binding (in a running mob whose lifecycle origin is
+    /// open), the recovery event is appended before the machine commits, as
+    /// for every journaled lifecycle fact, and a later start replays it at
+    /// its place in the mob's journal. The binding owes no cleanup at the
+    /// owner's archive and names no implicit delegation mob.
+    ///
+    /// An append that fails leaves the outcome unknown (the event may be in
+    /// the journal), so the actor fail-stops for cold recovery, as for
+    /// every other uncertain durable mutation.
+    async fn handle_ensure_owner_bridge_session(
+        &mut self,
+        offered: SessionId,
+    ) -> Result<SessionId, MobError> {
+        if let Some(bound) = self.dsl_authority.state().owner_bridge_session_id.as_ref() {
+            return SessionId::parse(&bound.0).map_err(|error| {
+                MobError::Internal(format!(
+                    "MobMachine holds an invalid owner bridge session '{}': {error}",
+                    bound.0
+                ))
+            });
+        }
+        // MobMachine takes an owner binding in a running mob only.
+        if self.state() != MobState::Running {
+            return Err(self.invalid_transition_to(MobState::Running));
+        }
+        let dsl_offered = mob_dsl::SessionId::from_domain(&offered);
+        // A running mob whose lifecycle is closing takes no owner: MobMachine
+        // refuses the binding, and the host is told the operation that is
+        // pending, not an internal error.
+        let prepared = self
+            .prepare_dsl_input_transition(
+                mob_dsl::MobMachineInput::BindOwnerBridgeSession {
+                    bridge_session_id: dsl_offered.clone(),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+                "ensure_owner_bridge_session",
+            )
+            .map_err(|refusal| owner_binding_refusal(self.dsl_authority.state(), refusal))?;
+        let bound = prepared.transition.effects().iter().any(|effect| {
+            matches!(
+                effect,
+                mob_dsl::MobMachineEffect::OwnerBridgeSessionBound {
+                    bridge_session_id,
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                } if *bridge_session_id == dsl_offered
+            )
+        });
+        if !bound {
+            return Err(MobError::Internal(
+                "MobMachine took an owner bridge-session binding without emitting it".to_string(),
+            ));
+        }
+        if let Err(error) = self
+            .events
+            .append(NewMobEvent {
+                mob_id: self.definition.id.clone(),
+                timestamp: None,
+                kind: MobEventKind::MobOwnerBridgeSessionBound {
+                    bridge_session_id: offered.clone(),
+                    destroy_on_owner_archive: false,
+                    implicit_delegation_mob: false,
+                },
+            })
+            .await
+        {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "the append of the mob's owner bridge-session binding was ambiguous; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
+            return Err(self.durable_uncertainty_fail_stop.record(MobError::Internal(format!(
+                "MobOwnerBridgeSessionBound is durable but the machine commit failed; actor is fail-stopping for cold recovery: {error}"
+            ))));
+        }
+        Ok(offered)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn remote_destroy_cleanup_deadline(remote_member_count: usize) -> std::time::Duration {
         let batches = remote_member_count
@@ -61923,6 +62338,7 @@ impl MobActor {
                 .map(|provider| provider.as_str().to_string())
                 .collect(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         })
     }
@@ -62032,6 +62448,7 @@ impl MobActor {
                 mcp: capabilities.mcp,
                 resolvable_providers: capabilities.resolvable_providers.clone(),
                 approval_forwarding: capabilities.approval_forwarding,
+                member_work_orders: capabilities.member_work_orders,
             },
             live_endpoint: capabilities.live_endpoint.clone(),
         }
@@ -62074,6 +62491,8 @@ impl MobActor {
                 == Some(&record.capabilities.resolvable_providers)
             && state.host_approval_forwarding.get(host_id).copied()
                 == Some(record.capabilities.approval_forwarding)
+            && state.host_member_work_orders.get(host_id).copied()
+                == Some(record.capabilities.member_work_orders)
             && state
                 .host_live_endpoints
                 .get(host_id)
@@ -62241,6 +62660,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let input_debug = format!("{input:?}");
@@ -62536,6 +62956,14 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
+            // Nothing is written yet: a host that no longer declares the
+            // member work orders a placed member was admitted under is
+            // answered with the violation, and its recorded record stays.
+            host_member_work_orders::enforce_member_work_orders_contract(
+                self.dsl_authority.state(),
+                &host_id,
+                &capabilities,
+            )?;
             if let HostFactsRefresh::Deferred { phase } = self
                 .refresh_current_host_facts(
                     &host_id,
@@ -62574,6 +63002,20 @@ impl MobActor {
                 capabilities,
             });
         }
+
+        // A bind of a host that is not bound opens the bind window or serves
+        // it again, and MobMachine takes that only while the mob runs and no
+        // lifecycle step has closed it: each of its four `BeginHostBind`
+        // arms carries those two guards. They are the conditions of
+        // MobMachine's member-operation eligibility (a mob whose destroy is
+        // admitted never gets here: it is answered at the top), so that
+        // question is asked first and its refusal is the bind's: an invalid
+        // transition to `Running`, before a binding generation is reserved
+        // and before anything is written or sent. The machine's other
+        // refusals of the input (a retry of a replacement bind at another
+        // address, for one) are not state refusals and are answered as they
+        // were.
+        self.require_member_operation_eligible()?;
 
         // BeginHostBind → RequestHostBind handoff, mirrored fail-closed.
         let binding_generation = {
@@ -62837,6 +63279,18 @@ impl MobActor {
         {
             return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
         }
+        // A host bound anew while a member admitted under its member work
+        // orders declaration is still placed there must declare them again.
+        // MobMachine would refuse the commit; the violation names the
+        // capability, and the bind is quarantined as any refused commit
+        // after the host's acknowledgement is.
+        if let Err(capability_error) = host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            &host_id,
+            &capabilities,
+        ) {
+            return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
+        }
         let live_endpoint = match bind
             .live_endpoint
             .as_deref()
@@ -62892,6 +63346,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint: live_endpoint.clone(),
         };
         let prepared =
@@ -63758,6 +64213,18 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // Member work orders are judged apart, and a violation does not end
+        // the actor: the host answered, the member it can no longer serve
+        // work orders for stays placed, and the mob runs on so that the
+        // member can be retired, which ends the requirement. The recorded
+        // declaration stays (no refresh below), nothing else of this answer
+        // is absorbed, and the observation fails with the violation for as
+        // long as it lasts: it is the host's failure reason.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         // A refresh MobMachine deferred (the mob does not run) is no failure
         // of this observation: the host answered and authenticated, the
         // recorded record stays, and nothing below reads a capability fact.
@@ -64909,6 +65376,14 @@ impl MobActor {
             Self::required_host_capabilities(self.dsl_authority.state(), host_id),
             &capabilities,
         )?;
+        // The rebind re-declares the whole record, the member work orders
+        // declaration among it; a violation ends the actor here as every
+        // rebind acknowledgement that cannot be absorbed does.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         if recorded_epoch == Some(next.epoch) {
             // Replay-converged: an earlier accepted attempt already recorded
             // the attempted epoch in the machine and the durable record. This
@@ -64983,6 +65458,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let prepared = self.prepare_dsl_input_transition(input, "rotate_supervisor host rebind")?;
@@ -70494,6 +70970,12 @@ impl MobActor {
             .contains(&key)
     }
 
+    /// Append the retirement's start row. An append that fails is read back
+    /// from the journal: a row that is there after all counts as written,
+    /// one that is not answers [`RetirementStartAppendError::NotWritten`],
+    /// and when the journal cannot be read back the row may be durable and
+    /// the answer is [`RetirementStartAppendError::Unreconciled`]. Neither
+    /// failure puts the row into the start-row index.
     async fn append_retirement_started_event_for_entry(
         &self,
         entry: &RosterEntry,
@@ -70501,7 +70983,7 @@ impl MobActor {
         session_id: Option<mob_dsl::SessionId>,
         preserve_machine_topology: bool,
         rotation: Option<super::MemberRotationRecord>,
-    ) -> Result<(), MobError> {
+    ) -> Result<(), RetirementStartAppendError> {
         let parse_session = |session_id: mob_dsl::SessionId| {
             SessionId::parse(&session_id.0).map_err(|error| {
                 MobError::Internal(format!(
@@ -70525,7 +71007,8 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated preserving retirement-start journal omitted session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
@@ -70534,14 +71017,16 @@ impl MobActor {
                     return Err(MobError::Internal(
                         "generated peer-only retirement-start journal carried session_id"
                             .to_string(),
-                    ));
+                    )
+                    .into());
                 }
                 None
             }
             other => {
                 return Err(MobError::Internal(format!(
                     "generated retirement-start append received non-start journal kind {other:?}"
-                )));
+                ))
+                .into());
             }
         };
         let machine_wired_peer_identities =
@@ -70573,7 +71058,8 @@ impl MobActor {
             return Err(MobError::RetirementTopologyIncomplete(format!(
                 "retirement-start for '{}' cannot persist wired cleanup authority without its exact peer endpoint",
                 entry.agent_identity
-            )));
+            ))
+            .into());
         }
         // The retirement of an identity entry the declared apply's seal
         // unlisted (MobMachine's identity_entry_retiring mark) records its
@@ -70610,7 +71096,16 @@ impl MobActor {
             // Resolve wrote-then-error only against this mob's current epoch;
             // another mob may use the same identity/generation in the shared
             // event store.
-            let all_events = self.events.replay_all().await?;
+            let all_events = match self.events.replay_all().await {
+                Ok(all_events) => all_events,
+                // The append failed and the journal cannot be read back:
+                // the row may be durable, and this process cannot tell.
+                Err(read_error) => {
+                    return Err(RetirementStartAppendError::Unreconciled(MobError::from(
+                        read_error,
+                    )));
+                }
+            };
             let events = all_events
                 .iter()
                 .filter(|event| event.mob_id == self.definition.id)
@@ -70623,7 +71118,9 @@ impl MobActor {
                 .iter()
                 .any(|event| event.kind == desired)
             {
-                return Err(MobError::from(error));
+                return Err(RetirementStartAppendError::NotWritten(MobError::from(
+                    error,
+                )));
             }
         }
         let key = format!("{}:{}", entry.agent_identity, entry.generation.get());
@@ -71527,6 +72024,12 @@ impl MobActor {
         agent_identity: &AgentIdentity,
         intent: &'static str,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        kickoff_notice::record_kickoff_machine_effect_for_test(
+            &self.definition.id,
+            agent_identity,
+            format!("notice to realize:{intent}"),
+        );
         let (entry, wired_peers) = {
             let machine_peer_identities = self
                 .machine_wired_peer_identities_for(&AgentIdentity::from(agent_identity.as_str()));
@@ -71534,6 +72037,12 @@ impl MobActor {
             let Some(entry) = roster.get(agent_identity).cloned() else {
                 return Ok(());
             };
+            // The host's recorded choice for this member: its kickoff is
+            // told to no peer. Only the notice is withheld; the phase this
+            // call follows is already committed, journaled and published.
+            if !roster.kickoff_notices(agent_identity).tells_wired_peers() {
+                return Ok(());
+            }
             let wired_peers: Vec<AgentIdentity> = machine_peer_identities
                 .iter()
                 .filter_map(|id| roster.get_by_identity(id).map(|e| e.agent_identity.clone()))
@@ -72002,7 +72511,7 @@ mod autonomous_stop_planning_tests {
         AutonomousStopPhase, MAX_CONCURRENT_AUTONOMOUS_STOP_INTERRUPTS, advance_rotating_cursor,
         autonomous_stop_phase, converge_autonomous_stop_drain_abort_result,
         converge_autonomous_stop_interrupt_result, disposal_uses_host_release_authority,
-        lifecycle_origin_fenced, mob_dsl,
+        lifecycle_origin_fenced, mob_dsl, owner_binding_refusal,
     };
     use crate::MobError;
     use meerkat_core::service::SessionError;
@@ -72125,6 +72634,28 @@ mod autonomous_stop_planning_tests {
         state.placed_completion_lifecycle_intent =
             Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
         assert!(lifecycle_origin_fenced(&state));
+    }
+
+    /// The owner binding MobMachine refuses: in a mob whose lifecycle origin
+    /// is open the refusal stands as it was made; while a lifecycle operation
+    /// is closing the mob, the host is told that operation.
+    #[test]
+    fn an_owner_binding_refused_while_a_lifecycle_closes_is_answered_as_pending() {
+        let refusal = || MobError::Internal("MobMachine refused the binding".to_string());
+        let mut state = mob_dsl::MobMachineState::default();
+        let open = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&open, MobError::Internal(message) if message == "MobMachine refused the binding"),
+            "a refusal in a mob whose lifecycle origin is open stands as made: {open}"
+        );
+        state.placed_completion_lifecycle_quiescing = true;
+        state.placed_completion_lifecycle_intent =
+            Some(mob_dsl::PlacedCompletionLifecycleIntentKind::Stop);
+        let closing = owner_binding_refusal(&state, refusal());
+        assert!(
+            matches!(&closing, MobError::LifecycleOperationPending { intent } if intent == "stop"),
+            "a refusal while a stop closes the mob names the stop: {closing}"
+        );
     }
 }
 
@@ -73932,6 +74463,7 @@ mod runtime_observation_tests {
                 mcp: true,
                 resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -74169,6 +74701,7 @@ mod runtime_observation_tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("BeginSpawnExec should open the spawn-exec phase");

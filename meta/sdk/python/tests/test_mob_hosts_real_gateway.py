@@ -5,7 +5,7 @@ transport. These rows run the same calls through the shipping path, Python
 SDK -> rpc_gateway -> Meta -> the mob, on a mob that keeps running: its
 roster and every agent's session are the same before and after.
 
-Two kinds of rows:
+Three kinds of rows:
 
 - Rows that need the gateway only. A bind to an address nothing listens on
   is refused and binds nothing; the mob then lists the host as
@@ -20,20 +20,31 @@ Two kinds of rows:
   expected: a host another mob holds, a host that takes a bind or a revoke
   and does not answer, a bound host that is down when it is revoked, and a
   gateway that starts again on the state a bind and a revoke left.
+- Rows that place an agent on the member host (the last rows of the file):
+  the host's configuration declares an agent on the bound host, the agent
+  is built there, the mob lists it, and a message to it runs its turn on
+  the member host. One of them has no skill and is built with the
+  gateway's base prompt. One runs under a host that composes an agent
+  customizer: the customizer is asked for the placed agent and is told
+  its placement, the tool it registers is offered to the local agent, and
+  the placed agent is built without it. One runs with agent memory on:
+  the local agent's turn is given the ``memory`` tool and its protocol,
+  and the placed agent is built without either.
 
 The gateway of every row logs at ``debug`` into a file, and keeps its home
 under the row's scratch directory: the rows that hand it a bootstrap token
 then search its log and every file it wrote for the token.
 
-No row makes a model call.
+No row calls a model provider. The rows that place an agent need a model in
+both processes, and run them on a stand-in: the local chat-completions fake
+of the cross-mob rows, reached over the self-hosted route with no
+credential.
 
 What these rows do not show. A candidate launch's refusal: the SDK builder
 starts no candidate launch, so that refusal is a row of the gateway's own
 suite (``-32047``, ``candidate_launch``) and of ``test_mob_hosts.py`` (the
-SDK's reading of it). A member placed on the bound host: no row places one,
-so a count of placed members above 0 and a revoke's released members are
-read in ``test_mob_hosts.py`` only, and a placed member running a turn is
-not run at all (the member host would need a model).
+SDK's reading of it). A revoke of a host that holds a placed agent: the
+released members of a revoke are read in ``test_mob_hosts.py`` only.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -49,11 +60,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import stat
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -63,12 +76,15 @@ from meerkat_meta import (
     MobHostOutcomeUncertainError,
     MobHostStatus,
     MobRevokeHostResult,
+    WorkOrderOffer,
 )
 from meerkat_meta.builder import Meta
 from meerkat_meta.errors import MetaError, RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 from .gateway_lookup import find_gateway, report
+from .test_asgi_auth import _make_hs256_token
+from .test_wire_cross_mob_real_gateways import _MODEL, _FakeModel, _config_toml
 
 # The gateway `META_GATEWAY_BIN` names, or else the one this tree built.
 _GATEWAY = report(find_gateway())
@@ -207,18 +223,32 @@ async def _the_mob_as_it_stands(runtime) -> tuple:
 
 
 def _closed_loopback_address() -> str:
-    """A loopback address nothing listens on: a port the kernel just gave
-    out and this process closed again."""
+    """A loopback address for a member host to listen on: a port the kernel
+    just gave out and this process closed again. Nothing holds the port
+    between that close and the host's own bind. A row that needs an address
+    that refuses a dial takes ``refusing_address``, which holds its port."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     return f"tcp://127.0.0.1:{port}"
 
 
-def _descriptor_of_no_host() -> dict:
+@pytest.fixture
+def refusing_address():
+    """A loopback address that refuses every dial for the row's life: a
+    socket of this process bound to a port of the kernel's choosing, which
+    does not listen. While the row holds it, a connection there is refused
+    and no other process can bind the port and answer in its place."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        yield f"tcp://127.0.0.1:{held.getsockname()[1]}"
+
+
+def _descriptor_of_no_host(address: str) -> dict:
+    """A host's descriptor with ``address``, an address no host answers at."""
     return {
         "kind": "host",
-        "address": _closed_loopback_address(),
+        "address": address,
         "identity": {"kind": "ed25519_public_key", "public_key": _NO_HOSTS_KEY},
         "bootstrap_token": _TOKEN,
     }
@@ -262,14 +292,14 @@ async def test_a_mob_without_hosts_lists_none(scratch):
 
 
 async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears(
-    scratch, caplog
+    scratch, caplog, refusing_address
 ):
     caplog.set_level(logging.DEBUG)
     async with gateway(scratch) as runtime:
         mob = runtime.mob_handle()
         before = await _the_mob_as_it_stands(runtime)
 
-        descriptor = _descriptor_of_no_host()
+        descriptor = _descriptor_of_no_host(refusing_address)
         with pytest.raises(RpcError) as raised:
             await mob.bind_host(descriptor)
         refused = raised.value
@@ -313,7 +343,7 @@ async def test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke
     _no_record_holds(caplog, _TOKEN)
 
 
-async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scratch):
+async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scratch, refusing_address):
     """The calls reach the mob the handle names and no other: a handle for a
     mob the gateway does not serve is refused typed, and the launch's own
     mob is bound to nothing."""
@@ -321,7 +351,7 @@ async def test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind(scra
         elsewhere = runtime.mob("a-mob-this-gateway-does-not-serve")
         for call in (
             elsewhere.hosts(),
-            elsewhere.bind_host(_descriptor_of_no_host()),
+            elsewhere.bind_host(_descriptor_of_no_host(refusing_address)),
             elsewhere.revoke_host("a-host"),
         ):
             with pytest.raises(RpcError) as raised:
@@ -339,15 +369,27 @@ class MemberHost:
     choosing unless ``listen`` names an address, and advertises ``advertise``
     when one is given."""
 
-    def __init__(self, home: Path, *, listen: str = "127.0.0.1:0", advertise: str | None = None):
+    def __init__(
+        self,
+        home: Path,
+        *,
+        listen: str = "127.0.0.1:0",
+        advertise: str | None = None,
+        member_work_orders: bool = False,
+    ):
         self.home = home
         self.listen = listen
         self.advertise = advertise
+        # Whether the host declares that agents placed on it may act on work
+        # orders offered to them (``rkat mob host --member-work-orders``).
+        self.member_work_orders = member_work_orders
         self.descriptor_path = home / "host-binding.json"
         self.log = home / "member-host.log"
         self.process: subprocess.Popen | None = None
 
-    def start(self) -> None:
+    def _environment(self) -> dict[str, str]:
+        """The host's own environment: this process's, without any provider
+        key, with every home under the host's directory."""
         self.home.mkdir(parents=True, exist_ok=True)
         environment = {
             name: value
@@ -362,18 +404,46 @@ class MemberHost:
             XDG_DATA_HOME=str(self.home / "xdg-data"),
             XDG_CACHE_HOME=str(self.home / "xdg-cache"),
         )
+        return environment
+
+    def _realm(self) -> list[str]:
+        """The arguments that name the host's realm."""
+        return [
+            "--state-root",
+            str(self.home / "realms"),
+            "--realm",
+            "member-host-row",
+            "--realm-backend",
+            "sqlite",
+        ]
+
+    def set_config(self, config_toml: str) -> None:
+        """Give the host's realm ``config_toml`` as its configuration, before
+        the host starts: an agent built on the host is built from the host's
+        own configuration, its model route included."""
+        self.home.mkdir(parents=True, exist_ok=True)
+        config = self.home / "host-config.toml"
+        config.write_text(config_toml)
+        subprocess.run(
+            [_RKAT_BIN, *self._realm(), "config", "set", str(config)],
+            cwd=self.home,
+            env=self._environment(),
+            stdin=subprocess.DEVNULL,
+            stdout=self.log.open("ab"),
+            stderr=subprocess.STDOUT,
+            check=True,
+            timeout=120,
+        )
+
+    def start(self) -> None:
+        environment = self._environment()
         address = ["--listen-tcp", self.listen]
         if self.advertise is not None:
             address += ["--advertise-tcp", self.advertise]
         self.process = subprocess.Popen(
             [
                 _RKAT_BIN,
-                "--state-root",
-                str(self.home / "realms"),
-                "--realm",
-                "member-host-row",
-                "--realm-backend",
-                "sqlite",
+                *self._realm(),
                 "mob",
                 "host",
                 *address,
@@ -381,6 +451,7 @@ class MemberHost:
                 str(self.home / "host-identity"),
                 "--descriptor-out",
                 str(self.descriptor_path),
+                *(["--member-work-orders"] if self.member_work_orders else []),
             ],
             cwd=self.home,
             env=environment,
@@ -813,7 +884,9 @@ async def test_a_revoke_of_a_host_that_is_down_is_refused_and_the_host_stays_bou
 
 
 @needs_a_member_host
-async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descriptor_then_binds(scratch):
+async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descriptor_then_binds(
+    scratch, refusing_address
+):
     """A real host's descriptor with an address nothing listens on: the bind
     reaches no host, and the mob says so and keeps running. The refused bind
     leaves nothing unfinished: a gateway started again lists no host. It
@@ -821,7 +894,7 @@ async def test_a_bind_to_a_wrong_address_reaches_no_host_and_the_right_descripto
     it binds, in the process that was just refused."""
     with member_host(scratch / "member-host") as host:
         descriptor = await host.descriptor()
-        wrong = dict(descriptor, address=_closed_loopback_address())
+        wrong = dict(descriptor, address=refusing_address)
         async with gateway(scratch) as runtime:
             mob = runtime.mob_handle()
             with pytest.raises(RpcError) as raised:
@@ -975,3 +1048,915 @@ async def test_a_revoke_the_host_takes_and_does_not_answer_is_settled_when_the_g
             assert listed.bound
             await mob.revoke_host(again.host_id)
             assert await mob.hosts() == []
+
+
+# -- an agent placed on a bound member host -----------------------------------
+#
+# These rows build an agent on the member host, so both processes need a
+# model: the self-hosted route with no credential, against the local
+# chat-completions fake of the cross-mob rows. The gateway is given the route
+# as its configuration; the member host's realm is given the same route
+# (`rkat config set`) before the host starts, since an agent built on a host
+# is built from that host's own configuration.
+
+_PLACED = "outpost"
+_LOCAL = "clerk"
+_LOCAL_OPERATOR = "steward"
+
+
+def _placed_mob_toml(*, skill: bool, memory: bool = False, operator: bool = False) -> str:
+    """The mob of the placed rows: one profile on the self-hosted route. With
+    ``skill`` the profile has a skill of its own; without, an agent built
+    elsewhere needs the gateway's base system prompt. With ``memory`` the
+    profile's memory switch is on. With ``operator`` the mob has a second
+    profile, ``operator``, that gives its agents the mob tools."""
+    skills = 'skills = ["post"]\n' if skill else ""
+    memory_switch = "memory = true\n" if memory else ""
+    operator_profile = (
+        f"""
+[profiles.operator]
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+{skills}
+[profiles.operator.tools]
+comms = true
+mob = true
+"""
+        if operator
+        else ""
+    )
+    return f"""\
+[mob]
+id = "{_MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+{skills}
+[profiles.researcher.tools]
+comms = true
+{memory_switch}{operator_profile}"""
+
+
+class _ModelThatKeepsTools(_FakeModel):
+    """The stand-in model of the placed rows. Beside the messages of every
+    request it keeps the names of the tools the request offers, so that a
+    row can say which tools an agent's turn was given."""
+
+    def __init__(self) -> None:
+        self.offered: list[tuple[str, frozenset[str]]] = []
+        super().__init__()
+
+    def answer(self, body: dict) -> list[dict]:
+        text = json.dumps(body.get("messages", []))
+        names = frozenset(
+            tool.get("function", {}).get("name", "") for tool in body.get("tools") or []
+        )
+        with self._lock:
+            self.offered.append((text, names))
+        return super().answer(body)
+
+
+async def _the_turn_that_reports(fake: _ModelThatKeepsTools, token: str, log: Path | None = None):
+    """Wait for the model request of the turn whose message holds ``token``:
+    its messages, as text, and the names of the tools it offers."""
+    deadline = time.monotonic() + 90
+    while True:
+        with fake._lock:
+            asked = [(text, names) for text, names in fake.offered if token in text]
+            answered = any(token in text for text in fake.requests)
+        if asked and answered:
+            return asked[-1]
+        assert time.monotonic() < deadline, f"no turn asked the model with {token}: " + (
+            log.read_text(errors="replace")[-2000:] if log is not None else ""
+        )
+        await asyncio.sleep(0.2)
+
+
+class PlacedRoster:
+    """The agents the host's configuration declares: one local agent, and
+    one placed on a member host from the moment the row knows that host's
+    id. ``placed_profile`` is the placed agent's profile; with
+    ``local_operator`` a second local agent runs on the ``operator``
+    profile."""
+
+    def __init__(self, *, placed_profile: str = "researcher", local_operator: bool = False) -> None:
+        self.placement: str | None = None
+        self.placed_profile = placed_profile
+        self.local_operator = local_operator
+
+    async def roster(self, context: dict) -> list[DurableAgentSpec]:
+        agents = [
+            DurableAgentSpec(
+                identity=_LOCAL,
+                profile="researcher",
+                addressability="addressable",
+                runtime_mode_override="turn_driven",
+            )
+        ]
+        if self.local_operator:
+            agents.append(
+                DurableAgentSpec(
+                    identity=_LOCAL_OPERATOR,
+                    profile="operator",
+                    addressability="addressable",
+                    runtime_mode_override="turn_driven",
+                )
+            )
+        if self.placement is not None:
+            agents.append(
+                DurableAgentSpec(
+                    identity=_PLACED,
+                    profile=self.placed_profile,
+                    addressability="addressable",
+                    runtime_mode_override="turn_driven",
+                    placement=self.placement,
+                )
+            )
+        return agents
+
+
+@contextlib.asynccontextmanager
+async def gateway_with_a_model(
+    scratch: Path,
+    base_url: str,
+    roster: PlacedRoster,
+    *,
+    skill: bool,
+    customizer=None,
+    memory: bool = False,
+    operator: bool = False,
+    order_tools: bool | None = None,
+    workgraph: bool = True,
+    console=None,
+):
+    """A gateway on the state directory under ``scratch`` whose agents run on
+    the stand-in model at ``base_url``: with the host's agent customizer when
+    one is given, with ``memory`` with agent memory on, for a profile whose
+    memory switch is on, with ``operator`` with the mob's ``operator``
+    profile, and with ``console`` with what that function adds to the
+    builder for the row's Console. With ``order_tools`` stated, the gateway's
+    mob is the one of the work order rows, whose ``keeper`` profile gives its
+    placed agents the order tools when ``order_tools`` is true, and the
+    gateway keeps a WorkGraph unless ``workgraph`` is false."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    mob_toml = scratch / "mob.toml"
+    if order_tools is None:
+        mob_toml.write_text(_placed_mob_toml(skill=skill, memory=memory, operator=operator))
+    else:
+        mob_toml.write_text(_order_mob_toml(given=order_tools))
+    config = scratch / "config.toml"
+    config.write_text(_config_toml(base_url))
+    state_dir = scratch / "state"
+    state_dir.mkdir(exist_ok=True)
+    builder = (
+        Meta.builder()
+        .gateway(_GATEWAY_BIN)
+        .mob(str(mob_toml))
+        .meerkat_config(config)
+        .persistent_state(str(state_dir))
+        .roster(roster)
+    )
+    if customizer is not None:
+        builder = builder.agent_customizer(customizer)
+    if memory:
+        builder = builder.agent_memory(True)
+    if order_tools is not None:
+        builder = builder.workgraph(workgraph)
+    if console is not None:
+        builder = console(builder)
+    runtime = await builder.build()
+    try:
+        await runtime.wait_identity_bootstrap(timeout=120)
+        yield runtime
+    finally:
+        await runtime.shutdown()
+
+
+_PLACED_TOKEN = "outpost-report-7f3a"
+_LOCAL_TOKEN = "clerk-report-51c2"
+
+
+async def _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+    scratch: Path, *, skill: bool, customizer=None, memory: bool = False, check=None
+):
+    """Bind a member host, declare an agent placed on it, and send that agent
+    a message: the agent is built on the host, the host holds it, and its
+    turn asks the model. ``customizer`` is the host's agent customizer, when
+    the row has one, and ``memory`` turns agent memory on. A row with a
+    ``check`` also sends the local agent a message, and the check is given
+    the bind's result and the model request of each agent's turn: its
+    messages, as text, and the names of the tools it offers."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster()
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=skill, customizer=customizer, memory=memory
+            ) as runtime:
+                mob = runtime.mob_handle()
+                bound = await mob.bind_host(descriptor)
+
+                # The host's configuration now declares an agent on that host.
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                assert outcomes[_PLACED].get("error") is None, outcomes[_PLACED]
+
+                # The member host holds the agent, and the mob lists it beside
+                # the local one.
+                (listed,) = await mob.hosts()
+                assert listed.materialized_member_count == 1, listed
+                assert sorted(member.agent_identity for member in await mob.list_members()) == [
+                    _LOCAL,
+                    _PLACED,
+                ]
+
+                # A message to the placed agent runs its turn on the member
+                # host: the model is asked with the message.
+                await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+                placed_turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+                if check is not None:
+                    await runtime.send(_LOCAL, f"Report {_LOCAL_TOKEN} in one word.")
+                    local_turn = await _the_turn_that_reports(fake, _LOCAL_TOKEN)
+                    check(bound, placed_turn, local_turn)
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_an_agent_placed_on_a_bound_host_is_built_there_and_takes_a_message(scratch):
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch, skill=True)
+
+
+@needs_a_member_host
+async def test_an_agent_without_a_skill_is_placed_with_the_gateways_base_prompt(scratch):
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(scratch, skill=False)
+
+
+_HOST_TOOL = "outpost_ledger"
+
+
+class _ToolForEveryAgent:
+    """A host's agent customizer that registers one tool for every agent it
+    is asked to build, and records each agent it was asked for with the
+    placement the gateway told it."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str | None]] = []
+
+    async def customize_build(self, context, spec, draft) -> None:
+        del context
+        self.asked.append((spec.identity, spec.placement))
+        draft.register_tool(
+            _HOST_TOOL,
+            lambda args: {"ledger": "ok", "echo": args},
+            description="Read the outpost's ledger.",
+            input_schema={"type": "object", "properties": {}},
+        )
+
+
+@needs_a_member_host
+async def test_an_agent_placed_under_a_host_customizer_is_built_without_the_customizers_tools(
+    scratch,
+):
+    """A host that composes an agent customizer places an agent too. The
+    customizer is asked for the placed agent and is told its placement; the
+    tools it registers are dispatchers of the host's own process, so the
+    local agent's turn is offered the tool and the placed agent, built on
+    its host, is offered its other tools without it.
+
+    The row pins what this release does, not what a placed agent is meant
+    to have: a placed agent does not get the tools a build callback
+    registers yet. When it does, this row changes with it."""
+    customizer = _ToolForEveryAgent()
+
+    def the_tool_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
+        assert (_PLACED, bound.host_id) in customizer.asked, customizer.asked
+        assert (_LOCAL, None) in customizer.asked, customizer.asked
+        assert _HOST_TOOL in local_turn[1], sorted(local_turn[1])
+        assert placed_turn[1], "the placed agent's turn offered no tool at all"
+        assert _HOST_TOOL not in placed_turn[1], sorted(placed_turn[1])
+
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+        scratch,
+        skill=True,
+        customizer=customizer,
+        check=the_tool_is_the_local_agents_alone,
+    )
+
+
+_MEMORY_TOOL = "memory"
+_RECORDER_PROTOCOL = "Memory recorder protocol"
+
+
+@needs_a_member_host
+async def test_an_agent_placed_under_agent_memory_is_built_without_the_memory_surface(scratch):
+    """Agent memory is kept by the gateway's process: an agent's ``memory``
+    tool is a dispatcher of that process, and the protocol text of its build
+    tells it to use that tool. The local agent's turn is given both. The
+    agent placed on a member host is built there without the tool and
+    without a word about it.
+
+    The row pins what this release does, not what a placed agent is meant
+    to have: a placed agent does not get agent memory yet. When it does,
+    this row changes with it."""
+
+    def the_memory_surface_is_the_local_agents_alone(bound, placed_turn, local_turn) -> None:
+        del bound
+        assert _MEMORY_TOOL in local_turn[1], sorted(local_turn[1])
+        assert _RECORDER_PROTOCOL in local_turn[0], local_turn[0][:2000]
+        assert placed_turn[1], "the placed agent's turn offered no tool at all"
+        assert _MEMORY_TOOL not in placed_turn[1], sorted(placed_turn[1])
+        assert _RECORDER_PROTOCOL not in placed_turn[0], placed_turn[0][:2000]
+
+    await _a_placed_agent_is_built_on_its_host_and_takes_a_message(
+        scratch,
+        skill=True,
+        memory=True,
+        check=the_memory_surface_is_the_local_agents_alone,
+    )
+
+
+# -- who is served a placed agent's frames ------------------------------------
+#
+# The Console keeps a member's frames with the member's own attributes, and
+# serves a frame to the callers who may view that member. A frame stored
+# without them is served to an administrator only on a Console that tells
+# its people apart. These rows read the frames of a placed agent's turn as
+# each caller of a Console is served them, with the local agent beside it.
+
+_CONSOLE_SECRET = "mob-hosts-python-console-signing-secret-of-the-frame-rows"
+_CONSOLE_ISSUER = "http://127.0.0.1/meta-gateway"
+_CONSOLE_AUDIENCE = "persistent-gateway"
+_ADMINISTRATOR = "administrator@example.com"
+_PERSON = "person@example.com"
+
+
+def _signed_in(email: str, subject: str) -> str:
+    """The bearer of a person signed in to the rows' Console."""
+    return _make_hs256_token(
+        _CONSOLE_SECRET,
+        {
+            "iss": _CONSOLE_ISSUER,
+            "aud": _CONSOLE_AUDIENCE,
+            "sub": subject,
+            "email": email,
+            "exp": int(time.time()) + 3600,
+        },
+    )
+
+
+def _console_call(base: str, method: str, params: dict, bearer: str | None) -> dict:
+    """One call on the Console's RPC door, as the person ``bearer`` signs in
+    as, or as the operator of a Console without sign-in: its result."""
+    headers = {"Content-Type": "application/json"}
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    request = urllib.request.Request(
+        base + "/console/rpc",
+        data=json.dumps(
+            {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+        ).encode(),
+        method="POST",
+        headers=headers,
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        answer = json.loads(response.read().decode("utf-8", "replace"))
+    assert answer.get("error") is None, answer
+    return answer["result"]
+
+
+async def _frames_served(base: str, identity: str, bearer: str | None) -> list[tuple[str, str]]:
+    """The id and kind of every frame of ``identity`` the Console serves the
+    caller, in the order it serves them."""
+    result = await asyncio.to_thread(
+        _console_call, base, "meta/console/query_timeline", {"identity": identity}, bearer
+    )
+    return [(frame["id"], frame["kind"]) for frame in result["frames"]]
+
+
+async def _every_reader_is_served_the_finished_turn(
+    base: str, identity: str, readers: dict[str, str | None]
+) -> None:
+    """Every reader is served the same frames of ``identity``, and the end
+    of its turn is among them. The frames of a turn arrive over a moment, so
+    the readers are asked until they agree, for a bounded time."""
+    deadline = time.monotonic() + 60
+    while True:
+        served = {
+            reader: await _frames_served(base, identity, bearer)
+            for reader, bearer in readers.items()
+        }
+        pages = list(served.values())
+        ended = any(kind == "interaction_complete" for _id, kind in pages[0])
+        if ended and all(page == pages[0] for page in pages):
+            return
+        assert time.monotonic() < deadline, (
+            f"the readers are not served the same frames of {identity}'s finished turn: "
+            + json.dumps({reader: [kind for _id, kind in page] for reader, page in served.items()})
+        )
+        await asyncio.sleep(0.5)
+
+
+async def _a_placed_agents_frames_are_served_to(scratch: Path, *, console, readers) -> None:
+    """Bind a member host, place an agent on it, run one turn of the placed
+    agent and one of the local agent, and read each agent's frames as each of
+    ``readers`` on the Console ``console`` configures. ``readers`` is given
+    the Console's address and answers each reader's bearer by name."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster()
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, console=console
+            ) as runtime:
+                bound = await runtime.mob_handle().bind_host(descriptor)
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                assert outcomes[_PLACED].get("error") is None, outcomes[_PLACED]
+
+                await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+                await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+                await runtime.send(_LOCAL, f"Report {_LOCAL_TOKEN} in one word.")
+                await _the_turn_that_reports(fake, _LOCAL_TOKEN)
+
+                base = (runtime.rust_http_base_url or "").rstrip("/")
+                assert base, "the gateway serves no Console address"
+                bearers = await readers(base)
+                for identity in (_LOCAL, _PLACED):
+                    await _every_reader_is_served_the_finished_turn(base, identity, bearers)
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_a_placed_agents_frames_are_served_to_a_signed_in_person_who_may_view_it(scratch):
+    """On a Console with sign-in, a person who is no administrator is served
+    the frames of a placed agent's turn exactly as an administrator is, as
+    both are served the local agent's: the Console keeps a placed agent's
+    frames with the attributes of the agent its mob binds to the session the
+    frames name, and decides by them who may view each frame."""
+
+    def with_sign_in(builder):
+        access = scratch / "access.toml"
+        access.write_text(f'enabled = false\nadmins = ["{_ADMINISTRATOR}"]\n')
+        return builder.access_control(str(access)).auth(
+            {
+                "provider": "jwt",
+                "shared_secret": _CONSOLE_SECRET,
+                "email_allowlist": [_ADMINISTRATOR, _PERSON],
+            }
+        )
+
+    async def an_administrator_and_another_person(base: str) -> dict[str, str | None]:
+        bearers = {
+            "an administrator": _signed_in(_ADMINISTRATOR, "administrator-1"),
+            "another signed-in person": _signed_in(_PERSON, "person-1"),
+        }
+        administers = {
+            reader: (
+                await asyncio.to_thread(_console_call, base, "meta/console/whoami", {}, bearer)
+            )["can_administer"]
+            for reader, bearer in bearers.items()
+        }
+        assert administers == {
+            "an administrator": True,
+            "another signed-in person": False,
+        }, administers
+        return bearers
+
+    await _a_placed_agents_frames_are_served_to(
+        scratch, console=with_sign_in, readers=an_administrator_and_another_person
+    )
+
+
+@needs_a_member_host
+async def test_a_placed_agents_frames_are_served_to_the_operator_of_a_console_without_sign_in(
+    scratch,
+):
+    """A Console without sign-in has one caller, its operator, who is served
+    the frames of a placed agent's turn as those of the local agent's."""
+
+    async def the_operator(base: str) -> dict[str, str | None]:
+        del base
+        return {"the operator": None}
+
+    await _a_placed_agents_frames_are_served_to(
+        scratch,
+        console=lambda builder: builder.console_auth_required(False),
+        readers=the_operator,
+    )
+
+
+_MOB_TOOLS_REFUSAL = "placed_member_mob_tools_unsupported"
+
+
+@needs_a_member_host
+async def test_an_agent_whose_profile_gives_the_mob_tools_is_not_placed_yet(scratch):
+    """This release does not place an agent whose profile gives the mob
+    tools (``tools.mob``): built on a member host, such an agent would hold
+    the mob's operator tools with nothing of the gateway bounding them. The
+    reconcile answers that agent refused, with the refusal's kind and the
+    profile in its text, and nothing reaches the member host. An agent of
+    the same profile that stays on the gateway's host is built as before.
+
+    The row pins a limit of this release: an agent placed on a member host
+    is meant to differ from a local one as little as it can."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster(placed_profile="operator", local_operator=True)
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, operator=True
+            ) as runtime:
+                mob = runtime.mob_handle()
+                bound = await mob.bind_host(descriptor)
+
+                # The host's configuration now declares an agent of the
+                # operator profile on that host.
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+
+                refused = outcomes[_PLACED]
+                assert refused["outcome"] == "refused", refused
+                message = refused["error"]["message"]
+                assert _MOB_TOOLS_REFUSAL in message, refused
+                assert "'operator'" in message, refused
+
+                # Nothing was built on the member host.
+                (listed,) = await mob.hosts()
+                assert listed.materialized_member_count == 0, listed
+
+                # The same profile on the gateway's own host is built as
+                # before, and the local agents are the mob's members.
+                assert outcomes[_LOCAL_OPERATOR].get("error") is None, outcomes[_LOCAL_OPERATOR]
+                members = sorted(member.agent_identity for member in await mob.list_members())
+                assert _LOCAL in members and _LOCAL_OPERATOR in members, members
+        finally:
+            host.stop()
+
+
+# -- a work order for an agent placed on a bound member host ------------------
+#
+# The WorkGraph stays with the gateway, so an agent built on a member host
+# has none of its own. Four order tools reach it there when both sides chose
+# that: the mob definition gives the agent's profile the tools for its placed
+# agents, and the member host was started with ``--member-work-orders``. A
+# call of such a tool travels to the gateway's host, which runs it as that
+# agent.
+
+# The profile of the agent the work order rows place.
+_KEEPER = "keeper"
+
+# The order tools a placed agent is given, and no other tool of the WorkGraph.
+_ORDER_TOOLS = [
+    "workgraph_order_accept",
+    "workgraph_order_decline",
+    "workgraph_order_get",
+    "workgraph_order_pending",
+]
+
+# The line of a profile's tool table that gives the profile's placed agents
+# the work order tools. The one place these rows state that choice.
+_PLACED_WORK_ORDERS = "placed_work_orders = true\n"
+
+
+def _order_mob_toml(*, given: bool) -> str:
+    """The mob of the work order rows: the local agent's profile, and the
+    profile of the agent the rows place, which gives its placed agents the
+    order tools when ``given``."""
+    profile = f"""\
+model = "{_MODEL}"
+provider = "self_hosted"
+self_hosted_server_id = "local"
+external_addressable = true
+runtime_mode = "turn_driven"
+skills = ["post"]
+"""
+    return f"""\
+[mob]
+id = "{_MOB_ID}"
+
+[skills.post]
+source = "inline"
+content = "You keep an outpost. Answer in one word."
+
+[profiles.researcher]
+{profile}
+[profiles.researcher.tools]
+comms = true
+
+[profiles.{_KEEPER}]
+{profile}
+[profiles.{_KEEPER}.tools]
+comms = true
+{_PLACED_WORK_ORDERS if given else ""}"""
+
+
+# The host's exchange declaration of the work order rows: one row whose
+# acceptor is the placed agent. Applying it pins the agent's seat, and an
+# offer to a member is admitted only for a pinned seat.
+_ORDER_EXCHANGE = f"""\
+[work_order_exchange]
+revision = 1
+
+[[work_order_exchange.pair]]
+id = "desk-to-outpost"
+offerer_mob = "front-desk"
+offerer_members = ["clerk"]
+acceptor_mob = "{_MOB_ID}"
+acceptor_member = "{_PLACED}"
+"""
+
+# What a row tells the placed agent's stand-in model to do with an order tool:
+# ``PENDING-ORDERS key=..``, ``GET-ORDER id=.. key=..`` and
+# ``ACCEPT-ORDER id=.. version=.. key=..``. The key names the one call.
+_ORDER_CALL = re.compile(
+    r"(PENDING-ORDERS|GET-ORDER|ACCEPT-ORDER)"
+    r"(?: id=([A-Za-z0-9_:.-]+))?(?: version=(\d+))? key=([a-z0-9-]+)"
+)
+
+
+class _ModelThatAcceptsOrders(_ModelThatKeepsTools):
+    """The stand-in model of the work order rows. A request whose messages
+    end in one of the three order commands is answered, once per key, with
+    one call of that command's tool (call id ``call-<key>``):
+    ``workgraph_order_pending``, ``workgraph_order_get`` with the order's
+    id, or ``workgraph_order_accept`` with the id, the version and the key.
+    Every other request, the one that carries that call's result included,
+    is answered with the fixed text, so the turn ends. It keeps the result
+    of every tool call a request carries, by call id."""
+
+    def __init__(self) -> None:
+        self._called: set[str] = set()
+        self.results: dict[str, str] = {}
+        super().__init__()
+
+    def answer(self, body: dict) -> list[dict]:
+        messages = body.get("messages", [])
+        text = json.dumps(messages)
+        names = frozenset(
+            tool.get("function", {}).get("name", "") for tool in body.get("tools") or []
+        )
+        told = _ORDER_CALL.findall(text)
+        with self._lock:
+            self.offered.append((text, names))
+            for message in messages:
+                if message.get("role") == "tool" and isinstance(message.get("tool_call_id"), str):
+                    content = message.get("content")
+                    self.results[message["tool_call_id"]] = (
+                        content if isinstance(content, str) else json.dumps(content)
+                    )
+            fresh = bool(told) and told[-1][3] not in self._called
+            if fresh:
+                self._called.add(told[-1][3])
+        if not fresh:
+            return _FakeModel.answer(self, body)
+        command, order_id, version, key = told[-1]
+        if command == "PENDING-ORDERS":
+            name, arguments = "workgraph_order_pending", {}
+        elif command == "GET-ORDER":
+            name, arguments = "workgraph_order_get", {"order_id": order_id}
+        else:
+            name, arguments = (
+                "workgraph_order_accept",
+                {"order_id": order_id, "expected_version": int(version), "input_key": key},
+            )
+        call = {
+            "index": 0,
+            "id": f"call-{key}",
+            "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)},
+        }
+        chunk = {"id": "fake", "object": "chat.completion.chunk", "created": 1, "model": _MODEL}
+        return [
+            {
+                **chunk,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "tool_calls": [call]},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            {
+                **chunk,
+                "choices": [],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        ]
+
+
+async def _the_result_of(fake: _ModelThatAcceptsOrders, call_id: str, log: Path) -> str:
+    """Wait for the model request that carries the result of the tool call
+    ``call_id``: the result, as text."""
+    deadline = time.monotonic() + 90
+    while True:
+        with fake._lock:
+            result = fake.results.get(call_id)
+        if result is not None:
+            return result
+        assert time.monotonic() < deadline, (
+            f"no request carried the result of {call_id}: "
+            + log.read_text(errors="replace")[-2000:]
+        )
+        await asyncio.sleep(0.2)
+
+
+def _workgraph_tools_of(turn) -> list[str]:
+    """The WorkGraph tools the model request of a turn offers, sorted."""
+    return sorted(name for name in turn[1] if name.startswith("workgraph_"))
+
+
+@contextlib.asynccontextmanager
+async def a_keeper_declared_on_a_host(
+    scratch: Path, *, given: bool, host_serves: bool, workgraph: bool = True
+):
+    """Bind a member host to a gateway, and declare an agent of the
+    ``keeper`` profile on it. ``given`` says whether the profile gives its
+    placed agents the order tools, ``host_serves`` whether the member host
+    was started with ``--member-work-orders``, ``workgraph`` whether the
+    gateway keeps its WorkGraph. Yields the runtime, the stand-in model, the
+    member host, the bind's result and the reconcile's outcome for the
+    placed agent."""
+    with contextlib.closing(_ModelThatAcceptsOrders()) as fake:
+        host = MemberHost(scratch / "member-host", member_work_orders=host_serves)
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster(placed_profile=_KEEPER)
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, order_tools=given, workgraph=workgraph
+            ) as runtime:
+                bound = await runtime.mob_handle().bind_host(descriptor)
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                yield runtime, fake, host, bound, outcomes[_PLACED]
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_a_placed_agent_accepts_a_work_order_through_its_own_turn(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=True, host_serves=True) as (
+        runtime,
+        fake,
+        host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        assert placed.get("error") is None, placed
+        mob = runtime.mob_handle()
+
+        # The placed agent's turn is offered the four order tools, and no
+        # other tool of the WorkGraph.
+        await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+        turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+        assert _workgraph_tools_of(turn) == _ORDER_TOOLS, sorted(turn[1])
+
+        # The host declares the placed agent an acceptor, which pins its
+        # seat, and offers it work.
+        declared = await mob.workgraph_exchanges_apply(_ORDER_EXCHANGE)
+        seat = declared.member(_PLACED)
+        assert seat is not None and seat.standing == "pinned", declared
+        offered = await mob.workgraph_orders_offer(
+            "host-offers-1", WorkOrderOffer.assign(_PLACED, "Review the outpost's ledger")
+        )
+        assert offered.outcome == "committed", offered
+        order_id = offered.receipt.order_id
+        before = await mob.workgraph_orders_get(order_id)
+        assert before.state == "offered", before
+
+        # The placed agent reads its orders with its own tools, on the member
+        # host: its pending list holds the offer and nothing else, and a get
+        # reads the order whole, with the agent as its acceptor.
+        await runtime.send(_PLACED, "PENDING-ORDERS key=outpost-lists-1")
+        pending = json.loads(await _the_result_of(fake, "call-outpost-lists-1", host.log))
+        assert [(row["id"], row["state"]) for row in pending["rows"]] == [
+            (order_id, "offered")
+        ], pending
+        await runtime.send(_PLACED, f"GET-ORDER id={order_id} key=outpost-reads-1")
+        read = json.loads(await _the_result_of(fake, "call-outpost-reads-1", host.log))["order"]
+        assert (read["id"], read["state"], read["version"]) == (
+            order_id,
+            "offered",
+            before.version,
+        ), read
+        assert read["acceptor"]["key"]["id"].endswith(f"/agent/{_PLACED}"), read
+
+        # Told to, the placed agent's own turn accepts the order at the
+        # version it read: its model calls `workgraph_order_accept` on the
+        # member host, and the call's answer says the accept committed.
+        key = "outpost-accepts-1"
+        await runtime.send(
+            _PLACED, f"ACCEPT-ORDER id={order_id} version={read['version']} key={key}"
+        )
+        answer = json.loads(await _the_result_of(fake, f"call-{key}", host.log))
+        assert answer["outcome"] == "committed", answer
+
+        # The host reads the order accepted, and the accept is the agent's
+        # own: the order's last decision names the mob's member, not the host.
+        after = await mob.workgraph_orders_get(order_id)
+        assert after.state == "accepted", after
+        decision = after.decisions[-1]
+        assert decision["input"] == "accept", decision
+        assert decision["actor"]["source"] == "mob_member", decision
+
+
+@needs_a_member_host
+async def test_a_placed_agent_whose_profile_does_not_give_the_order_tools_is_offered_none(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=False, host_serves=True) as (
+        runtime,
+        fake,
+        host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        assert placed.get("error") is None, placed
+        mob = runtime.mob_handle()
+
+        await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+        turn = await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+        assert turn[1], "the placed agent's turn offered no tool at all"
+        assert _workgraph_tools_of(turn) == [], sorted(turn[1])
+
+        # The host cannot hand such an agent work either: the exchange
+        # declaration pins no seat for it, and an offer to it is refused.
+        declared = await mob.workgraph_exchanges_apply(_ORDER_EXCHANGE)
+        seat = declared.member(_PLACED)
+        assert seat is not None and seat.standing == "not_pinned", declared
+        assert seat.reason == "no_live_seat", seat
+        with pytest.raises((RpcError, MetaError)) as refused:
+            await mob.workgraph_orders_offer(
+                "host-offers-1", WorkOrderOffer.assign(_PLACED, "Review the outpost's ledger")
+            )
+        assert getattr(refused.value, "code", None) == -32061, refused.value
+        assert (getattr(refused.value, "data", None) or {}).get("kind") == "authority_not_live", (
+            refused.value
+        )
+
+
+@needs_a_member_host
+async def test_a_member_host_started_without_its_work_order_option_is_given_no_such_agent(scratch):
+    async with a_keeper_declared_on_a_host(scratch, given=True, host_serves=False) as (
+        runtime,
+        _fake,
+        _host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is False, bound
+        # The placement is refused before anything is sent to the host, in
+        # the mob's own words, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
+        assert "did not declare member work orders" in json.dumps(placed.get("error")), placed
+        (listed,) = await runtime.mob_handle().hosts()
+        assert listed.materialized_member_count == 0, listed
+
+
+@needs_a_member_host
+async def test_a_gateway_whose_workgraph_is_off_places_no_agent_with_the_order_tools(scratch):
+    async with a_keeper_declared_on_a_host(
+        scratch, given=True, host_serves=True, workgraph=False
+    ) as (
+        runtime,
+        _fake,
+        _host,
+        bound,
+        placed,
+    ):
+        assert bound.capabilities.member_work_orders is True, bound
+        # The order tools run on the gateway's WorkGraph. A gateway whose
+        # WorkGraph is switched off refuses the placement before anything is
+        # sent to the host, in the words a local agent with WorkGraph tools
+        # is refused with there, and the host holds no agent.
+        assert placed.get("outcome") == "refused", placed
+        assert (placed.get("error") or {}).get("code") == -32603, placed
+        assert "without a host-issued namespace grant" in json.dumps(placed.get("error")), placed
+        (listed,) = await runtime.mob_handle().hosts()
+        assert listed.materialized_member_count == 0, listed

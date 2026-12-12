@@ -34,7 +34,45 @@ pub const GENERATED_COVERAGE_START: &str = "<!-- GENERATED_COVERAGE_START -->";
 #[cfg(not(test))]
 pub const GENERATED_COVERAGE_END: &str = "<!-- GENERATED_COVERAGE_END -->";
 
+/// Keep the rich context attached even in emitters that only inspect its
+/// transition components or Rust aliases.
+enum MachineRenderInput<'a> {
+    Legacy(&'a MachineSchema),
+    #[cfg(not(test))]
+    Typed(&'a super::artifacts::MachineRenderContext),
+}
+
+impl<'a> MachineRenderInput<'a> {
+    fn schema(&self) -> &'a MachineSchema {
+        match self {
+            Self::Legacy(schema) => schema,
+            #[cfg(not(test))]
+            Self::Typed(context) => &context.schema,
+        }
+    }
+
+    #[cfg(not(test))]
+    fn metadata_digest(&self) -> Option<&'a str> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Typed(context) => Some(&context.metadata_sha256),
+        }
+    }
+}
+
 pub fn render_machine_module(schema: &MachineSchema) -> String {
+    render_machine_module_inner(MachineRenderInput::Legacy(schema))
+}
+
+#[cfg(not(test))]
+pub(crate) fn render_typed_machine_module(
+    context: &super::artifacts::MachineRenderContext,
+) -> String {
+    render_machine_module_inner(MachineRenderInput::Typed(context))
+}
+
+fn render_machine_module_inner(source: MachineRenderInput<'_>) -> String {
+    let schema = source.schema();
     let mut out = String::new();
     let module_name = format!("Machine_{}", tla_ident(&schema.machine));
 
@@ -346,6 +384,13 @@ pub fn render_machine_kernel_module(
     schema: &MachineSchema,
 ) -> Result<String, MachineKernelRenderError> {
     render_canonical_stub_modeled_module(schema)
+}
+
+#[cfg(not(test))]
+pub(crate) fn render_typed_machine_kernel_module(
+    context: &super::artifacts::MachineRenderContext,
+) -> Result<String, MachineKernelRenderError> {
+    render_kernel_module_inner(MachineRenderInput::Typed(context))
 }
 
 #[cfg(not(test))]
@@ -1145,6 +1190,12 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     // new arm of the published Destroy input, after every variant listed
     // above.
     "DestroyUnbound",
+    // A user turn start on a channel that still records another turn open:
+    // a new arm of the published ObserveLiveProviderTurnStarted input, after
+    // every variant listed above.
+    "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
+    "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
+    "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.
@@ -1193,6 +1244,25 @@ const SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] =
         follows: "ResolveRunStartInstructionsNoChange",
     }];
 
+// Published MobMachine `TransitionId` variants whose transition no longer
+// exists, under the rules of the lists above. A reconcile is admitted only
+// while the mob runs: in Stopped, Completed and Destroyed no arm takes it.
+#[cfg(not(test))]
+const MOB_TRANSITION_ENUM_RETIRED: &[RetiredTransitionVariant] = &[
+    RetiredTransitionVariant {
+        name: "ReconcileStopped",
+        follows: "ReconcileRunning",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileCompleted",
+        follows: "ReconcileStopped",
+    },
+    RetiredTransitionVariant {
+        name: "ReconcileDestroyed",
+        follows: "ReconcileCompleted",
+    },
+];
+
 /// The published `TransitionId` variants of `machine` whose transition no
 /// longer exists.
 #[cfg(not(test))]
@@ -1200,6 +1270,7 @@ fn retired_transition_variants(machine: &str) -> &'static [RetiredTransitionVari
     match machine {
         "MeerkatMachine" => MEERKAT_TRANSITION_ENUM_RETIRED,
         "SessionDocumentMachine" => SESSION_DOCUMENT_TRANSITION_ENUM_RETIRED,
+        "MobMachine" => MOB_TRANSITION_ENUM_RETIRED,
         _ => &[],
     }
 }
@@ -1971,6 +2042,11 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // name and place.
             "RevokeHostNotRunningStopped",
             "RevokeHostNotRunningCompleted",
+            // The refusal of a placed spawn that requires member work orders
+            // on a host that did not declare them: after every variant
+            // before it. In the catalog it sits in the opener's chain,
+            // behind the MCP refusal.
+            "BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10
@@ -2171,6 +2247,14 @@ fn public_transition_enum_variants(
 fn render_canonical_stub_modeled_module(
     schema: &MachineSchema,
 ) -> Result<String, MachineKernelRenderError> {
+    render_kernel_module_inner(MachineRenderInput::Legacy(schema))
+}
+
+#[cfg(not(test))]
+fn render_kernel_module_inner(
+    source: MachineRenderInput<'_>,
+) -> Result<String, MachineKernelRenderError> {
+    let schema = source.schema();
     let mut out = String::new();
     let module_name = machine_slug(&schema.machine);
     let catalog_fn = format!("catalog::dsl::dsl_{module_name}_machine");
@@ -2185,12 +2269,23 @@ fn render_canonical_stub_modeled_module(
         "#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::implicit_clone, clippy::unnecessary_cast, clippy::redundant_clone, clippy::zero_sized_map_values)]"
     );
     pushln!(&mut out);
-    pushln!(
-        &mut out,
-        "pub fn schema() -> meerkat_machine_schema::MachineSchema {{"
-    );
-    pushln!(&mut out, "    meerkat_machine_schema::{catalog_fn}()");
-    pushln!(&mut out, "}}");
+    if let Some(digest) = source.metadata_digest() {
+        pushln!(
+            &mut out,
+            "/// SHA-256 of the versioned record metadata used for this projection."
+        );
+        pushln!(
+            &mut out,
+            "pub const TYPED_RECORDS_METADATA_SHA256: &str = {digest:?};"
+        );
+    } else {
+        pushln!(
+            &mut out,
+            "pub fn schema() -> meerkat_machine_schema::MachineSchema {{"
+        );
+        pushln!(&mut out, "    meerkat_machine_schema::{catalog_fn}()");
+        pushln!(&mut out, "}}");
+    }
     pushln!(&mut out);
 
     let named_type_aliases = collect_machine_named_types(schema);
@@ -2436,11 +2531,11 @@ fn render_canonical_stub_modeled_module(
             PublicTransitionVariant::Retired(name) => {
                 pushln!(
                     &mut out,
-                    "    /// Retired: never fired. No transition has this id any more; the"
+                    "    /// Retired: no transition has this id any more. The variant keeps"
                 );
                 pushln!(
                     &mut out,
-                    "    /// variant keeps its place so that no published discriminant moves."
+                    "    /// its place so that no published discriminant moves."
                 );
                 pushln!(&mut out, "    {name},");
             }
@@ -3143,6 +3238,17 @@ fn rust_initial_value_expr(expr: &Expr, ty: &TypeRef) -> String {
 
 #[cfg(not(test))]
 pub fn render_generated_kernel_mod(schemas: &[MachineSchema]) -> String {
+    render_generated_kernel_mod_inner(schemas, false)
+}
+
+/// Include the explicit opt-in Meerkat record projection beside legacy modules.
+#[cfg(not(test))]
+pub fn render_generated_kernel_mod_with_typed(schemas: &[MachineSchema]) -> String {
+    render_generated_kernel_mod_inner(schemas, true)
+}
+
+#[cfg(not(test))]
+fn render_generated_kernel_mod_inner(schemas: &[MachineSchema], typed: bool) -> String {
     let mut out = String::new();
     pushln!(
         &mut out,
@@ -3155,6 +3261,10 @@ pub fn render_generated_kernel_mod(schemas: &[MachineSchema]) -> String {
     module_slugs.sort();
     for slug in module_slugs {
         pushln!(&mut out, "pub mod {slug};");
+        if typed && slug == "meerkat" {
+            pushln!(&mut out, "#[cfg(feature = \"typed-records\")]");
+            pushln!(&mut out, "pub mod meerkat_typed;");
+        }
     }
     out
 }

@@ -169,6 +169,13 @@ pub enum MaterializeDecompileError {
     /// A carried access ceiling is invalid; it is refused, never stripped.
     #[error(transparent)]
     McpAccessInvalid(#[from] meerkat_core::McpServerAccessError),
+    /// The spec gives the member the work order tools and this host was
+    /// started without serving them. The member is refused: it is never
+    /// built without the tools its controlling host recorded for it.
+    #[error(
+        "member '{agent_identity}' was given the work order tools, but this member host does not serve them"
+    )]
+    WorkOrdersNotServed { agent_identity: String },
 }
 
 /// Typed materialize serving failure with its wire projection.
@@ -318,21 +325,26 @@ impl MaterializeServeError {
     }
 }
 
-/// The carrier of the session a `Fresh` launch mints, born with the
-/// member's operator-instruction snapshot the materialize carried (V7). The
-/// session's own authority decides the snapshot, as it does a delivered
-/// one; its refusal travels typed.
+/// The carrier of the session a `Fresh` launch mints: a session of the
+/// pre-assigned id and nothing else, which is how a member spawned on the
+/// controlling host is built
+/// ([`meerkat_core::service::SessionBuildOptions::mint_session_with_id`]).
+/// When the materialize carried the member's operator-instruction snapshot
+/// (V7), the session is born with it: the session's own authority decides
+/// the snapshot, as it does a delivered one, and its refusal travels typed.
 fn born_session_carrier(
     session_id: &SessionId,
-    record: meerkat_core::InstructionTargetRecord,
+    instruction_target: Option<meerkat_core::InstructionTargetRecord>,
 ) -> Result<meerkat_core::Session, MaterializeServeError> {
     let mut carrier = meerkat_core::Session::with_id(session_id.clone());
-    carrier.record_instruction_target(record).map_err(|error| {
-        MaterializeServeError::InstructionTargetRefused {
-            code: error.code(),
-            detail: error.to_string(),
-        }
-    })?;
+    if let Some(record) = instruction_target {
+        carrier.record_instruction_target(record).map_err(|error| {
+            MaterializeServeError::InstructionTargetRefused {
+                code: error.code(),
+                detail: error.to_string(),
+            }
+        })?;
+    }
     Ok(carrier)
 }
 
@@ -717,6 +729,7 @@ fn decompile_portable_spec_with_env(
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         },
         peer_description: spec.profile.peer_description.clone(),
         external_addressable: spec.profile.external_addressable,
@@ -1167,6 +1180,10 @@ pub struct HostMemberMaterializer {
     runtime_sessions: Arc<tokio::sync::RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
     /// The routes of the surface gates this materializer installed.
     surface_gate_routes: super::registration_hook::MemberSurfaceGateRoutes,
+    /// Whether this host serves the work order tools of the members it
+    /// builds: the host's own option, off unless it was started with it
+    /// ([`Self::with_member_work_orders`]).
+    member_work_orders: bool,
 }
 
 const fn member_runtime_is_healthy(
@@ -1176,6 +1193,30 @@ const fn member_runtime_is_healthy(
     service_live: bool,
 ) -> bool {
     materializer_runtime && executor_resident && machine_serving && service_live
+}
+
+/// Refuse the member of `spec` where the spec gives it the work order tools
+/// and the host does not serve them (`serves` is the host's own option).
+///
+/// The controlling host recorded the tools for that spawn, so the member is
+/// never built without them: the refusal is typed and crosses as a decompile
+/// refusal does (wire cause `unsupported`, the text naming the member). It
+/// is made where a member is built or revived, by the materializer that
+/// holds the host's option, and not by [`decompile_portable_spec`]: a spec
+/// with the tools decompiles on every host, so a host that was started
+/// without the option still starts, and only that member is not revived.
+fn refuse_work_orders_not_served(
+    spec: &PortableMemberSpec,
+    serves: bool,
+) -> Result<(), MaterializeServeError> {
+    if spec.overlay.work_orders && !serves {
+        return Err(MaterializeServeError::Decompile(
+            MaterializeDecompileError::WorkOrdersNotServed {
+                agent_identity: spec.agent_identity.clone(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 impl HostMemberMaterializer {
@@ -1193,7 +1234,29 @@ impl HostMemberMaterializer {
             upcall_binding_stamps: HashMap::new(),
             runtime_sessions,
             surface_gate_routes: Default::default(),
+            member_work_orders: false,
         }
+    }
+
+    /// State whether this host serves the work order tools of the members
+    /// it builds. A host that does not serve them (the default) refuses to
+    /// build or revive a member whose spec gives it the tools. The host
+    /// actor passes the option it states the capability on the wire with
+    /// (`MobHostActorOptions::with_member_work_orders`), so the two cannot
+    /// differ.
+    #[must_use]
+    pub(crate) fn with_member_work_orders(mut self, serves: bool) -> Self {
+        self.member_work_orders = serves;
+        self
+    }
+
+    /// Refuse a member whose spec gives it the work order tools on a host
+    /// that does not serve them ([`refuse_work_orders_not_served`]).
+    fn refuse_work_orders_not_served(
+        &self,
+        spec: &PortableMemberSpec,
+    ) -> Result<(), MaterializeServeError> {
+        refuse_work_orders_not_served(spec, self.member_work_orders)
     }
 
     /// Acquire B only after prior-incarnation quiescence, then re-prove that
@@ -1882,8 +1945,10 @@ impl HostMemberMaterializer {
             instruction_target,
         } = context;
         let decompiled = decompile_portable_spec(spec)?;
-        // The carrier of the session a Fresh launch mints, when the
-        // materialize carried the member's operator-instruction snapshot.
+        // Before anything is built: a spec that gives the work order tools
+        // is built only on a host that serves them.
+        self.refuse_work_orders_not_served(spec)?;
+        // The carrier of the session a Fresh launch mints.
         let mut born_session = None;
         // Step 2 — session id + launch resolution (the provisioner template).
         let (
@@ -1900,13 +1965,15 @@ impl HostMemberMaterializer {
         ) = match launch {
             MaterializeLaunchMode::Fresh {} => {
                 let id = SessionId::new();
-                // The session the launch mints is born with the member's
-                // operator-instruction snapshot the materialize carried: it
-                // is recorded on the build's carrier before anything else,
-                // so a refusal leaves no effect.
-                if let Some(record) = instruction_target {
-                    born_session = Some(born_session_carrier(&id, record)?);
-                }
+                // The launch mints its session on a carrier of this id. A
+                // build on a carrier takes its preloaded skills as a build
+                // on every stock surface does: a skill this host cannot
+                // resolve is left out and reported, where a build on no
+                // session would fail the launch. The member's
+                // operator-instruction snapshot, when the materialize
+                // carried one, is recorded on the carrier before anything
+                // else, so a refusal leaves no effect.
+                born_session = Some(born_session_carrier(&id, instruction_target)?);
                 let boundary = self.acquire_vacant_materialization_boundary(&id).await?;
                 let residency_update = self
                     .substrate
@@ -2230,6 +2297,7 @@ impl HostMemberMaterializer {
             host_binding_generation,
             &supervisor_desc,
             &member_runtime,
+            spec.overlay.work_orders,
         );
 
         // Inject the pre-built runtime through the type-erasure seam; the
@@ -2263,12 +2331,13 @@ impl HostMemberMaterializer {
         }
         if let Some(carrier) = born_session {
             // The build mints the session on this carrier: the pre-assigned
-            // id, born with the member's operator-instruction snapshot.
+            // id, and the member's operator-instruction snapshot when the
+            // materialize carried one.
             let Some(build) = req.build.as_mut() else {
                 return Err(MaterializeServeError::Bindings {
                     detail: format!(
                         "the create request of member session {session_id} has no build to \
-                         carry its operator-instruction snapshot"
+                         mint its session on"
                     ),
                 });
             };
@@ -2517,6 +2586,9 @@ impl HostMemberMaterializer {
         supervisor: &TrustedPeerDescriptor,
         epoch: u64,
     ) -> Result<RevivedMemberOutcome, MaterializeServeError> {
+        // A retained spec that gives the work order tools is revived only
+        // on a host that serves them, as it is built only there.
+        self.refuse_work_orders_not_served(spec)?;
         let session_id = SessionId::parse(recorded_session_id).map_err(|err| {
             MaterializeServeError::ResumeSessionIdInvalid {
                 session_id: recorded_session_id.to_string(),
@@ -2890,6 +2962,7 @@ impl HostMemberMaterializer {
             host_binding_generation,
             supervisor,
             &member_runtime,
+            spec.overlay.work_orders,
         );
         config.session_comms_runtime_override = Some(
             meerkat::encode_session_comms_runtime_override_for_service(Arc::clone(&member_runtime)),
@@ -3180,8 +3253,11 @@ impl HostMemberMaterializer {
         host_binding_generation: u64,
         supervisor: &TrustedPeerDescriptor,
         member_runtime: &Arc<meerkat_comms::CommsRuntime>,
+        // The spec's `overlay.work_orders`: the controlling host gave this
+        // member the work order tools.
+        work_orders: bool,
     ) {
-        if !decompiled.profile.tools.mob {
+        if !decompiled.profile.tools.mob && !work_orders {
             return;
         }
         let supervisor_route = meerkat_core::comms::PeerRoute::with_display_name(
@@ -3214,7 +3290,11 @@ impl HostMemberMaterializer {
             supervisor_route,
             Arc::clone(member_runtime),
             decompiled.requester_resolved_policy.clone(),
-        );
+        )
+        // The families the spec asks for: the operator tools where it
+        // resolves `tools.mob`, the work order tools where its overlay
+        // carries them. Neither implies the other.
+        .offering(decompiled.profile.tools.mob, work_orders);
         config.external_tools =
             Some(Arc::new(dispatcher) as Arc<dyn meerkat_core::AgentToolDispatcher>);
     }
@@ -3556,10 +3636,68 @@ mod tests {
                     max_tool_calls: Some(50),
                 }),
                 runtime_mode: meerkat_contracts::wire::WireMobRuntimeMode::TurnDriven,
+                work_orders: false,
                 continuity_intent: WireSpawnContinuityIntent::Ephemeral,
             },
             required_env_keys: Vec::new(),
         }
+    }
+
+    fn spec_with_work_order_tools() -> PortableMemberSpec {
+        let mut spec = sample_spec();
+        spec.overlay.work_orders = true;
+        spec
+    }
+
+    /// A member whose spec gives it the work order tools is refused by a
+    /// host that does not serve them, as a decompile refusal: its wire
+    /// cause is `unsupported` and its text names the member. A host that
+    /// serves them refuses nothing, and neither host refuses a member whose
+    /// spec asks for nothing.
+    #[test]
+    fn a_host_that_does_not_serve_work_orders_refuses_a_member_given_them() {
+        let error = refuse_work_orders_not_served(&spec_with_work_order_tools(), false)
+            .expect_err("the member is refused on a host that does not serve the tools");
+        assert!(
+            matches!(
+                &error,
+                MaterializeServeError::Decompile(
+                    MaterializeDecompileError::WorkOrdersNotServed { agent_identity }
+                ) if agent_identity == "worker-1"
+            ),
+            "{error:?}"
+        );
+        assert!(!error.requires_actor_fail_stop());
+        let (cause, reason) = error.wire_cause();
+        assert_eq!(
+            cause,
+            meerkat_contracts::wire::supervisor_bridge::BridgeRejectionCause::Unsupported
+        );
+        assert!(
+            reason.contains("'worker-1'"),
+            "the text names the member: {reason}"
+        );
+
+        refuse_work_orders_not_served(&spec_with_work_order_tools(), true)
+            .expect("a host that serves the tools builds the member");
+        for serves in [false, true] {
+            refuse_work_orders_not_served(&sample_spec(), serves)
+                .expect("a member that asks for nothing is built on every host");
+        }
+    }
+
+    /// The refusal is the materializer's, made with the host's own option,
+    /// and not the decompile's: a spec with the work order tools decompiles
+    /// on every host. A host start decompiles every recorded member and
+    /// takes any decompile error but a missing environment key as a corrupt
+    /// record that fails the start; so a host restarted without the option
+    /// must not meet this refusal there. It meets it at the revival of that
+    /// one member, which leaves the member unrevived and the host up.
+    #[test]
+    fn a_spec_with_work_order_tools_decompiles_on_every_host() {
+        let spec = spec_with_work_order_tools();
+        validate_portable_spec_structure(&spec).expect("the spec is structurally valid");
+        decompile_portable_spec(&spec).expect("the spec decompiles");
     }
 
     #[test]

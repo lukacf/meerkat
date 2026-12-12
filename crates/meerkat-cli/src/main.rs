@@ -334,6 +334,54 @@ enum CliRuntimeTurnResult {
     CallbackPending(CliCallbackPending),
 }
 
+/// What a `run` or `resume` turn ended with and, beside it, the preloaded
+/// skills the session's build left out when the turn was the first one
+/// after that build. The run goes on without such a skill and exits 0; this
+/// is how the command says which one it was.
+#[derive(Debug, Clone)]
+struct CliTurnAnswer {
+    result: CliRuntimeTurnResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+/// The skills the session's build left out, for the turn that applied the
+/// input `outcome` names. Read while the session is live, before the
+/// command shuts its service down.
+#[cfg(feature = "session-store")]
+async fn cli_build_skill_resolution_failures(
+    service: &meerkat::PersistentSessionService<FactoryAgentBuilder>,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
+}
+
+/// One stderr line for each preloaded skill a session's build left out, for
+/// the text and HTML outputs of a run that did not stream. A streamed run
+/// showed each as the stream's own line, and the JSON output carries them
+/// in its answer.
+fn print_cli_skills_left_out(skill_resolution_failures: &[meerkat_core::SkillResolutionFailure]) {
+    for failure in skill_resolution_failures {
+        match &failure.skill_key {
+            Some(key) => eprintln!(
+                "Warning: preloaded skill {key} was left out, the run went on without it: {}",
+                failure.reason
+            ),
+            None => eprintln!(
+                "Warning: a preloaded skill was left out, the run went on without it: {}",
+                failure.reason
+            ),
+        }
+    }
+}
+
 fn completion_outcome_to_cli_runtime_turn_result(
     outcome: meerkat_runtime::completion::CompletionOutcome,
     session_id: &SessionId,
@@ -577,6 +625,7 @@ fn open_html_artifact_in_browser(
 
 async fn print_completed_run_result(
     result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
     output: &CliOutputSelection,
     stream: bool,
     scope: &RuntimeScope,
@@ -588,7 +637,16 @@ async fn print_completed_run_result(
             let session_id = result.session_id.clone();
             let mut wire: meerkat_contracts::WireRunResult = result.into();
             wire.session_ref = Some(format_session_ref(&scope.locator.realm, &session_id));
-            println!("{}", serde_json::to_string_pretty(&wire)?);
+            // The answer names the skills the build left out beside the run
+            // result. With none it is the run result's own JSON.
+            let answer = meerkat_contracts::WireRunAnswer::new(
+                wire,
+                skill_resolution_failures
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         CliOutputFormat::Html => {
             let path = write_html_output_artifact(scope, &result).await?;
@@ -600,6 +658,9 @@ async fn print_completed_run_result(
                     "Warning: failed to open HTML artifact in browser: {error}. Open {} manually.",
                     path.display()
                 );
+            }
+            if !stream {
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -625,6 +686,7 @@ async fn print_completed_run_result(
         CliOutputFormat::Text => {
             if !stream {
                 println!("{}", result.text);
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -2097,6 +2159,8 @@ enum Commands {
         block_tools: Vec<String>,
 
         /// Session label (key=value, repeatable). Attached at creation for filtering.
+        /// With `--resume`, the labels named replace the session's stored labels (the
+        /// whole set, not a merge); a resume without `--label` keeps them.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label, hide_short_help = true, help_heading = "Advanced options")]
         labels: Vec<(String, String)>,
 
@@ -4388,6 +4452,10 @@ enum MobCommands {
         /// Allow non-loopback TCP binds (transport exposure opt-in, not auth).
         #[arg(long)]
         allow_remote: bool,
+        /// Declare that members placed on this host may act on work orders
+        /// offered to them (off unless given).
+        #[arg(long)]
+        member_work_orders: bool,
         /// Runtime-only pairing secret enabling the acceptor pairing branch.
         #[arg(
             long,
@@ -12775,6 +12843,19 @@ fn realm_removal_fence(
     )?])
 }
 
+/// Test record of every realms root synced after a realm's removal.
+#[cfg(all(test, unix))]
+static REALMS_ROOT_SYNCS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove a realm's directory and make the removal durable.
+///
+/// The removal takes an entry out of the realms root, and it reaches the
+/// disk only behind a sync of that directory. Nothing else is certain to
+/// make one: a realm's stores sync the realm's own directories, and the
+/// approval store of a sibling realm syncs the realms root only when it is
+/// created or holds a record. So the remover syncs the realms root itself:
+/// after a removal that succeeded, and where the directory was already gone
+/// (an earlier removal may have ended before its sync).
 async fn remove_realm_root_with_retries(
     paths: &meerkat_store::RealmPaths,
     force: bool,
@@ -12785,8 +12866,10 @@ async fn remove_realm_root_with_retries(
 
     for attempt in 1..=max_attempts {
         match tokio::fs::remove_dir_all(&paths.root).await {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => return sync_realms_root_after_removal(&paths.root).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return sync_realms_root_after_removal(&paths.root).await;
+            }
             Err(err) => {
                 if !force || attempt >= max_attempts {
                     return Err(err.into());
@@ -12799,6 +12882,43 @@ async fn remove_realm_root_with_retries(
     }
 
     unreachable!("retry loop exhausted without returning");
+}
+
+/// Sync the directory that held `realm_root`'s entry, so that the entry's
+/// removal survives a crash. A realms root that is gone itself holds no
+/// entry to make durable. A sync that fails is the removal's failure: the
+/// directory is gone, and the caller is told that this is not yet durable.
+#[cfg(unix)]
+async fn sync_realms_root_after_removal(realm_root: &std::path::Path) -> anyhow::Result<()> {
+    let realms_root = match realm_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => return Ok(()),
+    };
+    let synced = match tokio::fs::File::open(&realms_root).await {
+        Ok(directory) => directory.sync_all().await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    synced.map_err(|error| {
+        anyhow::anyhow!(
+            "realm directory {} is removed, but the removal is not durable yet: sync of {}: {error}",
+            realm_root.display(),
+            realms_root.display()
+        )
+    })?;
+    #[cfg(test)]
+    if let Ok(mut syncs) = REALMS_ROOT_SYNCS.lock() {
+        syncs.push(realms_root);
+    }
+    Ok(())
+}
+
+/// Without a directory barrier the removal is as durable as the platform
+/// makes it, as before.
+#[cfg(not(unix))]
+async fn sync_realms_root_after_removal(_realm_root: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 async fn prune_realms(
@@ -15068,6 +15188,13 @@ impl SessionService for RunMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -17428,7 +17555,7 @@ async fn run_agent_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &runtime_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = runtime_adapter
+            let (outcome, handle) = runtime_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17457,7 +17584,7 @@ async fn run_agent_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17467,13 +17594,21 @@ async fn run_agent_with_llm_override(
                         &session_id,
                         &storage_scope.locator.realm,
                         true,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // The session is live here; the command shuts its service down
+            // before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
@@ -17481,7 +17616,15 @@ async fn run_agent_with_llm_override(
         // The runtime adapter, comms drain, and detached wake will inject new turns
         // automatically. Without this, the process exits after the first turn.
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: initial turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -17493,7 +17636,7 @@ async fn run_agent_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -17535,7 +17678,7 @@ async fn run_agent_with_llm_override(
             eprintln!("Warning: failed to persist ATIF trajectory: {error}");
         }
         // Output the result
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
@@ -17543,6 +17686,7 @@ async fn run_agent_with_llm_override(
                 let storage_fell_back = storage_scope.locator.realm != scope.locator.realm;
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     storage_scope,
@@ -17942,7 +18086,7 @@ async fn resume_session_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &resume_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = resume_adapter
+            let (outcome, handle) = resume_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17971,7 +18115,7 @@ async fn resume_session_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17981,18 +18125,35 @@ async fn resume_session_with_llm_override(
                         &session_id,
                         &scope.locator.realm,
                         false,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // A resume rebuilds the session, and its build leaves out a
+            // stored skill this surface can no longer load. The session is
+            // live here; the command shuts its service down before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: resume turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -18001,7 +18162,7 @@ async fn resume_session_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -18046,13 +18207,14 @@ async fn resume_session_with_llm_override(
         }
         // Output the result
         log_stage("print_result");
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
                 }
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     scope,
@@ -20538,6 +20700,19 @@ impl MobCliSessionService {
     fn new(inner: Arc<meerkat::PersistentSessionService<FactoryAgentBuilder>>) -> Self {
         Self { inner }
     }
+
+    /// The sessions of the inner list that this wrapper's list names: none.
+    /// Mob reconciliation requires live comms runtimes in-process; persisted
+    /// snapshots alone are not wire-ready. The listing kept the sessions the
+    /// inner list reported as active, and that list reported none, so it has
+    /// named no session. It names none still: the inner list's flag, which
+    /// now says that a session runs a turn, does not answer which sessions a
+    /// mob's reconciliation should be shown.
+    fn named_to_mobs(
+        _listed: Vec<meerkat_core::service::SessionSummary>,
+    ) -> Vec<meerkat_core::service::SessionSummary> {
+        Vec::new()
+    }
 }
 
 #[async_trait::async_trait]
@@ -20548,6 +20723,13 @@ impl SessionService for MobCliSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -20634,10 +20816,7 @@ impl SessionService for MobCliSessionService {
         query: SessionQuery,
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
-        // Mob reconciliation requires live comms runtimes in-process; persisted
-        // snapshots alone are not wire-ready.
-        let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(|summary| summary.is_active);
+        let mut summaries = Self::named_to_mobs(self.inner.list(SessionQuery::default()).await?);
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {
@@ -22069,6 +22248,34 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     }
 }
 
+/// The sessions `rkat session list` lists: the realm's sessions under the
+/// command's limit, offset and label filter.
+#[cfg(feature = "session-store")]
+async fn sessions_listed(
+    limit: usize,
+    offset: Option<usize>,
+    labels: Vec<(String, String)>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Vec<meerkat_core::service::SessionSummary>> {
+    let (config, _) = load_config(scope).await?;
+    let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+    let query = SessionQuery {
+        limit: Some(limit),
+        offset,
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(std::collections::BTreeMap::from_iter(labels))
+        },
+    };
+
+    let sessions = service
+        .list(query)
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}")))?;
+    Ok(sessions)
+}
+
 /// List sessions from the realm-scoped persistent backend.
 async fn list_sessions(
     limit: usize,
@@ -22083,21 +22290,7 @@ async fn list_sessions(
     }
     #[cfg(feature = "session-store")]
     {
-        let (config, _) = load_config(scope).await?;
-        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
-        let query = SessionQuery {
-            limit: Some(limit),
-            offset,
-            labels: if labels.is_empty() {
-                None
-            } else {
-                Some(std::collections::BTreeMap::from_iter(labels))
-            },
-        };
-
-        let sessions = service.list(query).await.map_err(|e| {
-            exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}"))
-        })?;
+        let sessions = sessions_listed(limit, offset, labels, scope).await?;
 
         if sessions.is_empty() {
             println!("No sessions found.");
@@ -25513,6 +25706,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
         identity_dir,
         descriptor_out,
         allow_remote,
+        member_work_orders,
         pairing_password,
         pairing_password_env,
         pairing_password_file,
@@ -25527,6 +25721,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
                 identity_dir: identity_dir.clone(),
                 descriptor_out: descriptor_out.clone(),
                 allow_remote: *allow_remote,
+                member_work_orders: *member_work_orders,
                 pairing_password: pairing_password.clone(),
                 pairing_password_env: pairing_password_env.clone(),
                 pairing_password_file: pairing_password_file.clone(),
@@ -27950,6 +28145,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "session-store")]
+    mod session_label_rows;
     #[cfg(feature = "mob")]
     mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
@@ -36389,6 +36586,54 @@ default_model = "gemma"
         }
     }
 
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
+    }
+
     #[test]
     fn test_canonical_commands_parse() {
         let session_cli =
@@ -39163,6 +39408,38 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         }
     }
 
+    /// A member host declares member work orders only when its operator
+    /// gave the flag: off without it, and it takes no value.
+    #[cfg(all(
+        feature = "mob",
+        feature = "comms",
+        feature = "schedule",
+        feature = "rpc-surface"
+    ))]
+    #[test]
+    fn test_cli_mob_host_member_work_orders_is_off_unless_given() {
+        for (argv, declared) in [
+            (vec!["rkat", "mob", "host"], false),
+            (vec!["rkat", "mob", "host", "--member-work-orders"], true),
+        ] {
+            let cli = Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Mob {
+                    command:
+                        MobCommands::Host {
+                            member_work_orders, ..
+                        },
+                } => assert_eq!(member_work_orders, declared, "{argv:?}"),
+                _ => unreachable!("expected mob host command"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["rkat", "mob", "host", "--member-work-orders", "true"]).is_err(),
+            "the flag takes no value"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[test]
     fn test_cli_mob_deploy_override_flags_parse() {
@@ -40605,6 +40882,113 @@ auth_profile = "inline"
         assert!(
             output.contains(&format!("deployed\tmob={mob_id}\tsurface=cli")),
             "deploy should use packed definition id and complete CLI deploy path: {output}"
+        );
+    }
+
+    /// A mobpack's `definition.json` may give a profile's placed members the
+    /// work order tools (`tools.placed_work_orders`). The definition a
+    /// verified pack hands to the mob that is built from it states the key
+    /// for the profile that set it and for no other, and the mob that
+    /// `rkat mob run` creates from the pack in the realm's mob state holds
+    /// each profile so.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mobpack_keeps_a_profiles_placed_work_orders_key() {
+        fn stated<D: serde::Serialize>(definition: &D, profile: &str) -> Option<bool> {
+            let definition = serde_json::to_value(definition).expect("the definition serializes");
+            definition["profiles"][profile]["tools"]
+                .get("placed_work_orders")
+                .and_then(serde_json::Value::as_bool)
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut scope = test_scope_with_context(temp.path().to_path_buf());
+        scope.user_config_root = Some(temp.path().to_path_buf());
+        let mob_id = unique_test_mob_id("placed-work-orders");
+        let profile = |tools: serde_json::Value| {
+            serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "skills": [],
+                "tools": tools,
+                "peer_description": "Member",
+                "external_addressable": true
+            })
+        };
+        let mob_dir = write_mobpack_fixture_dir(
+            temp.path(),
+            "placed-work-orders-mob",
+            &serde_json::json!({
+                "id": mob_id,
+                "orchestrator": {"profile": "lead"},
+                "profiles": {
+                    "lead": profile(serde_json::json!({"comms": true})),
+                    "keeper": profile(
+                        serde_json::json!({"comms": true, "placed_work_orders": true})
+                    )
+                },
+                "skills": {}
+            }),
+            false,
+        );
+        let pack_out = temp.path().join("placed-work-orders.mobpack");
+        execute_mob_pack(&mob_dir, &pack_out, None)
+            .await
+            .expect("pack should succeed");
+
+        // `rkat mob deploy` and `rkat mob run` build their mob from the
+        // definition the verified pack parsed.
+        let VerifiedMobpack {
+            archive,
+            digest,
+            trust_warnings,
+            ..
+        } = load_verified_mobpack(
+            &scope,
+            &pack_out,
+            Some(TrustPolicyArg::Permissive),
+            "mob run failed",
+        )
+        .await
+        .expect("the pack verifies");
+        assert_eq!(
+            stated(&archive.definition, "keeper"),
+            Some(true),
+            "the pack's definition states the key where the pack set it"
+        );
+        assert_eq!(
+            stated(&archive.definition, "lead"),
+            None,
+            "and no key where it did not"
+        );
+
+        // `rkat mob run` creates the pack's mob in the realm's mob state with
+        // that definition; the mob it serves holds the key.
+        let state = load_cli_mob_state(&scope).await.expect("the mob state");
+        let created = state
+            .mob_create_from_mobpack(
+                archive.definition.clone(),
+                archive.skills.clone(),
+                meerkat_mob::MobDefinitionSourceIdentity::mobpack(
+                    digest.to_string(),
+                    trust_warnings,
+                ),
+            )
+            .await
+            .expect("the pack's mob is created");
+        assert_eq!(created.as_str(), mob_id.as_str());
+        let handle = state
+            .handle_for(&created)
+            .await
+            .expect("the created mob is served");
+        assert_eq!(
+            stated(&handle.definition(), "keeper"),
+            Some(true),
+            "the mob holds the key the pack stated"
+        );
+        assert_eq!(
+            stated(&handle.definition(), "lead"),
+            None,
+            "a profile that does not state the key holds none"
         );
     }
 
@@ -42158,6 +42542,90 @@ default_model = "gpt-5.4"
         assert_boundary_discard_wrapper_publication(&wrapper, witness).await;
     }
 
+    /// The CLI's persistent mob session wrapper lists no session, whatever its
+    /// inner service lists: a session the inner list names is not in the
+    /// wrapper's list.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn mob_cli_session_service_lists_no_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(store)
+            .builtins(false)
+            .shell(false);
+        let (inner, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let wrapper = MobCliSessionService::new(Arc::clone(&inner));
+        let session = Session::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session.id().clone())
+            .await
+            .unwrap();
+        let mut request = boundary_discard_wrapper_request();
+        let build = request.build.as_mut().unwrap();
+        build.resume_session = Some(session);
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        let created = wrapper.create_session(request).await.unwrap();
+
+        let inner_list = inner
+            .list(SessionQuery::default())
+            .await
+            .expect("the inner service's list");
+        assert!(
+            inner_list
+                .iter()
+                .any(|summary| summary.session_id == created.session_id),
+            "the inner service lists the session: {inner_list:?}"
+        );
+        let listed = wrapper
+            .list(SessionQuery::default())
+            .await
+            .expect("the wrapper's list");
+        assert!(
+            listed.is_empty(),
+            "the wrapper's list names no session: {listed:?}"
+        );
+    }
+
+    /// The wrapper's list names no session of the inner list, whether the
+    /// inner list says that the session runs a turn or not.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[test]
+    fn mob_cli_session_service_names_no_listed_session_running_or_not() {
+        let listed = [false, true]
+            .into_iter()
+            .map(|is_active| meerkat_core::service::SessionSummary {
+                session_id: SessionId::new(),
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                updated_at: std::time::SystemTime::UNIX_EPOCH,
+                message_count: 1,
+                total_tokens: 0,
+                is_active,
+                labels: std::collections::BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let named = MobCliSessionService::named_to_mobs(listed);
+        assert!(
+            named.is_empty(),
+            "an inner list of a session at rest and a session in a turn names none: {named:?}"
+        );
+    }
+
     /// The CLI's persistent mob session wrapper forwards the cold predecessor
     /// settlement to its inner service: the settlement's own checks answer (a
     /// claim of another session refused `ClaimNotOwned`, nothing touched),
@@ -43373,6 +43841,101 @@ default_model = "gpt-5.4"
         ) -> Result<(), meerkat::ScheduleDomainError> {
             self.host.make_wake_target_live(session_id).await
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the persistence was opened
+    /// for: the schedule service the host takes from it states that realm,
+    /// and a session the host's schedule session host builds from a create
+    /// spec that names no realm stands in it.
+    #[cfg(feature = "session-store")]
+    #[tokio::test]
+    async fn test_cli_schedule_service_stands_in_the_realm_its_scheduled_sessions_are_built_in() {
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(temp.path().to_path_buf(), "schedule-home");
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let own = meerkat_core::RealmId::parse("schedule-home").expect("realm id");
+        assert_eq!(
+            persistence.schedule_service().realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened for"
+        );
+
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+
+        // What the CLI's schedule session host builds from a create spec
+        // that names no realm.
+        let session_id = SessionId::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should be prepared");
+        let create = meerkat::SessionMaterializationSpec {
+            model: "gpt-5.4".to_string(),
+            system_prompt: None,
+            max_tokens: Some(32),
+            provider: None,
+            output_schema: None,
+            structured_output_retries: None,
+            provider_params: None,
+            comms_name: None,
+            peer_meta: None,
+            labels: Default::default(),
+            preload_skills: Vec::new(),
+            additional_instructions: Vec::new(),
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            keep_alive: false,
+            app_context: None,
+        };
+        let mut build = cli_scheduled_session_build(&create, session_id.clone(), None, bindings);
+        let llm_override: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        build.llm_client_override = Some(meerkat::encode_llm_client_override_for_service(
+            llm_override,
+        ));
+        service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: create.model.clone(),
+                prompt: String::new().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: create.max_tokens,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            })
+            .await
+            .expect("the scheduled session is built");
+        let session = service
+            .export_live_session(&session_id)
+            .await
+            .expect("the built session exports");
+        assert_eq!(
+            session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id),
+            Some(own),
+            "a create spec that names no realm is built in the schedule's own realm"
+        );
     }
 
     /// The CLI's schedule host reads the work item a wake refers to as the
@@ -46060,6 +46623,138 @@ supports_reasoning = true
             .await
             .expect("delete with --force");
         assert!(!tokio::fs::try_exists(&paths.root).await.unwrap());
+    }
+
+    /// The realms roots under `state_root` that were synced after a removal.
+    #[cfg(unix)]
+    fn realms_root_syncs_under(state_root: &std::path::Path) -> Vec<PathBuf> {
+        REALMS_ROOT_SYNCS
+            .lock()
+            .expect("realms root syncs")
+            .iter()
+            .filter(|path| path.starts_with(state_root))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn generated_realm(state_root: &std::path::Path, realm_id: &str) {
+        let _manifest = meerkat_store::ensure_realm_manifest_in(
+            state_root,
+            realm_id,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Generated),
+        )
+        .await
+        .expect("create manifest");
+    }
+
+    /// `rkat realm delete` makes the removal durable itself: one sync of
+    /// the realms root once the realm's directory is gone. Nothing else is
+    /// certain to sync that directory afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_delete_syncs_the_realms_root_after_the_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-for-good";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        assert_eq!(paths.root.parent(), Some(state_root.as_path()));
+
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete");
+        assert!(
+            !tokio::fs::try_exists(&paths.root)
+                .await
+                .expect("look for the realm directory")
+        );
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path()],
+            "one sync of the realms root after the removal"
+        );
+
+        // A directory that is already gone answers Ok, and its removal is
+        // made durable all the same: an earlier removal may have ended
+        // before its sync.
+        remove_realm_root_with_retries(&paths, false)
+            .await
+            .expect("already gone");
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "a second sync where the directory was already gone"
+        );
+
+        // So the command run again is the way to make a removal durable
+        // whose sync failed.
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete again");
+        assert_eq!(realms_root_syncs_under(&state_root).len(), 3);
+    }
+
+    /// The same for prune: one sync of the realms root after each realm it
+    /// removes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_prune_syncs_the_realms_root_after_each_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        generated_realm(&state_root, "pruned-one").await;
+        generated_realm(&state_root, "pruned-two").await;
+
+        let outcome = prune_realms_inner(&state_root, true, 0, false)
+            .await
+            .expect("prune outcome");
+        assert_eq!(outcome.removed, 2);
+        assert!(outcome.leftovers.is_empty());
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "one sync of the realms root after each removal"
+        );
+    }
+
+    /// A realms root that cannot be synced fails the removal it follows:
+    /// the realm's directory is gone, and the caller is told that this is
+    /// not yet durable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_removal_reports_a_realms_root_that_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-without-a-sync";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        // Writable and searchable, not readable: the realm's directory can
+        // be removed from it, and it cannot be opened for the sync.
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o300))
+            .expect("make the realms root unopenable");
+        if std::fs::File::open(&state_root).is_ok() {
+            // This user is not bound by the mode (a privileged run): the
+            // case cannot be made here.
+            std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the realms root");
+            return;
+        }
+        let removed = remove_realm_root_with_retries(&paths, false).await;
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the realms root");
+        let error = removed.expect_err("a removal whose sync failed is a failed removal");
+        assert!(
+            error.to_string().contains("is not durable yet"),
+            "the failure names the missing sync: {error}"
+        );
+        assert!(
+            !paths.root.exists(),
+            "the realm's directory was removed before the sync was tried"
+        );
+        assert!(realms_root_syncs_under(&state_root).is_empty());
     }
 
     #[test]

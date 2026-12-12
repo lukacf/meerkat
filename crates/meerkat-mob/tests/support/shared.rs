@@ -53,7 +53,7 @@ use meerkat_runtime::meerkat_machine::dsl as machine_dsl;
 use self::meerkat_mob::runtime::HostBindRequest;
 use meerkat_comms::{
     HostAcceptorBounds, HostAcceptorConfig, HostAcceptorHandle, HostAcceptorIdentityRegistry,
-    spawn_host_acceptor,
+    bind_host_acceptor,
 };
 // Phase-3 note: the V4 materialize/release/status/operator wire family and the
 // portable-spec family are consumed through `bridge_protocol` re-exports only —
@@ -78,11 +78,11 @@ use self::meerkat_mob::runtime::host_actor::{
     ForkedParticipantObligationAuthority, HostBindingDeletionAuthority,
     HostBindingPersistenceAuthority, HostCapabilityFacts, HostDescriptorSink, HostMemberSubstrate,
     MemberRowPersistenceAuthority, MobHostActorConfig, MobHostActorError, MobHostActorHandle,
-    MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
+    MobHostActorOptions, MobHostBindingPersistence, MobHostBindingRecord, MobHostRevocationReceipt,
     ProviderPresenceProbe, ProviderPresenceProbeError, RuntimeStoreHostBindingPersistence,
     TrackedInputCancelPersistenceAuthority, TurnOutcomeAckPersistenceAuthority,
     TurnOutcomePendingPersistenceAuthority, TurnOutcomePersistenceAuthority,
-    build_host_comms_runtime, spawn_mob_host_actor,
+    build_host_comms_runtime, spawn_mob_host_actor, spawn_mob_host_actor_with_options,
 };
 use self::meerkat_mob::runtime::host_materialize::{
     MaterializeLlmPreflightOutcome, MaterializePreflightProbe,
@@ -465,6 +465,13 @@ pub struct HostFixtureOptions {
     /// native host and peer delivery binder are installed before any member
     /// session registers.
     pub governed_member: Option<Arc<dyn GovernedMemberMachine>>,
+    /// Whether this host declares member work orders
+    /// (`MobHostActorOptions::with_member_work_orders`): it then states the
+    /// capability on the wire and serves the work order tools of the members
+    /// it builds. Off by default, as for a daemon started without the flag.
+    /// A restart keeps it ([`PartitionedHostDaemon::without_member_work_orders`]
+    /// restores a daemon that was started again without it).
+    pub member_work_orders: bool,
 }
 
 /// A governed member composition for [`HostFixtureOptions::governed_member`]:
@@ -522,6 +529,7 @@ impl HostFixtureOptions {
             listen_tcp: None,
             event_ring_capacity: None,
             governed_member: None,
+            member_work_orders: false,
         }
     }
 
@@ -549,6 +557,13 @@ impl HostFixtureOptions {
 
     pub fn with_member_build(mut self) -> Self {
         self.member_substrate = MemberSubstrateOption::PersistentTemp;
+        self
+    }
+
+    /// Declare member work orders on this host (see
+    /// [`Self::member_work_orders`]).
+    pub fn with_member_work_orders(mut self) -> Self {
+        self.member_work_orders = true;
         self
     }
 
@@ -784,6 +799,11 @@ pub struct RecordedMemberCreate {
     /// The operator-instruction target the session the create mints is born
     /// with: the target its build's session carrier holds, if any.
     pub born_instruction_target: Option<meerkat_core::SessionInstructionState>,
+    /// The id of the session carrier the create's build holds, if it holds
+    /// one: the session the build mints or continues.
+    pub carried_session_id: Option<meerkat_core::SessionId>,
+    /// What the create's build does with its session.
+    pub session_build_intent: Option<meerkat_core::SessionBuildIntent>,
     /// The web search switch the create's build names.
     pub override_web_search: Option<meerkat_core::ToolCategoryOverride>,
 }
@@ -808,6 +828,11 @@ impl RecordedMemberCreate {
                         .instruction_target_state()
                         .expect("a build's session carrier reads its instruction target")
                 }),
+            carried_session_id: build
+                .and_then(|build| build.resume_session.as_ref())
+                .map(|session| session.id().clone()),
+            session_build_intent: build
+                .map(meerkat_core::service::SessionBuildOptions::session_build_intent),
             override_web_search: build.map(|build| build.override_web_search),
         }
     }
@@ -2497,6 +2522,9 @@ pub struct HostDaemonFixture {
     pub forked_participant_substrate: Option<Arc<dyn meerkat_mob::store::ForkedParticipantStore>>,
     forked_participant_realm: Option<meerkat_core::RealmId>,
     forked_participant_sweep_interval: Option<std::time::Duration>,
+    /// Whether this daemon was started with member work orders declared;
+    /// a restart keeps it.
+    member_work_orders: bool,
 }
 
 impl HostDaemonFixture {
@@ -2656,6 +2684,7 @@ impl HostDaemonFixture {
             forked_participant_substrate,
             forked_participant_realm,
             forked_participant_sweep_interval,
+            member_work_orders,
             ..
         } = self;
         let listen_tcp = acceptor.local_addr();
@@ -2675,6 +2704,7 @@ impl HostDaemonFixture {
             forked_participant_substrate,
             forked_participant_realm,
             forked_participant_sweep_interval,
+            member_work_orders,
         }
     }
 
@@ -2716,9 +2746,28 @@ pub struct PartitionedHostDaemon {
     forked_participant_substrate: Option<Arc<dyn meerkat_mob::store::ForkedParticipantStore>>,
     forked_participant_realm: Option<meerkat_core::RealmId>,
     forked_participant_sweep_interval: Option<std::time::Duration>,
+    /// Whether the restored daemon declares member work orders. Taken from
+    /// the daemon that was partitioned: a restart keeps the flags it was
+    /// started with.
+    member_work_orders: bool,
 }
 
 impl PartitionedHostDaemon {
+    /// Restore the daemon as one started again WITHOUT member work orders
+    /// declared: the operator's flag is gone, the durable rows are as they
+    /// were.
+    pub fn without_member_work_orders(mut self) -> Self {
+        self.member_work_orders = false;
+        self
+    }
+
+    /// Restore the daemon as one started again WITH member work orders
+    /// declared, whatever it was started with before.
+    pub fn with_member_work_orders(mut self) -> Self {
+        self.member_work_orders = true;
+        self
+    }
+
     /// Test-only durable-row mutation between daemon incarnations. This is
     /// intentionally raw/CAS-based so recovery tests can model a separately
     /// written but self-consistent row without minting live actor authority.
@@ -2818,6 +2867,7 @@ impl PartitionedHostDaemon {
             forked_participant_substrate: self.forked_participant_substrate,
             forked_participant_realm: self.forked_participant_realm,
             forked_participant_sweep_interval: self.forked_participant_sweep_interval,
+            member_work_orders: self.member_work_orders,
             ..HostFixtureOptions::named(&self.name)
         })
         .await
@@ -3046,8 +3096,16 @@ pub async fn spawn_host_daemon_fixture(
     // construction (no config field exists to disable it — D1). The actor
     // installs the registry owner (the generated authority's owner token)
     // and registers the host identity itself.
+    //
+    // The address is reserved here and listens only once the host actor is
+    // ready, in the order the daemon composes them
+    // (`spawn_member_host_ingress`). While the actor starts, a dial to the
+    // address is refused: the peer sent nothing and may try again. A
+    // listener that is up before the actor has registered the host identity
+    // takes a frame and closes without an answer, which the sender cannot
+    // tell from a command that was delivered.
     let registry = Arc::new(HostAcceptorIdentityRegistry::new());
-    let acceptor = spawn_host_acceptor(HostAcceptorConfig {
+    let bound_acceptor = bind_host_acceptor(HostAcceptorConfig {
         listen_tcp: opts
             .listen_tcp
             .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
@@ -3055,9 +3113,8 @@ pub async fn spawn_host_daemon_fixture(
         registry: Arc::clone(&registry),
         pairing: None,
         bounds: HostAcceptorBounds::default(),
-    })
-    .await?;
-    let advertised_address = format!("tcp://{}", acceptor.local_addr());
+    })?;
+    let advertised_address = format!("tcp://{}", bound_acceptor.local_addr());
 
     // The typed R8 persistence layer (the actor's `persistence` seam): the
     // sole production impl wraps the raw RuntimeStore accessors; the failing
@@ -3083,30 +3140,49 @@ pub async fn spawn_host_daemon_fixture(
     };
 
     let (descriptor_tx, descriptor_rx) = watch::channel(String::new());
-    let actor = spawn_mob_host_actor(MobHostActorConfig {
-        host_runtime: Arc::clone(&host.runtime),
-        host_dsl: Arc::clone(&host.dsl),
-        host_inbox_sender: host.inbox_sender.clone(),
-        host_keypair: Arc::new(meerkat_comms::Keypair::from_secret(identity_secret)),
-        registry: Arc::clone(&registry),
-        persistence,
-        // The scripted probe serves BOTH the Tier-1 bind-time presence answer
-        // and the Tier-2 materialize preflight (same Arc, trait widened —
-        // the daemon wiring shape, DEC-P3H-8).
-        probe: Arc::clone(&preflight) as Arc<dyn ProviderPresenceProbe>,
-        capability_facts: HostCapabilityFacts {
-            durable_sessions: opts.durable_sessions,
-            memory_store: opts.memory_store,
-            mcp: opts.mcp,
+    let mut actor = spawn_mob_host_actor_with_options(
+        MobHostActorConfig {
+            host_runtime: Arc::clone(&host.runtime),
+            host_dsl: Arc::clone(&host.dsl),
+            host_inbox_sender: host.inbox_sender.clone(),
+            host_keypair: Arc::new(meerkat_comms::Keypair::from_secret(identity_secret)),
+            registry: Arc::clone(&registry),
+            persistence,
+            // The scripted probe serves BOTH the Tier-1 bind-time presence
+            // answer and the Tier-2 materialize preflight (same Arc, trait
+            // widened: the daemon wiring shape, DEC-P3H-8).
+            probe: Arc::clone(&preflight) as Arc<dyn ProviderPresenceProbe>,
+            capability_facts: HostCapabilityFacts {
+                durable_sessions: opts.durable_sessions,
+                memory_store: opts.memory_store,
+                mcp: opts.mcp,
+            },
+            advertised_address,
+            live_endpoint: opts.live_endpoint,
+            descriptor_watch_tx: descriptor_tx,
+            descriptor_sink: Arc::new(NoopDescriptorSink),
+            member_host,
+            forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
         },
-        advertised_address,
-        live_endpoint: opts.live_endpoint,
-        descriptor_watch_tx: descriptor_tx,
-        descriptor_sink: Arc::new(NoopDescriptorSink),
-        member_host,
-        forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
-    })
+        // The daemon's own flag: off unless the row asked for it, which is
+        // the host `spawn_mob_host_actor` spawns.
+        MobHostActorOptions::default().with_member_work_orders(opts.member_work_orders),
+    )
     .await?;
+    // The actor's readiness barrier: its initial revival walk, its first
+    // observation publish, its first maintenance pass and its open responder
+    // drain. The address listens only after it.
+    if let Err(error) = actor.wait_for_initial_revival().await {
+        actor.shutdown().await;
+        return Err(error);
+    }
+    let acceptor = match bound_acceptor.start() {
+        Ok(acceptor) => acceptor,
+        Err(error) => {
+            actor.shutdown().await;
+            return Err(error.into());
+        }
+    };
 
     // Member observation substrate (§7.4 phase 6, DEC-P6E-2 — the
     // mob_host.rs 11b wiring): machine-wide injected host serving
@@ -3157,6 +3233,7 @@ pub async fn spawn_host_daemon_fixture(
         forked_participant_substrate: capability_store,
         forked_participant_realm: capability_realm_id,
         forked_participant_sweep_interval: opts.forked_participant_sweep_interval,
+        member_work_orders: opts.member_work_orders,
     })
 }
 
@@ -3196,6 +3273,11 @@ pub struct ScriptedHostPeer {
     /// Both replies read the same value so a status refresh can never
     /// contradict the negotiated bind-time capability contract.
     protocol_versions: Arc<std::sync::Mutex<Vec<BridgeProtocolVersion>>>,
+    /// Whether this scripted host declares member work orders. Read by the
+    /// bind reply and by every status reply, so a status refresh never
+    /// contradicts what the bind declared. Off unless a row turns it on
+    /// before the bind ([`ScriptedHostPeer::declare_member_work_orders`]).
+    member_work_orders: Arc<AtomicBool>,
     /// Probe-as-member endpoints (ADJ-P4-10): identities bound here have
     /// accepted trust installs/removals APPLIED to the real test-held
     /// endpoint, so retry rows assert REAL delivery differentials instead
@@ -3666,6 +3748,21 @@ impl ScriptedHostPeer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = versions;
     }
 
+    /// Declare member work orders: the members placed on this host act on
+    /// work orders offered to them, through the controlling host. Applied to
+    /// the bind reply and to every status reply from here on, so call it
+    /// before the host is bound.
+    pub fn declare_member_work_orders(&self) {
+        self.member_work_orders.store(true, Ordering::SeqCst);
+    }
+
+    /// The host stops declaring member work orders: from now on its bind and
+    /// status replies leave the capability out, as a host that was started
+    /// again without the option answers.
+    pub fn withdraw_member_work_orders(&self) {
+        self.member_work_orders.store(false, Ordering::SeqCst);
+    }
+
     /// Next `CreateForkedParticipant` replies `Rejected { cause, reason }`.
     pub fn reject_next_create_forked_participant(&self, cause: BridgeRejectionCause, reason: &str) {
         self.forked_participants().reject_next_create = Some((cause, reason.to_string()));
@@ -4051,6 +4148,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
     let protocol_versions = Arc::new(std::sync::Mutex::new(
         BridgeProtocolVersion::supported().to_vec(),
     ));
+    let member_work_orders = Arc::new(AtomicBool::new(false));
     let v7 = Arc::new(std::sync::Mutex::new(ScriptedV7State::default()));
     let member_endpoints = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
         String,
@@ -4069,6 +4167,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
     let responder_trust = Arc::clone(&trust);
     let responder_forked_participants = Arc::clone(&forked_participants);
     let responder_protocol_versions = Arc::clone(&protocol_versions);
+    let responder_member_work_orders = Arc::clone(&member_work_orders);
     let responder_v7 = Arc::clone(&v7);
     let responder_member_endpoints = Arc::clone(&member_endpoints);
     let responder_address = endpoint.runtime.advertised_address();
@@ -4374,6 +4473,8 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                                             .clone(),
+                                        member_work_orders: responder_member_work_orders
+                                            .load(Ordering::SeqCst),
                                         ..BridgeCapabilities::default()
                                     },
                                 },
@@ -4439,6 +4540,8 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
                                                     std::sync::PoisonError::into_inner,
                                                 )
                                                 .clone(),
+                                        member_work_orders: responder_member_work_orders
+                                            .load(Ordering::SeqCst),
                                         ..BridgeCapabilities::default()
                                     },
                                     live_endpoint: None,
@@ -4565,6 +4668,7 @@ pub async fn spawn_scripted_host_peer(name: &str) -> ScriptedHostPeer {
         forked_participants,
         v7,
         protocol_versions,
+        member_work_orders,
         member_endpoints,
         task,
     }
@@ -5263,6 +5367,50 @@ pub async fn create_controlling_mob_with_builder(
     create_controlling_mob_composed(label, None, None, |_| {}, mutate_builder).await
 }
 
+/// [`create_controlling_mob`] with a mutated definition and a raw builder
+/// mutation together: a row that states something in the definition and
+/// composes a host service the definition's choice needs. The warning of
+/// [`create_controlling_mob_with_builder`] about placed rows holds here too.
+pub async fn create_controlling_mob_with_definition_and_builder(
+    label: &str,
+    mutate_definition: impl FnOnce(&mut meerkat_mob::MobDefinition),
+    mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+) -> ControllingMob {
+    create_controlling_mob_composed(label, None, None, mutate_definition, mutate_builder).await
+}
+
+/// [`create_controlling_mob_with_definition_and_builder`] over the storage
+/// `compose_storage` composes (see [`create_controlling_mob_with_storage`]):
+/// a row that also needs a store the fixture's storage does not hold, such
+/// as the realm profiles a role's realm reference is read from.
+pub async fn create_controlling_mob_with_definition_builder_and_storage(
+    label: &str,
+    mutate_definition: impl FnOnce(&mut meerkat_mob::MobDefinition),
+    mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+    compose_storage: impl FnOnce(
+        &meerkat_mob::store::InMemoryMobEventStore,
+        meerkat_mob::MobStorage,
+        Arc<dyn meerkat_mob::store::MobIdentityStore>,
+    ) -> (
+        meerkat_mob::MobStorage,
+        Arc<dyn meerkat_mob::store::MobIdentityStore>,
+    ),
+) -> ControllingMob {
+    create_controlling_mob_composed_with_client(
+        label,
+        None,
+        None,
+        mutate_definition,
+        mutate_builder,
+        Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::Anthropic,
+        )),
+        compose_storage,
+        true,
+    )
+    .await
+}
+
 /// A controlling mob whose LOCAL members run turns on `local_llm_client`
 /// (for example a stalling client that parks a live local run).
 pub async fn create_controlling_mob_with_local_llm_client(
@@ -5277,6 +5425,7 @@ pub async fn create_controlling_mob_with_local_llm_client(
         |builder| builder,
         local_llm_client,
         keep_storage,
+        true,
     )
     .await
 }
@@ -5309,6 +5458,7 @@ pub async fn create_controlling_mob_with_storage(
             meerkat_core::Provider::Anthropic,
         )),
         compose_storage,
+        true,
     )
     .await
 }
@@ -5339,6 +5489,7 @@ pub async fn create_controlling_mob_with_customizer_definition_and_storage(
             meerkat_core::Provider::Anthropic,
         )),
         compose_storage,
+        true,
     )
     .await
 }
@@ -5372,10 +5523,33 @@ async fn create_controlling_mob_composed(
             meerkat_core::Provider::Anthropic,
         )),
         keep_storage,
+        true,
     )
     .await
 }
 
+/// A controlling mob its host created: no owner bridge session is bound at
+/// the create (the fixture's other mobs bind a minted one there), so the mob
+/// has none until its host binds one
+/// (`MobHandle::ensure_owner_bridge_session`).
+pub async fn create_controlling_mob_without_owner(label: &str) -> ControllingMob {
+    create_controlling_mob_composed_with_client(
+        label,
+        None,
+        None,
+        |_| {},
+        |builder| builder,
+        Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::Anthropic,
+        )),
+        keep_storage,
+        false,
+    )
+    .await
+}
+
+// One parameter per thing a caller composes; the owner choice is the eighth.
+#[allow(clippy::too_many_arguments)]
 async fn create_controlling_mob_composed_with_client(
     label: &str,
     customizer: Option<Arc<dyn meerkat_mob::runtime::SpawnMemberCustomizer>>,
@@ -5391,6 +5565,7 @@ async fn create_controlling_mob_composed_with_client(
         meerkat_mob::MobStorage,
         Arc<dyn meerkat_mob::store::MobIdentityStore>,
     ),
+    owner_at_create: bool,
 ) -> ControllingMob {
     let temp = tempfile::tempdir().expect("controlling mob temp dir");
     let paths = ControllingMobPaths::new(temp.path());
@@ -5464,15 +5639,24 @@ async fn create_controlling_mob_composed_with_client(
         .with_session_service(mob_service)
         .with_runtime_adapter(runtime_adapter)
         .with_controlling_acceptor(controlling_acceptor)
-        // §19.L5 invariant: `member_placement ≠ ∅ ⇒ owner_bridge_session_id ≠
-        // None` — a mob without owner-bridge authority typed-rejects every
-        // placed spawn, so the fixture binds one at create.
-        .with_owner_bridge_session_create_authority(meerkat_core::SessionId::new(), false, false)
         // ADJ-2: remote spawns of skill-less profiles need the controlling
         // host's base prompt; absent a source they fail typed.
         .with_spawn_base_prompt_source(Arc::new(meerkat_mob::StaticSpawnBasePromptSource(
             CONTROLLING_BASE_PROMPT.to_string(),
         )));
+    // §19.L5 invariant: `member_placement ≠ ∅ ⇒ owner_bridge_session_id ≠
+    // None`: a mob without owner-bridge authority typed-rejects every
+    // placed spawn, so the fixture binds one at create, unless the row is
+    // about a mob its host created without one.
+    let builder = if owner_at_create {
+        builder.with_owner_bridge_session_create_authority(
+            meerkat_core::SessionId::new(),
+            false,
+            false,
+        )
+    } else {
+        builder
+    };
     let builder = match customizer {
         Some(customizer) => builder.with_spawn_member_customizer(customizer),
         None => builder,
@@ -5601,7 +5785,17 @@ impl ControllingMob {
     /// Drop the running mob and rebuild it over the SAME storage handles —
     /// the controlling cold-restart idiom (`MobBuilder::for_resume`).
     pub async fn restart(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::Graceful, None)
+        self.restart_inner(ControllingMobRestartMode::Graceful, None, |builder| builder)
+            .await
+    }
+
+    /// [`Self::restart`] with `mutate_builder` applied to the resuming
+    /// builder: a host option, which a resume is given like a create.
+    pub async fn restart_with_builder(
+        self,
+        mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
+    ) -> ControllingMob {
+        self.restart_inner(ControllingMobRestartMode::Graceful, None, mutate_builder)
             .await
     }
 
@@ -5610,16 +5804,22 @@ impl ControllingMob {
     /// and private remote-turn custody as a process crash would.
     #[cfg(feature = "test-support")]
     pub async fn crash_restart(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::CrashCommand, None)
-            .await
+        self.restart_inner(ControllingMobRestartMode::CrashCommand, None, |builder| {
+            builder
+        })
+        .await
     }
 
     /// Rebuild after the production post-append uncertainty latch has already
     /// crash-quiesced and terminated the actor. No second stop command is
     /// possible or desirable; the same stores are replayed directly.
     pub async fn restart_after_actor_fail_stop(self) -> ControllingMob {
-        self.restart_inner(ControllingMobRestartMode::ActorAlreadyFailStopped, None)
-            .await
+        self.restart_inner(
+            ControllingMobRestartMode::ActorAlreadyFailStopped,
+            None,
+            |builder| builder,
+        )
+        .await
     }
 
     /// Cold-restart a fail-stopped controller away from the callback captured
@@ -5633,6 +5833,7 @@ impl ControllingMob {
         self.restart_inner(
             ControllingMobRestartMode::ActorAlreadyFailStopped,
             Some(previous_callback),
+            |builder| builder,
         )
         .await
     }
@@ -5641,6 +5842,7 @@ impl ControllingMob {
         self,
         mode: ControllingMobRestartMode,
         distinct_from_callback: Option<meerkat_core::comms::PeerAddress>,
+        mutate_builder: impl FnOnce(meerkat_mob::MobBuilder) -> meerkat_mob::MobBuilder,
     ) -> ControllingMob {
         let ControllingMob {
             handle,
@@ -5857,7 +6059,7 @@ impl ControllingMob {
             .as_ref()
             .map(|(previous, replacement, _)| (*previous, *replacement));
         drop(distinct_callback_reservation);
-        let handle = builder
+        let handle = mutate_builder(builder)
             .resume()
             .await
             .expect("resume controlling mob over durable truth");
@@ -5993,6 +6195,7 @@ pub fn sample_portable_member_spec(
             auth_binding: None,
             budget_limits: None,
             runtime_mode: WireMobRuntimeMode::TurnDriven,
+            work_orders: false,
             continuity_intent: WireSpawnContinuityIntent::Ephemeral,
         },
         required_env_keys: Vec::new(),

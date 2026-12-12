@@ -643,6 +643,9 @@ nothing. Unsafe
 candidates produce typed `model_fallback_skipped` events,
 even if every candidate is rejected. Staging is not commitment; only
 `model_fallback_committed` confirms the canonical sticky route changed.
+[What a fallback reports](/concepts/providers#what-a-fallback-reports) lists
+the skip reasons, the failures that consult the chain and the failures that
+never fall back.
 
 New fallback commits persist target-bound provenance in the same canonical
 control transaction. An unsafe fallback-origin resume requires explicit model

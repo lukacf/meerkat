@@ -502,6 +502,13 @@ What to know:
   lift with work already queued may start that run before the write is
   tried; a lift, a start, a warm reload and a placed member do not pass
   this step; and the wake only tries the write, it does not guarantee it.
+  One more limit for an agent placed on a member host: a change of its
+  instructions that was made while the gateway was down, for an agent the
+  mob holds no instruction record of yet, is not found at the next start,
+  because the gateway cannot read what a placed agent's conversation was
+  built with. It reaches the agent with the next change the gateway
+  observes, or with a fresh conversation. A change the gateway observes
+  while it runs is recorded for a placed agent as for a local one.
 - **Models that take system instructions only ahead of the conversation**
   follow the change on the next fresh run. The session appends its own entry
   after the conversation. For each request, Meerkat places that entry at the
@@ -647,6 +654,63 @@ update's result:
     later as a member, and a fork seated by a release before 0.9.15 (it has
     no fork family on record).
 
+## Changing a configured agent's labels
+
+Available from Meerkat Meta 0.9.23.
+
+A configured agent's labels are the ones its roster entry names (`labels`
+in its spec), and for those keys the roster entry is the authority. When the
+host changes them, the agent's member takes them at the next roster pass: at
+the gateway's next start, or at a roster refresh (`meta/reconcile_identity`,
+or the refresh your host runs) while the gateway runs. Each label the entry
+names is set on the member: a key the member lacks is added, and a key it
+holds under another value takes the declared one. From then on the agent's
+record (`meta/identity/get`), the member list (`meta/list_members`,
+`meta/find_members`) and the Console (the roster, the sidebar and its
+groups, the topology) read the same labels. After a refresh of a running
+gateway the Console's snapshot carries the new labels from its second
+load.
+
+Nothing else about the agent moves. The member keeps its conversation, its
+session and its generation. No member is built, woken or released for a
+label, and a member with a run in flight goes on with it. A roster pass
+whose labels already agree with the members' changes nothing and calls no
+build customizer. An edit that also moves the agent's runtime mode or its
+profile (with its declared migration) is carried out in the same pass: the
+member is restamped as before, and reads the declared labels right after
+it. A changed label takes effect at the roster pass even where the mode or
+profile change of the same edit waits for the member's work, and where a
+profile change is held because the roster declares no migration for it:
+the member stays as it is and reads the declared labels all the same.
+
+What to know:
+
+- **Only a configured agent follows its roster entry.** An agent created at
+  run time, or adopted from the roster, has its labels in its record: change
+  them with [`meta/identity/update`](/api/rpc#meta%2Fidentity%2Fupdate). A
+  candidate launch changes no member.
+- **A label key the roster declares is the declaration's.** Every seat of
+  the agent carries the declared value, and the member reads it from then
+  on, also where a build customizer sets another value for that key: the
+  agent's first seat, the seat of an agent hosted on its first use (a
+  placed agent, or one bound to an external backend), a respawn's and a
+  reset's. A customizer that is meant to own a key must not find it
+  declared in the roster. Labels the entry does not name stay as the
+  member's seat carries them: the ones a customizer adds, and the two
+  Meta sets itself (`agent_identity`, `profile_name`).
+- **A label taken out of the entry stays until the agent is respawned.**
+  Removing a key from the roster entry does not remove it from the member:
+  a seat does not record which of its labels the entry named, and a member
+  restamped for a mode or profile change keeps its labels. A respawn
+  (`meta/respawn`) seats the agent again from its roster entry, on the
+  same conversation, and the label is gone. `meta/retire` releases the
+  member's runtime and keeps its seat, so the label stays. To change what
+  the label says before a respawn, keep the key and declare another
+  value.
+- **A label alone rewrites no stored seat.** The member's seat keeps the
+  labels it was seated with. Each start reads the roster again and sets
+  what it names, so the member reads the declared labels after every start.
+
 ## Deep member status
 
 `meta/member_status` serializes Meerkat's `MobMemberSnapshot`. It is a deep
@@ -661,7 +725,11 @@ When Meerkat could not observe the member's session for the status (meerkat
 meerkat 0.9.11 `store_refused`: the store refuses to read the member's session
 until its realm is reopened), and a missing
 `output_preview` then does not mean an empty member. `meta/inspect_identity`
-and the console's per-member progress carry the same marker.
+and the console's per-member progress carry the same marker. An agent
+placed on a [member host](/api/rpc#an-agent-placed-on-a-member-host) is the
+exception, for `meta/member_status` and for the Console's per-member
+progress: its session is not read for the status and no marker says so, and
+in `meta/member_status` `output_preview` is absent and `tokens_used` is 0.
 
 The snapshot's Rust `agent_identity` is bridge-internal and skipped during
 serialization. The requested member ID identifies the result on the Meta RPC

@@ -1104,6 +1104,16 @@
         ]
       }
     ],
+    "crates/meerkat-core/src/agent.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
+        ]
+      }
+    ],
     "crates/meerkat-core/src/generated/approval_lifecycle.rs": [
       {
         "package": "xtask",
@@ -1660,6 +1670,16 @@
         ]
       }
     ],
+    "crates/meerkat-schedule/src/runnable.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
+        ]
+      }
+    ],
     "crates/meerkat-session/skills/session-management/SKILL.md": [
       {
         "package": "meerkat-session",
@@ -1667,6 +1687,16 @@
         "scope": "package",
         "sources": [
           "crates/meerkat-session/src/lib.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-session/src/ephemeral.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -1748,6 +1778,16 @@
         "scope": "package",
         "sources": [
           "crates/meerkat-workgraph/src/lib.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-workgraph/src/order_service.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -3232,6 +3272,16 @@
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
           "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
           "crates/xtask/src/machines/mob_generation_recovery.rs"
+        ]
+      }
+    ],
+    "specs/machines/typed-catalog.sha256.json": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/xtask/src/machines/typed_projections.rs"
         ]
       }
     ],

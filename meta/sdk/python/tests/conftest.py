@@ -82,11 +82,19 @@ _GATEWAY_CASES = {
         "test_a_typed_presentation_that_shows_nothing_is_refused_incomplete_by_the_gateway",
         "test_the_typed_value_rules_are_the_gateways_own_and_no_stricter",
     ),
+    "test_event_log_retention.py": (
+        "test_a_reader_of_a_bounded_event_log_on_a_built_gateway",
+        "test_usage_is_summed_from_the_turn_rows_on_a_built_gateway",
+    ),
     "test_host_tool_call_cut_real_gateway.py": (
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[session_builder]",
         "test_a_host_tool_cut_at_the_operators_tool_timeout_ends_its_handler_with_a_typed_cut[agent_customizer]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[session_builder]",
         "test_an_answered_host_tool_call_names_its_time_limit_and_is_not_cut[agent_customizer]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[session_builder]",
+        "test_a_host_tool_call_of_a_run_carries_its_dedupe_key[agent_customizer]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[session_builder]",
+        "test_a_call_sent_again_reaches_a_new_host_process_under_the_same_dedupe_key[agent_customizer]",
     ),
     "test_identity_family_real_gateway.py": (
         "test_list_names_every_agent_the_same_way",
@@ -96,6 +104,7 @@ _GATEWAY_CASES = {
         "test_operation_reads_a_change_by_either_name",
         "test_create_commits_a_dormant_agent",
         "test_update_changes_an_agent_and_says_when_instructions_apply",
+        "test_a_display_group_is_the_label_group_wherever_the_agent_is_read",
         "test_archive_and_unarchive_keep_the_agent",
         "test_remove_retires_the_name_for_good",
         "test_changes_hold_refuses_every_change_until_released",
@@ -106,6 +115,7 @@ _GATEWAY_CASES = {
         "test_the_host_settles_the_preparation_of_an_agent_it_created",
         "test_a_status_says_when_the_roster_lists_an_agent_served_from_its_record",
         "test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_agent",
+        "test_a_declared_agents_changed_labels_are_read_the_same_everywhere_after_a_restart",
         "test_an_agent_that_waits_for_its_host_says_so_and_names_its_create",
         "test_an_archived_agent_says_so_on_its_status",
         "test_a_held_change_of_an_agent_is_one_of_its_open_operations",
@@ -117,12 +127,24 @@ _GATEWAY_CASES = {
         "test_a_policy_without_a_matching_rule_denies_the_change",
         "test_params_the_gateway_cannot_read_are_the_familys_refusal",
     ),
+    # One of this file's ten rows. The other nine make real model turns and
+    # need a provider key, which no lane supplies.
+    "test_identity_first_downstream_e2e.py": (
+        "test_lazy_gateway_init_seats_every_identity_without_building_it",
+    ),
     "test_init_protocol_real_gateway.py": (
         "test_reentrant_rpc_from_a_startup_callback_is_refused_at_once",
         "test_the_gateway_names_its_startup_phases_to_the_init_progress_handler",
     ),
     "test_mob_announcements.py": (
         "test_announcement_sources_round_trip",
+    ),
+    # Three of this file's twenty-six rows. The other twenty-three need an rkat
+    # built from the tree as well, which `make test-python` does not name.
+    "test_mob_hosts_real_gateway.py": (
+        "test_a_mob_without_hosts_lists_none",
+        "test_a_bind_that_reaches_no_host_leaves_a_requested_host_that_a_revoke_clears",
+        "test_a_mob_this_gateway_does_not_serve_is_refused_before_any_bind",
     ),
     "test_profile_capabilities_real_gateway.py": (
         "test_real_gateway_reset_reprofile_materializes_shell_tools",
@@ -158,6 +180,12 @@ _GATEWAY_CASES = {
         "test_an_order_between_two_mobs_of_one_gateway_and_the_refusals_that_tell_nothing",
         "test_the_same_declaration_applied_again_leaves_the_receiving_half_as_it_was",
         "test_the_offerer_reads_the_result_the_other_side_closed_with",
+        "test_a_member_whose_name_is_no_member_id_is_offered_work_by_its_name",
+        "test_a_colleague_offers_work_to_a_member_by_the_key_of_its_name",
+        "test_an_offer_by_an_agent_key_that_holds_a_name_alone_reaches_the_member",
+        "test_an_offer_by_an_agent_key_that_holds_a_name_nobody_holds_is_refused_as_the_member_form_is",
+        "test_a_member_offered_work_by_its_member_id_is_the_member_its_name_names",
+        "test_an_offer_to_a_name_no_member_holds_is_refused_and_writes_nothing",
     ),
     "test_workgraph_finish_by_real_gateway.py": (
         "test_a_finish_by_is_created_read_set_and_cleared_through_a_real_gateway",

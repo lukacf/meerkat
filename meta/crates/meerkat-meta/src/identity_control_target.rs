@@ -441,8 +441,7 @@ async fn live_aliases(
         )
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_else(|| runtime_member_id.clone());
-        let session_id = handle
-            .resolve_bridge_session_id_observation(&member.agent_identity)
+        let session_id = live_member_session_id(handle, &member.agent_identity)
             .await
             .map(|session_id| session_id.to_string());
         aliases.push(LiveIdentityMember {
@@ -453,6 +452,28 @@ async fn live_aliases(
         });
     }
     aliases
+}
+
+/// The session a live member is bound to, as the guard of an identity
+/// control call compares it with the session the identity is registered
+/// under: the bridge session of the roster's member ref, or, for a member
+/// whose ref carries none, the session MobMachine binds the member to.
+///
+/// A member the mob placed on another host is the second case. Its session
+/// lives on that host, so the roster's ref carries none, and the identity
+/// runtime registered the identity under the session MobMachine holds for
+/// it (`MobHandle::resolve_bridge_session_id`). Reading the ref alone made
+/// the guard refuse every control call for such an identity as a stale
+/// binding. Both reads are projections: neither enters the mob actor's
+/// queue.
+async fn live_member_session_id(
+    handle: &MobHandle,
+    member: &meerkat_mob::ids::AgentIdentity,
+) -> Option<meerkat_core::types::SessionId> {
+    match handle.resolve_bridge_session_id_observation(member).await {
+        Some(session_id) => Some(session_id),
+        None => handle.resolve_bridge_session_id(member).await,
+    }
 }
 
 /// The typed `stale_identity_runtime_binding` refusal: the requested

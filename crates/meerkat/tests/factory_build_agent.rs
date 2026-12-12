@@ -2316,6 +2316,37 @@ async fn build_agent_workgraph_enabled_without_namespace_grant_fails_closed() {
     );
 }
 
+/// The whole text of that refusal. A mob says the same words where it
+/// refuses to place a member that would be given the work order tools while
+/// the mob holds no WorkGraph service (meerkat-mob's
+/// `placed_work_orders_without_a_workgraph`): such a member has no build on
+/// the controlling host, so the mob repeats what a local member's build
+/// ends with. A change of this text is a change of that one.
+#[tokio::test]
+async fn the_missing_namespace_grant_refusal_keeps_its_whole_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp);
+    let config = Config::default();
+
+    let build_config = AgentBuildConfig {
+        llm_client_override: Some(Arc::new(MockLlmClient)),
+        provider: Some(Provider::Anthropic),
+        max_tokens: Some(1024),
+        realm_id: Some(meerkat_core::RealmId::parse("dev").expect("valid realm")),
+        override_workgraph: ToolCategoryOverride::Enable,
+        workgraph_tools: Some(test_workgraph_tools()),
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    };
+
+    let Err(error) = factory.build_agent(build_config, &config).await else {
+        panic!("WorkGraph enable without a namespace grant must fail the build closed");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+    );
+}
+
 #[tokio::test]
 async fn build_agent_with_resume_preserves_explicit_override_masked_fields() {
     let temp = tempfile::tempdir().unwrap();
@@ -3270,6 +3301,239 @@ async fn test_resume_does_not_mutate_persisted_active_skills_when_current_surfac
                 .expect("valid skill name"),
         )]),
         "resume may drop unavailable skills from the live surface projection, but it must not rewrite durable session behavior truth"
+    );
+}
+
+/// Every `skill_resolution_failed` the build queued on its event channel:
+/// the key it names and its reason, in order.
+#[cfg(feature = "skills")]
+fn skill_resolution_failures(
+    events: &mut tokio::sync::mpsc::Receiver<meerkat::AgentEvent>,
+) -> Vec<(
+    Option<meerkat_core::skills::SkillKey>,
+    meerkat_core::SkillResolutionFailureReason,
+)> {
+    let mut failures = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let meerkat::AgentEvent::SkillResolutionFailed { skill_key, reason } = event {
+            failures.push((skill_key, reason));
+        }
+    }
+    failures
+}
+
+/// A project with one skill, `valid-skill`, in its `.rkat/skills`.
+#[cfg(feature = "skills")]
+async fn project_with_one_skill() -> (tempfile::TempDir, meerkat_core::skills::SkillKey) {
+    let temp = tempfile::tempdir().unwrap();
+    let skill = temp.path().join(".rkat/skills/valid-skill");
+    tokio::fs::create_dir_all(&skill).await.unwrap();
+    tokio::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: valid-skill\ndescription: Valid skill\n---\n\n# Valid",
+    )
+    .await
+    .unwrap();
+    let key = meerkat_core::skills::SkillKey::new(
+        meerkat_core::skills::SourceUuid::project_local(),
+        meerkat_core::skills::SkillName::parse("valid-skill").expect("valid skill name"),
+    );
+    (temp, key)
+}
+
+/// A preloaded skill that does not resolve does not fail a build that is
+/// given a session to build on, and every stock surface gives a new session
+/// one: it mints under an id assigned beforehand. The session starts with
+/// the preloaded skills that resolve. The build reports each one it left
+/// out with a typed `skill_resolution_failed` event that carries the key as
+/// it was asked for, and its warning names that key.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_mint_on_a_carried_session_leaves_an_unresolvable_preload_out_and_reports_it() {
+    let sink = LogSink::default();
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
+
+    let (temp, valid) = project_with_one_skill().await;
+    let factory = temp_factory(&temp).project_root(temp.path());
+    let missing = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-skill").expect("valid skill name"),
+    );
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+    // The session a runtime-backed surface assigns before the build: empty,
+    // with its runtime's bindings.
+    let session = Session::new();
+    let machine = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("runtime bindings");
+
+    let agent = factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                resume_session: Some(session),
+                resume_session_intent: meerkat_core::SessionBuildIntent::Mint,
+                runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                preload_skills: Some(vec![valid.clone(), missing.clone()]),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("the build leaves the unresolvable skill out and builds");
+
+    assert_eq!(
+        agent
+            .session()
+            .session_metadata()
+            .expect("session metadata")
+            .tooling
+            .active_skills,
+        Some(vec![valid]),
+        "the session starts with the preloaded skill that resolves"
+    );
+    assert_eq!(
+        skill_resolution_failures(&mut event_rx),
+        vec![(
+            Some(missing.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound {
+                key: missing.clone()
+            }
+        )],
+        "the build reports the skill it left out, once"
+    );
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&missing.to_string()),
+        "the warning names the skill that was left out: {log}"
+    );
+}
+
+/// A true resume is as lenient: a stored active skill the current surface
+/// cannot load is left out of the rebuilt agent and reported with the same
+/// typed event, and the build does not fail.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_resume_leaves_an_unresolvable_stored_skill_out_and_reports_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp);
+    let stored = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-legacy-skill")
+            .expect("valid skill name"),
+    );
+    let mut resumed = Session::new();
+    resumed.push(meerkat::Message::User(UserMessage::text(
+        "Remember the codename ResumeOtter.",
+    )));
+    resumed
+        .set_session_metadata(SessionMetadata {
+            model_fallback: None,
+            schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+            model: "claude-sonnet-4-5".into(),
+            max_tokens: 2048,
+            structured_output_retries: 2,
+            provider: Provider::Anthropic,
+            provider_params: None,
+            self_hosted_server_id: None,
+            tooling: SessionTooling {
+                builtins: ToolCategoryOverride::Disable,
+                shell: ToolCategoryOverride::Disable,
+                comms: ToolCategoryOverride::Disable,
+                mob: ToolCategoryOverride::Disable,
+                memory: ToolCategoryOverride::Disable,
+                schedule: ToolCategoryOverride::Inherit,
+                workgraph: ToolCategoryOverride::Inherit,
+                image_generation: ToolCategoryOverride::Inherit,
+                web_search: ToolCategoryOverride::Inherit,
+                tool_access_policy: None,
+                spawn_tool_access_policy: None,
+                application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
+                active_skills: Some(vec![stored.clone()]),
+                grant_gated: Default::default(),
+            },
+            keep_alive: false,
+            comms_name: None,
+            peer_meta: None,
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            auth_binding: None,
+            mob_member_binding: None,
+        })
+        .expect("resume metadata");
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+
+    factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                resume_session: Some(resumed),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("the resume leaves the unresolvable stored skill out and builds");
+
+    assert_eq!(
+        skill_resolution_failures(&mut event_rx),
+        vec![(
+            Some(stored.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key: stored }
+        )],
+        "the resume reports the stored skill it left out, once"
+    );
+}
+
+/// A build that is given no session to build on keeps the strict rule: a
+/// preloaded skill that does not resolve fails it, and nothing is reported
+/// as left out, because nothing was built.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_build_on_no_session_refuses_an_unresolvable_preload() {
+    let (temp, valid) = project_with_one_skill().await;
+    let factory = temp_factory(&temp).project_root(temp.path());
+    let missing = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-skill").expect("valid skill name"),
+    );
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+
+    let refused = factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                preload_skills: Some(vec![valid, missing]),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await;
+
+    match refused {
+        Err(BuildAgentError::Config(message)) => assert!(
+            message.starts_with("Failed to preload skill"),
+            "the refusal says a preload failed: {message}"
+        ),
+        Err(other) => panic!("a preload refusal is a configuration error, got {other}"),
+        Ok(_) => panic!("a build on no session refuses an unresolvable preload"),
+    }
+    assert!(
+        skill_resolution_failures(&mut event_rx).is_empty(),
+        "a refused build reports no skill as left out"
     );
 }
 

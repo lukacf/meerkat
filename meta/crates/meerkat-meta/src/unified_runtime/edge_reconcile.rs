@@ -113,6 +113,17 @@ impl UnifiedRuntime {
         &self,
         desired_specs: Vec<SpawnMemberSpec>,
     ) -> Result<UnifiedRuntimeReconcileReport, UnifiedRuntimeReconcileError> {
+        // A candidate launch certifies a composition without acting for it:
+        // a whole-mob reconcile spawns the members its list names and
+        // retires the stored ones it does not, so a candidate refuses it
+        // before the member step. `reconcile_edges` stays a dry run.
+        if !self.speaks_for_composition() {
+            return Err(UnifiedRuntimeReconcileError::Mob(
+                crate::mob_handle_runtime::MobRuntimeError::candidate_launch_refusal(
+                    crate::mob_handle_runtime::CANDIDATE_LAUNCH_RECONCILES_NO_MOB,
+                ),
+            ));
+        }
         if self.identity_runtime_ref().is_some() {
             return Err(UnifiedRuntimeReconcileError::Mob(
                 crate::mob_handle_runtime::MobRuntimeError::InvalidConfig(
@@ -149,10 +160,7 @@ impl UnifiedRuntime {
             decoded_specs.push(spec);
         }
         let desired_specs = decoded_specs;
-        self.default_mob()
-            .mob_runtime
-            .set_baseline_member_specs(desired_specs.clone())
-            .await;
+        let baseline_specs = desired_specs.clone();
         // Spec member ids arrive in the public alias space (identity-first
         // identities like `domain:billing` contain `:`); encode them into
         // comms-safe roster ids at the meta→meerkat-mob boundary (meerkat
@@ -173,6 +181,13 @@ impl UnifiedRuntime {
             .reconcile(desired_specs, ReconcileOptions { retire_stale: true })
             .await
             .map_err(|err| UnifiedRuntimeReconcileError::Mob(err.into()))?;
+        // The baseline is recorded only once the mob took the member step: a
+        // reconcile the mob refuses (one that does not run) leaves the last
+        // admitted baseline as it was.
+        self.default_mob()
+            .mob_runtime
+            .set_baseline_member_specs(baseline_specs)
+            .await;
         let mob = meerkat_reconcile_report_to_wire(&mob_id, meerkat_report);
         // 2. Refresh active members. Roster ids are comms-safe encodings; the
         // agent-event ingest decodes them back to the alias space, so console

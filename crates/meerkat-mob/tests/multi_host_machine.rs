@@ -128,6 +128,7 @@ fn commit_host_bind_input_at_generation(
         mcp: caps.mcp,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: caps
             .live
             .then(|| LiveWsEndpointUrl(format!("wss://hosts/{}/live", host.0))),
@@ -157,6 +158,7 @@ fn host_rebound_input_with_tracked_contract(
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     }
 }
@@ -183,6 +185,7 @@ fn refresh_host_capabilities_input_with_tracked_contract(
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: None,
     }
 }
@@ -299,6 +302,7 @@ fn begin_spawn_local(
         effective_model_override_present: false,
         entry_custody: false,
         created_custody: false,
+        member_work_orders_required: false,
     }
 }
 
@@ -340,6 +344,7 @@ fn begin_spawn_remote(
         effective_model_override_present: false,
         entry_custody: false,
         created_custody: false,
+        member_work_orders_required: false,
     }
 }
 
@@ -685,6 +690,7 @@ fn host_rebind_is_strictly_epoch_monotonic_and_redeclares_capabilities() {
         mcp: true,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: false,
+        member_work_orders: false,
         live_endpoint: live.then(|| LiveWsEndpointUrl("wss://hosts/host-b/live2".to_string())),
     };
 
@@ -1115,6 +1121,7 @@ fn recover_host_binding_signal_restores_all_host_facts() {
         mcp: false,
         resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
         approval_forwarding: true,
+        member_work_orders: false,
         live_endpoint: live.then(|| LiveWsEndpointUrl(format!("wss://hosts/{}/live", host.0))),
     };
 
@@ -1187,6 +1194,7 @@ fn recover_host_binding_signal_restores_all_host_facts() {
             mcp: false,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: true,
+            member_work_orders: false,
             live_endpoint: None,
         },
     )
@@ -1409,6 +1417,7 @@ fn host_generation_recovery_still_refuses_a_stale_bound_record() {
         mcp: false,
         resolvable_providers: BTreeSet::new(),
         approval_forwarding: true,
+        member_work_orders: false,
         live_endpoint: None,
     });
     assert!(
@@ -1444,6 +1453,7 @@ fn legacy_zero_generation_binding_recovers_revokes_and_reopens_at_one() {
             mcp: false,
             resolvable_providers: BTreeSet::new(),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         })
         .expect("legacy zero-generation active binding recovers");
@@ -3977,6 +3987,212 @@ fn a_member_wired_to_a_placed_member_while_waking_is_owed_after_an_abandoned_wak
     assert_dormant_again_beside_a_placed_peer_is_owed(WakeEndsDormant::Abandoned);
 }
 
+/// Open an operator's wake of the Dormant local member: its attempt.
+fn open_operators_wake(authority: &mut MobMachineAuthority, local: &str) -> u64 {
+    MobMachineMutator::apply(
+        authority,
+        MobMachineInput::WakeMember {
+            agent_identity: identity(local),
+            cause: MemberWakeCause::Operator,
+            observed_missing: false,
+            input_class: PeerInputClass::Content,
+            sender_waking: false,
+        },
+    )
+    .expect("the operator's wake is admitted");
+    *authority
+        .state()
+        .member_wake_attempts
+        .get(&identity(local))
+        .expect("the member's wake is open")
+}
+
+/// End an operator's wake of the Dormant local member retryable, for `kind`.
+fn wake_ends_retryable(
+    authority: &mut MobMachineAuthority,
+    local: &str,
+    kind: MemberWakeRetryableKind,
+) {
+    let attempt = open_operators_wake(authority, local);
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalRetryable {
+            agent_identity: identity(local),
+            attempt,
+            kind,
+        })
+        .expect("the retryable end of the wake is answered");
+}
+
+/// The kind the machine records for the local member's last retryable wake,
+/// with the member's phase.
+fn retrying_and_phase(
+    authority: &MobMachineAuthority,
+    local: &str,
+) -> (
+    Option<MemberWakeRetryableKind>,
+    Option<MemberMaterializationPhase>,
+) {
+    (
+        authority
+            .state()
+            .member_wake_retrying
+            .get(&identity(local))
+            .copied(),
+        authority
+            .state()
+            .member_materialization
+            .get(&identity(local))
+            .copied(),
+    )
+}
+
+/// A wake that ends retryable records its kind for the member, each kind,
+/// the later one over the earlier. A wake that is abandoned back to Dormant
+/// keeps the record. The record ends where the retry ends: a wake that ends
+/// Live, a wake that records the member Broken, and the end of the member's
+/// seat.
+#[test]
+fn a_retryable_wake_is_recorded_until_the_member_is_live_broken_or_retired() {
+    let seeded = placed_and_local_members("alpha", "beta");
+    let dormant = || as_replayed_dormant(seeded.state(), "beta");
+    let recorded = |kind| (Some(kind), Some(MemberMaterializationPhase::Dormant));
+
+    // Recorded, each kind, the later one over the earlier.
+    let mut authority = dormant();
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, Some(MemberMaterializationPhase::Dormant)),
+        "a member whose wakes never ended retryable has no record"
+    );
+    for kind in [
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+        MemberWakeRetryableKind::HostingClaimHeld,
+        MemberWakeRetryableKind::WakeTimedOut,
+    ] {
+        wake_ends_retryable(&mut authority, "beta", kind);
+        assert_eq!(
+            retrying_and_phase(&authority, "beta"),
+            recorded(kind),
+            "{kind:?}"
+        );
+    }
+
+    // An abandoned wake keeps the record.
+    let attempt = open_operators_wake(&mut authority, "beta");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (
+            Some(MemberWakeRetryableKind::WakeTimedOut),
+            Some(MemberMaterializationPhase::Waking)
+        ),
+        "the record stands while the member is woken again"
+    );
+    authority
+        .apply_signal(MobMachineSignal::AbandonMemberWake {
+            agent_identity: identity("beta"),
+            attempt,
+            kind: MemberWakeAbandonKind::NotCurrent,
+            reason: "the wake is no longer current".to_string(),
+        })
+        .expect("the abandoned wake is answered");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        recorded(MemberWakeRetryableKind::WakeTimedOut),
+        "an abandoned wake keeps the record"
+    );
+
+    // A wake that ends Live ends the record.
+    let attempt = open_operators_wake(&mut authority, "beta");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalBound {
+            agent_identity: identity("beta"),
+            attempt,
+        })
+        .expect("the wake's binding is requested");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalSucceeded {
+            agent_identity: identity("beta"),
+            attempt,
+        })
+        .expect("the wake ends Live");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, Some(MemberMaterializationPhase::Live)),
+        "a wake that ends Live ends the record"
+    );
+
+    // A refused build preparation is recorded like any other kind.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::BuildPreparationRefused,
+    );
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        recorded(MemberWakeRetryableKind::BuildPreparationRefused)
+    );
+
+    // A wake that records the member Broken ends the record.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+    );
+    let attempt = open_operators_wake(&mut authority, "beta");
+    authority
+        .apply_signal(MobMachineSignal::ResolveMemberRevivalFailed {
+            agent_identity: identity("beta"),
+            reason: "the member's session cannot be restored".to_string(),
+            attempt,
+        })
+        .expect("the failed wake is answered");
+    assert!(
+        authority
+            .state()
+            .member_restore_failures
+            .contains_key(&identity("beta")),
+        "the member is recorded Broken"
+    );
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, None),
+        "a member recorded Broken has no retry record"
+    );
+
+    // The end of the member's seat ends the record.
+    let mut authority = dormant();
+    wake_ends_retryable(
+        &mut authority,
+        "beta",
+        MemberWakeRetryableKind::ResumeGateUnavailable,
+    );
+    let session = authority
+        .state()
+        .member_session_bindings
+        .get(&identity("beta"))
+        .cloned()
+        .expect("the local member's session is bound");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::Retire {
+            mob_id: MobId("test-mob".to_string()),
+            agent_runtime_id: runtime_id("beta", 0),
+            agent_identity: identity("beta"),
+            generation: Generation(0),
+            releasing: Some(session.clone()),
+            session_id: Some(session),
+        },
+    )
+    .expect("the member's retirement starts");
+    assert_eq!(
+        retrying_and_phase(&authority, "beta"),
+        (None, None),
+        "a retiring member has no retry record"
+    );
+}
+
 /// The local member is Waking for a cause that owes nothing when the edge to
 /// the placed member is recorded, and its operation owner ends while it
 /// wakes: the member is marked. The wake then ends `end`.
@@ -6358,4 +6574,420 @@ fn the_stopped_phases_edge_authorizations_wait_for_a_retiring_placed_endpoints_o
             "{arm}: (admitted with no entry, with the entry Requested, with an outcome, the phase)"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Member work orders as a declared host capability
+// ---------------------------------------------------------------------------
+
+/// `input` with the host's member work orders declaration set.
+fn declaring_member_work_orders(mut input: MobMachineInput, declared: bool) -> MobMachineInput {
+    match &mut input {
+        MobMachineInput::CommitHostBind {
+            member_work_orders, ..
+        }
+        | MobMachineInput::HostRebound {
+            member_work_orders, ..
+        }
+        | MobMachineInput::RefreshHostCapabilities {
+            member_work_orders, ..
+        } => *member_work_orders = declared,
+        other => panic!("not a host capability input: {other:?}"),
+    }
+    input
+}
+
+/// Bind `host` at binding generation 1 with its declaration as given.
+fn bind_host_declaring_member_work_orders(
+    authority: &mut MobMachineAuthority,
+    host: &HostId,
+    declared: bool,
+) {
+    MobMachineMutator::apply(
+        authority,
+        MobMachineInput::BeginHostBind {
+            host_id: host.clone(),
+            expected_endpoint: PeerAddress(format!("tcp://hosts/{}", host.0)),
+            binding_generation: 1,
+        },
+    )
+    .expect("BeginHostBind must open the bind window");
+    MobMachineMutator::apply(
+        authority,
+        declaring_member_work_orders(commit_host_bind_input(host, 1, HostCaps::FULL), declared),
+    )
+    .expect("CommitHostBind must commit the requested bind");
+}
+
+/// Seed a fully committed placed member whose spawn required member work
+/// orders (the host must be bound and declare them, the owner bridge
+/// anchored).
+fn seed_remote_member_requiring_work_orders(
+    authority: &mut MobMachineAuthority,
+    identity_name: &str,
+    host: &HostId,
+) {
+    let resolved = resolved_spec_digest(identity_name, 0);
+    authorize_spawn_profile(authority, identity_name, 0, Some(resolved.clone()));
+    let mut begin = begin_spawn_remote(identity_name, 0, host, SpawnPolicyRuntimeMode::TurnDriven);
+    let MobMachineInput::BeginSpawnExec {
+        member_work_orders_required,
+        ..
+    } = &mut begin
+    else {
+        panic!("begin_spawn_remote builds a spawn opener");
+    };
+    *member_work_orders_required = true;
+    MobMachineMutator::apply(authority, begin)
+        .expect("a placed spawn that requires member work orders opens on a declaring host");
+    let ack_session = session_id(&format!("member-host-session-{identity_name}"));
+    MobMachineMutator::apply(
+        authority,
+        commit_membership_remote(
+            identity_name,
+            0,
+            &ack_session,
+            Some(resolved),
+            "0.7.22-test",
+        ),
+    )
+    .expect("remote CommitSpawnMembership must commit from the ack");
+    MobMachineMutator::apply(
+        authority,
+        MobMachineInput::CommitSpawnActivation {
+            agent_identity: identity(identity_name),
+        },
+    )
+    .expect("remote CommitSpawnActivation must settle");
+}
+
+fn recover_host_binding_declaring_member_work_orders(
+    host: &HostId,
+    declared: bool,
+) -> MobMachineSignal {
+    MobMachineSignal::RecoverHostBinding {
+        host_id: host.clone(),
+        pubkey: PeerSigningKey([9; 32]),
+        endpoint: PeerAddress(format!("tcp://hosts/{}", host.0)),
+        epoch: 1,
+        binding_generation: 1,
+        protocol_min: 4,
+        protocol_max: 4,
+        engine_version: "0.7.22-test".to_string(),
+        durable_sessions: true,
+        autonomous_members: true,
+        hard_cancel_member: true,
+        tracked_input_cancel: true,
+        memory_store: true,
+        mcp: true,
+        resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
+        approval_forwarding: false,
+        member_work_orders: declared,
+        live_endpoint: None,
+    }
+}
+
+/// A revoke removes the host's declaration with its other capabilities. The
+/// member admitted under it keeps its placement, and with it the record
+/// that its spawn required member work orders.
+#[test]
+fn revoking_a_host_removes_its_member_work_orders_declaration_and_keeps_the_members_requirement() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-b");
+    bind_owner_bridge(&mut authority);
+    bind_host_declaring_member_work_orders(&mut authority, &host, true);
+    seed_remote_member_requiring_work_orders(&mut authority, "remote-alpha", &host);
+    assert_eq!(
+        authority.state().host_member_work_orders.get(&host),
+        Some(&true)
+    );
+    assert!(
+        authority
+            .state()
+            .placed_members_with_work_orders
+            .contains(&identity("remote-alpha"))
+    );
+
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::RevokeHost {
+            host_id: host.clone(),
+            binding_generation: 1,
+        },
+    )
+    .expect("RevokeHost accepted for a tracked host");
+
+    let state = authority.state();
+    assert!(
+        !state.host_member_work_orders.contains_key(&host),
+        "a revoked host declares nothing"
+    );
+    assert_eq!(
+        state.member_placement.get(&identity("remote-alpha")),
+        Some(&host)
+    );
+    assert!(
+        state
+            .placed_members_with_work_orders
+            .contains(&identity("remote-alpha")),
+        "the requirement stays with the placement"
+    );
+    check_multi_host_invariants(state);
+}
+
+/// The revoke arms of a mob that does not run remove the declaration too.
+#[test]
+fn revoking_a_host_of_a_mob_that_does_not_run_removes_its_member_work_orders_declaration() {
+    for phase in [MobPhase::Stopped, MobPhase::Completed] {
+        let host = host_id("host-b");
+        let mut running = MobMachineAuthority::new();
+        bind_owner_bridge(&mut running);
+        bind_host_declaring_member_work_orders(&mut running, &host, true);
+        let mut state = running.state().clone();
+        state.lifecycle_phase = phase;
+        // A stopped snapshot must carry the stop admission hold.
+        state.member_run_starts_held = phase == MobPhase::Stopped;
+        // A completed mob revokes a host only under an admitted destroy.
+        state.destroy_admitted = phase == MobPhase::Completed;
+        let mut authority =
+            MobMachineAuthority::recover_from_state(state).expect("valid recovery state");
+        assert_eq!(
+            authority.state().host_member_work_orders.get(&host),
+            Some(&true),
+            "phase {phase:?}"
+        );
+
+        MobMachineMutator::apply(
+            &mut authority,
+            MobMachineInput::RevokeHost {
+                host_id: host.clone(),
+                binding_generation: 1,
+            },
+        )
+        .unwrap_or_else(|error| panic!("phase {phase:?}: RevokeHost refused: {error}"));
+
+        assert!(
+            !authority
+                .state()
+                .host_member_work_orders
+                .contains_key(&host),
+            "phase {phase:?}: a revoked host declares nothing"
+        );
+        assert_eq!(authority.state().lifecycle_phase, phase);
+    }
+}
+
+/// A host bound again after a revoke, while the member admitted under its
+/// declaration is still placed there, must declare member work orders
+/// again: the replacement commit that drops the declaration is refused and
+/// changes nothing, and the one that keeps it restores the binding.
+#[test]
+fn a_replacement_bind_must_keep_the_declaration_a_placed_member_was_admitted_under() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-b");
+    bind_owner_bridge(&mut authority);
+    bind_host_declaring_member_work_orders(&mut authority, &host, true);
+    seed_remote_member_requiring_work_orders(&mut authority, "remote-alpha", &host);
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::RevokeHost {
+            host_id: host.clone(),
+            binding_generation: 1,
+        },
+    )
+    .expect("the host revokes while the placement is retained");
+    MobMachineMutator::apply(
+        &mut authority,
+        MobMachineInput::BeginHostBind {
+            host_id: host.clone(),
+            expected_endpoint: PeerAddress(format!("tcp://hosts/{}", host.0)),
+            binding_generation: 2,
+        },
+    )
+    .expect("the replacement bind opens");
+
+    let dropped = MobMachineMutator::apply(
+        &mut authority,
+        declaring_member_work_orders(
+            commit_host_bind_input_at_generation(&host, 1, 2, HostCaps::FULL),
+            false,
+        ),
+    );
+    assert!(
+        dropped.is_err(),
+        "a replacement bind may not drop the declaration a placed member was admitted under"
+    );
+    let state = authority.state();
+    assert!(
+        !state.mob_hosts.contains(&host) && !state.host_bind_phase.contains_key(&host),
+        "the refused commit binds nothing"
+    );
+    assert!(
+        state.replacement_host_bind_endpoints.contains_key(&host),
+        "the replacement request stays open for a commit that keeps the declaration"
+    );
+    assert!(!state.host_member_work_orders.contains_key(&host));
+    assert!(
+        state
+            .placed_members_with_work_orders
+            .contains(&identity("remote-alpha"))
+    );
+
+    MobMachineMutator::apply(
+        &mut authority,
+        declaring_member_work_orders(
+            commit_host_bind_input_at_generation(&host, 1, 2, HostCaps::FULL),
+            true,
+        ),
+    )
+    .expect("the replacement bind that keeps the declaration commits");
+    let state = authority.state();
+    assert_eq!(
+        state.host_bind_phase.get(&host),
+        Some(&HostBindPhase::Bound)
+    );
+    assert_eq!(state.host_member_work_orders.get(&host), Some(&true));
+    check_multi_host_invariants(state);
+}
+
+/// Recovery of a committed placed spawn restores whether the spawn required
+/// member work orders, from the signal's own member.
+#[test]
+fn recovery_of_a_committed_placed_spawn_restores_whether_it_required_member_work_orders() {
+    for required in [true, false] {
+        let host = host_id("host-b");
+        let mut authority = MobMachineAuthority::new();
+        authority
+            .apply_signal(MobMachineSignal::RecoverOwnerBridgeSession {
+                bridge_session_id: session_id("owner-bridge"),
+                destroy_on_owner_archive: false,
+                implicit_delegation_mob: false,
+            })
+            .expect("the owner bridge recovers");
+        authority
+            .apply_signal(recover_host_binding_declaring_member_work_orders(
+                &host, true,
+            ))
+            .expect("the host binding recovers");
+        authority
+            .apply_signal(MobMachineSignal::RecoverCommittedPlacedSpawn {
+                spawn_id: placed_spawn_id("remote-alpha", 0),
+                agent_identity: identity("remote-alpha"),
+                agent_runtime_id: runtime_id("remote-alpha", 0),
+                generation: Generation(0),
+                fence_token: FenceToken(1),
+                host_id: host.clone(),
+                host_binding_generation: 1,
+                member_session_id: session_id("member-host-session-remote-alpha"),
+                member_peer_endpoint: member_endpoint("remote-alpha", 3),
+                profile_name: "test".to_string(),
+                runtime_mode: SpawnPolicyRuntimeMode::TurnDriven,
+                external_addressable: false,
+                provision_operation_id: provision_operation_id("remote-alpha", 0),
+                operation_owner_session_id: session_id("owner-bridge"),
+                member_work_orders: required,
+            })
+            .unwrap_or_else(|error| panic!("required {required}: recovery refused: {error}"));
+
+        let state = authority.state();
+        assert_eq!(
+            state.member_placement.get(&identity("remote-alpha")),
+            Some(&host),
+            "required {required}"
+        );
+        assert_eq!(
+            state
+                .placed_members_with_work_orders
+                .contains(&identity("remote-alpha")),
+            required,
+            "the recovered member is recorded exactly when its spawn required member work orders"
+        );
+        assert_eq!(state.host_member_work_orders.get(&host), Some(&true));
+        check_multi_host_invariants(state);
+    }
+}
+
+/// A recovered host binding whose record names no declaration reads as a
+/// host that declared nothing.
+#[test]
+fn recovery_of_a_host_binding_restores_its_member_work_orders_declaration() {
+    for declared in [true, false] {
+        let host = host_id("host-b");
+        let mut authority = MobMachineAuthority::new();
+        authority
+            .apply_signal(recover_host_binding_declaring_member_work_orders(
+                &host, declared,
+            ))
+            .expect("the host binding recovers");
+        assert_eq!(
+            authority.state().host_member_work_orders.get(&host),
+            Some(&declared)
+        );
+        check_multi_host_invariants(authority.state());
+    }
+}
+
+/// The typed authority refuses a placed spawn that requires member work
+/// orders on a host that did not declare them, with the effect of its own,
+/// and opens nothing.
+#[test]
+fn a_placed_spawn_that_requires_member_work_orders_is_refused_on_a_host_that_declared_nothing() {
+    let mut authority = MobMachineAuthority::new();
+    let host = host_id("host-b");
+    bind_owner_bridge(&mut authority);
+    bind_host_declaring_member_work_orders(&mut authority, &host, false);
+    authorize_spawn_profile(
+        &mut authority,
+        "remote-alpha",
+        0,
+        Some(resolved_spec_digest("remote-alpha", 0)),
+    );
+    let mut begin =
+        begin_spawn_remote("remote-alpha", 0, &host, SpawnPolicyRuntimeMode::TurnDriven);
+    let MobMachineInput::BeginSpawnExec {
+        member_work_orders_required,
+        ..
+    } = &mut begin
+    else {
+        panic!("begin_spawn_remote builds a spawn opener");
+    };
+    *member_work_orders_required = true;
+
+    let refused = MobMachineMutator::apply(&mut authority, begin)
+        .expect("a denial arm accepts the opener's input");
+    assert!(
+        refused.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::SpawnMemberWorkOrdersNotDeclared { agent_identity, host_id }
+                if agent_identity == &identity("remote-alpha") && host_id == &host
+        )),
+        "the refusal names the member and the host: {:?}",
+        refused.effects()
+    );
+    assert!(
+        !refused.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::SpawnMemberAdmissionResolved { .. }
+                | MobMachineEffect::RequestMemberMaterialization { .. }
+        )),
+        "no admission verdict and no materialization request beside it"
+    );
+    let state = authority.state();
+    assert!(
+        !state
+            .member_placement
+            .contains_key(&identity("remote-alpha"))
+    );
+    assert!(
+        !state
+            .placed_members_with_work_orders
+            .contains(&identity("remote-alpha"))
+    );
+    assert!(
+        !state
+            .pending_placed_spawn_ids
+            .contains_key(&identity("remote-alpha")),
+        "the refused spawn opens no pending placed spawn"
+    );
+    check_multi_host_invariants(state);
 }

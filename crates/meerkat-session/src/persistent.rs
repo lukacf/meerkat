@@ -1776,7 +1776,7 @@ enum RebaseFailureGuard {
     /// The run never re-based (or its re-base definitely did not apply).
     None,
     /// The run's re-base committed: its inputs are committed history.
-    Rebased(Arc<StoreCheckpointer>),
+    Rebased,
     /// The re-base's outcome is unknown and the store could not settle it:
     /// the failure stops the executor, holding the run for the next start's
     /// recovery, and nothing is requeued or discarded.
@@ -1797,14 +1797,6 @@ enum RebaseReread {
     Unknown,
 }
 
-/// How a re-based run's failure that the runtime would replay ends.
-enum RebasedRunFailure {
-    /// Through the failed-but-applied route, its inputs consumed.
-    Consume(meerkat_core::TurnErrorMetadata),
-    /// With a fail-closed executor stop, its tail and bound inputs kept.
-    Stop(SessionError),
-}
-
 /// What the failed-turn path did with the provisional tail of a run whose
 /// turn failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1819,17 +1811,25 @@ enum ReplayedRunTail {
     /// A tail stands that the discard did not remove: the session's runtime
     /// reloads before anything of the failure is realized.
     ReloadRequired,
-    /// The run's tail records that the run re-based, or cannot be read, so
-    /// its inputs may already be committed history: the tail is kept, and the
-    /// failure stops the executor instead of replaying them.
-    RebasedKept,
     /// The run was dispatched as a resumed run (`ResumeRun`): its rounds may
     /// have answered calls whose processes ran before the restart as
     /// outcome-uncertain, and a replay would ask the model afresh without
-    /// them. The tail is kept, and the failure stops the executor instead of
-    /// replaying the run's inputs; the next start repairs the run from its
-    /// tail as interrupted.
+    /// them. The tail is kept, and the failure goes to the runtime as the
+    /// run's own error: the runtime loop settles a failed resumed run in the
+    /// process, ending its inputs with it and closing the tail as an
+    /// interrupted run.
     ResumedKept,
+    /// The run's provisional tail holds committed work of the run
+    /// (`MeerkatMachine::run_tail_holds_committed_work`): a call the run
+    /// asked for, which may have run, or the record of the run's re-base,
+    /// which put its inputs into the committed body. A replay would ask the
+    /// model for the call again from the committed body, without it, or
+    /// append the inputs again. The tail is kept on either store profile,
+    /// and the failure goes to the runtime as the run's own error: the
+    /// runtime loop asks the same question, ends the run's inputs with the
+    /// run instead of replaying them, closes the tail as an interrupted run
+    /// and keeps the session serving.
+    CommittedWorkKept,
 }
 
 /// The run cursor a held provisional checkpoint carried when it was written.
@@ -1906,6 +1906,49 @@ impl VerifiedWholeBlobBody {
             serialized_bytes: snapshot.bytes().len(),
         }
     }
+}
+
+/// Most committed-transcript fact records one service retains (see
+/// [`VerifiedWholeBlobTranscriptFacts`]). A record is a few hundred bytes, so
+/// the bound sits far above the one on verified bodies; a session pushed out
+/// of it costs one committed-document read at its next live-authority
+/// question and nothing else.
+const WHOLE_BLOB_TRANSCRIPT_FACTS_MAX_ENTRIES: usize = 16_384;
+
+/// Transcript revision and message count of one committed WholeBlob document
+/// as the store decoded and verified it, with the store-issued authority its
+/// bytes hashed to.
+///
+/// The two facts are all a live-authority question reads of the committed
+/// document. They are taken wherever a [`VerifiedWholeBlobBody`] is, and
+/// outlive it: a body evicted from the cache, or one too large to cache,
+/// leaves its facts behind. They are served only for exactly the authority
+/// they were verified against.
+#[derive(Clone)]
+struct VerifiedWholeBlobTranscriptFacts {
+    authority: WholeBlobStoreAuthority,
+    transcript_revision: String,
+    message_count: u64,
+}
+
+/// Keep `facts` as the newest record of `session_id`, dropping the oldest
+/// records while the map holds `capacity` or more.
+fn keep_newest_whole_blob_transcript_facts(
+    kept: &mut indexmap::IndexMap<SessionId, VerifiedWholeBlobTranscriptFacts>,
+    capacity: usize,
+    session_id: &SessionId,
+    facts: VerifiedWholeBlobTranscriptFacts,
+) {
+    kept.shift_remove(session_id);
+    if capacity == 0 {
+        return;
+    }
+    while kept.len() >= capacity {
+        if kept.shift_remove_index(0).is_none() {
+            break;
+        }
+    }
+    kept.insert(session_id.clone(), facts);
 }
 
 /// Row-identity token of exact WholeBlob bytes, in the format the store's
@@ -4182,6 +4225,16 @@ pub struct PersistentSessionService<B: SessionAgentBuilder> {
     whole_blob_bodies: std::sync::Mutex<indexmap::IndexMap<SessionId, VerifiedWholeBlobBody>>,
     /// Byte budget for [`Self::whole_blob_bodies`]; zero disables retention.
     whole_blob_body_budget_bytes: usize,
+    /// Transcript facts of the committed WholeBlob documents this service
+    /// verified, newest last. They are kept apart from
+    /// [`Self::whole_blob_bodies`] and outside its two bounds, so that a
+    /// live-authority question about a session whose body was evicted, or
+    /// never fitted the budget, reads no document. At most
+    /// [`WHOLE_BLOB_TRANSCRIPT_FACTS_MAX_ENTRIES`] records, oldest out; a
+    /// session's record also goes when its committed document is replaced
+    /// and when the service forgets the session.
+    whole_blob_transcript_facts:
+        std::sync::Mutex<indexmap::IndexMap<SessionId, VerifiedWholeBlobTranscriptFacts>>,
     /// Mechanical cancellation carrier for rejected runtime-run cleanup.
     ///
     /// A successful compaction abort must be remembered before the cleanup
@@ -4250,6 +4303,10 @@ pub struct PersistentSessionService<B: SessionAgentBuilder> {
     event_projection_drains: EventProjectionDrainRegistry,
     #[cfg(test)]
     read_window_hook: std::sync::Mutex<Option<ReadWindowHook>>,
+    /// Runs in a published live-authority question after its observation and
+    /// before it reads the committed document.
+    #[cfg(test)]
+    classification_window_hook: std::sync::Mutex<Option<ReadWindowHook>>,
 }
 
 /// How a durable fork holds the source's turn-finalization boundary.
@@ -4620,30 +4677,6 @@ fn pending_blob_is_definitively_invalid(error: &meerkat_core::ImageBlobIntegrity
     }
 }
 
-/// Extract session labels from a metadata map.
-///
-/// Looks for `SESSION_LABELS_KEY` and deserializes the value as
-/// `BTreeMap<String, String>`. Returns an empty map on missing or
-/// malformed data.
-fn extract_labels_from_metadata(
-    metadata: &serde_json::Map<String, serde_json::Value>,
-) -> BTreeMap<String, String> {
-    match metadata.get(SESSION_LABELS_KEY) {
-        Some(v) => match serde_json::from_value::<BTreeMap<String, String>>(v.clone()) {
-            Ok(labels) => labels,
-            Err(e) => {
-                tracing::warn!(
-                    key = SESSION_LABELS_KEY,
-                    error = %e,
-                    "failed to deserialize session labels from metadata"
-                );
-                BTreeMap::new()
-            }
-        },
-        None => BTreeMap::new(),
-    }
-}
-
 fn view_from_authoritative_session(session: &Session) -> SessionView {
     let metadata = session.session_metadata();
     SessionView {
@@ -4662,13 +4695,43 @@ fn view_from_authoritative_session(session: &Session) -> SessionView {
                 .map(|metadata| metadata.provider)
                 .unwrap_or(meerkat_core::Provider::Other),
             last_assistant_text: session.last_assistant_text(),
-            labels: extract_labels_from_metadata(session.metadata()),
+            labels: crate::labels_from_metadata(session.metadata()),
         },
         billing: SessionUsage {
             total_tokens: session.total_tokens(),
             usage: session.reported_total_usage(),
         },
     }
+}
+
+/// The summary a session listing answers for one entry of the runtime
+/// store's session catalog, or `None` for an entry the listing leaves out:
+/// an archived session, and one whose runtime is retired or destroyed.
+fn listed_session_summary(
+    entry: meerkat_runtime::store::RuntimeSessionCatalogEntry,
+) -> Option<SessionSummary> {
+    if entry.lifecycle_terminal() == Some(meerkat_core::SessionLifecycleTerminal::Archived)
+        || matches!(
+            entry.runtime_state(),
+            Some(RuntimeState::Retired | RuntimeState::Destroyed)
+        )
+    {
+        return None;
+    }
+    Some(SessionSummary {
+        session_id: entry.session_id().clone(),
+        created_at: entry.created_at(),
+        updated_at: entry.updated_at(),
+        message_count: entry.message_count(),
+        total_tokens: entry.total_tokens(),
+        // `SessionSummary::is_active` means that a turn is in progress. The
+        // catalog cannot say so: the runtime state it records is the
+        // committed one, and a run in progress is never committed as
+        // running. The list and the summary set it from the session's live
+        // actor.
+        is_active: false,
+        labels: entry.labels().clone(),
+    })
 }
 
 /// A realtime-open snapshot that never waits behind a running turn (see
@@ -5632,6 +5695,47 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 authority.session_id()
             )))),
         }
+    }
+
+    /// What [`SessionService::list`] answers for the one session `id`: its
+    /// summary, read from the session's own entry of the runtime store's
+    /// session catalog and mapped as the listing maps every entry.
+    ///
+    /// `None` for a session the listing leaves out: one the catalog holds no
+    /// entry for, an archived one, and one whose runtime is retired or
+    /// destroyed. The summary is the committed one, as in the listing:
+    /// every field is read from the session's catalog entry, `is_active`
+    /// from the runtime state the entry records.
+    ///
+    /// A caller that asks about one session asks here. The listing reads
+    /// the whole catalog, and over a host store it waits for every save in
+    /// flight in the realm; this reads one entry, and over a host store it
+    /// does not wait for a save of the session.
+    ///
+    /// # Errors
+    /// A store that could not read the entry.
+    pub async fn session_summary(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<SessionSummary>, SessionError> {
+        let entry = self
+            .runtime_store
+            .load_runtime_session_catalog_entry(&Self::runtime_id_for_session(id))
+            .await
+            .map_err(|error| {
+                SessionError::Agent(AgentError::InternalError(format!(
+                    "failed to read the runtime-owned session catalog entry of session {id}: \
+                     {error}"
+                )))
+            })?;
+        let Some(mut summary) = entry
+            .filter(|entry| entry.session_id() == id)
+            .and_then(listed_session_summary)
+        else {
+            return Ok(None);
+        };
+        summary.is_active = self.inner.live_actor_runs_a_turn(id).await;
+        Ok(Some(summary))
     }
 
     fn runtime_id_for_session(id: &SessionId) -> LogicalRuntimeId {
@@ -6900,7 +7004,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// Remember a store-verified committed body. Its transcript digest is
     /// taken once here, so every clone handed out serves it from the retained
     /// midstate instead of hashing the transcript again.
+    ///
+    /// The body's two transcript facts are remembered first, whatever becomes
+    /// of the body itself: they are kept for a body the budget refuses and
+    /// stay when the body is evicted.
     fn remember_whole_blob_body(&self, session_id: &SessionId, body: VerifiedWholeBlobBody) {
+        self.remember_whole_blob_transcript_facts(session_id, &body);
         let budget = self.whole_blob_body_budget_bytes;
         let mut bodies = self
             .whole_blob_bodies
@@ -6925,7 +7034,83 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         bodies.insert(session_id.clone(), body);
     }
 
+    /// Remember the transcript revision and message count of a
+    /// store-verified committed body under the authority it was verified
+    /// against, replacing what was remembered for the session before.
+    fn remember_whole_blob_transcript_facts(
+        &self,
+        session_id: &SessionId,
+        body: &VerifiedWholeBlobBody,
+    ) {
+        // The digest is taken before the lock: it walks the transcript once
+        // for a freshly decoded document.
+        let facts = match (
+            body.session.transcript_content_digest(),
+            u64::try_from(body.session.messages().len()),
+        ) {
+            (Ok(transcript_revision), Ok(message_count)) => {
+                Some(VerifiedWholeBlobTranscriptFacts {
+                    authority: body.authority.clone(),
+                    transcript_revision,
+                    message_count,
+                })
+            }
+            // A transcript that cannot be digested leaves no record; the
+            // question that needs its facts reads the document and surfaces
+            // the typed error itself.
+            _ => None,
+        };
+        let mut kept = self
+            .whole_blob_transcript_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match facts {
+            Some(facts) => keep_newest_whole_blob_transcript_facts(
+                &mut kept,
+                WHOLE_BLOB_TRANSCRIPT_FACTS_MAX_ENTRIES,
+                session_id,
+                facts,
+            ),
+            None => {
+                kept.shift_remove(session_id);
+            }
+        }
+    }
+
+    /// The remembered transcript facts of `session_id`, when they were
+    /// verified against exactly `current`.
+    fn kept_whole_blob_transcript_facts(
+        &self,
+        session_id: &SessionId,
+        current: &WholeBlobStoreAuthority,
+    ) -> Option<(String, u64)> {
+        self.whole_blob_transcript_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .filter(|facts| &facts.authority == current)
+            .map(|facts| (facts.transcript_revision.clone(), facts.message_count))
+    }
+
+    /// Drop what is remembered of the session's committed transcript facts:
+    /// its committed document was replaced, or the service forgets the
+    /// session.
+    fn forget_whole_blob_transcript_facts(&self, session_id: &SessionId) {
+        self.whole_blob_transcript_facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shift_remove(session_id);
+    }
+
+    /// The service forgets a session (a discard, an archive, a live session
+    /// lost to a failed commit): nothing it kept of the session's committed
+    /// document stays, neither the document nor its transcript facts.
+    fn forget_whole_blob_session_state(&self, session_id: &SessionId) {
+        self.forget_whole_blob_body(session_id);
+    }
+
     fn forget_whole_blob_body(&self, session_id: &SessionId) {
+        self.forget_whole_blob_transcript_facts(session_id);
         self.whole_blob_bodies
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6949,12 +7134,25 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// `authority`. Called wherever this service commits or acknowledges a
     /// WholeBlob authority (actor turn boundaries, promotions, checkpoints,
     /// synchronization), so a body the committed document has moved past
-    /// never lingers as a dead copy.
+    /// never lingers as a dead copy. The session's remembered transcript
+    /// facts go the same way.
     fn forget_whole_blob_body_unless_current(
         &self,
         session_id: &SessionId,
         authority: &WholeBlobStoreAuthority,
     ) {
+        {
+            let mut kept = self
+                .whole_blob_transcript_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept
+                .get(session_id)
+                .is_some_and(|facts| &facts.authority != authority)
+            {
+                kept.shift_remove(session_id);
+            }
+        }
         let mut bodies = self
             .whole_blob_bodies
             .lock()
@@ -6972,9 +7170,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     ///
     /// One fresh body-free authority observation is taken. The facts are
     /// served only for exactly that authority: from the store's record for
-    /// it, or from the verified body this service holds for it. Anything
-    /// else (no authority, another session, nothing recorded) returns `None`,
-    /// and the caller compares full bodies.
+    /// it, from the facts this service remembered when it verified that
+    /// document, or from the verified body it holds for it. Anything else
+    /// (no authority, another session, nothing recorded) returns `None`, and
+    /// the caller reads the committed document.
     async fn bounded_whole_blob_transcript_facts(
         &self,
         session_id: &SessionId,
@@ -6997,8 +7196,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if current.session_id() != session_id {
             return Ok(None);
         }
-        // Evict first: a retained body for an older authority can never be
-        // served again, whichever source answers below.
+        // Evict first: a retained body or remembered facts for an older
+        // authority can never be served again, whichever source answers
+        // below.
         self.forget_whole_blob_body_unless_current(session_id, &current);
         if let Some(facts) = self
             .runtime_store
@@ -7009,6 +7209,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 facts.transcript_revision().to_string(),
                 facts.message_count(),
             )));
+        }
+        if let Some(facts) = self.kept_whole_blob_transcript_facts(session_id, &current) {
+            return Ok(Some(facts));
         }
         let Some(cached) = self
             .cached_whole_blob_body(session_id)
@@ -7310,34 +7513,93 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             }
 
             // A WholeBlob session without bounded facts, or a session the store
-            // holds no HeadCanonical authority for, still compares full bodies,
-            // but the live export must be the exact generation observed above. A concurrent mutation retries from a fresh
-            // authority observation rather than exporting unchecked state.
-            let live = match self
-                .export_session_with_labels_if_transcript_authority(id, live_authority.clone())
-                .await
-            {
-                Ok(Some(session)) => {
-                    retry.finish();
-                    session
+            // holds no HeadCanonical authority for, still compares the two
+            // documents' transcript revisions and message counts.
+            //
+            // An ordered question takes the live side from an export, which
+            // must be the exact generation observed above: a concurrent
+            // mutation retries from a fresh authority observation rather than
+            // exporting unchecked state.
+            //
+            // A published question never asks the session's task, which
+            // answers nothing while its turn runs. The published observation
+            // carries the live document's transcript revision and message
+            // count, the only two facts the comparison reads of it; what the
+            // export checked beside them is checked below, once the committed
+            // document has been read.
+            let exported = match observation {
+                LiveAuthorityObservation::Ordered => {
+                    match self
+                        .export_session_with_labels_if_transcript_authority(
+                            id,
+                            live_authority.clone(),
+                        )
+                        .await
+                    {
+                        Ok(Some(session)) => {
+                            retry.finish();
+                            Some(session)
+                        }
+                        Ok(None) => {
+                            retry.retry().await;
+                            continue;
+                        }
+                        Err(SessionError::NotFound { .. }) => {
+                            return Ok(LiveSessionAuthority::NoLive);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Ok(None) => {
-                    retry.retry().await;
-                    continue;
+                LiveAuthorityObservation::Published => {
+                    #[cfg(test)]
+                    {
+                        let hook = self
+                            .classification_window_hook
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(hook) = hook {
+                            hook().await;
+                        }
+                    }
+                    None
                 }
-                Err(SessionError::NotFound { .. }) => {
-                    return Ok(LiveSessionAuthority::NoLive);
-                }
-                Err(error) => return Err(error),
             };
 
-            let Some(stored) = self
+            let stored = self
                 .load_committed_runtime_session_for_body(
                     id,
                     "live session authority classification",
                 )
-                .await?
-            else {
+                .await?;
+
+            // The export answered only for the actor the observation was
+            // taken from, and only while that actor stood at the observed
+            // authority; a session that had left the service answered not
+            // found. A published question holds the same on the published
+            // authority, read again now that the committed document is in
+            // hand: a session that moved meanwhile starts the question again
+            // from a fresh observation, so the two sides of the comparison
+            // are never taken across a commit of the session itself.
+            if exported.is_none() {
+                match self
+                    .inner
+                    .observe_published_session_transcript_authority(id)
+                    .await
+                {
+                    Ok(current) if current == live_authority => retry.finish(),
+                    Ok(_) => {
+                        retry.retry().await;
+                        continue;
+                    }
+                    Err(SessionError::NotFound { .. }) => {
+                        return Ok(LiveSessionAuthority::NoLive);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
+            let Some(stored) = stored else {
                 return Ok(LiveSessionAuthority::LiveAuthoritative {
                     snapshot: live_authority,
                 });
@@ -7348,13 +7610,22 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     "failed to read durable transcript revision for session {id}: {err}"
                 )))
             })?;
-            let live_revision = live.transcript_revision().map_err(|err| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to read live transcript revision for session {id}: {err}"
-                )))
-            })?;
+            let (live_revision, live_message_count) = match exported.as_ref() {
+                Some(live) => (
+                    live.transcript_revision().map_err(|err| {
+                        SessionError::Agent(AgentError::InternalError(format!(
+                            "failed to read live transcript revision for session {id}: {err}"
+                        )))
+                    })?,
+                    live.messages().len(),
+                ),
+                None => (
+                    live_authority.transcript_revision().to_string(),
+                    live_authority.message_count(),
+                ),
+            };
             let stored_transcript_diverged = stored_revision != live_revision;
-            let live_has_uncommitted_transcript = live.messages().len() > stored.messages().len();
+            let live_has_uncommitted_transcript = live_message_count > stored.messages().len();
             let stored_is_archived = self.session_archived_by_authority(id, &stored).await?;
 
             let (kind, reason) = Self::classify_live_session_authority_observations(
@@ -7373,7 +7644,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     tracing::debug!(
                         session_id = %id,
                         ?reason,
-                        live_message_count = live.messages().len(),
+                        live_message_count,
                         stored_message_count = stored.messages().len(),
                         stored_transcript_diverged,
                         "live session authority classified durable from full-body comparison"
@@ -10194,6 +10465,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         instructions: ForkInstructionPolicies,
         kind: DurableForkKind,
     ) -> Result<SessionForkResult, SessionError> {
+        // The labels a create named are that session's own. The child copied
+        // its source's metadata, and with it the source's labels: it starts
+        // with none, and the build that first seats it writes its own. A
+        // child that kept them would be listed under its source's labels, a
+        // mob member's `mob_id` and `agent_identity` among them.
+        forked.remove_metadata(SESSION_LABELS_KEY);
         // The fork instruction policy decides, before anything is committed,
         // what the child does with the activation rows it copied: refuse the
         // fork, or append the child's own re-activation rows so the single
@@ -11461,6 +11738,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if discarded {
             self.checkpointer_gates.lock().await.remove(id);
             self.live_checkpointers.lock().await.remove(id);
+            self.forget_whole_blob_session_state(id);
             self.note_live_authority_advanced(id);
         }
         Ok(discarded)
@@ -11493,6 +11771,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         self.checkpointer_gates.lock().await.remove(id);
         self.live_checkpointers.lock().await.remove(id);
+        self.forget_whole_blob_session_state(id);
         self.note_live_authority_advanced(id);
         Ok(())
     }
@@ -11807,6 +12086,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await;
         self.checkpointer_gates.lock().await.remove(id);
         self.live_checkpointers.lock().await.remove(id);
+        self.forget_whole_blob_session_state(id);
     }
 
     pub async fn dispatch_external_tool_call(
@@ -13072,6 +13352,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             recovery_gates: Mutex::new(HashMap::new()),
             whole_blob_bodies: std::sync::Mutex::new(indexmap::IndexMap::new()),
             whole_blob_body_budget_bytes: DEFAULT_WHOLE_BLOB_BODY_CACHE_BYTES,
+            whole_blob_transcript_facts: std::sync::Mutex::new(indexmap::IndexMap::new()),
             rejected_run_compaction_aborted: std::sync::Mutex::new(HashSet::new()),
             turn_finalization_gates: Mutex::new(HashMap::new()),
             deferred_ended_tail_settles: std::sync::Mutex::new(HashMap::new()),
@@ -13086,6 +13367,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             event_projection_drains: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             read_window_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            classification_window_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -14463,6 +14746,45 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await
             .map(Some)
             .map_err(|err| SessionError::Store(Box::new(err)))
+    }
+
+    /// The skills the build of this live session's agent asked for and left
+    /// out, for the surface that answers for that build: the list until a
+    /// turn starts after the first turn that ended with a run result (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures`]).
+    /// Empty for a session that is not live.
+    pub async fn build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.build_skill_resolution_failures(id).await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for the request whose
+    /// runtime input is `input_id`: the list when the first turn after the
+    /// build that ended with a run result applied that input at its start,
+    /// and empty for every other input (see
+    /// [`EphemeralSessionService::build_skill_resolution_failures_for_input`]).
+    pub async fn build_skill_resolution_failures_for_input(
+        &self,
+        id: &SessionId,
+        input_id: &InputId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner
+            .build_skill_resolution_failures_for_input(id, input_id)
+            .await
+    }
+
+    /// [`Self::build_skill_resolution_failures`] for an answer written for
+    /// the build itself and not for a turn, which settles what the build
+    /// owes: no turn's answer carries the list after an answer that named a
+    /// skill (see
+    /// [`EphemeralSessionService::settle_build_skill_resolution_failures`]).
+    pub async fn settle_build_skill_resolution_failures(
+        &self,
+        id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.inner.settle_build_skill_resolution_failures(id).await
     }
 
     /// Bounded durable event replay used by bridge pagination. Projection
@@ -17030,19 +17352,19 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await;
                 self.report_uncommitted_runtime_turn_image(id, &discarded_run_id)
                     .await;
-                // A run whose tail records its re-base never replays: its
-                // inputs are committed history, so the executor stops. Nor
-                // does a resumed run, whose tail keeps what its rounds
-                // answered.
-                let error = match tail {
-                    ReplayedRunTail::RebasedKept => {
-                        Self::rebased_run_stop(&discarded_run_id, &error)
-                    }
-                    ReplayedRunTail::ResumedKept => {
-                        Self::resumed_run_stop(&discarded_run_id, &error)
-                    }
-                    _ => error,
-                };
+                // A tail the failed-turn path kept (a resumed run's, or one
+                // that holds committed work of the run, the record of a
+                // re-base included) is no stop: the failure goes to the
+                // runtime as the run's own error, and the runtime loop,
+                // which asks the same question of the store, ends the run's
+                // inputs with it, closes the tail as an interrupted run and
+                // keeps the session serving.
+                tracing::debug!(
+                    session_id = %id,
+                    run_id = %discarded_run_id,
+                    ?tail,
+                    "the failed-turn path settled the run's provisional tail"
+                );
                 Err((error, admission))
             }
             ok => ok,
@@ -17068,7 +17390,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             return RebaseFailureGuard::None;
         };
         if checkpointer.run_rebased(run_id) {
-            return RebaseFailureGuard::Rebased(checkpointer);
+            return RebaseFailureGuard::Rebased;
         }
         if !checkpointer.rebase_outcome_unknown(run_id) {
             return RebaseFailureGuard::None;
@@ -17081,7 +17403,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             "a run's re-base outcome was unknown; the store settles its failure's route"
         );
         match reread {
-            RebaseReread::Landed => RebaseFailureGuard::Rebased(checkpointer),
+            RebaseReread::Landed => RebaseFailureGuard::Rebased,
             RebaseReread::NotLanded => RebaseFailureGuard::None,
             RebaseReread::Unknown => RebaseFailureGuard::Hold,
         }
@@ -17141,53 +17463,79 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
-    /// How a failure the runtime would replay ends a run whose re-base
-    /// committed: its inputs are in the session's committed history since the
-    /// re-base, so they never run again.
+    /// Whether a failure the runtime would replay stops the executor because
+    /// of the run's re-base, where `guard` is what the run's failure must
+    /// respect about it.
     ///
-    /// - Consumed through the failed-but-applied route when the failure leaves
-    ///   the session serving (it requires no teardown) and the held checkpoint
-    ///   owes no staged calls (it carries no cursor, or an `AwaitingModel`
-    ///   one): the boundary promotes that checkpoint, and nothing that ran is
-    ///   lost.
-    /// - Otherwise stopped: a teardown-class failure writes nothing more, and
-    ///   a checkpoint whose round still owes its staged calls (the round's
-    ///   first commit, its second refused) would commit a body without calls
-    ///   that ran. The executor stops fail-closed instead, and the run's tail
-    ///   keeps its cursor, so the next start repairs the run from it as
-    ///   interrupted, its committed rounds kept. The stop itself ends the
-    ///   run's inputs, and the session's other unfinished inputs, as stopped
-    ///   (unless an unregister that keeps queued work is draining): they do
-    ///   not run again, so their callers resubmit what they still need.
+    /// A run whose re-base committed has its inputs in the session's
+    /// committed history, so they never run again. Its failure goes to the
+    /// runtime as the run's own error, as the failure of any run whose
+    /// provisional tail holds committed work does: the store is asked the one
+    /// question (`MeerkatMachine::run_tail_holds_committed_work`, which a
+    /// tail that records a re-base answers with yes), the tail is kept, and
+    /// the runtime loop, which asks the same question, ends the run's inputs
+    /// with the run, closes the tail as an interrupted run with its rounds
+    /// kept and keeps the session serving.
     ///
-    /// A consumed failure can promote an `AwaitingModel` round commit (a run
-    /// that compacted again and failed before its next write takes no closing
-    /// save), so that committed boundary keeps the run's cursor until the
-    /// session's next run commits over it. Nothing resumes from a committed
-    /// boundary's cursor: a resume reads only a provisional tail's.
-    fn rebased_run_failure(
-        checkpointer: &StoreCheckpointer,
+    /// Three cases keep the fail-closed stop, which ends the run's inputs,
+    /// and the session's other unfinished inputs, as stopped (unless an
+    /// unregister that keeps queued work is draining) and leaves the run's
+    /// tail for the next start to repair: a re-base whose outcome the store
+    /// could not settle; a failure that requires a reload, which writes
+    /// nothing more, so that nothing hands the run's inputs back; and a
+    /// re-based run whose tail the store does not show as holding committed
+    /// work, or cannot be asked about, so that the runtime loop would not
+    /// settle it.
+    async fn rebased_run_failure_stops(
+        &self,
+        id: &SessionId,
         run_id: &RunId,
+        guard: &RebaseFailureGuard,
         error: &SessionError,
-    ) -> RebasedRunFailure {
-        let requires_teardown = Self::failure_requires_teardown(error);
-        if !requires_teardown && !checkpointer.held_checkpoint_owes_staged_calls(run_id) {
-            tracing::warn!(
-                %run_id,
-                %error,
-                "a re-based run failed: its inputs are committed history, so the run ends failed with them consumed"
-            );
-            RebasedRunFailure::Consume(meerkat_core::TurnErrorMetadata::runtime_apply_failure(
-                format!("re-based run {run_id} failed after its inputs were committed: {error}"),
-            ))
-        } else {
-            tracing::warn!(
-                %run_id,
-                %error,
-                requires_teardown,
-                "a re-based run failed with its last committed round owing its calls, or with a failure that requires a reload: the executor stops"
-            );
-            RebasedRunFailure::Stop(Self::rebased_run_stop(run_id, error))
+    ) -> bool {
+        if !Self::runtime_turn_failure_replays_inputs(error) {
+            return false;
+        }
+        match guard {
+            RebaseFailureGuard::None => false,
+            RebaseFailureGuard::Hold => true,
+            RebaseFailureGuard::Rebased => {
+                if Self::failure_requires_teardown(error) {
+                    tracing::warn!(
+                        %run_id,
+                        %error,
+                        "a re-based run failed with a failure that requires a reload: the executor stops"
+                    );
+                    return true;
+                }
+                match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            "a re-based run failed: its inputs are committed history, so the failure goes to the runtime, which ends them with the run"
+                        );
+                        false
+                    }
+                    Ok(false) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            "a re-based run failed and the store shows no tail of it that holds committed work: the executor stops"
+                        );
+                        true
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            %run_id,
+                            %error,
+                            %reason,
+                            "a re-based run failed and its tail could not be read: the executor stops"
+                        );
+                        true
+                    }
+                }
+            }
         }
     }
 
@@ -17196,15 +17544,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     fn rebased_run_stop(run_id: &RunId, error: &SessionError) -> SessionError {
         SessionError::runtime_executor_stopped(format!(
             "re-based run {run_id} failed after its inputs were committed: {error}; the executor stops, which ends the run's inputs as stopped, and the next start repairs the run from its tail"
-        ))
-    }
-
-    /// The stop a resumed run's failure becomes: a resumed run never replays
-    /// its inputs, so its tail is kept for the next start to repair, and the
-    /// stop ends the inputs as stopped.
-    fn resumed_run_stop(run_id: &RunId, error: &SessionError) -> SessionError {
-        SessionError::runtime_executor_stopped(format!(
-            "resumed run {run_id} failed: {error}; a resumed run never replays its inputs: the executor stops, which ends them as stopped, and the next start repairs the run from its tail"
         ))
     }
 
@@ -17306,8 +17645,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         )))
     }
 
-    /// Discard the provisional tail of a failed runtime turn whose inputs the
-    /// runtime replays, before the runtime realizes the failure.
+    /// Settle the provisional tail of a failed runtime turn whose inputs the
+    /// runtime would replay, before the runtime realizes the failure: the
+    /// tail is discarded where the replay may go ahead, and kept where the
+    /// run must not be replayed.
     ///
     /// Per-round commits leave the run's rounds in a provisional tail, and
     /// that tail holds the content of the very inputs the runtime puts back in
@@ -17323,28 +17664,41 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// is already gone (a resumed run dispatched before its actor was seeded,
     /// for one).
     ///
-    /// A run dispatched as a resumed run (`resumed`) never replays its inputs:
-    /// its WholeBlob tail is kept (`ReplayedRunTail::ResumedKept`), with the
-    /// rounds it resumed and answered, and the caller stops the executor
-    /// instead, so the next start repairs the run as interrupted. A
-    /// HeadCanonical tail is applied and never discarded here, so such a run
-    /// takes the reload below, as every applied tail does.
+    /// Two kinds of run never replay their inputs, and their tail is kept.
+    /// Neither is a stop, and neither asks for a reload: the failure goes on
+    /// as the run's own error, and the runtime loop settles the run in the
+    /// process. It ends the run's inputs with the run, closes the tail as an
+    /// interrupted run with every row kept, and keeps the session serving.
     ///
-    /// A run whose WholeBlob tail records that it re-based keeps its tail
-    /// (`ReplayedRunTail::RebasedKept`): its inputs are in the committed body
-    /// since the re-base, so they must not run again, and the caller stops the
-    /// executor instead. The store's tail is read for this, not the live
-    /// checkpointer: a resumed run refused before it runs (no seeded receipt,
-    /// a diverged image) has no in-memory mark, or none read yet. A tail whose
-    /// document or cursor cannot be decoded, or whose cursor names another
-    /// run, is kept too: nothing proves its inputs are not committed.
+    /// - A run dispatched as a resumed run (`resumed`): its rounds may have
+    ///   answered calls whose processes ran before the restart, and a replay
+    ///   would ask the model afresh without them
+    ///   (`ReplayedRunTail::ResumedKept`). The runtime loop knows such a run
+    ///   by its dispatch. Its WholeBlob tail is kept whatever it holds; its
+    ///   HeadCanonical checkpoint is kept when it is applied.
+    /// - A run whose provisional tail holds committed work of the run
+    ///   (`ReplayedRunTail::CommittedWorkKept`). The store is asked before
+    ///   any discard, on both profiles, by the one method that answers the
+    ///   question (`MeerkatMachine::run_tail_holds_committed_work`: a
+    ///   WholeBlob tail whose document shows a call of the run, stages one or
+    ///   records the run's re-base, a document or cursor that does not
+    ///   decode, a HeadCanonical checkpoint of the run that is applied or of
+    ///   which the store cannot say). The runtime loop asks the same question
+    ///   of the same store. The store's tail is read for this, not the live
+    ///   checkpointer: a resumed run refused before it runs has no in-memory
+    ///   mark, or none read yet.
+    ///
+    /// The WholeBlob tail of a fresh run that asked for no tool and never
+    /// re-based is discarded as before, an incomplete HeadCanonical intent
+    /// too, and a run that failed at its first model call left none.
     ///
     /// A failure the runtime ends without replaying (a stop, a cancellation,
     /// a machine-owned terminal) keeps its tail for recovery to judge. A
-    /// discard that fails, or loses its exact-authority race, requires a cold
-    /// reload of the session's runtime: nothing the runtime realizes for this
-    /// failure is committed then, so the inputs stay bound and the next
-    /// recovery resumes or repairs the run.
+    /// discard that fails, or loses its exact-authority race, and a store
+    /// that cannot be asked require a cold reload of the session's runtime:
+    /// nothing the runtime realizes for this failure is committed then, so
+    /// the inputs stay bound and the next recovery resumes or repairs the
+    /// run.
     async fn discard_replayed_run_provisional_tail(
         &self,
         id: &SessionId,
@@ -17378,20 +17732,26 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                             );
                             return ReplayedRunTail::ResumedKept;
                         }
-                        if Self::replayed_tail_keeps_its_inputs(run_id, tail.candidate_bytes()) {
-                            tracing::warn!(
-                                session_id = %id,
-                                %run_id,
-                                %error,
-                                "a failed run's tail records its re-base, or cannot be read: it is kept, and its inputs are not replayed"
-                            );
-                            return ReplayedRunTail::RebasedKept;
+                        match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                            Ok(true) => {
+                                tracing::warn!(
+                                    session_id = %id,
+                                    %run_id,
+                                    %error,
+                                    "a failed run's tail holds committed work of the run: it is kept, and its inputs are not replayed"
+                                );
+                                return ReplayedRunTail::CommittedWorkKept;
+                            }
+                            Ok(false) => self
+                                .runtime_store
+                                .discard_whole_blob_provisional_tail(&runtime_id, tail.authority())
+                                .await
+                                .map(Some)
+                                .map_err(|error| {
+                                    format!("the store refused to discard it: {error}")
+                                }),
+                            Err(reason) => Err(reason),
                         }
-                        self.runtime_store
-                            .discard_whole_blob_provisional_tail(&runtime_id, tail.authority())
-                            .await
-                            .map(Some)
-                            .map_err(|error| format!("the store refused to discard it: {error}"))
                     }
                     Ok(Some(tail)) => Err(format!(
                         "the provisional tail of another run, {}, stands in its place",
@@ -17407,12 +17767,33 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_head_canonical_provisional_tail(&runtime_id)
                     .await
                 {
-                    Ok(Some(authority)) if authority.run_id() == run_id => self
-                        .runtime_store
-                        .discard_head_canonical_provisional_tail(&runtime_id, &authority)
-                        .await
-                        .map(Some)
-                        .map_err(|error| format!("the store refused to discard it: {error}")),
+                    Ok(Some(authority)) if authority.run_id() == run_id => {
+                        match self.failed_run_tail_holds_committed_work(id, run_id).await {
+                            Ok(true) => {
+                                tracing::warn!(
+                                    session_id = %id,
+                                    %run_id,
+                                    %error,
+                                    resumed,
+                                    "a failed run's provisional checkpoint is applied: it is kept, and its inputs are not replayed"
+                                );
+                                return if resumed {
+                                    ReplayedRunTail::ResumedKept
+                                } else {
+                                    ReplayedRunTail::CommittedWorkKept
+                                };
+                            }
+                            Ok(false) => self
+                                .runtime_store
+                                .discard_head_canonical_provisional_tail(&runtime_id, &authority)
+                                .await
+                                .map(Some)
+                                .map_err(|error| {
+                                    format!("the store refused to discard it: {error}")
+                                }),
+                            Err(reason) => Err(reason),
+                        }
+                    }
                     Ok(Some(authority)) => Err(format!(
                         "the provisional tail of another run, {}, stands in its place",
                         authority.run_id()
@@ -17470,21 +17851,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
-    /// Whether a replaying failure must keep `run_id`'s WholeBlob provisional
-    /// tail, given the tail document `candidate`: its run cursor names the run
-    /// and records that the run re-based, so the run's inputs are in the
-    /// committed body. A document or cursor that does not decode, or a cursor
-    /// of another run, is kept as well (fail closed). A tail without a cursor
-    /// (a run's closing save) or one whose cursor records no re-base is not.
-    fn replayed_tail_keeps_its_inputs(run_id: &RunId, candidate: &[u8]) -> bool {
-        let Ok(document) = Session::decode_whole_blob_document(candidate) else {
-            return true;
-        };
-        match document.session().try_run_cursor() {
-            Ok(None) => false,
-            Ok(Some(cursor)) => cursor.run_id != *run_id || cursor.rebased,
-            Err(_) => true,
-        }
+    /// Whether `run_id`'s provisional tail holds committed work of the run,
+    /// asked of the store through the one method that answers it
+    /// (`MeerkatMachine::run_tail_holds_committed_work`), which the runtime
+    /// loop asks too when the failure reaches it. `Err`: the reason the
+    /// question stayed open, in the words the failed-discard path uses, so
+    /// the session's runtime reloads before anything of the failure is
+    /// realized.
+    async fn failed_run_tail_holds_committed_work(
+        &self,
+        id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<bool, String> {
+        MeerkatMachine::run_tail_holds_committed_work(self.runtime_store.as_ref(), id, run_id)
+            .await
+            .map_err(|error| format!("the store refused to read it: {error}"))
     }
 
     /// Whether the runtime replays the inputs of a run whose turn failed with
@@ -17831,28 +18212,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )
                     .await
                     .map_err(|error| (error, None))
-                } else if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error)
-                {
-                    let route = match &guard {
-                        RebaseFailureGuard::Rebased(checkpointer) => {
-                            Self::rebased_run_failure(checkpointer, &run_id, &error)
-                        }
-                        _ => RebasedRunFailure::Stop(Self::rebased_run_stop(&run_id, &error)),
-                    };
-                    match route {
-                        RebasedRunFailure::Consume(error) => self
-                            .build_runtime_output_after_live_mutation(
-                                id,
-                                run_id,
-                                boundary,
-                                contributing_input_ids,
-                                Some(CoreApplyTerminal::MachineTerminalFailure { error }),
-                            )
-                            .await
-                            .map_err(|error| (error, None)),
-                        RebasedRunFailure::Stop(error) => Err((error, None)),
-                    }
                 } else if matches!(
                     error,
                     SessionError::Agent(meerkat_core::error::AgentError::Cancelled)
@@ -17867,17 +18226,23 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 }
             }
         };
-        // Whatever else fails a re-based run, a failed build included, stops
-        // the executor: the run's inputs are committed history, so neither the
-        // failed-turn discard nor a replay may see them.
+        // A failure the runtime would replay stops the executor where the
+        // run's re-base requires it (`Self::rebased_run_failure_stops`), a
+        // failed build of the run's output included: the run's inputs are
+        // committed history, so neither the failed-turn discard nor a replay
+        // may see them. Otherwise it goes on as the run's own error.
         match outcome {
-            Err((error, admission))
-                if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error) =>
-            {
-                Err((Self::rebased_run_stop(&failed_run_id, &error), admission))
+            Err((error, admission)) => {
+                if self
+                    .rebased_run_failure_stops(id, &failed_run_id, &guard, &error)
+                    .await
+                {
+                    Err((Self::rebased_run_stop(&failed_run_id, &error), admission))
+                } else {
+                    Err((error, admission))
+                }
             }
-            outcome => outcome,
+            ok => ok,
         }
     }
 
@@ -17917,18 +18282,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await;
                 self.report_uncommitted_runtime_turn_image(id, &discarded_run_id)
                     .await;
-                // As in the recoverable apply: a tail that records its run's
-                // re-base, or a resumed run's tail, stops the executor instead
-                // of replaying the inputs.
-                match tail {
-                    ReplayedRunTail::RebasedKept => {
-                        Err(Self::rebased_run_stop(&discarded_run_id, &error))
-                    }
-                    ReplayedRunTail::ResumedKept => {
-                        Err(Self::resumed_run_stop(&discarded_run_id, &error))
-                    }
-                    _ => Err(error),
-                }
+                // As in the recoverable apply: a kept tail is no stop, and
+                // the failure goes on as the run's own error, for the
+                // runtime loop to settle.
+                tracing::debug!(
+                    session_id = %id,
+                    run_id = %discarded_run_id,
+                    ?tail,
+                    "the failed-turn path settled the run's provisional tail"
+                );
+                Err(error)
             }
             ok => ok,
         }
@@ -18037,28 +18400,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         Some(terminal),
                     )
                     .await
-                } else if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error)
-                {
-                    let route = match &guard {
-                        RebaseFailureGuard::Rebased(checkpointer) => {
-                            Self::rebased_run_failure(checkpointer, &run_id, &error)
-                        }
-                        _ => RebasedRunFailure::Stop(Self::rebased_run_stop(&run_id, &error)),
-                    };
-                    match route {
-                        RebasedRunFailure::Consume(error) => {
-                            self.build_runtime_output_after_live_mutation(
-                                id,
-                                run_id,
-                                boundary,
-                                contributing_input_ids,
-                                Some(CoreApplyTerminal::MachineTerminalFailure { error }),
-                            )
-                            .await
-                        }
-                        RebasedRunFailure::Stop(error) => Err(error),
-                    }
                 } else if matches!(
                     error,
                     SessionError::Agent(meerkat_core::error::AgentError::Cancelled)
@@ -18072,14 +18413,20 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 }
             }
         };
+        // As in the recoverable apply: the stop the run's re-base requires,
+        // or the failure as the run's own error.
         match outcome {
-            Err(error)
-                if !matches!(guard, RebaseFailureGuard::None)
-                    && Self::runtime_turn_failure_replays_inputs(&error) =>
-            {
-                Err(Self::rebased_run_stop(&failed_run_id, &error))
+            Err(error) => {
+                if self
+                    .rebased_run_failure_stops(id, &failed_run_id, &guard, &error)
+                    .await
+                {
+                    Err(Self::rebased_run_stop(&failed_run_id, &error))
+                } else {
+                    Err(error)
+                }
             }
-            outcome => outcome,
+            ok => ok,
         }
     }
 
@@ -19432,6 +19779,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 reserved_create_admission,
                 actor_witness_slot,
                 actor_origin,
+                // Published below, once the durable projection reads the
+                // session's stream.
+                crate::ephemeral::BuildEventPublication::ByCaller,
             )
         })
         .await
@@ -19520,6 +19870,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             let _ = self.discard_live_session(&result.session_id).await;
             return Err(error);
         }
+        // What the build queued on the session's channel (a preloaded skill
+        // it left out) is published now that the durable projection reads
+        // the session's stream. Published when the build ended, it would be
+        // in the live replay window only and never in the event log, which
+        // is what a durable host answers a poll from.
+        self.inner.publish_build_events(&result.session_id).await;
 
         // A resumed actor continues an open run from its provisional tail: its
         // boundary is that run's eventual commit, and its checkpointer already
@@ -20180,6 +20536,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             drop(gate_guard.take());
             self.checkpointer_gates.lock().await.remove(id);
             self.live_checkpointers.lock().await.remove(id);
+            self.forget_whole_blob_session_state(id);
 
             match (&live_result, write_document || retire_runtime) {
                 // At least one side had the session - success. A realized machine
@@ -20932,6 +21289,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                         // materialization and these actor-owned sidecars.
                         self.checkpointer_gates.lock().await.remove(&id);
                         self.live_checkpointers.lock().await.remove(&id);
+                        self.forget_whole_blob_session_state(&id);
                         self.note_live_authority_advanced(&id);
                     }
                     return Err(error.with_settlement_failures(failures));
@@ -21186,6 +21544,25 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         }
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, SessionError> {
+        // A session this service runs answers from its build, without a
+        // store read and without waiting behind a turn. Any other session
+        // answers from the metadata of its committed document, which holds
+        // the binding its build stated or a seating stamped.
+        match self.inner.read_mob_member_binding(id).await {
+            Err(SessionError::NotFound { .. }) => {}
+            answered => return answered,
+        }
+        let metadata = self
+            .load_authoritative_session_metadata(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        Ok(metadata.mob_member_binding().cloned())
+    }
+
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError> {
         let catalog = self
             .runtime_store
@@ -21196,28 +21573,15 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                     "failed to list runtime-owned session catalog: {error}"
                 )))
             })?;
+        // Which sessions run a turn is the live actors' to say: one pass over
+        // the live registry, no read of the store.
+        let running = self.inner.sessions_running_a_turn().await;
         let mut summaries: Vec<SessionSummary> = catalog
             .into_iter()
-            .filter(|entry| {
-                entry.lifecycle_terminal() != Some(meerkat_core::SessionLifecycleTerminal::Archived)
-                    && !matches!(
-                        entry.runtime_state(),
-                        Some(RuntimeState::Retired | RuntimeState::Destroyed)
-                    )
-            })
-            .map(|entry| SessionSummary {
-                session_id: entry.session_id().clone(),
-                created_at: entry.created_at(),
-                updated_at: entry.updated_at(),
-                message_count: entry.message_count(),
-                total_tokens: entry.total_tokens(),
-                // `SessionSummary::is_active` means that a turn is in
-                // progress, not merely that the runtime is live and ready.
-                // Idle and Attached remain catalog-visible but must project
-                // as inactive so read-side callers can take the rich idle
-                // snapshot path.
-                is_active: matches!(entry.runtime_state(), Some(RuntimeState::Running)),
-                labels: entry.labels().clone(),
+            .filter_map(listed_session_summary)
+            .map(|mut summary| {
+                summary.is_active = running.contains(&summary.session_id);
+                summary
             })
             .collect();
 
@@ -27600,6 +27964,206 @@ mod tests {
         Ok(())
     }
 
+    /// Builds as `B` does and, as the factory does for each preloaded skill
+    /// it leaves out, first sends one `skill_resolution_failed` on the
+    /// channel the session hands the build.
+    struct LeavesSkillsOutBuilder<B> {
+        inner: B,
+        left_out: Vec<meerkat_core::skills::SkillKey>,
+    }
+
+    impl<B> LeavesSkillsOutBuilder<B> {
+        async fn report(&self, event_tx: &tokio::sync::mpsc::Sender<AgentEvent>) {
+            for key in &self.left_out {
+                let _ = event_tx
+                    .send(AgentEvent::SkillResolutionFailed {
+                        skill_key: Some(key.clone()),
+                        reason: meerkat_core::SkillResolutionFailureReason::NotFound {
+                            key: key.clone(),
+                        },
+                    })
+                    .await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<B: SessionAgentBuilder> SessionAgentBuilder for LeavesSkillsOutBuilder<B> {
+        type Agent = B::Agent;
+
+        fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+            self.inner.session_comms_identity_root()
+        }
+
+        async fn build_agent(
+            &self,
+            req: &CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent(req, event_tx).await
+        }
+
+        async fn build_agent_taking_tools(
+            &self,
+            req: &mut CreateSessionRequest,
+            event_tx: tokio::sync::mpsc::Sender<AgentEvent>,
+        ) -> Result<Self::Agent, SessionError> {
+            self.report(&event_tx).await;
+            self.inner.build_agent_taking_tools(req, event_tx).await
+        }
+    }
+
+    /// A session whose build left a preloaded skill out has the build's
+    /// report in its durable event log before any turn runs: the event is
+    /// published when the build ends, once the log's projection is in place,
+    /// so a reader of the log (a member host answering its supervisor's
+    /// event poll, a replay) has it for a session that never ran a turn. The
+    /// same list is read for the answer of the first turn.
+    #[tokio::test]
+    async fn a_skill_the_build_left_out_is_in_the_event_log_before_any_turn() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+        let reported = |events: &[StoredEvent]| {
+            events
+                .iter()
+                .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+                .collect::<Vec<_>>()
+        };
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+
+        // The projection appends on a task of its own.
+        let logged = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let events = event_store
+                    .read_from(&session_id, 1)
+                    .await
+                    .expect("read the event log");
+                if !reported(&events).is_empty() {
+                    return events;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the build's report is in the event log with no turn run");
+        assert_eq!(reported(&logged), report);
+        assert_eq!(
+            service.build_skill_resolution_failures(&session_id).await,
+            report,
+            "the answer of the first turn reads the same list"
+        );
+    }
+
+    /// The durable event log holds the build's report once. The service
+    /// publishes it when the log's projection is in place; the first turn,
+    /// whose own sink receives the same envelope, does not publish it a
+    /// second time.
+    #[tokio::test]
+    async fn the_first_turn_does_not_publish_the_builds_report_a_second_time() {
+        let key = meerkat_core::skills::SkillKey::builtin(
+            meerkat_core::skills::SkillName::parse("field-notes").expect("a skill name"),
+        );
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let event_store = Arc::new(RecordingEventStore::default());
+        let event_store_trait: Arc<dyn EventStore> = event_store.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = PersistentSessionService::new(
+            LeavesSkillsOutBuilder {
+                inner: DummyBuilder,
+                left_out: vec![key.clone()],
+            },
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store_trait,
+            Arc::new(SessionProjector::new(dir.path().join(".rkat"))),
+        );
+        let report = vec![meerkat_core::SkillResolutionFailure::new(
+            Some(key.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key },
+        )];
+
+        let session_id = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create the deferred session")
+            .session_id;
+        let (turn_tx, mut turn_rx) = mpsc::channel(64);
+        let mut first_turn = runtime_content_turn_request("go");
+        first_turn.event_tx = Some(turn_tx);
+        service
+            .apply_runtime_turn(
+                &session_id,
+                RunId::new(),
+                first_turn,
+                RunApplyBoundary::RunStart,
+                vec![InputId::new()],
+            )
+            .await
+            .expect("the first turn runs");
+        let mut sink = Vec::new();
+        while let Ok(envelope) = turn_rx.try_recv() {
+            sink.extend(meerkat_core::SkillResolutionFailure::of_event(
+                &envelope.payload,
+            ));
+        }
+        assert_eq!(sink, report, "the first turn's own sink received it once");
+
+        // Shutting the service down closes the projection's input, so the
+        // log is complete once the projection has drained.
+        service.shutdown().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.event_log_await_projection_drain(&session_id),
+        )
+        .await
+        .expect("the projection drains")
+        .expect("the projection did not fault");
+        let logged = event_store
+            .read_from(&session_id, 1)
+            .await
+            .expect("read the event log")
+            .iter()
+            .filter_map(|stored| meerkat_core::SkillResolutionFailure::of_event(&stored.event))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            logged, report,
+            "the event log holds the build's report once"
+        );
+    }
+
     /// The terminal route is closed at the door and not here. A terminal
     /// whose value makes a row no reader reads back is refused where that
     /// value enters. The store's exact append, which a terminal's publisher
@@ -32465,6 +33029,23 @@ mod tests {
 
         fn transient_turn_context_state(&self) -> meerkat_core::TransientTurnContextStateHandle {
             self.inner.transient_turn_context_state()
+        }
+
+        async fn prepare_head_canonical_runtime_boundary(
+            &mut self,
+            request: HeadCanonicalRuntimeBoundaryPrepareRequest,
+        ) -> Result<PreparedHeadCanonicalRuntimeBoundary, AgentError> {
+            self.inner
+                .prepare_head_canonical_runtime_boundary(request)
+                .await
+        }
+
+        fn acknowledge_head_canonical_runtime_boundary(
+            &mut self,
+            successor_head_token: &str,
+        ) -> Result<HeadCanonicalRuntimeBoundaryAcknowledgeOutcome, AgentError> {
+            self.inner
+                .acknowledge_head_canonical_runtime_boundary(successor_head_token)
         }
     }
 
@@ -39567,6 +40148,1212 @@ mod tests {
         active_turn.await.unwrap().unwrap();
     }
 
+    /// The list and the summary of a stored session say that it is active
+    /// while its turn runs, and that it is not before the turn and after it.
+    #[tokio::test]
+    async fn a_session_in_a_turn_is_listed_and_summarized_as_active() {
+        async fn flags(
+            service: &PersistentSessionService<BlockingRunBuilder>,
+            id: &SessionId,
+        ) -> (Option<bool>, Option<bool>) {
+            let listed = service
+                .list(SessionQuery::default())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.is_active);
+            let summarized = service
+                .session_summary(id)
+                .await
+                .unwrap()
+                .map(|summary| summary.is_active);
+            (listed, summarized)
+        }
+
+        let builder = BlockingRunBuilder::new();
+        let service = Arc::new(PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(false), Some(false)),
+            "before its turn"
+        );
+
+        let admission = service.reserve_runtime_turn_admission(&id).await.unwrap();
+        let turn_service = Arc::clone(&service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+        });
+        builder.wait_for_entered_runs(1).await;
+        assert_eq!(
+            flags(&service, &id).await,
+            (Some(true), Some(true)),
+            "while its turn runs"
+        );
+
+        builder.release_notify.add_permits(1);
+        held_turn.await.unwrap().unwrap();
+        // The session's task says that its turn has ended as the apply
+        // returns or a moment after it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while flags(&service, &id).await != (Some(false), Some(false)) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("after its turn the session is not listed as active");
+    }
+
+    /// The stores a read of a running session is asked over.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Clone, Copy, Debug)]
+    enum RunningReadStore {
+        Memory,
+        HostStore,
+        SqliteWholeBlob,
+        /// The whole-document SQLite store opened again after the session's
+        /// document was committed: what a process finds after a restart.
+        SqliteWholeBlobReopened,
+        SqliteHeadCanonical,
+    }
+
+    /// A persistent service over `store` that hosts `live_sessions` live
+    /// sessions and keeps committed documents within `kept_bytes` (the stock
+    /// budget when `None`).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn running_read_service(
+        store: RunningReadStore,
+        directory: &std::path::Path,
+        builder: BlockingRunBuilder,
+        live_sessions: usize,
+        kept_bytes: Option<usize>,
+    ) -> Arc<PersistentSessionService<BlockingRunBuilder>> {
+        let (session_store, runtime_store): (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>) =
+            match store {
+                RunningReadStore::Memory => (
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(InMemoryRuntimeStore::new()),
+                ),
+                RunningReadStore::HostStore => {
+                    use meerkat_runtime::store::spi::{
+                        SpiRealm, SpiRealmConfig, SpiRuntimeStore, SpiSessionStore,
+                    };
+
+                    let host = Arc::new(HoldingHost::default());
+                    let realm = SpiRealm::open(
+                        host as Arc<dyn meerkat_core::host_store::HostStore>,
+                        SpiRealmConfig::default(),
+                    )
+                    .await
+                    .expect("the realm opens");
+                    let runtime = Arc::new(
+                        SpiRuntimeStore::open(realm)
+                            .await
+                            .expect("the runtime store opens"),
+                    );
+                    (
+                        Arc::new(SpiSessionStore::new(Arc::clone(&runtime))),
+                        runtime,
+                    )
+                }
+                RunningReadStore::SqliteWholeBlob | RunningReadStore::SqliteWholeBlobReopened => (
+                    Arc::new(MemoryStore::new()),
+                    Arc::new(
+                        meerkat_runtime::SqliteRuntimeStore::new_whole_blob(
+                            directory.join("runtime.sqlite3"),
+                        )
+                        .expect("open the SQLite runtime store"),
+                    ),
+                ),
+                RunningReadStore::SqliteHeadCanonical => {
+                    let database = directory.join("runtime.sqlite3");
+                    let runtime =
+                        meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&database)
+                            .expect("open the SQLite runtime store");
+                    (
+                        Arc::new(
+                            meerkat_store::SqliteSessionStore::open(&database)
+                                .expect("the co-located session store"),
+                        ),
+                        Arc::new(runtime),
+                    )
+                }
+            };
+        let service = PersistentSessionService::new(
+            builder,
+            live_sessions,
+            session_store,
+            runtime_store,
+            memory_blob_store(),
+        );
+        Arc::new(match kept_bytes {
+            Some(bytes) => service.with_whole_blob_body_cache_bytes(bytes),
+            None => service,
+        })
+    }
+
+    /// A stored session for a read row, written the way `store`'s profile
+    /// takes a whole session from outside a run.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn running_read_seed(
+        store: RunningReadStore,
+        service: &PersistentSessionService<BlockingRunBuilder>,
+    ) -> Session {
+        match store {
+            RunningReadStore::SqliteHeadCanonical => service
+                .persist_detached_head_canonical_session(
+                    recoverable_store_row(),
+                    "a read row's stored session",
+                )
+                .await
+                .unwrap(),
+            RunningReadStore::Memory
+            | RunningReadStore::HostStore
+            | RunningReadStore::SqliteWholeBlob
+            | RunningReadStore::SqliteWholeBlobReopened => service
+                .save_normalized_session(recoverable_store_row())
+                .await
+                .unwrap(),
+        }
+    }
+
+    /// The session's turn, admitted and held in its run until the rows'
+    /// builder is given a permit; the first run the builder enters. The
+    /// handle answers whether the turn ended without an error.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn hold_a_turn(
+        service: &Arc<PersistentSessionService<BlockingRunBuilder>>,
+        builder: &BlockingRunBuilder,
+        id: &SessionId,
+    ) -> tokio::task::JoinHandle<bool> {
+        let admission = service.reserve_runtime_turn_admission(id).await.unwrap();
+        let turn_service = Arc::clone(service);
+        let turn_id = id.clone();
+        let held_turn = tokio::spawn(async move {
+            let _boundary = turn_service
+                .acquire_runtime_turn_finalization_guard(&turn_id)
+                .await;
+            turn_service
+                .apply_runtime_turn_with_reserved_admission(
+                    &turn_id,
+                    RunId::new(),
+                    runtime_content_turn_request("held turn"),
+                    RunApplyBoundary::RunStart,
+                    vec![InputId::new()],
+                    admission,
+                )
+                .await
+                .is_ok()
+        });
+        builder.wait_for_entered_runs(1).await;
+        held_turn
+    }
+
+    /// `others` further sessions, each resumed and admitted to a turn of its
+    /// own. The caller holds the admissions.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn admit_other_sessions(
+        store: RunningReadStore,
+        service: &PersistentSessionService<BlockingRunBuilder>,
+        others: usize,
+    ) -> Vec<crate::ephemeral::RuntimeContextAdmissionGuard> {
+        let mut admissions = Vec::with_capacity(others);
+        for _ in 0..others {
+            let other = running_read_seed(store, service).await;
+            let other_id = other.id().clone();
+            service.create_session(resume_request(other)).await.unwrap();
+            admissions.push(
+                service
+                    .reserve_runtime_turn_admission(&other_id)
+                    .await
+                    .unwrap(),
+            );
+        }
+        admissions
+    }
+
+    /// A read of a session whose turn runs, under a bound of two seconds.
+    ///
+    /// The session is resumed over `store`, and its turn is admitted and
+    /// held in its run. `others` other sessions are then resumed and admitted
+    /// to a turn of their own, which is what a process that runs many
+    /// sessions does; the service keeps the committed document of each
+    /// session it admits. Then the running session is read. `kept_bytes` is
+    /// the service's budget for kept documents (the stock one when `None`).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_of_a_running_session(
+        store: RunningReadStore,
+        others: usize,
+        kept_bytes: Option<usize>,
+    ) -> Result<SessionView, tokio::time::error::Elapsed> {
+        let directory = tempfile::tempdir().expect("a directory for the store");
+        let builder = BlockingRunBuilder::new();
+        let committed_earlier = match store {
+            RunningReadStore::SqliteWholeBlobReopened => {
+                let earlier = running_read_service(
+                    store,
+                    directory.path(),
+                    builder.clone(),
+                    others + 2,
+                    kept_bytes,
+                )
+                .await;
+                Some(running_read_seed(store, earlier.as_ref()).await)
+            }
+            RunningReadStore::Memory
+            | RunningReadStore::HostStore
+            | RunningReadStore::SqliteWholeBlob
+            | RunningReadStore::SqliteHeadCanonical => None,
+        };
+        let service = running_read_service(
+            store,
+            directory.path(),
+            builder.clone(),
+            others + 2,
+            kept_bytes,
+        )
+        .await;
+        let seed = match committed_earlier {
+            Some(seed) => seed,
+            None => running_read_seed(store, service.as_ref()).await,
+        };
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
+
+        let other_admissions = admit_other_sessions(store, service.as_ref(), others).await;
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        drop(other_admissions);
+        builder.release_notify.add_permits(1);
+        assert!(held_turn.await.unwrap(), "the held turn ends");
+        read.map(|view| {
+            let view = view.expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+            assert!(
+                view.state.is_active,
+                "{store:?}: a session read while its turn runs is read as active"
+            );
+            view
+        })
+    }
+
+    /// One session fewer than the service keeps documents for takes a turn
+    /// beside the running session: its read answers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_fewer_admitted_sessions_than_documents_are_kept() {
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            read_of_a_running_session(store, WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES - 1, None)
+                .await
+                .unwrap_or_else(|_| panic!("{store:?}: the read waited for the turn"));
+        }
+    }
+
+    /// As many other sessions as the service keeps documents for take a
+    /// turn beside the running session, in a store that records no
+    /// transcript facts of its own: its read answers all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_as_many_admitted_sessions_as_documents_are_kept_in_memory()
+     {
+        read_of_a_running_session(
+            RunningReadStore::Memory,
+            WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES,
+            None,
+        )
+        .await
+        .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_beside_as_many_admitted_sessions_as_documents_are_kept_over_a_host_store()
+     {
+        read_of_a_running_session(
+            RunningReadStore::HostStore,
+            WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES,
+            None,
+        )
+        .await
+        .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    /// A service whose budget keeps no committed document at all: the read
+    /// of its one running session answers, over every store.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_in_memory() {
+        read_of_a_running_session(RunningReadStore::Memory, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_a_host_store() {
+        read_of_a_running_session(RunningReadStore::HostStore, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_whole_blob()
+    {
+        read_of_a_running_session(RunningReadStore::SqliteWholeBlob, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_whole_blob_opened_again()
+     {
+        read_of_a_running_session(RunningReadStore::SqliteWholeBlobReopened, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_in_a_service_that_keeps_no_document_over_sqlite_head_canonical()
+     {
+        read_of_a_running_session(RunningReadStore::SqliteHeadCanonical, 0, Some(0))
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    /// A session whose committed document is larger than the service's
+    /// budget for kept documents is never kept, while a smaller session's
+    /// document is: the read of the larger session's running turn answers
+    /// all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_whose_document_is_over_the_budget_is_read() {
+        const BUDGET: usize = 64 * 1024;
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            let builder = BlockingRunBuilder::new();
+            let service =
+                running_read_service(store, directory.path(), builder.clone(), 4, Some(BUDGET))
+                    .await;
+            let mut large = recoverable_store_row();
+            large.push(user_message(&"a".repeat(2 * BUDGET)));
+            large.push(Message::BlockAssistant(
+                meerkat_core::BlockAssistantMessage::new(
+                    vec![meerkat_core::AssistantBlock::Text {
+                        text: "the previous turn's answer".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                ),
+            ));
+            let seed = service.save_normalized_session(large).await.unwrap();
+            let id = seed.id().clone();
+            service.create_session(resume_request(seed)).await.unwrap();
+            let small = running_read_seed(store, service.as_ref()).await;
+            SessionService::read(service.as_ref(), small.id())
+                .await
+                .expect("the smaller session is read");
+            let held_turn = hold_a_turn(&service, &builder, &id).await;
+            assert!(
+                service.cached_whole_blob_body(&id).is_none(),
+                "{store:?}: a document over the budget is not kept"
+            );
+            assert!(
+                service.cached_whole_blob_body(small.id()).is_some(),
+                "{store:?}: a document within the budget is kept"
+            );
+            assert!(
+                service
+                    .bounded_whole_blob_transcript_facts(&id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{store:?}: the transcript facts of a document over the budget are kept"
+            );
+
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                SessionService::read(service.as_ref(), &id),
+            )
+            .await;
+            builder.release_notify.add_permits(1);
+            assert!(held_turn.await.unwrap(), "{store:?}: the held turn ends");
+            let view = read
+                .unwrap_or_else(|_| panic!("{store:?}: the read waited for the turn"))
+                .expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+        }
+    }
+
+    /// Another writer commits the running session's document after the
+    /// session's turn began. The document this service kept at the turn's
+    /// admission is then for an older authority and answers nothing. The
+    /// read compares the published observation with the document the other
+    /// writer committed, and answers that document.
+    #[tokio::test]
+    async fn a_running_session_is_read_after_another_writer_committed_its_document() {
+        let builder = BlockingRunBuilder::new();
+        let session_store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = Arc::new(PersistentSessionService::new(
+            builder.clone(),
+            4,
+            Arc::clone(&session_store),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        ));
+        let other_writer = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            session_store,
+            runtime_store,
+            memory_blob_store(),
+        );
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
+
+        let mut moved = other_writer
+            .load_authoritative_session(&id)
+            .await
+            .unwrap()
+            .expect("the committed document");
+        moved.push(user_message("another writer's message"));
+        let moved = other_writer
+            .save_normalized_session(moved)
+            .await
+            .expect("another writer commits the session's document");
+        assert_eq!(
+            service
+                .bounded_whole_blob_transcript_facts(&id)
+                .await
+                .unwrap(),
+            None,
+            "the facts kept for the older authority are not served for the other writer's document"
+        );
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        builder.release_notify.add_permits(1);
+        // The turn's own end meets the other writer's document; how it ends
+        // is not this row's question.
+        let _ = held_turn.await.unwrap();
+        let view = read
+            .expect("a read of a session in a turn must not wait for the turn")
+            .expect("the read answers");
+        assert_eq!(
+            view.state.message_count,
+            moved.messages().len(),
+            "the read answers the document the other writer committed"
+        );
+        assert!(
+            !view.state.is_active,
+            "the committed document's view says not active, during the turn as after it"
+        );
+        assert_eq!(
+            service
+                .bounded_whole_blob_transcript_facts(&id)
+                .await
+                .unwrap(),
+            Some((
+                moved.transcript_content_digest().unwrap(),
+                u64::try_from(moved.messages().len()).unwrap(),
+            )),
+            "the read kept the facts of the document it verified"
+        );
+    }
+
+    fn set_classification_window_hook(
+        service: &PersistentSessionService<DummyBuilder>,
+        hook: Option<ReadWindowHook>,
+    ) {
+        *service
+            .classification_window_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// A service that keeps no committed document, with one resumed session
+    /// that takes no turn: every published live-authority question about it
+    /// reads the committed document.
+    async fn classification_window_fixture() -> (
+        Arc<PersistentSessionService<DummyBuilder>>,
+        Arc<InMemoryRuntimeStore>,
+        SessionId,
+    ) {
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let service = Arc::new(
+            PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(MemoryStore::new()),
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .with_whole_blob_body_cache_bytes(0),
+        );
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        (service, runtime_store, id)
+    }
+
+    fn live_authority_kind(authority: &LiveSessionAuthority) -> &'static str {
+        match authority {
+            LiveSessionAuthority::LiveAuthoritative { .. } => "live",
+            LiveSessionAuthority::DurableAuthoritative { .. } => "durable",
+            LiveSessionAuthority::NoLive => "no live session",
+        }
+    }
+
+    /// The session commits a turn of its own between a question's
+    /// observation and its read of the committed document. The observation
+    /// is then older than the document, and compared with each other the two
+    /// would say the committed document had left the live one behind. The
+    /// question starts again from a fresh observation and finds them equal.
+    #[tokio::test]
+    async fn a_session_that_committed_between_the_observation_and_the_document_read_is_asked_again()
+    {
+        let (service, runtime_store, id) = classification_window_fixture().await;
+        let windows = Arc::new(AtomicUsize::new(0));
+        let hook_service = Arc::clone(&service);
+        let hook_store = Arc::clone(&runtime_store);
+        let hook_id = id.clone();
+        let hook_windows = Arc::clone(&windows);
+        set_classification_window_hook(
+            &service,
+            Some(Arc::new(move || {
+                let service = Arc::clone(&hook_service);
+                let store = Arc::clone(&hook_store);
+                let id = hook_id.clone();
+                let windows = Arc::clone(&hook_windows);
+                Box::pin(async move {
+                    if windows.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    let output = service
+                        .apply_runtime_turn(
+                            &id,
+                            RunId::new(),
+                            runtime_content_turn_request("a turn in the window"),
+                            RunApplyBoundary::Immediate,
+                            vec![InputId::new()],
+                        )
+                        .await
+                        .expect("the turn runs to its end");
+                    machine_commit_runtime_output(service.as_ref(), store.as_ref(), &id, &output)
+                        .await
+                        .expect("commit and acknowledge the turn's boundary");
+                })
+            })),
+        );
+
+        let authority = service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        set_classification_window_hook(&service, None);
+        assert_eq!(live_authority_kind(&authority), "live");
+        // The second asking finds the facts the first one's document read
+        // left behind, and so reads no document and passes no window.
+        assert_eq!(
+            windows.load(Ordering::SeqCst),
+            1,
+            "the session moved inside the question, once"
+        );
+    }
+
+    /// The service forgets the session between a question's observation and
+    /// its read of the committed document: the question answers that no live
+    /// session is there, and a read answers the committed document.
+    #[tokio::test]
+    async fn a_session_forgotten_between_the_observation_and_the_document_read_has_no_live_authority()
+     {
+        let (service, _runtime_store, id) = classification_window_fixture().await;
+        let windows = Arc::new(AtomicUsize::new(0));
+        let hook_service = Arc::clone(&service);
+        let hook_id = id.clone();
+        let hook_windows = Arc::clone(&windows);
+        set_classification_window_hook(
+            &service,
+            Some(Arc::new(move || {
+                let service = Arc::clone(&hook_service);
+                let id = hook_id.clone();
+                let windows = Arc::clone(&hook_windows);
+                Box::pin(async move {
+                    if windows.fetch_add(1, Ordering::SeqCst) > 0 {
+                        return;
+                    }
+                    service
+                        .discard_live_session(&id)
+                        .await
+                        .expect("the service forgets the session");
+                })
+            })),
+        );
+
+        let authority = service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        set_classification_window_hook(&service, None);
+        assert_eq!(windows.load(Ordering::SeqCst), 1);
+        assert_eq!(live_authority_kind(&authority), "no live session");
+        let view = SessionService::read(service.as_ref(), &id)
+            .await
+            .expect("the committed document is read");
+        assert_eq!(view.state.session_id, id);
+    }
+
+    /// A session's turn is held, and as many other sessions as the service
+    /// keeps committed documents for are admitted after it, so its document
+    /// is no longer kept. The committed transcript's revision and message
+    /// count still are: the read of the running session answers and reads no
+    /// document, which would have been kept again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_pushed_out_of_the_kept_documents_is_read_without_its_document() {
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            let builder = BlockingRunBuilder::new();
+            let others = WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES;
+            let service =
+                running_read_service(store, directory.path(), builder.clone(), others + 2, None)
+                    .await;
+            let seed = running_read_seed(store, service.as_ref()).await;
+            let id = seed.id().clone();
+            service.create_session(resume_request(seed)).await.unwrap();
+            let held_turn = hold_a_turn(&service, &builder, &id).await;
+            let kept = service
+                .cached_whole_blob_body(&id)
+                .expect("the turn's admission keeps the committed document");
+            let committed = (
+                kept.session.transcript_content_digest().unwrap(),
+                u64::try_from(kept.session.messages().len()).unwrap(),
+            );
+
+            let other_admissions = admit_other_sessions(store, service.as_ref(), others).await;
+            assert!(
+                service.cached_whole_blob_body(&id).is_none(),
+                "{store:?}: the running session's document was pushed out"
+            );
+            assert_eq!(
+                service
+                    .bounded_whole_blob_transcript_facts(&id)
+                    .await
+                    .unwrap(),
+                Some(committed),
+                "{store:?}: the committed transcript's facts are kept without the document"
+            );
+
+            let read = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                SessionService::read(service.as_ref(), &id),
+            )
+            .await;
+            assert!(
+                service.cached_whole_blob_body(&id).is_none(),
+                "{store:?}: the read read no document"
+            );
+            drop(other_admissions);
+            builder.release_notify.add_permits(1);
+            assert!(held_turn.await.unwrap(), "{store:?}: the held turn ends");
+            let view = read
+                .unwrap_or_else(|_| panic!("{store:?}: the read waited for the turn"))
+                .expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+        }
+    }
+
+    /// The service forgets a session: nothing stays of its committed
+    /// transcript's facts.
+    #[tokio::test]
+    async fn the_transcript_facts_of_a_forgotten_session_are_not_kept() {
+        let (service, _runtime_store, id) = classification_window_fixture().await;
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        assert!(
+            service
+                .bounded_whole_blob_transcript_facts(&id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a question that read the committed document kept its facts"
+        );
+        service
+            .discard_live_session(&id)
+            .await
+            .expect("the service forgets the session");
+        assert_eq!(
+            service
+                .bounded_whole_blob_transcript_facts(&id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// The records of committed transcript facts are bounded: the oldest
+    /// record goes first, and a session recorded again is the newest.
+    #[tokio::test]
+    async fn transcript_fact_records_are_bounded_and_the_oldest_goes_first() {
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        );
+        let mut records = Vec::new();
+        for _ in 0..3 {
+            let session = service
+                .save_normalized_session(recoverable_store_row())
+                .await
+                .unwrap();
+            let authority = service
+                .runtime_store
+                .load_whole_blob_store_authority(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(session.id()),
+                )
+                .await
+                .unwrap()
+                .expect("the committed authority");
+            records.push((
+                session.id().clone(),
+                VerifiedWholeBlobTranscriptFacts {
+                    authority,
+                    transcript_revision: session.transcript_content_digest().unwrap(),
+                    message_count: u64::try_from(session.messages().len()).unwrap(),
+                },
+            ));
+        }
+        let [first, second, third] = records.as_slice() else {
+            unreachable!("three records");
+        };
+        let order = |kept: &indexmap::IndexMap<SessionId, VerifiedWholeBlobTranscriptFacts>| {
+            kept.keys().cloned().collect::<Vec<_>>()
+        };
+
+        let mut kept = indexmap::IndexMap::new();
+        for (id, facts) in [first, second, third] {
+            keep_newest_whole_blob_transcript_facts(&mut kept, 2, id, facts.clone());
+        }
+        assert_eq!(
+            order(&kept),
+            vec![second.0.clone(), third.0.clone()],
+            "the oldest record went"
+        );
+        keep_newest_whole_blob_transcript_facts(&mut kept, 2, &second.0, second.1.clone());
+        assert_eq!(
+            order(&kept),
+            vec![third.0.clone(), second.0.clone()],
+            "a session recorded again is the newest"
+        );
+        keep_newest_whole_blob_transcript_facts(&mut kept, 2, &first.0, first.1.clone());
+        assert_eq!(order(&kept), vec![second.0.clone(), first.0.clone()]);
+
+        let mut none = indexmap::IndexMap::new();
+        keep_newest_whole_blob_transcript_facts(&mut none, 0, &first.0, first.1.clone());
+        assert!(none.is_empty(), "a bound of nothing keeps nothing");
+    }
+
+    /// The check whether a session is live asks the same question as a read:
+    /// beside as many admitted sessions as the service keeps documents for,
+    /// it answers for a running session without waiting for its turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_found_live_beside_as_many_admitted_sessions_as_documents_are_kept()
+     {
+        for store in [RunningReadStore::Memory, RunningReadStore::HostStore] {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            let builder = BlockingRunBuilder::new();
+            let others = WHOLE_BLOB_BODY_CACHE_MAX_ENTRIES;
+            let service =
+                running_read_service(store, directory.path(), builder.clone(), others + 2, None)
+                    .await;
+            let seed = running_read_seed(store, service.as_ref()).await;
+            let id = seed.id().clone();
+            service.create_session(resume_request(seed)).await.unwrap();
+            let held_turn = hold_a_turn(&service, &builder, &id).await;
+            let other_admissions = admit_other_sessions(store, service.as_ref(), others).await;
+
+            let live = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                service.has_live_session(&id),
+            )
+            .await;
+            drop(other_admissions);
+            builder.release_notify.add_permits(1);
+            assert!(held_turn.await.unwrap(), "{store:?}: the held turn ends");
+            assert!(
+                live.unwrap_or_else(|_| panic!("{store:?}: the check waited for the turn"))
+                    .expect("the check answers"),
+                "{store:?}: a session in a turn is live"
+            );
+        }
+    }
+
+    /// A session created in this service, read in its first turn by a
+    /// service that keeps no committed document.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_of_a_created_session_in_its_first_turn(
+        store: RunningReadStore,
+    ) -> Result<SessionView, tokio::time::error::Elapsed> {
+        let directory = tempfile::tempdir().expect("a directory for the store");
+        let builder = BlockingRunBuilder::new();
+        let service =
+            running_read_service(store, directory.path(), builder.clone(), 4, Some(0)).await;
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("the session is created");
+        let id = created.session_id.clone();
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        builder.release_notify.add_permits(1);
+        assert!(held_turn.await.unwrap(), "the held turn ends");
+        read.map(|view| {
+            let view = view.expect("the read answers");
+            assert_eq!(view.state.session_id, id);
+            assert!(
+                view.state.is_active,
+                "{store:?}: a session read in its first turn is read as active"
+            );
+            view
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_created_session_is_read_in_its_first_turn_in_memory() {
+        read_of_a_created_session_in_its_first_turn(RunningReadStore::Memory)
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_created_session_is_read_in_its_first_turn_over_a_host_store() {
+        read_of_a_created_session_in_its_first_turn(RunningReadStore::HostStore)
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_created_session_is_read_in_its_first_turn_over_sqlite_whole_blob() {
+        read_of_a_created_session_in_its_first_turn(RunningReadStore::SqliteWholeBlob)
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_created_session_is_read_in_its_first_turn_over_sqlite_head_canonical() {
+        read_of_a_created_session_in_its_first_turn(RunningReadStore::SqliteHeadCanonical)
+            .await
+            .expect("a read of a session in a turn must not wait for the turn");
+    }
+
+    /// The session commits a turn of its own after its transcript facts were
+    /// kept: the facts kept for the older document are not served for the
+    /// new one, and the next question keeps the new document's.
+    #[tokio::test]
+    async fn the_transcript_facts_kept_before_a_sessions_own_commit_are_not_served_after_it() {
+        let (service, runtime_store, id) = classification_window_fixture().await;
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        let before = service
+            .bounded_whole_blob_transcript_facts(&id)
+            .await
+            .unwrap()
+            .expect("the question kept the committed document's facts");
+
+        let output = service
+            .apply_runtime_turn(
+                &id,
+                RunId::new(),
+                runtime_content_turn_request("a turn of its own"),
+                RunApplyBoundary::Immediate,
+                vec![InputId::new()],
+            )
+            .await
+            .expect("the turn runs to its end");
+        machine_commit_runtime_output(service.as_ref(), runtime_store.as_ref(), &id, &output)
+            .await
+            .expect("commit and acknowledge the turn's boundary");
+        let after_the_commit = service
+            .bounded_whole_blob_transcript_facts(&id)
+            .await
+            .unwrap();
+        assert_ne!(
+            after_the_commit.as_ref(),
+            Some(&before),
+            "the older document's facts are not served for the committed turn"
+        );
+
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        let committed = service
+            .load_authoritative_session(&id)
+            .await
+            .unwrap()
+            .expect("the committed document");
+        assert_eq!(
+            service
+                .bounded_whole_blob_transcript_facts(&id)
+                .await
+                .unwrap(),
+            Some((
+                committed.transcript_content_digest().unwrap(),
+                u64::try_from(committed.messages().len()).unwrap(),
+            )),
+            "the facts served are the committed document's own"
+        );
+    }
+
+    /// Another writer's save of the running session is held by the host
+    /// store when the read comes. The read answers the document that is
+    /// committed, inside its bound, without the session's task and without
+    /// the save.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_running_session_is_read_while_another_writers_save_is_held_by_the_host_store() {
+        use meerkat_runtime::store::spi::{
+            SpiRealm, SpiRealmConfig, SpiRuntimeStore, SpiSessionStore,
+        };
+
+        let host = Arc::new(HoldingHost::default());
+        let realm = SpiRealm::open(
+            Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+            SpiRealmConfig::default(),
+        )
+        .await
+        .expect("the realm opens");
+        let runtime = Arc::new(
+            SpiRuntimeStore::open(realm)
+                .await
+                .expect("the runtime store opens"),
+        );
+        let builder = BlockingRunBuilder::new();
+        let service = Arc::new(
+            PersistentSessionService::new(
+                builder.clone(),
+                4,
+                Arc::new(SpiSessionStore::new(Arc::clone(&runtime))),
+                Arc::clone(&runtime) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .with_whole_blob_body_cache_bytes(0),
+        );
+        let other_writer = Arc::new(PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(SpiSessionStore::new(Arc::clone(&runtime))),
+            Arc::clone(&runtime) as Arc<dyn RuntimeStore>,
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        let held_turn = hold_a_turn(&service, &builder, &id).await;
+        let committed = other_writer
+            .load_authoritative_session(&id)
+            .await
+            .unwrap()
+            .expect("the committed document");
+
+        host.hold.store(true, Ordering::SeqCst);
+        let mut moved = committed.clone();
+        moved.push(user_message("another writer's message"));
+        let saving = Arc::clone(&other_writer);
+        let held_save = tokio::spawn(async move { saving.save_normalized_session(moved).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while host.held.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the other writer's save reaches the host store");
+
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            SessionService::read(service.as_ref(), &id),
+        )
+        .await;
+        host.hold.store(false, Ordering::SeqCst);
+        host.release.notify_waiters();
+        held_save
+            .await
+            .unwrap()
+            .expect("the held save lands once the host store answers");
+        builder.release_notify.add_permits(1);
+        let _ = held_turn.await.unwrap();
+        let view = read
+            .expect("the read waited for the held save or for the turn")
+            .expect("the read answers");
+        assert_eq!(
+            view.state.message_count,
+            committed.messages().len(),
+            "the read answers the document that was committed when it came"
+        );
+    }
+
+    /// The service forgets a session: its committed document is no longer
+    /// kept either, and a later read of the session loads it from the store.
+    #[tokio::test]
+    async fn the_document_of_a_forgotten_session_is_not_kept() {
+        let service = Arc::new(PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        ));
+        let seed = service
+            .save_normalized_session(recoverable_store_row())
+            .await
+            .unwrap();
+        let id = seed.id().clone();
+        service.create_session(resume_request(seed)).await.unwrap();
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        assert!(
+            service.cached_whole_blob_body(&id).is_some(),
+            "the committed document is kept before the session is forgotten"
+        );
+
+        service
+            .discard_live_session(&id)
+            .await
+            .expect("the service forgets the session");
+        assert!(
+            service.cached_whole_blob_body(&id).is_none(),
+            "a forgotten session's document is not kept"
+        );
+
+        let view = SessionService::read(service.as_ref(), &id)
+            .await
+            .expect("the session is read from the store");
+        assert_eq!(view.state.session_id, id);
+        assert!(
+            service.cached_whole_blob_body(&id).is_some(),
+            "the read loaded the document from the store"
+        );
+    }
+
+    /// The service archives a session: neither its committed document nor
+    /// its transcript facts stay among the ones the service keeps.
+    #[tokio::test]
+    async fn the_document_of_an_archived_session_is_not_kept() {
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::clone(&store),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let machine = MeerkatMachine::persistent(Arc::clone(&runtime_store), memory_blob_store())
+            .expect("construct runtime authority");
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("the session is created");
+        let id = created.session_id.clone();
+        committed_content_turn(&service, runtime_store.as_ref(), &id, "a turn").await;
+        service
+            .live_session_authority_with(&id, LiveAuthorityObservation::Published)
+            .await
+            .expect("the question answers");
+        let facts_kept = |service: &PersistentSessionService<DummyBuilder>| {
+            service
+                .whole_blob_transcript_facts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&id)
+        };
+        assert!(
+            service.cached_whole_blob_body(&id).is_some() && facts_kept(&service),
+            "the committed document and its facts are kept before the archive"
+        );
+
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("the session is archived");
+        assert!(
+            service.cached_whole_blob_body(&id).is_none(),
+            "an archived session's document is not kept"
+        );
+        assert!(
+            !facts_kept(&service),
+            "an archived session's transcript facts are not kept"
+        );
+    }
+
     /// A member-status observation of a session mid-turn reads the watches
     /// the actor publishes, and so does the authority-arbitrating `read`: it
     /// compares against the transcript authority the session task published
@@ -40205,7 +41992,17 @@ mod tests {
         assert_ne!(identity, next.session_metadata().unwrap().llm_identity());
     }
 
-    #[tokio::test]
+    /// The summary export of a HeadCanonical session answers the exact
+    /// committed head or a conflict, and never waits for a writer. The row
+    /// holds the session's turn boundary and its recovery gate to its end,
+    /// so an export that waited for either would not return. The clock is
+    /// paused. Each store read of the export is a blocking task of this
+    /// runtime, and a paused clock does not move while one runs: the second
+    /// around each of the two last exports passes only once the export is
+    /// parked with no read in flight, which is an export waiting on a gate
+    /// the row holds. However long its counted re-reads take on a loaded
+    /// machine, none of that second passes.
+    #[tokio::test(start_paused = true)]
     async fn live_context_summary_snapshot_head_canonical_is_exact_or_conflicts() {
         let directory = tempfile::Builder::new()
             .prefix(".summary-snapshot-")
@@ -42424,6 +44221,359 @@ mod tests {
     async fn read_without_a_live_actor_serves_the_committed_snapshot_under_a_round_commit_whole_blob()
      {
         read_without_a_live_actor_serves_the_committed_snapshot_under_a_round_commit(false).await;
+    }
+
+    /// A host store that keeps a save's batch for as long as `hold` is set: a
+    /// commit that arrives meanwhile is counted in `held` and answers once
+    /// `release` is notified, as a slow store answers late. It keeps
+    /// nothing, so a row that uses it never reopens its realm.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Debug, Default)]
+    struct HoldingHost {
+        hold: std::sync::atomic::AtomicBool,
+        held: AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_trait::async_trait]
+    impl meerkat_core::host_store::HostStore for HoldingHost {
+        async fn acquire_fence(
+            &self,
+            _mode: meerkat_core::host_store::AcquireMode,
+        ) -> Result<meerkat_core::host_store::FenceGrant, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(meerkat_core::host_store::FenceGrant {
+                token: meerkat_core::host_store::FenceToken::new(1),
+                superseded_lease: std::time::Duration::ZERO,
+            })
+        }
+
+        async fn renew_fence(
+            &self,
+            _token: meerkat_core::host_store::FenceToken,
+        ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+            Ok(())
+        }
+
+        fn fence_timing(&self) -> meerkat_core::host_store::FenceTiming {
+            meerkat_core::host_store::FenceTiming::default()
+        }
+
+        async fn load_head(
+            &self,
+            _scope: &meerkat_core::host_store::ScopeRef,
+        ) -> Result<
+            Option<meerkat_core::host_store::VersionedHead>,
+            meerkat_core::host_store::HostStoreError,
+        > {
+            Ok(None)
+        }
+
+        async fn list_heads(
+            &self,
+            _kind: meerkat_core::host_store::ScopeKind,
+            _after: Option<&meerkat_core::host_store::ScopeName>,
+            _limit: usize,
+        ) -> Result<meerkat_core::host_store::HeadPage, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(meerkat_core::host_store::HeadPage::new(Vec::new(), None))
+        }
+
+        async fn read_rows(
+            &self,
+            _scope: &meerkat_core::host_store::ScopeRef,
+            _from: meerkat_core::host_store::RowIndex,
+            _limit: usize,
+        ) -> Result<Vec<meerkat_core::host_store::Row>, meerkat_core::host_store::HostStoreError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn commit(
+            &self,
+            _batch: &meerkat_core::host_store::CommitBatch,
+        ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.fetch_add(1, Ordering::SeqCst);
+                self.release.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    /// A session whose running turn's round commit is with a host store that
+    /// keeps its batch. The service stands over a host store realm composed
+    /// as the stock provider composes one: the session slot reads through
+    /// the runtime store.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct HeldRoundCommit {
+        host: Arc<HoldingHost>,
+        store: Arc<meerkat_runtime::store::spi::SpiRuntimeStore>,
+        service: PersistentSessionService<DummyBuilder>,
+        /// The session as committed before the save.
+        committed: Session,
+        save: tokio::task::JoinHandle<()>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl HeldRoundCommit {
+        /// Commit a session of two messages, then start its running turn's
+        /// round commit and wait until the host keeps that batch.
+        async fn start() -> Self {
+            use meerkat_runtime::store::spi::{
+                SpiRealm, SpiRealmConfig, SpiRuntimeStore, SpiSessionStore,
+            };
+
+            let host = Arc::new(HoldingHost::default());
+            let realm = SpiRealm::open(
+                Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+                SpiRealmConfig::default(),
+            )
+            .await
+            .expect("the realm opens");
+            let store = Arc::new(
+                SpiRuntimeStore::open(realm)
+                    .await
+                    .expect("the runtime store opens"),
+            );
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::clone(&store) as Arc<dyn RuntimeStore>;
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(SpiSessionStore::new(Arc::clone(&store))),
+                Arc::clone(&runtime_store),
+                memory_blob_store(),
+            );
+            let mut source = recoverable_store_row();
+            source.push(user_message("the previous turn's question"));
+            source.push(Message::BlockAssistant(
+                meerkat_core::BlockAssistantMessage::new(
+                    vec![meerkat_core::AssistantBlock::Text {
+                        text: "the previous turn's answer".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                ),
+            ));
+            let committed = service
+                .save_normalized_session(source)
+                .await
+                .expect("commit the snapshot");
+            let authority = runtime_store
+                .load_whole_blob_store_authority(&LogicalRuntimeId::for_session(committed.id()))
+                .await
+                .expect("load the committed authority")
+                .expect("the committed authority exists");
+            let checkpointer = StoreCheckpointer {
+                runtime_store,
+                incremental: None,
+                blob_store: memory_blob_store(),
+                gate: Arc::new(CheckpointerGate {
+                    cancelled: Mutex::new(false),
+                }),
+                whole_blob_base_authority: std::sync::Mutex::new(Some(authority)),
+                latest_run_checkpoint_receipt: Mutex::new(None),
+                latest_run_transcript_retirement: std::sync::Mutex::new(None),
+                live_deferred_turn_state: std::sync::OnceLock::new(),
+                unattached_deferred_checkpoint_warned: std::sync::atomic::AtomicBool::new(false),
+                rebased_run: std::sync::Mutex::new(None),
+                latest_run_checkpoint_cursor: std::sync::Mutex::new(None),
+                rebase_outcome_unknown: std::sync::Mutex::new(None),
+                runtime_run: std::sync::Mutex::new(None),
+                service_turn: std::sync::Mutex::new(ServiceTurnSlot::Closed),
+                run_suspension: std::sync::OnceLock::new(),
+                rewrite_audit: None,
+            };
+
+            // The save: the running turn's round commit, kept by the host.
+            host.hold.store(true, Ordering::SeqCst);
+            let save = {
+                let mut running = committed.clone();
+                tokio::spawn(async move {
+                    commit_running_turn_round(&checkpointer, &mut running, &RunId::new()).await;
+                })
+            };
+            while host.held.load(Ordering::SeqCst) == 0 {
+                assert!(
+                    !save.is_finished(),
+                    "the save ended before its batch reached the host"
+                );
+                tokio::task::yield_now().await;
+            }
+            Self {
+                host,
+                store,
+                service,
+                committed,
+                save,
+            }
+        }
+
+        /// Let the host answer the save, and wait until it landed.
+        async fn land(&mut self) {
+            assert!(
+                !self.save.is_finished(),
+                "the host still kept the save's batch"
+            );
+            self.host.hold.store(false, Ordering::SeqCst);
+            self.host.release.notify_waiters();
+            (&mut self.save).await.expect("the round commit landed");
+        }
+    }
+
+    /// A session read while the session's own save is with the host. A
+    /// running turn's round commit is handed to a host store that keeps its
+    /// batch. `read`, the history, the current transcript revision and the
+    /// activation records of that session answer at once, and answer the
+    /// committed snapshot: none waits for the batch, and none shows the
+    /// round the save carries. They answer the same once the batch landed,
+    /// since a round commit leaves the committed document as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_session_read_answers_the_committed_status_while_the_sessions_save_is_with_the_host()
+    {
+        /// How long a read may take before the row calls it a wait. The
+        /// clock is paused, so a read that answers takes none of it.
+        const AT_ONCE: std::time::Duration = std::time::Duration::from_secs(1);
+
+        let mut held = HeldRoundCommit::start().await;
+        let id = held.committed.id().clone();
+        let committed_messages = messages_digest(held.committed.messages());
+        let head_revision = held.committed.transcript_revision().unwrap();
+        for (instant, the_save_is_held) in [
+            ("while the host keeps the save's batch", true),
+            ("once the batch landed", false),
+        ] {
+            let started = tokio::time::Instant::now();
+            let view = tokio::time::timeout(AT_ONCE, held.service.read(&id))
+                .await
+                .unwrap_or_else(|_| panic!("the session read waited for the save {instant}"))
+                .expect("the read serves the committed snapshot's view");
+            assert_eq!(
+                view.state.message_count,
+                held.committed.messages().len(),
+                "{instant}"
+            );
+            assert_eq!(
+                view.state.last_assistant_text.as_deref(),
+                Some("the previous turn's answer"),
+                "{instant}"
+            );
+
+            let history = tokio::time::timeout(
+                AT_ONCE,
+                held.service
+                    .read_history(&id, SessionHistoryQuery::default()),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the history read waited for the save {instant}"))
+            .expect("the history reads the committed snapshot");
+            assert_eq!(
+                messages_digest(&history.messages),
+                committed_messages,
+                "{instant}"
+            );
+
+            let revision = tokio::time::timeout(
+                AT_ONCE,
+                held.service.read_transcript_revision(
+                    &id,
+                    SessionTranscriptRevisionQuery {
+                        revision: "current".to_string(),
+                        offset: 0,
+                        limit: None,
+                    },
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the revision read waited for the save {instant}"))
+            .expect("the current revision reads the committed snapshot");
+            assert_eq!(revision.head_revision, head_revision, "{instant}");
+
+            let activations = tokio::time::timeout(
+                AT_ONCE,
+                held.service.read_instruction_activation_records(
+                    &id,
+                    meerkat_core::InstructionActivationReadQuery::default(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the activation read waited for the save {instant}"))
+            .expect("the activation records read the committed snapshot");
+            assert!(activations.records.is_empty(), "{instant}");
+            assert_eq!(
+                tokio::time::Instant::now(),
+                started,
+                "the reads took time on the paused clock {instant}"
+            );
+
+            if the_save_is_held {
+                held.land().await;
+            }
+        }
+    }
+
+    /// The store reads a session read makes while the session's save is
+    /// with the host. Each is a read the host store adapter answers from the
+    /// session's committed view, and none takes the session's scope or the
+    /// store's gate: that is why the reads of the row above do not wait. A
+    /// store read added to a session read shows here by name, and one
+    /// outside the view would wait for the save.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn the_store_reads_of_a_session_read_are_answered_from_the_committed_view() {
+        let mut held = HeldRoundCommit::start().await;
+        let id = held.committed.id().clone();
+
+        held.store.record_calls_for_test();
+        held.service.read(&id).await.expect("the read");
+        held.service
+            .read_history(&id, SessionHistoryQuery::default())
+            .await
+            .expect("the history");
+        held.service
+            .read_transcript_revision(
+                &id,
+                SessionTranscriptRevisionQuery {
+                    revision: "current".to_string(),
+                    offset: 0,
+                    limit: None,
+                },
+            )
+            .await
+            .expect("the current revision");
+        held.service
+            .read_instruction_activation_records(
+                &id,
+                meerkat_core::InstructionActivationReadQuery::default(),
+            )
+            .await
+            .expect("the activation records");
+        let calls = held.store.recorded_calls_for_test();
+
+        let took_a_lock: Vec<&str> = calls
+            .iter()
+            .filter(|(_, from_the_view)| !from_the_view)
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(
+            took_a_lock,
+            Vec::<&str>::new(),
+            "these store calls of the session's reads took its scope or the store's gate"
+        );
+        let names: std::collections::BTreeSet<&str> = calls.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            vec![
+                "load_committed_whole_blob_snapshot",
+                "load_machine_lifecycle_record",
+                "load_runtime_session_catalog_entry",
+                "load_whole_blob_store_authority",
+            ],
+            "the store reads a session read makes"
+        );
+        held.land().await;
     }
 
     /// The durable body a planned fork verifies is the committed snapshot of
@@ -46956,20 +49106,20 @@ mod tests {
         );
     }
 
-    /// A re-based run's failure the runtime would replay never replays:
-    /// - its held checkpoint carries no cursor: the failure is committed
-    ///   through the failed-but-applied route (a machine terminal failure),
-    ///   its inputs consumed (RED before the route: an error the runtime
-    ///   realized as an executor stop, the run resumed at every start);
-    /// - its held checkpoint still owes its staged calls (a round's first
-    ///   commit): the executor stops fail-closed, so the tail keeps its
-    ///   cursor for the next start's repair (RED before: that checkpoint was
-    ///   promoted, losing calls that ran);
+    /// A re-based run's failure the runtime would replay never replays, and
+    /// the store decides its route:
+    /// - the store shows no tail of the run that holds committed work (here
+    ///   the run is re-based in the checkpointer's memory alone): the
+    ///   executor stops fail-closed, because the runtime loop, which asks the
+    ///   same store, would not settle the run and would replay its inputs;
     /// - a run that never re-based still fails with an error the runtime
     ///   replays.
-    /// Unrun: written while Cargo is not run.
+    /// The rows after this one hold a re-based run whose tail the store does
+    /// show: its failure goes on as the run's own error. Up to 0.9.22 a
+    /// re-based run whose held checkpoint carried no cursor was answered
+    /// through the failed-but-applied route with its inputs consumed.
     #[tokio::test]
-    async fn a_rebased_runs_failure_is_consumed_or_stops_never_replayed() {
+    async fn a_rebased_runs_failure_stops_without_a_tail_and_is_never_replayed() {
         let runtime_store = Arc::new(InMemoryRuntimeStore::new());
         let service = PersistentSessionService::new(
             CheckpointerHoldingBuilder::new(FailingRunBuilder),
@@ -46990,47 +49140,21 @@ mod tests {
             .cloned()
             .and_then(|checkpointer| checkpointer.upgrade())
             .expect("the created actor registers its checkpointer");
-        let rebase = |run_id: &RunId, cursor: HeldCheckpointCursor| {
-            *checkpointer
-                .rebased_run
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
-            checkpointer.record_held_checkpoint_cursor(Some((run_id.clone(), cursor)));
-        };
-
-        let consumed_run = RunId::new();
-        rebase(&consumed_run, HeldCheckpointCursor::Absent);
-        let output = service
+        let stopped_run = RunId::new();
+        *checkpointer
+            .rebased_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stopped_run.clone());
+        let stopped = service
             .apply_runtime_turn(
                 &created.session_id,
-                consumed_run,
+                stopped_run,
                 runtime_content_turn_request("the re-based run's prompt"),
                 RunApplyBoundary::RunStart,
                 vec![meerkat_core::lifecycle::InputId::new()],
             )
             .await
-            .expect("a re-based run's failure is applied, not answered as an error");
-        assert!(
-            matches!(
-                output.terminal,
-                Some(CoreApplyTerminal::MachineTerminalFailure { .. })
-            ),
-            "the failure rides the failed-but-applied route: {:?}",
-            output.terminal
-        );
-
-        let stopped_run = RunId::new();
-        rebase(&stopped_run, HeldCheckpointCursor::ToolsPending);
-        let stopped = service
-            .apply_runtime_turn(
-                &created.session_id,
-                stopped_run,
-                runtime_content_turn_request("the next re-based run's prompt"),
-                RunApplyBoundary::RunStart,
-                vec![meerkat_core::lifecycle::InputId::new()],
-            )
-            .await
-            .expect_err("a run whose last round still owes its calls is not applied");
+            .expect_err("a re-based run of which the store shows no tail is not applied");
         assert!(
             stopped.requests_runtime_executor_stop(),
             "the executor stops fail-closed: {stopped}"
@@ -47051,18 +49175,23 @@ mod tests {
 
     /// The checkpointer records, with the receipt it holds, the cursor the
     /// checkpointed session carried: a round's first commit (ToolsPending)
-    /// written through `checkpoint_run` is held as owing its staged calls, so
-    /// a re-based run's replaying failure over it stops the executor instead
-    /// of promoting it. Unrun: written while Cargo is not run.
+    /// written through `checkpoint_run` is held as owing its staged calls. A
+    /// re-based run's replaying failure over it is not stopped: the store
+    /// shows the run's tail staging the round's calls, so the failure goes on
+    /// as the run's own error and the tail is kept for the runtime loop,
+    /// whose close answers the staged calls as outcome-unknown. Up to 0.9.22
+    /// the executor stopped here, because the failed-but-applied route would
+    /// have promoted a checkpoint that still owed its calls.
     #[tokio::test]
-    async fn a_rebased_run_over_a_held_tools_pending_commit_stops() {
+    async fn a_rebased_run_over_a_held_first_commit_of_a_round_goes_on_as_the_runs_error() {
         use meerkat_core::SessionCheckpointer as _;
 
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
         let service = PersistentSessionService::new(
             CheckpointerHoldingBuilder::new(FailingRunBuilder),
             4,
             Arc::new(MemoryStore::new()),
-            Arc::new(InMemoryRuntimeStore::new()),
+            runtime_store.clone(),
             memory_blob_store(),
         );
         let created = service
@@ -47120,19 +49249,152 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
 
-        let stopped = service
-            .apply_runtime_turn(
-                &created.session_id,
-                run_id,
-                runtime_content_turn_request("the run's prompt"),
-                RunApplyBoundary::RunStart,
-                vec![meerkat_core::lifecycle::InputId::new()],
-            )
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &created.session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// A re-based run whose tail records the re-base in its run cursor (a
+    /// round commit after the re-base, its round complete) is not stopped by
+    /// a failure the runtime would replay either: the store shows the
+    /// re-base, so the failure goes on as the run's own error and the tail is
+    /// kept for the runtime loop to close. The run's inputs are in the
+    /// committed body since the re-base; the loop ends them with the run.
+    #[tokio::test]
+    async fn a_rebased_run_whose_tail_records_its_rebase_goes_on_as_the_runs_error() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    1,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                tail.set_run_cursor(&cursor)
+                    .expect("the round's commit carries the run's cursor");
+            })
+            .await;
+        let checkpointer = service
+            .live_checkpointers
+            .lock()
             .await
-            .expect_err("the held checkpoint owes its calls, so nothing is applied");
+            .get(&session_id)
+            .cloned()
+            .and_then(|checkpointer| checkpointer.upgrade())
+            .expect("the created actor registers its checkpointer");
+        *checkpointer
+            .rebased_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_id.clone());
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// The three stops a re-based run's replaying failure keeps, each asked
+    /// of the decision itself over a tail that records the run's re-base,
+    /// the tail over which an ordinary failure goes on as the run's error:
+    /// - a re-base whose outcome the store could not settle holds: the
+    ///   executor stops whatever the run's tail holds;
+    /// - a failure that requires a reload stops: such a run writes nothing
+    ///   more, so nothing would hand its inputs back;
+    /// - a tail the store cannot read stops: nothing shows that the runtime
+    ///   loop, which asks the same store, would settle the run.
+    /// Without one of them the failure would go on to a loop that may not
+    /// settle the run and would then replay inputs that the committed body
+    /// already holds.
+    #[tokio::test]
+    async fn a_rebased_runs_failure_keeps_its_three_stops() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut cursor = meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    1,
+                    meerkat_core::RunResumePoint::AwaitingModel,
+                );
+                cursor.rebased = true;
+                tail.set_run_cursor(&cursor)
+                    .expect("the round's commit carries the run's cursor");
+            })
+            .await;
+        let ordinary = || {
+            SessionError::Agent(AgentError::InternalError(
+                "the run's model call failed".to_string(),
+            ))
+        };
+        let needs_a_reload =
+            SessionError::Agent(AgentError::session_durable_projection_authority_unknown(
+                "the projection's authority can no longer be proved",
+            ));
+
         assert!(
-            stopped.requests_runtime_executor_stop(),
-            "the executor stops fail-closed: {stopped}"
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: over a tail that records the re-base an ordinary failure goes on"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Hold,
+                    &ordinary()
+                )
+                .await,
+            "a re-base whose outcome the store could not settle stops the executor"
+        );
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &needs_a_reload
+                )
+                .await,
+            "a failure that requires a reload stops the executor, whatever the tail holds"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(true);
+        assert!(
+            service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "a tail the store cannot read stops the executor"
+        );
+        runtime_store.refuse_whole_blob_provisional_tail_reads_for_test(false);
+        assert!(
+            !service
+                .rebased_run_failure_stops(
+                    &session_id,
+                    &run_id,
+                    &RebaseFailureGuard::Rebased,
+                    &ordinary()
+                )
+                .await,
+            "CONTROL: read again, the same tail lets the same failure go on"
         );
     }
 
@@ -47240,13 +49502,15 @@ mod tests {
 
     /// A resumed run whose dispatch is refused before it runs (its actor's
     /// image does not continue the run's provisional tail) never replays its
-    /// inputs: its WholeBlob tail is kept and the failure stops the executor,
-    /// so the next start repairs the run from the tail as interrupted. A
-    /// replay would ask the model afresh from the committed body while a call
-    /// of the run's rounds may already have run. RED before: the failed-turn
-    /// path discarded the tail, and the runtime replayed the inputs.
+    /// inputs: its WholeBlob tail is kept and the failure goes on as the
+    /// run's own error, so the runtime loop, which knows a resumed run by its
+    /// dispatch, ends the run's inputs with it and closes the tail as an
+    /// interrupted run. A replay would ask the model afresh from the
+    /// committed body while a call of the run's rounds may already have run.
+    /// Up to 0.9.22 the failure stopped the executor here, and the next
+    /// start repaired the run.
     #[tokio::test]
-    async fn a_resumed_run_refused_before_it_runs_keeps_its_whole_blob_tail_and_stops() {
+    async fn a_resumed_run_refused_before_it_runs_keeps_its_whole_blob_tail_and_goes_on() {
         let run_id = RunId::new();
         let (service, runtime_store, session_id) =
             whole_blob_session_with_a_tail_the_actor_does_not_continue(&run_id).await;
@@ -47264,25 +49528,200 @@ mod tests {
             .await
             .expect_err("the resume is refused before anything runs");
         assert!(
-            refused.requests_runtime_executor_stop(),
-            "a resumed run's failure stops the executor instead of replaying: {refused}"
+            !refused.requests_runtime_executor_stop(),
+            "a resumed run's failure is no executor stop: {refused}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&refused),
+            "it goes on as the run's own error, of the class the runtime would replay: {refused}"
         );
         assert_eq!(
             whole_blob_tail_run(&runtime_store, &session_id).await,
             Some(run_id),
-            "the resumed run's tail is kept for the next start to repair"
+            "the resumed run's tail is kept for the runtime loop to close"
         );
+    }
+
+    /// The call a run's round asks for, in the tails of the rows below.
+    fn call_of_the_run() -> meerkat_core::AssistantBlock {
+        meerkat_core::AssistantBlock::ToolUse {
+            id: "call-of-the-run".to_string(),
+            name: "probe".into(),
+            args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+            meta: None,
+        }
+    }
+
+    /// A WholeBlob session whose store holds a provisional tail of `run_id`,
+    /// written through the live actor's checkpointer: the run's prompt and
+    /// what `round` adds to it.
+    async fn whole_blob_session_with_a_tail_of_a_run(
+        run_id: &RunId,
+        round: impl FnOnce(&mut Session, &RunId),
+    ) -> (
+        PersistentSessionService<CheckpointerHoldingBuilder<FailingRunBuilder>>,
+        Arc<InMemoryRuntimeStore>,
+        SessionId,
+    ) {
+        use meerkat_core::SessionCheckpointer as _;
+
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            CheckpointerHoldingBuilder::new(FailingRunBuilder),
+            4,
+            Arc::new(MemoryStore::new()),
+            runtime_store.clone(),
+            memory_blob_store(),
+        );
+        let created = service
+            .create_session(create_request("seed", InitialTurnPolicy::Defer))
+            .await
+            .expect("create_session should succeed");
+        let checkpointer = service
+            .live_checkpointers
+            .lock()
+            .await
+            .get(&created.session_id)
+            .cloned()
+            .and_then(|checkpointer| checkpointer.upgrade())
+            .expect("the created actor registers its checkpointer");
+        let mut tail = service
+            .inner
+            .export_session(&created.session_id)
+            .await
+            .expect("the created actor exports its session");
+        tail.push(Message::User(UserMessage::text(
+            "the run's prompt".to_string(),
+        )));
+        round(&mut tail, run_id);
+        checkpointer
+            .checkpoint_run(&mut tail, run_id, None)
+            .await
+            .expect("the tail checkpoints")
+            .expect("a durable session writes a provisional tail");
+        (service, runtime_store, created.session_id)
+    }
+
+    /// Fail `run_id` over the tail the store holds for it, with a failure the
+    /// runtime would replay, and assert that the tail is kept, that the
+    /// failure goes on as the run's own error and not as an executor stop,
+    /// and that no reload is asked: the runtime loop settles such a run in
+    /// the process.
+    async fn assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+        service: &PersistentSessionService<CheckpointerHoldingBuilder<FailingRunBuilder>>,
+        runtime_store: &InMemoryRuntimeStore,
+        session_id: &SessionId,
+        run_id: RunId,
+    ) {
+        let failed = service
+            .apply_runtime_turn(
+                session_id,
+                run_id.clone(),
+                runtime_content_turn_request("the run's prompt"),
+                RunApplyBoundary::RunStart,
+                vec![meerkat_core::lifecycle::InputId::new()],
+            )
+            .await
+            .expect_err("the run fails");
+        assert!(
+            !failed.requests_runtime_executor_stop(),
+            "a failure after committed work is no executor stop: {failed}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&failed),
+            "it goes on as the run's own error, of the class the runtime would replay: {failed}"
+        );
+        assert_eq!(
+            whole_blob_tail_run(runtime_store, session_id).await,
+            Some(run_id),
+            "the run's tail is kept for the runtime loop to close"
+        );
+    }
+
+    /// A run whose provisional tail holds committed work never replays its
+    /// inputs: a failure the runtime would replay keeps the run's WholeBlob
+    /// tail, which holds a call the run asked for, and goes on as the run's
+    /// own error, so the runtime loop, which asks the store the same
+    /// question, ends the run's inputs with the run and closes the tail as an
+    /// interrupted run. A replay would ask the model afresh from the
+    /// committed body, without a call that may have run. Here the tail's
+    /// transcript holds the round, the call and its result, and no run
+    /// cursor, as the closing save of a failed run leaves it. The control is
+    /// `an_ordinary_runs_failure_still_discards_its_whole_blob_tail`: a tail
+    /// that holds no call of the run is discarded, and the run replays.
+    #[tokio::test]
+    async fn a_failed_run_with_a_committed_round_keeps_its_whole_blob_tail() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                tail.push(run_stamped_assistant(
+                    run_id,
+                    vec![call_of_the_run()],
+                    StopReason::ToolUse,
+                ));
+                tail.push(Message::ToolResults {
+                    results: vec![ToolResult::new(
+                        "call-of-the-run".to_string(),
+                        "ok".to_string(),
+                        false,
+                    )],
+                    created_at: std::time::SystemTime::now().into(),
+                });
+            })
+            .await;
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
+    }
+
+    /// The same for a round whose first commit alone landed: the tail's run
+    /// cursor stages the model's response with its call, which is dispatched
+    /// after that commit and may have run, and the transcript does not hold
+    /// the round yet.
+    #[tokio::test]
+    async fn a_failed_run_with_a_staged_round_keeps_its_whole_blob_tail() {
+        let run_id = RunId::new();
+        let (service, runtime_store, session_id) =
+            whole_blob_session_with_a_tail_of_a_run(&run_id, |tail, run_id| {
+                let mut staged = meerkat_core::BlockAssistantMessage::new(
+                    vec![call_of_the_run()],
+                    StopReason::ToolUse,
+                );
+                staged.identity.run_id = Some(run_id.clone());
+                tail.set_run_cursor(&meerkat_core::SessionRunCursor::new(
+                    run_id.clone(),
+                    Vec::new(),
+                    0,
+                    meerkat_core::RunResumePoint::ToolsPending {
+                        assistant_message: staged,
+                    },
+                ))
+                .expect("the round's first commit carries the run's cursor");
+            })
+            .await;
+        assert_a_failure_keeps_the_tail_and_goes_on_as_the_runs_error(
+            &service,
+            &runtime_store,
+            &session_id,
+            run_id,
+        )
+        .await;
     }
 
     /// The next start after a resumed run's refused dispatch kept its
     /// WholeBlob tail repairs the run from that tail as interrupted, which is
-    /// what makes keeping the tail safe. The tail's run has no open bound
-    /// input (the executor stop ends the run's inputs), so it is no
-    /// continuable run: the recovery commits it with the run's rows kept and
-    /// the interrupted notice appended, and the tail is gone. Nothing of the
-    /// run is lost, and nothing is replayed. RED before the resumed-run rule:
-    /// the failure discarded the tail, so the next start found nothing to
-    /// repair and the run's rows were gone.
+    /// what makes keeping the tail safe: the runtime loop closes the tail in
+    /// the process, and a process that ends between the failure and that
+    /// close leaves the tail for this start. The tail's run has no open bound
+    /// input here, so it is no continuable run: the recovery commits it with
+    /// the run's rows kept and the interrupted notice appended, and the tail
+    /// is gone. Nothing of the run is lost, and nothing is replayed. RED
+    /// before the resumed-run rule: the failure discarded the tail, so the
+    /// next start found nothing to repair and the run's rows were gone.
     #[tokio::test]
     async fn the_next_start_repairs_a_kept_resumed_run_as_interrupted_whole_blob() {
         let run_id = RunId::new();
@@ -47304,8 +49743,8 @@ mod tests {
             .await
             .expect_err("the resume is refused before anything runs");
         assert!(
-            refused.requests_runtime_executor_stop(),
-            "the refused resume stops the executor: {refused}"
+            !refused.requests_runtime_executor_stop(),
+            "the refused resume is no executor stop: {refused}"
         );
         let kept_rows =
             RuntimeStore::load_whole_blob_provisional_tail(runtime_store.as_ref(), &runtime_id)
@@ -47362,9 +49801,9 @@ mod tests {
         );
     }
 
-    /// An ordinary run's failure over its WholeBlob tail still replays: the
-    /// tail is discarded first, so the replay and a later recovery cannot
-    /// both carry the run's inputs.
+    /// An ordinary run's failure over a WholeBlob tail that holds no round of
+    /// the run still replays: the tail is discarded first, so the replay and
+    /// a later recovery cannot both carry the run's inputs.
     #[tokio::test]
     async fn an_ordinary_runs_failure_still_discards_its_whole_blob_tail() {
         let run_id = RunId::new();
@@ -47607,11 +50046,14 @@ mod tests {
         );
     }
 
-    /// The HeadCanonical control: an applied round commit is never discarded,
-    /// so a resumed run's refused dispatch takes the reload it always took.
-    /// The tail stands, and the failure is not turned into an executor stop.
+    /// The HeadCanonical twin: an applied round commit is never discarded,
+    /// so a resumed run's refused dispatch keeps it, as on a WholeBlob store.
+    /// The tail stands, the failure is not turned into an executor stop, and
+    /// it goes on as the run's own error for the runtime loop to settle. Up
+    /// to 0.9.22 the discard was tried, the store refused it, and the
+    /// registration was marked for a reload.
     #[tokio::test]
-    async fn a_resumed_run_refused_before_it_runs_keeps_its_head_canonical_reload() {
+    async fn a_resumed_run_refused_before_it_runs_keeps_its_applied_head_canonical_checkpoint() {
         let (_directory, service, checkpointer, committed) =
             caller_turn_fork_source_fixture(false).await;
         let id = committed.id().clone();
@@ -47633,7 +50075,11 @@ mod tests {
             .expect_err("the resume is refused before anything runs");
         assert!(
             !refused.requests_runtime_executor_stop(),
-            "HeadCanonical takes the reload path, not the resumed run's stop: {refused}"
+            "a resumed run's failure is no executor stop: {refused}"
+        );
+        assert!(
+            PersistentSessionService::<DummyBuilder>::runtime_turn_failure_replays_inputs(&refused),
+            "it goes on as the run's own error, of the class the runtime would replay: {refused}"
         );
         assert_eq!(
             service
@@ -47849,7 +50295,7 @@ mod tests {
         );
         assert!(matches!(
             service.rebase_failure_guard(&id, &run_id).await,
-            RebaseFailureGuard::Rebased(_)
+            RebaseFailureGuard::Rebased
         ));
     }
 
@@ -47902,18 +50348,21 @@ mod tests {
 
     /// A resumed run whose dispatch the session refuses before it runs (here
     /// its actor holds no seeded receipt, so nothing in memory marks a
-    /// re-base) keeps its provisional tail, and the failure stops the
-    /// executor instead of discarding the tail and replaying the inputs:
+    /// re-base) keeps its provisional tail, and the failure goes on as the
+    /// run's own error instead of discarding the tail and replaying the
+    /// inputs:
     /// - a tail whose cursor records the re-base: the run's inputs are
     ///   already in the committed body;
     /// - a tail whose cursor records no re-base: a resumed run never replays
     ///   its inputs, since a call of its rounds may already have run.
+    /// The runtime loop settles such a run in the process. Up to 0.9.22 the
+    /// failure stopped the executor.
     ///
     /// RED before: the failed-turn path discarded the tail of every failure
     /// it replayed, and then a refused resume of a run that never re-based
     /// still did.
     #[tokio::test]
-    async fn a_refused_resume_of_a_rebased_run_keeps_its_tail_and_stops() {
+    async fn a_refused_resume_of_a_rebased_run_keeps_its_tail_and_goes_on() {
         for rebased in [true, false] {
             let runtime_store = Arc::new(InMemoryRuntimeStore::new());
             let service = PersistentSessionService::new(
@@ -47989,12 +50438,12 @@ mod tests {
                 .expect("the tail read answers")
                 .is_some();
             assert!(
-                error.requests_runtime_executor_stop(),
-                "a refused resume stops the executor (rebased {rebased}): {error}"
+                !error.requests_runtime_executor_stop(),
+                "a refused resume is no executor stop (rebased {rebased}): {error}"
             );
             assert!(
                 tail_stands,
-                "the resumed run's tail is kept for the next start (rebased {rebased})"
+                "the resumed run's tail is kept for the runtime loop to close (rebased {rebased})"
             );
         }
     }
@@ -58732,6 +61181,88 @@ mod tests {
         );
     }
 
+    /// The service answers which mob member a session was built as. A
+    /// session it does not run answers from the metadata of its committed
+    /// document: the typed member binding, or none for a session built as no
+    /// member. A session it runs answers from its build. A session it does
+    /// not hold is not found.
+    #[tokio::test]
+    async fn a_session_answers_the_mob_member_it_was_built_as() {
+        let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&runtime_store),
+            memory_blob_store(),
+        );
+        let member = meerkat_core::MobMemberBinding {
+            mob_id: "alpha".to_string(),
+            role: "reviewers".to_string(),
+            member: "reviewer".to_string(),
+        };
+        let mut built_as_the_member = recoverable_store_row();
+        let mut metadata = built_as_the_member
+            .session_metadata()
+            .expect("the fixture has session metadata");
+        metadata.mob_member_binding = Some(member.clone());
+        built_as_the_member
+            .set_session_metadata(metadata)
+            .expect("the binding is stamped");
+        let built_as_no_member = recoverable_store_row();
+        for session in [&built_as_the_member, &built_as_no_member] {
+            runtime_store
+                .commit_session_snapshot(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(session.id()),
+                    SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(session)
+                            .expect("serialize the committed document")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("commit the document");
+        }
+
+        assert_eq!(
+            service
+                .read_mob_member_binding(built_as_the_member.id())
+                .await
+                .expect("the stored member session answers"),
+            Some(member),
+            "a stored session answers the binding its committed document names"
+        );
+        assert_eq!(
+            service
+                .read_mob_member_binding(built_as_no_member.id())
+                .await
+                .expect("the stored session of no member answers"),
+            None,
+            "a stored session whose document names no binding was built as no member"
+        );
+        assert!(
+            matches!(
+                service.read_mob_member_binding(&SessionId::new()).await,
+                Err(SessionError::NotFound { .. })
+            ),
+            "a session the service does not hold is not found"
+        );
+
+        let live = service
+            .create_session(create_request("hello", InitialTurnPolicy::Defer))
+            .await
+            .expect("create deferred session")
+            .session_id;
+        assert_eq!(
+            service
+                .read_mob_member_binding(&live)
+                .await
+                .expect("the session the service runs answers from its build"),
+            None,
+            "a session the service runs answers before it has committed anything"
+        );
+    }
+
     #[tokio::test]
     async fn test_metadata_only_projection_does_not_discard_live_session() {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
@@ -66250,6 +68781,767 @@ mod tests {
                  service's tail recovery commits nothing: the tail stands and the steer stays \
                  bound to the run"
             );
+        }
+    }
+
+    /// Rows for the labels a session was created with, through the
+    /// persistent session service. The service's create gives them to the
+    /// build as the session's own metadata entry, so the session's document
+    /// carries them from its first save: the list, a filtered list and a read
+    /// answer them after a run and from a second service over the same
+    /// stores. A build that names none keeps the document's, and a fork
+    /// child starts without its source's.
+    ///
+    /// The module's builder writes a build's initial metadata entries into
+    /// the session it builds, as the agent factory does, so these rows hold
+    /// the service's half. The factory's own write is held by the rows of
+    /// the surfaces that build through it (JSON-RPC, REST, MCP, the CLI).
+    mod session_labels_service {
+        use super::*;
+        use meerkat_core::service::SessionServiceTranscriptEditExt;
+
+        /// Writes the build's initial metadata entries into the session it
+        /// builds, as the agent factory does.
+        struct EntryApplyingBuilder;
+
+        #[async_trait::async_trait]
+        impl SessionAgentBuilder for EntryApplyingBuilder {
+            type Agent = DummyAgent;
+
+            fn session_comms_identity_root(&self) -> meerkat_core::SessionCommsIdentityRoot {
+                meerkat_core::SessionCommsIdentityRoot::NotKept
+            }
+
+            async fn build_agent(
+                &self,
+                req: &CreateSessionRequest,
+                event_tx: tokio::sync::mpsc::Sender<meerkat_core::event::AgentEvent>,
+            ) -> Result<Self::Agent, SessionError> {
+                let agent = DummyBuilder.build_agent(req, event_tx).await?;
+                if let Some(build) = req.build.as_ref() {
+                    let mut session = agent
+                        .session
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (key, value) in &build.initial_metadata_entries {
+                        session
+                            .try_set_metadata(key, value.clone())
+                            .map_err(|error| {
+                                SessionError::Agent(AgentError::InternalError(error.to_string()))
+                            })?;
+                    }
+                }
+                Ok(agent)
+            }
+        }
+
+        type Service = PersistentSessionService<EntryApplyingBuilder>;
+        type Stores = (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>);
+
+        fn whole_blob_stores() -> Stores {
+            (
+                Arc::new(MemoryStore::new()),
+                Arc::new(InMemoryRuntimeStore::new()),
+            )
+        }
+
+        fn head_canonical_stores(directory: &tempfile::TempDir) -> Stores {
+            let database_path = directory.path().join("runtime.sqlite3");
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::new(
+                meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&database_path)
+                    .expect("head-canonical runtime store"),
+            );
+            let store: Arc<dyn SessionStore> = Arc::new(
+                meerkat_store::SqliteSessionStore::open(&database_path)
+                    .expect("co-located head-canonical session store"),
+            );
+            (store, runtime_store)
+        }
+
+        /// A service over `stores`: a second one over the same stores is
+        /// what a process started again has.
+        fn service_over(stores: &Stores) -> Service {
+            PersistentSessionService::new(
+                EntryApplyingBuilder,
+                4,
+                Arc::clone(&stores.0),
+                Arc::clone(&stores.1),
+                memory_blob_store(),
+            )
+        }
+
+        fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+
+        fn create_with(labels: Option<&BTreeMap<String, String>>) -> CreateSessionRequest {
+            let mut req = create_request("hello", InitialTurnPolicy::Defer);
+            req.labels = labels.cloned();
+            req
+        }
+
+        /// The labels the list answers for `id`, or `None` when the list
+        /// under `filter` does not return the session.
+        async fn listed_labels<B: SessionAgentBuilder + 'static>(
+            service: &PersistentSessionService<B>,
+            id: &SessionId,
+            filter: Option<&BTreeMap<String, String>>,
+        ) -> Option<BTreeMap<String, String>> {
+            service
+                .list(SessionQuery {
+                    labels: filter.cloned(),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions")
+                .into_iter()
+                .find(|summary| &summary.session_id == id)
+                .map(|summary| summary.labels)
+        }
+
+        /// The list, a filtered list and the read all answer `named` for
+        /// `id`, and a filter on another value does not return it. Every
+        /// answer is taken before any is judged, so a failure names each
+        /// answer that differs.
+        async fn assert_answers(
+            service: &Service,
+            id: &SessionId,
+            named: &BTreeMap<String, String>,
+            stage: &str,
+        ) {
+            let mut differing = Vec::new();
+            let listed = listed_labels(service, id, None).await;
+            if listed.as_ref() != Some(named) {
+                differing.push(format!("the list answers {listed:?}"));
+            }
+            for (key, value) in named {
+                let this_value = labels(&[(key.as_str(), value.as_str())]);
+                let filtered = listed_labels(service, id, Some(&this_value)).await;
+                if filtered.as_ref() != Some(named) {
+                    differing.push(format!("a filter on {key}={value} answers {filtered:?}"));
+                }
+                let another_value = labels(&[(key.as_str(), "another value")]);
+                if listed_labels(service, id, Some(&another_value))
+                    .await
+                    .is_some()
+                {
+                    differing.push(format!(
+                        "a filter on another value of {key} returns the session"
+                    ));
+                }
+            }
+            let read = service
+                .read(id)
+                .await
+                .expect("read the session")
+                .state
+                .labels;
+            if &read != named {
+                differing.push(format!("the read answers {read:?}"));
+            }
+            assert!(
+                differing.is_empty(),
+                "{stage}: the session's labels are {named:?}, and {}",
+                differing.join("; ")
+            );
+        }
+
+        async fn labels_are_answered_before_and_after_a_run(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            let unlabelled = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+
+            assert_answers(&service, &id, &named, "after the create").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after the first run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after the second run").await;
+
+            assert_eq!(
+                listed_labels(&service, &unlabelled, None).await,
+                Some(BTreeMap::new()),
+                "a session created without labels is listed without any"
+            );
+            assert_eq!(
+                listed_labels(&service, &unlabelled, Some(&labels(&[("env", "test")]))).await,
+                None,
+                "and a label filter does not return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_whole_blob() {
+            labels_are_answered_before_and_after_a_run(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_before_and_after_a_run_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_before_and_after_a_run(head_canonical_stores(&directory)).await;
+        }
+
+        async fn labels_are_answered_by_a_second_service(stores: Stores) {
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let first = service_over(&stores);
+            let id = first
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&first, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            first
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(first);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+
+            // The resume names no labels: the session keeps its document's,
+            // and its live read answers them.
+            let stored = second
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            second
+                .create_session(resume_request(stored))
+                .await
+                .expect("resume the session without naming labels");
+            assert!(
+                second
+                    .has_live_session(&id)
+                    .await
+                    .expect("ask whether the session is live"),
+                "the resume made the session live"
+            );
+            assert_answers(&second, &id, &named, "resumed without naming labels").await;
+            committed_content_turn(&second, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&second, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_whole_blob() {
+            labels_are_answered_by_a_second_service(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_sessions_labels_are_answered_by_a_second_service_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_are_answered_by_a_second_service(head_canonical_stores(&directory)).await;
+        }
+
+        /// A build that names labels gives the session those: they replace
+        /// the labels its document held, through the session's next run and
+        /// for a second service over the same stores.
+        async fn labels_a_resume_names_replace_the_documents(stores: Stores) {
+            let service = service_over(&stores);
+            let first = labels(&[("env", "test")]);
+            let id = service
+                .create_session(create_with(Some(&first)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let renamed = labels(&[("env", "prod"), ("tier", "gold")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(renamed.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under other labels");
+            assert_answers(&service, &id, &renamed, "resumed under other labels").await;
+            assert_eq!(
+                listed_labels(&service, &id, Some(&first)).await,
+                None,
+                "a filter on the labels the session had before does not return it"
+            );
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(
+                &service,
+                &id,
+                &renamed,
+                "after a run of the resumed session",
+            )
+            .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(
+                &second,
+                &id,
+                &renamed,
+                "a second service, the session stored",
+            )
+            .await;
+            assert_eq!(
+                listed_labels(&second, &id, Some(&first)).await,
+                None,
+                "a second service: a filter on the labels the session had before does not \
+                 return it"
+            );
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_whole_blob() {
+            labels_a_resume_names_replace_the_documents(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn labels_a_resume_names_replace_the_documents_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            labels_a_resume_names_replace_the_documents(head_canonical_stores(&directory)).await;
+        }
+
+        /// A session whose document holds no labels (one created without
+        /// any, or stored by a release that kept a session's labels on its
+        /// live handle only) is given labels by a later build that names
+        /// them, and keeps them from then on.
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let id = service
+                .create_session(create_with(None))
+                .await
+                .expect("create a session without labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            assert!(
+                !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                "the stored document holds no labels"
+            );
+
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut resume = resume_request(stored);
+            resume.labels = Some(named.clone());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under labels");
+            assert_answers(&service, &id, &named, "resumed under labels").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+            drop(service);
+
+            let second = service_over(&stores);
+            assert_answers(&second, &id, &named, "a second service, the session stored").await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_whole_blob() {
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_session_stored_without_labels_takes_the_labels_a_later_build_names_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_session_stored_without_labels_takes_the_labels_a_later_build_names(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A fork child is a session of its own: it starts without its
+        /// source's labels, in its document and in the list, and the source
+        /// keeps its own.
+        async fn a_fork_child_starts_without_its_sources_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the session")
+                .session_id;
+
+            assert_answers(&service, &source, &named, "the source of a fork").await;
+            assert_eq!(
+                listed_labels(&service, &child, None).await,
+                Some(BTreeMap::new()),
+                "the fork child is listed without its source's labels"
+            );
+            for (key, value) in &named {
+                let one_label = labels(&[(key.as_str(), value.as_str())]);
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "a filter on the source's {key}={value} does not return the fork child"
+                );
+            }
+            let stored_child = service
+                .load_authoritative_session(&child)
+                .await
+                .expect("load the fork child")
+                .expect("the fork child is stored");
+            assert!(
+                !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                "the fork child's document holds no labels"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_whole_blob() {
+            a_fork_child_starts_without_its_sources_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn a_fork_child_starts_without_its_sources_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_fork_child_starts_without_its_sources_labels(head_canonical_stores(&directory)).await;
+        }
+
+        /// The listing a mob reads. The attention bound to a member is given
+        /// to the newest session that is listed under the member's `mob_id`
+        /// and `agent_identity` and was built as the member. After a
+        /// member's session is forked, and before the child is built under
+        /// labels of its own, the child is not listed under the source
+        /// member's labels: the sessions listed there are the source alone.
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+            stores: Stores,
+        ) {
+            let service = service_over(&stores);
+            let member = labels(&[
+                ("mob_id", "alpha"),
+                ("agent_identity", "planner"),
+                ("role", "worker"),
+            ]);
+            let source = service
+                .create_session(create_with(Some(&member)))
+                .await
+                .expect("create the member's session")
+                .session_id;
+            committed_content_turn(
+                &service,
+                stores.1.as_ref(),
+                &source,
+                "What is on the calendar?",
+            )
+            .await;
+            committed_content_turn(&service, stores.1.as_ref(), &source, "And tomorrow?").await;
+            let child = service
+                .fork_session_at(
+                    &source,
+                    SessionForkAtRequest {
+                        message_index: 2,
+                        running_behavior: TranscriptEditRunningBehavior::Reject,
+                        tool_access_policy: None,
+                        inherited_instructions: None,
+                    },
+                )
+                .await
+                .expect("fork the member's session")
+                .session_id;
+
+            let mut listed = service
+                .list(SessionQuery {
+                    labels: Some(labels(&[
+                        ("mob_id", "alpha"),
+                        ("agent_identity", "planner"),
+                    ])),
+                    ..Default::default()
+                })
+                .await
+                .expect("list the sessions under the member's labels");
+            // Newest first, as the attention is given.
+            listed.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|summary| &summary.session_id)
+                    .collect::<Vec<_>>(),
+                [&source],
+                "the sessions listed under the member's labels, newest first, are the source \
+                 alone: the fork child {child} is not among them"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_whole_blob()
+         {
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                whole_blob_stores(),
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork_head_canonical()
+         {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            the_newest_session_under_a_members_labels_is_still_the_source_after_its_fork(
+                head_canonical_stores(&directory),
+            )
+            .await;
+        }
+
+        /// A build that names an empty set of labels names none: the session
+        /// keeps the labels its document holds. No call of the service
+        /// clears a session's labels.
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let id = service
+                .create_session(create_with(Some(&named)))
+                .await
+                .expect("create a session with labels")
+                .session_id;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            service
+                .discard_live_session(&id)
+                .await
+                .expect("stop the live session");
+
+            let stored = service
+                .load_authoritative_session(&id)
+                .await
+                .expect("load the stored session")
+                .expect("the session is stored");
+            let mut resume = resume_request(stored);
+            resume.labels = Some(BTreeMap::new());
+            service
+                .create_session(resume)
+                .await
+                .expect("resume the session under an empty set of labels");
+            assert_answers(&service, &id, &named, "resumed under an empty set").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "And tomorrow?").await;
+            assert_answers(&service, &id, &named, "after a run of the resumed session").await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_whole_blob() {
+            an_empty_set_at_a_resume_keeps_the_documents_labels(whole_blob_stores()).await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_set_at_a_resume_keeps_the_documents_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            an_empty_set_at_a_resume_keeps_the_documents_labels(head_canonical_stores(&directory))
+                .await;
+        }
+
+        /// A build may carry an entry of its own under the labels key. Under
+        /// a create that names no labels it is the session's labels: the
+        /// builder writes it into the document, and the list, a filtered
+        /// list and the read answer it before and after a run.
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(stores: Stores) {
+            let service = service_over(&stores);
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let mut req = create_with(None);
+            req.build
+                .get_or_insert_with(Default::default)
+                .initial_metadata_entries
+                .insert(
+                    SESSION_LABELS_KEY.to_string(),
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            let id = service
+                .create_session(req)
+                .await
+                .expect("create a session whose build carries the entry")
+                .session_id;
+            assert_answers(&service, &id, &named, "created, before any run").await;
+            committed_content_turn(&service, stores.1.as_ref(), &id, "What is on the calendar?")
+                .await;
+            assert_answers(&service, &id, &named, "after a run").await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_whole_blob() {
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(whole_blob_stores())
+                .await;
+        }
+
+        #[tokio::test]
+        async fn a_builds_own_entry_under_the_labels_key_is_the_sessions_labels_head_canonical() {
+            let directory = tempfile::tempdir().expect("a directory for the store");
+            a_builds_own_entry_under_the_labels_key_is_the_sessions_labels(head_canonical_stores(
+                &directory,
+            ))
+            .await;
+        }
+
+        /// Every durable fork entry point commits a child without its
+        /// source's labels: the service's own forks (at a message, with a
+        /// replacement) and the forks made of a mob member's session (to a
+        /// target, at a turn boundary, under a planned identity). The source
+        /// keeps its labels. The source's document is given its labels
+        /// directly, so the row holds the fork alone.
+        #[tokio::test]
+        async fn every_fork_entry_commits_a_child_without_its_sources_labels() {
+            let (service, _store, runtime_store, source_id) = transcript_edit_fixture().await;
+            seed_fork_source_execution(
+                &service,
+                &runtime_store,
+                &source_id,
+                Some(populated_fork_source_build_state()),
+            )
+            .await;
+            let named = labels(&[("env", "test"), ("team", "infra")]);
+            let source = service
+                .load_authoritative_session_base(&source_id)
+                .await
+                .expect("load the source")
+                .expect("the source is stored");
+            let source = mutate_test_session(source, "labels", |source| {
+                source.set_metadata(
+                    SESSION_LABELS_KEY,
+                    serde_json::to_value(&named).expect("labels as a metadata entry"),
+                );
+            });
+            runtime_store
+                .commit_session_snapshot(
+                    &PersistentSessionService::<DummyBuilder>::runtime_id_for_session(&source_id),
+                    meerkat_runtime::store::SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&source)
+                            .expect("serialize the source")
+                            .into(),
+                    },
+                )
+                .await
+                .expect("commit the source with its labels");
+            let one_label = labels(&[("env", "test")]);
+            assert_eq!(
+                listed_labels(&service, &source_id, Some(&one_label))
+                    .await
+                    .as_ref(),
+                Some(&named),
+                "the source is listed under its labels before any fork"
+            );
+
+            for entry in ForkEntry::ALL {
+                let child = fork_through(&service, &source_id, entry)
+                    .await
+                    .unwrap_or_else(|error| panic!("{entry:?} forks: {error}"));
+                let stored_child = service
+                    .load_authoritative_session_base(&child)
+                    .await
+                    .expect("load the child")
+                    .expect("the child is committed");
+                assert!(
+                    !stored_child.metadata().contains_key(SESSION_LABELS_KEY),
+                    "{entry:?}: the child's document holds no labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, None).await,
+                    Some(BTreeMap::new()),
+                    "{entry:?}: the child is listed without its source's labels"
+                );
+                assert_eq!(
+                    listed_labels(&service, &child, Some(&one_label)).await,
+                    None,
+                    "{entry:?}: a filter on the source's labels does not return the child"
+                );
+                assert_eq!(
+                    listed_labels(&service, &source_id, Some(&one_label))
+                        .await
+                        .as_ref(),
+                    Some(&named),
+                    "{entry:?}: the source keeps its labels"
+                );
+            }
+        }
+
+        /// A create that names no labels, or an empty set, writes no labels
+        /// into the session's document.
+        #[tokio::test]
+        async fn a_create_that_names_no_labels_writes_none() {
+            let stores = whole_blob_stores();
+            let service = service_over(&stores);
+            for (named, what) in [
+                (None, "no labels"),
+                (Some(BTreeMap::new()), "an empty set of labels"),
+            ] {
+                let id = service
+                    .create_session(create_with(named.as_ref()))
+                    .await
+                    .expect("create a session")
+                    .session_id;
+                let stored = service
+                    .load_authoritative_session(&id)
+                    .await
+                    .expect("load the stored session")
+                    .expect("the session is stored");
+                assert!(
+                    !stored.metadata().contains_key(SESSION_LABELS_KEY),
+                    "a create that names {what} writes no labels key"
+                );
+                assert_eq!(
+                    listed_labels(&service, &id, None).await,
+                    Some(BTreeMap::new()),
+                    "a create that names {what} is listed without labels"
+                );
+            }
         }
     }
 }

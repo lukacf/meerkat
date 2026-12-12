@@ -13,6 +13,8 @@
 //! person whose rule gives the view of the second mob's agents and no
 //! send, and a person no rule names.
 
+use crate::test_state_directory::{close_mob_state, new_state_directory, shutdown_runtime};
+
 use super::*;
 
 /// The identity each of the two mobs has.
@@ -68,8 +70,7 @@ async fn runtime_with_identities(
     use crate::identity_first::{
         AgentAddressability, AgentIdentity, DurableAgentSpec, MutableRosterProvider,
     };
-    let state_dir = tempfile::tempdir_in(std::env::current_dir().expect("the working directory"))
-        .expect("a state directory");
+    let state_dir = new_state_directory().expect("a state directory");
     let roster = identities
         .into_iter()
         .map(|(name, labels)| DurableAgentSpec {
@@ -307,6 +308,20 @@ impl Door {
 /// be read.
 type HeldSends = Result<Vec<(String, Option<String>)>, String>;
 
+/// Whether `frame` is a send frame: the `user_input` frame a send wrote when
+/// it was reserved. Not every `user_input` frame of a member is one. Once a
+/// turn of the member committed an accepted send's message, the member's
+/// session history holds it, and a pass over that history stores it as a
+/// `user_input` frame of its own, from the session history, beside the
+/// send's frame. The console runs that pass on its own occasions (a sweep
+/// of the registration, a read of the member's frames once the newest
+/// frame from its history has aged), not at the send: a row that took every
+/// `user_input` frame for a send would count that frame or not by the
+/// moment it read.
+fn is_a_send_frame(frame: &ConsoleFrame) -> bool {
+    frame.kind == "user_input" && frame.source.kind == ConsoleFrameSourceKind::Send
+}
+
 /// The host of the rows: the launch mob and the second mob, each with a
 /// member [`SHARED_NAME`], the console's frame log, the console and the
 /// resolver its router carries.
@@ -316,6 +331,7 @@ struct TwoMobsOfOneName {
     aggregator: MetaConsoleAggregator,
     app: Router,
     resolver: crate::unified_runtime::MobResolver,
+    second_registration: uuid::Uuid,
     _state_dirs: Vec<tempfile::TempDir>,
 }
 
@@ -359,7 +375,7 @@ impl TwoMobsOfOneName {
             launch.console_events(),
             Arc::new(crate::console_aggregator::AllowAllConsoleVisibilityPolicy),
         );
-        aggregator
+        let second_registration = aggregator
             .register_mob_console_events(
                 second.mob_handle().mob_id(),
                 second.mob_runtime().clone(),
@@ -378,6 +394,7 @@ impl TwoMobsOfOneName {
             aggregator,
             app,
             resolver,
+            second_registration,
             _state_dirs: state_dirs,
         }
     }
@@ -400,7 +417,7 @@ impl TwoMobsOfOneName {
             .map(|page| {
                 page.frames
                     .into_iter()
-                    .filter(|frame| frame.kind == "user_input")
+                    .filter(is_a_send_frame)
                     .map(|frame| (frame.id, frame.mob_id.map(|mob| mob.to_string())))
                     .collect()
             })
@@ -472,13 +489,10 @@ impl TwoMobsOfOneName {
     async fn one_send_settled(&self, mob: Option<&str>) -> (Option<String>, String) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
-            let sends: Result<Vec<ConsoleFrame>, String> =
-                self.frames_of(mob).await.map(|frames| {
-                    frames
-                        .into_iter()
-                        .filter(|frame| frame.kind == "user_input")
-                        .collect()
-                });
+            let sends: Result<Vec<ConsoleFrame>, String> = self
+                .frames_of(mob)
+                .await
+                .map(|frames| frames.into_iter().filter(is_a_send_frame).collect());
             let (frame, status) = match sends.as_deref() {
                 Ok([send]) => (Some(send.id.clone()), send.status.as_str().to_string()),
                 Ok(sends) => (None, format!("{} send frames", sends.len())),
@@ -516,9 +530,34 @@ impl TwoMobsOfOneName {
     }
 
     async fn shut_down(self) {
-        drop(self.app);
-        self.launch.shutdown().await;
-        self.second.shutdown().await;
+        let released_launch =
+            shutdown_runtime(&self.launch, std::time::Duration::from_secs(20)).await;
+        let released_second =
+            shutdown_runtime(&self.second, std::time::Duration::from_secs(20)).await;
+        self.aggregator.unregister_runtime(LAUNCH_REGISTRATION);
+        self.aggregator
+            .end_mob_console_events(self.second.mob_handle().mob_id(), self.second_registration);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await
+        .expect("test console history tasks finish after unregistering");
+        let Self {
+            launch,
+            second,
+            aggregator,
+            app,
+            resolver,
+            second_registration: _,
+            _state_dirs,
+        } = self;
+        drop((launch, second, aggregator, app, resolver));
+        released_launch.wait().await;
+        released_second.wait().await;
+        for directory in _state_dirs {
+            close_mob_state(directory, std::time::Duration::from_secs(20)).await;
+        }
     }
 }
 
@@ -1554,7 +1593,7 @@ async fn a_steer_to_a_hosted_mobs_member_is_delivered_under_that_mob(door: Door)
         .map(|frames| {
             frames
                 .iter()
-                .filter(|held| held.kind == "user_input")
+                .filter(|held| is_a_send_frame(held))
                 .map(|held| (held.id.clone(), held.status.as_str().to_string()))
                 .collect()
         })

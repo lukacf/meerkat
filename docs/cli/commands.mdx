@@ -182,6 +182,24 @@ currently advertise the skill-discovery tool set. Use typed RPC/SDK preload
 fields when a host must address a source UUID directly.
 </Warning>
 
+A `--skill` name that no builtin skill has does not stop the run. The session
+starts without that skill, the run goes on and exits 0, and from 0.9.23 the
+command says on stderr which skill it left out, with one of two lines for
+each skill:
+
+- A run that streams (`--stream`, or the text output on a terminal, which
+  streams by default) shows the stream's own line, after a warning sign:
+  `skill failed: <source-uuid>/<name>: <reason>`.
+- A run that does not stream (`--no-stream`, or a stdout that is not a
+  terminal) prints, after the run:
+  `Warning: preloaded skill <source-uuid>/<name> was left out, the run went on without it: <reason>`.
+
+With `--output json` the printed answer carries the member
+`skill_resolution_failures`, with or without `--stream`, and the second line
+is not printed. `rkat run --resume` reports a skill its rebuilt session leaves
+out in the same way. See
+[A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+
 ### Tool presets
 
 `rkat` uses presets instead of many enable/disable booleans.
@@ -208,9 +226,9 @@ the preset does not globally deny their use.
 A realm's schedules are delivered by a schedule host. An `rkat run` whose mob
 tools are on (`--tools full`, or `tools.mob_enabled` in the realm's config)
 starts one for the realm, for as long as the command runs. A run without the
-mob tools and `rkat resume` start none: a schedule that falls due while only
-such a command runs is not delivered by it. The servers (`rkat-rpc`,
-`rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
+mob tools and a resumed run (`rkat run --resume`) start none: a schedule that
+falls due while only such a command runs is not delivered by it. The servers
+(`rkat-rpc`, `rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
 
 While such a run's schedule host is up, a fire for a session target
 (`exact_session`, `resumable_session`) is delivered:
@@ -218,12 +236,13 @@ While such a run's schedule host is up, a fire for a session target
 - into the run's own session, when that session is the target: the run's live
   session takes the scheduled input, and no second live copy of it is built;
 - into any other stored session of the realm, by making it live in this
-  process. The session is composed as `rkat resume <id>` composes it with no
-  flag: its stored tool flags, the realm's MCP servers and mob tools, its
-  bindings. Nothing is added to the session but the scheduled input. As with
-  `rkat resume` without `--wait-for-mcp`, the scheduled turn can start before
-  the realm's MCP servers have connected. The session stays
-  live until the process ends, and a later fire for it is delivered into it.
+  process. The session is composed as `rkat run --resume <id>` composes it
+  with no other flag: its stored tool flags, the realm's MCP servers and mob
+  tools, its bindings. Nothing is added to the session but the scheduled
+  input. As with `rkat run --resume` without `--wait-for-mcp`, the scheduled
+  turn can start before the realm's MCP servers have connected. The session
+  stays live until the process ends, and a later fire for it is delivered
+  into it.
 
 Before the host loads or builds anything for a stored session, it takes the
 realm's hosting claim for it: an OS lock per session, held by the process
@@ -294,11 +313,11 @@ While such a run's schedule host is up:
   reads as `undeliverable` and is not delivered.
 
 The limit of `rkat` as a wait host: only such a run hosts waits. A run
-without the mob tools, `rkat resume` and the other commands lend no timer and
-deliver no wake, and a run's host ends with the run. A wait is not lost by
-that: its record and its owed wakes are in the realm's store, and the next
-host that serves the store (a later run with the mob tools, or a server on
-the realm) takes them up as the
+without the mob tools, a resumed run (`rkat run --resume`) and the other
+commands lend no timer and deliver no wake, and a run's host ends with the
+run. A wait is not lost by that: its record and its owed wakes are in the
+realm's store, and the next host that serves the store (a later run with the
+mob tools, or a server on the realm) takes them up as the
 [reference](/reference/workgraph-reference#waits) describes.
 
 Three stated limits of what `rkat` says about a stored session it never
@@ -493,6 +512,9 @@ Relative aliases and short-handle lookup require `session-store` support.
 Quote tilde aliases so the shell does not expand them.
 
 Resume supports the same stdin model as `run`, plus per-turn tool overlays and provider params.
+
+`--label <KEY=VALUE>` on a resume replaces the session's stored labels with the
+labels named (the whole set, not a merge). A resume without `--label` keeps them.
 
 Self-hosted aliases work the same way:
 
@@ -1031,7 +1053,7 @@ rkat mob revoke-grant <MOB_ID> <PRINCIPAL> [--scope <SCOPE>...]
 rkat mob grants <MOB_ID> [--json]
 rkat mob respawn <MOB_ID> <AGENT_IDENTITY> [--initial-message <MESSAGE>]
 rkat mob wait-kickoff <MOB_ID> [--member <AGENT_IDENTITY>...] [--timeout-ms <MS>] [--json]
-rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
+rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--member-work-orders] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
 rkat mob bind-host <MOB_ID> --descriptor <DESCRIPTOR.json>
 rkat mob revoke-host <MOB_ID> <HOST_ID>
 rkat mob hosts <MOB_ID> [--json]
@@ -1056,6 +1078,20 @@ Multi-host notes:
   Pairing is accepted only on an IP loopback listener because it returns the
   one-time binding descriptor over the plaintext comms transport. Use the 0600
   descriptor out-of-band for remote hosts, or tunnel a loopback listener.
+- `--member-work-orders` makes the host declare the `member_work_orders`
+  capability in its capability record. It is off unless given, no
+  `[mob_host]` key sets it, and a host started without it answers as before.
+  The mob admits a placed member that requires member work orders only on a
+  host that declares them, and that host must go on declaring them while the
+  member is placed there: a bind, a supervisor rotation or a status poll that
+  finds the declaration gone names `member_work_orders` as the missing
+  capability. Retire such members before starting the host without the flag.
+  Before the host goes back to an earlier release, start it once on this
+  release without the flag and bind it anew (`rkat mob revoke-host`, then
+  `rkat mob bind-host`) or rotate the supervisor, so that its stored binding
+  record no longer names the declaration: a 0.9.22 `rkat mob host` reads
+  every stored binding record when it starts and stops on one it cannot
+  read.
 - `rkat mob bind-host` consumes the descriptor JSON written by
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability

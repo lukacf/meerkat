@@ -156,6 +156,7 @@ contains dots), it runs as a model id with no catalog row, without the
 | `gpt-6.1-sol` | S | 1.05M (922K input) / 128K | low..max |
 | `gpt-6.1-terra` | S | 1.05M (922K input) / 128K | none..max |
 | `gpt-6.2-astra`, `gpt-6.2-sol` | S | 1.05M (922K input) / 128K | low..max |
+| `gpt-6.3-astra` (0.9.23) | R | 1.05M (922K input) / 128K | low..max |
 | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6` (GPT-5.6 Sol) | S | 1.05M / 128K | none..max |
 | `gpt-5.5`, `gpt-5.5-pro` | R | 1.05M / 128K | none..xhigh |
 | `gpt-5.4` | S | 1.05M / 128K | none..xhigh |
@@ -202,9 +203,10 @@ that route (`unsupported_level` with the levels the entry states among
 `supported_levels_unavailable` when the entry states none or the account's
 list is not loaded). A turn reasoning preference of `xhigh` is applied on
 the same two routes and recorded as not applied elsewhere. A turn that
-prefers `xhigh` and falls back to `gemini-4-hydrogen` sends the retry itself
-without it; the requests that follow on the target, in the same turn and in
-later ones, are judged on the target's own route. On `gemini-4-neon` Meerkat
+prefers `xhigh` and falls back to `gemini-4-hydrogen` is judged on the
+target's own route from the retry itself on: on those two routes the retry
+carries `xhigh`, and the requests that follow on the target, in the same
+turn and in later ones, are judged the same way. On `gemini-4-neon` Meerkat
 does not send it: `xhigh` is refused as
 `unsupported_level` (`supported`: `low`, `medium`, `high`). The Gemini
 `provider_tag` has no `xhigh` for any model, so the level is chosen with
@@ -438,6 +440,8 @@ run with `rkat run --no-web-search`, or in config with
   `gpt-image-2.6-sunburst` (default since 0.9.11), `gpt-image-2.6-flare`,
   `gpt-image-2` (the default before 0.9.11; select it by model to keep it);
   Gemini `gemini-nano-banana-2.1` (default since 0.9.1),
+  `gemini-nano-banana-3` (used only when a request names it; Google offers
+  it on the paid tier of the Gemini API only),
   `gemini-3.1-flash-image-preview` (the 0.9.0 default; select it by model to
   keep it), `gemini-3-pro-image-preview`, `gemini-2.5-flash-image`.
 

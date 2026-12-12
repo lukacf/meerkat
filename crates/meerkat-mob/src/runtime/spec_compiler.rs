@@ -210,6 +210,12 @@ pub(crate) struct CompileMemberSpecParams<'a> {
     /// The spawn request's operator authority ceiling. `None` compiles the
     /// default operator authority exactly as before ceilings existed.
     pub operator_authority_ceiling: Option<&'a super::MemberOperatorAuthorityCeiling>,
+    /// The controlling host gives this placed member the work order tools:
+    /// its builder names the member's role profile for them
+    /// (`MobBuilder::with_placed_member_work_order_tools`), or the role's
+    /// profile sets its `placed_work_orders` key. `false` compiles the spec
+    /// exactly as before the tools existed.
+    pub work_orders: bool,
 }
 
 /// Inputs for compiling the sole durable, authority-free member material.
@@ -684,6 +690,7 @@ pub(crate) async fn compile_portable_member_spec(
         base_prompt,
         non_portable_disabled,
         operator_authority_ceiling,
+        work_orders,
     } = params;
 
     // A ceiling whose narrowing could not hold is refused before anything is
@@ -846,6 +853,7 @@ pub(crate) async fn compile_portable_member_spec(
             tool_category_overrides,
             application_tool_policy: application_tool_policy.clone(),
             mob_tool_authority_context,
+            work_orders,
             auth_binding,
             budget_limits,
             runtime_mode,
@@ -980,6 +988,7 @@ mod tests {
             base_prompt: base,
             non_portable_disabled: Vec::new(),
             operator_authority_ceiling: None,
+            work_orders: false,
         }
     }
 

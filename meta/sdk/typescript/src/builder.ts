@@ -402,6 +402,7 @@ export class MetaBuilder {
    * ```ts
    * import { eventLog } from "@rkat/meta-sdk";
    * Meta.builder().eventLog(eventLog.memory({ batchSize: 64 }));
+   * Meta.builder().eventLog(eventLog.memory({ maxEvents: 20_000 }));
    * Meta.builder().eventLog(eventLog.nullStore());
    * ```
    *
@@ -410,6 +411,14 @@ export class MetaBuilder {
    * dropped) and rejects anything else at startup. Without this call no
    * events are ingested at all. The legacy raw form
    * `eventLog({ storage: ..., batch_size: ... })` keeps working.
+   *
+   * The memory store keeps its newest events within `maxEvents` events and
+   * `maxBytes` bytes; a limit that is not named has the gateway's default,
+   * and `unbounded: true` keeps every event. A launch that names one of the
+   * three (in the raw form: `max_events`, `max_bytes`, `unbounded`) is
+   * refused with `CapabilityUnavailableError`, once `meta/init` has settled,
+   * by a gateway without the `event_log_retention` feature capability: such
+   * a gateway would ignore the key and keep every event.
    */
   eventLog(
     options: { toDict(): Record<string, unknown> } | { storage: unknown; [key: string]: unknown },
@@ -551,9 +560,13 @@ export class MetaBuilder {
    * The same root is the user-global convention root of the agents the
    * gateway builds, which Meerkat consults when it resolves skill
    * repositories. Pass an absolute path: the gateway takes the path as it is
-   * given and does not check that the directory exists. Opt-in: without this
-   * call the gateway keeps the per-user default as before. Mirrors the Python
-   * builder's `session_identity_config_root(path)` and the Rust builder's
+   * given and does not check that the directory exists. A relative path is
+   * not refused: it resolves against the working directory of the gateway
+   * process, which is this host's own when the SDK starts the gateway, so a
+   * host started from another directory looks for the key pairs in another
+   * place. Opt-in: without this call the gateway keeps the per-user default
+   * as before. Mirrors the Python builder's
+   * `session_identity_config_root(path)` and the Rust builder's
    * `session_identity_config_root`.
    */
   sessionIdentityConfigRoot(rootPath: string): this {

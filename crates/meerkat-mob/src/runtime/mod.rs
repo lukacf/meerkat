@@ -374,6 +374,8 @@ pub use member_operator_ceiling::MemberOperatorAuthorityCeiling;
 pub(crate) mod member_operator_forwarder;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub mod member_upcall;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub(crate) mod member_work_order_upcall;
 mod mob_member_lifecycle_projection;
 mod mob_runtime_bridge_authority;
 mod mobpack_execution;
@@ -620,8 +622,8 @@ pub use identity_entry::{
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
     IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
     MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
-    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
-    UnseatedEntryCounts, WorkerMember,
+    MemberWakeRetryableKind, MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember,
+    UnseatedEntryCause, UnseatedEntryCounts, WorkerMember,
 };
 pub use identity_local_services::{
     IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,

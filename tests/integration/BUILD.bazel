@@ -176,9 +176,12 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:live_smoke_browser_fixtures",
         "//:repo_governance_files",
+        "//:scripts/buildbuddy-bazel-poc",
+        "//:scripts/run-build-backend-lane",
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//crates/meerkat-authorization:cargo_manifest",
@@ -634,6 +637,7 @@ rust_test(
         "tests/e2e_fast/assistant_message_identity.rs",
         "tests/e2e_fast/cross_host_live_member.rs",
         "tests/e2e_fast/durable_in_turn_steer.rs",
+        "tests/e2e_fast/host_created_mob_places_member.rs",
         "tests/e2e_fast/mixed_temporary_council.rs",
         "tests/e2e_fast/mob_fork_off_build_parity.rs",
         "tests/e2e_fast/mob_fork_off_detached.rs",
@@ -1094,6 +1098,8 @@ rust_test(
         "//:workspace_cargo_manifests",
         "//:workspace_metadata",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+        "//:reader_dir_tests_live_smoke_browser",
+        "//:tests/live_smoke/browser/harness/gpt-live-peer-e2e.mjs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1189,6 +1195,8 @@ rust_test(
         "//crates/meerkat:package_runfiles",
         "//tests/integration:cargo_manifest",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
+        "//:reader_dir_tests_live_smoke_browser",
+        "//:tests/live_smoke/browser/harness/gpt-live-peer-e2e.mjs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1605,6 +1613,7 @@ rust_test(
     ],
     data = [
         ":package_runfiles",
+        "//:reader_dir_ci",
         "//connect/crates/meerkat-connect:package_runfiles",
         "//connect/crates/meerkat-toolkit:package_runfiles",
         "//connect/crates/toolkit-catalog:package_runfiles",
@@ -1668,6 +1677,7 @@ rust_test(
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
         "//tests/fixtures/mcp-test-server:mcp_test_server_bin",
         "//:workspace_rust_sources",
+        "//:workspace_runfiles",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",

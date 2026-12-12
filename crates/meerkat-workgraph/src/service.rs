@@ -726,6 +726,27 @@ impl WorkGraphService {
             Some(member) => member,
             None => WorkOwnerKey::session(session_id.to_string())?,
         };
+        self.for_caller_in_session(caller, session_id).await
+    }
+
+    /// A copy of this service bound to `caller` for a call dispatched in the
+    /// session `session_id`, where the host itself states whose call it is:
+    /// [`Self::for_caller`], with the session held as the session of the
+    /// call, as [`Self::for_session_caller`] holds it. Nothing is asked of
+    /// the installed resolver ([`Self::with_attention_realm_resolver`]) and
+    /// no session is read.
+    ///
+    /// Host code only. `caller` is the host's own fact about the agent the
+    /// call is dispatched for, never a value read from a request: a tool
+    /// surface a host built for one agent states it
+    /// ([`crate::WorkGraphToolSurface::with_caller`]). The copy is what
+    /// [`Self::for_session_caller`] answers for a session whose resolved
+    /// caller is `caller`.
+    pub async fn for_caller_in_session(
+        &self,
+        caller: WorkOwnerKey,
+        session_id: &SessionId,
+    ) -> Result<Self, WorkGraphError> {
         let mut bound = self.for_caller(caller).await?;
         bound.call_session = Some(session_id.clone());
         Ok(bound)
@@ -7126,6 +7147,69 @@ mod tests {
             Some(&session),
             "and the copy holds the session of the call"
         );
+    }
+
+    /// The host's fact for a session cannot be had, and how often it was
+    /// asked for.
+    struct NoAnswerFor(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl super::AttentionTargetRealmResolver for NoAnswerFor {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<WorkOwnerKey>, crate::WorkGraphError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(crate::WorkGraphError::Store(
+                "the host cannot say whose session this is".to_string(),
+            ))
+        }
+    }
+
+    /// A HOST THAT STATES WHOSE CALL IT IS GETS THE COPY THE RESOLVER'S
+    /// ANSWER WOULD HAVE MADE, AND THE RESOLVER IS NOT ASKED. The copy is
+    /// bound to the stated caller and holds the session of the call; the
+    /// value it was made from is left as it was. The resolver of this row
+    /// cannot answer: the resolved copy for the same session is refused, and
+    /// the stated one is made all the same.
+    #[tokio::test]
+    async fn a_stated_caller_in_a_session_is_bound_without_the_resolver() {
+        let key = WorkOwnerKey::agent("mob/rows/agent/caller").expect("a member's key");
+        let session = meerkat_core::SessionId::new();
+        let no_answer = Arc::new(NoAnswerFor(std::sync::atomic::AtomicUsize::new(0)));
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()))
+            .with_attention_realm_resolver(no_answer.clone());
+
+        let stated = service
+            .for_caller_in_session(key.clone(), &session)
+            .await
+            .expect("the copy for the stated caller");
+        assert_eq!(stated.caller(), Some(&key));
+        assert_eq!(stated.call_session.as_ref(), Some(&session));
+        assert_eq!(
+            service.call_session, None,
+            "the value the copy was made from is left as it was"
+        );
+        assert_eq!(
+            no_answer.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the resolver is not asked where the host states the caller"
+        );
+        assert!(
+            service.for_session_caller(&session).await.is_err(),
+            "the resolved copy for the same session is refused: the resolver cannot answer"
+        );
+        assert_eq!(no_answer.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Where the resolver gives the session to that member, the resolved
+        // copy is the stated one: the same caller, the same session.
+        let resolved = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()))
+            .with_attention_realm_resolver(Arc::new(EverySessionOf(key.clone())))
+            .for_session_caller(&session)
+            .await
+            .expect("the copy for the call");
+        assert_eq!(resolved.caller(), stated.caller());
+        assert_eq!(resolved.call_session, stated.call_session);
     }
 
     #[test]

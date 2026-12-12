@@ -35,6 +35,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
 - `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
+- `placed-spawn-member-work-orders` — a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices
@@ -1068,6 +1069,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `BeginSpawnExecDeniedMissingCapabilityMcp`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
 - `BeginSpawnExecDeniedOwnerBridgeAbsent`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -1348,15 +1352,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ReconcileRunning`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `ReconcileStopped`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileCompleted`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ObserveRuntimeReady`
@@ -7004,6 +6999,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ExplicitResumeMemberOperationOwnerEnded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `SpawnMemberWorkOrdersNotDeclared`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
 
 ### Invariants
 - `stopped_mob_holds_member_run_starts`
@@ -7108,6 +7106,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `host_capability_maps_cover_bound_hosts`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `placed_members_with_work_orders_are_placed`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
 - `remote_committed_members_have_peer_endpoints`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7316,6 +7317,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `destroyed_mob_holds_no_member_lifecycle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `wake_retrying_members_are_dormant_or_waking`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `custody_unrestored_members_are_seated`

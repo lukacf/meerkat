@@ -43,11 +43,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::mob_handle_runtime::DelegateIdleRetireOverride;
 use crate::runtime::{
-    IdentityRotationIntent, IdentityToolRecord, LifecycleEffectFailure, LifecycleEffectIntent,
-    LifecycleEffectKind, LifecycleIntentKey, LifecycleIntentSlot, LifecycleProjectionCursor,
-    MemberIdleRetireOverrideRecord, MetadataStoreError, MobRecordsRelease, PersistentMetadataStore,
-    RecordRetention, decode_identity_record, encode_identity_record,
-    lifecycle_effect_failure_order,
+    CompactionFloorRecord, IdentityRotationIntent, IdentityToolRecord, LifecycleEffectFailure,
+    LifecycleEffectIntent, LifecycleEffectKind, LifecycleIntentKey, LifecycleIntentSlot,
+    LifecycleProjectionCursor, MemberIdleRetireOverrideRecord, MetadataStoreError,
+    MobRecordsRelease, PersistentMetadataStore, RecordRetention, decode_identity_record,
+    encode_identity_record, lifecycle_effect_failure_order,
 };
 
 /// Meta's record family on a host store realm: one record scope per
@@ -74,6 +74,7 @@ const CURSOR_PREFIX: &str = "cursor/";
 const IDLE_PREFIX: &str = "idle/";
 const TOOLS_PREFIX: &str = "tools/";
 const ROTATION_PREFIX: &str = "rotation/";
+const COMPACTION_FLOOR_PREFIX: &str = "floor/";
 const LIFECYCLE_PREFIX: &str = "lifecycle/";
 const EFFECT_PREFIX: &str = "effect/";
 const FAILURE_PREFIX: &str = "failure/";
@@ -120,6 +121,16 @@ fn identity_tools_key(mob_id: &str, identity: &str) -> String {
 /// every rotation intent of the mob.
 fn identity_rotation_key(mob_id: &str, identity: &str) -> String {
     format!("{ROTATION_PREFIX}{}:{mob_id}{identity}", mob_id.len())
+}
+
+/// An identity's compaction floor record, injective over (mob id, identity)
+/// as [`idle_key`] is; with an empty identity, the prefix of every
+/// compaction floor record of the mob.
+fn compaction_floor_key(mob_id: &str, identity: &str) -> String {
+    format!(
+        "{COMPACTION_FLOOR_PREFIX}{}:{mob_id}{identity}",
+        mob_id.len()
+    )
 }
 
 /// A mob's lifecycle projection cursor.
@@ -938,6 +949,53 @@ impl PersistentMetadataStore for SpiMetadataStore {
             .map_err(io_error)
     }
 
+    /// A document of the host store realm: as durable as the realm.
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        let key = compaction_floor_key(&record.mob_id, &record.identity);
+        let document = encode_identity_record(record)?.into_bytes();
+        self.documents
+            .write(&key, Some(document))
+            .await
+            .map_err(io_error)?;
+        Ok(Some(RecordRetention::Durable))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        self.documents
+            .write(&compaction_floor_key(mob_id, identity), None)
+            .await
+            .map_err(io_error)
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        let mut records = Vec::new();
+        for key in self
+            .documents
+            .keys_with_prefix(&compaction_floor_key(mob_id, ""))
+        {
+            let Some(bytes) = self.documents.read(&key).await.map_err(io_error)? else {
+                continue;
+            };
+            let record: CompactionFloorRecord = decode_identity_record(&bytes)?;
+            // The key prefix carries the mob id's length, so it names
+            // exactly this mob's records.
+            if record.mob_id == mob_id {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
     /// Written through, never coalesced: the cursor says which lifecycle
     /// side effects ran, so it lands before this answers.
     async fn lifecycle_projection_cursor(
@@ -1107,6 +1165,7 @@ impl PersistentMetadataStore for SpiMetadataStore {
             idle_key(mob_id, ""),
             identity_tools_key(mob_id, ""),
             identity_rotation_key(mob_id, ""),
+            compaction_floor_key(mob_id, ""),
             lifecycle_effect_prefix(mob_id),
             lifecycle_failure_prefix(mob_id),
             lifecycle_harvest_failure_prefix(mob_id),

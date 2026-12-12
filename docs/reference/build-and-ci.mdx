@@ -252,10 +252,60 @@ refresh command to these cases.
 | `make e2e-system` | Local real-resource scenarios. |
 | `make e2e-live` | Targeted live-provider checks when credentials are configured. |
 | `make e2e-smoke` | Compound live-provider smoke scenarios. |
+| `make e2e-models` | Each row of the model catalog against its provider when credentials are configured; `MEERKAT_E2E_MODELS_ROWS` narrows a run to named rows. |
 
 The canonical e2e lane taxonomy lives in
 `tests/integration/src/e2e_lanes.rs`. Scripts and BuildBuddy targets route to
 that taxonomy rather than inventing separate lane names.
+
+### Per-model lane and the Live gate's row job
+
+`make e2e-models` (`./scripts/repo-cargo e2e-models`,
+`tests/integration/tests/e2e_models_lane.rs`) walks the model catalog and
+exercises each row against its provider: a chat roundtrip, every advertised
+effort level and every advertised thinking mode. A row whose provider key is
+not in the environment is skipped with a `SKIP` line. The lane is ignored by
+default, and no required check runs it.
+
+`MEERKAT_E2E_MODELS_ROWS` narrows a run to the rows it names, as a
+comma-separated list of `<provider>:<model id>`. The list must name at least
+one row, and only rows of the catalog: an empty or malformed list is an error
+and never means every row. Over named rows the chat roundtrip sends each row
+one request and prints one line per row,
+`SENT model=<id> provider=<provider> result=passed` or `result=failed` for a
+row it sent and `NOT SENT model=<id> provider=<provider> reason=<why>` for a
+row it did not. A row whose own `realtime` fact is true is never sent. That
+run fails when a named row failed, when a named row other than a realtime row
+could not be sent, and when nothing was sent. This command sends one request
+to one row and shows its line (the `e2e-models` alias hides the output of a
+test that passes):
+
+```bash
+MEERKAT_E2E_MODELS_ROWS=openai:gpt-5.5 ./scripts/repo-cargo nextest run \
+  -p meerkat-integration-tests --test e2e_models_lane --run-ignored ignored-only \
+  -E 'test(=chat_roundtrip_all_models)' --no-capture
+```
+
+The Live gate (`.github/workflows/live-gate.yml`) runs the lane this way on
+pull requests, in two jobs beside its scenarios:
+
+- `Catalog rows changed` is given no secret. It reads which rows of the
+  capability table the change adds, changes or removes
+  (`scripts/catalog-rows-changed`; a renamed row is one removed row and one
+  added row) and names them in its summary.
+- `Catalog row live requests` starts only when the change adds or changes an
+  OpenAI row that states `realtime: false`. It builds the lane with Cargo on
+  a hosted runner, runs the lane's own rows on its row list without a key,
+  and then sends each of those rows one request, once and with no retry. The
+  provider key is given to that one step.
+
+The second check is green only when every row it answers for was sent once
+and passed (`scripts/catalog-rows-verdict` reads the lane's lines). A row
+that failed or could not be sent, a failed build and a timeout are red, and
+the check is never green with nothing sent. A row of another provider, a
+realtime row and a removed row get no request there: the first job's summary
+names them as rows without hosted proof. Neither check is required for a
+merge.
 
 ### Public Live real-audio smoke
 
@@ -534,7 +584,8 @@ pinned digests, the module that defines the errors an install raises, the
 package manifest, the two test files and the helper they import), the shared
 archives, the release's packing script or archive check, or the workflow
 itself, and on manual dispatch; a row of the digest stamp test holds that
-list to what the rows read and nothing wider. It uses GitHub-hosted runners,
+list: the files the two installers are written in and the rows' own files,
+not every module the packages import. It uses GitHub-hosted runners,
 a read-only token and no secret. The
 SDK lane of `ci.yml` runs both suites on Linux only, and the zip archive, the
 rename into the cache and the removal of the staging directory differ on the

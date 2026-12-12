@@ -1035,7 +1035,10 @@ tool arguments. Without manage scope over the mob, the forker can still:
   its realm is reopened, so checking again will not bring the preview back
   before then, and that `status` and `progress.run_state` are current;
   `not_observed_while_retiring` says the member is retiring and its session
-  was not read;
+  was not read. A member placed on another host is the exception: its
+  session is never read for a status, so its preview is absent and its
+  token count is 0, and no `preview_unavailable` says so (see
+  [Multi-Host Placement](/guides/mobs#multi-host-placement));
 - read what any of its descendants was sent with `mob_member_inbox` (see
   [What a member was sent](#what-a-member-was-sent));
 - read how loaded any of its descendants is with `mob_member_load` (see

@@ -194,6 +194,10 @@ yours.
 
 To offer to a person, name their owner key in place of the member:
 `"acceptor": {"kind": "local", "key": {"kind": "principal", "id": "dana@example.test"}}`.
+An agent key that holds a member's name alone
+(`{"kind": "agent", "id": "intake"}`), the key a member writes as the owner
+of an item it claims as itself, names the member of the request's mob with
+that name, as `member` does.
 
 A member that is private to a person takes no work order: it is built
 without the WorkGraph tools and could decide nothing. An offer to one is

@@ -177,6 +177,7 @@ class MetaBuilder:
 
             from meerkat_meta.config import event_log
             Meta.builder().event_log(event_log.memory(batch_size=64))
+            Meta.builder().event_log(event_log.memory(max_events=20_000))
             Meta.builder().event_log(event_log.null())
 
         The gateway accepts only the declared ephemeral storage kinds
@@ -184,13 +185,23 @@ class MetaBuilder:
         events dropped) and rejects anything else at startup. Without this
         call no events are ingested at all.
 
+        The memory store keeps its newest events within ``max_events``
+        events and ``max_bytes`` bytes; a limit that is not named has the
+        gateway's default, and ``unbounded=True`` keeps every event. A
+        launch that names one of the three is refused with
+        :class:`CapabilityUnavailableError`, once ``meta/init`` has
+        settled, by a gateway without the ``event_log_retention`` feature
+        capability: such a gateway would ignore the key and keep every
+        event.
+
         Args:
             config: A typed config (``event_log.memory()`` / ``event_log.null()``)
                 or a raw wire dict.
             storage: Legacy keyword form: an EventLogStore implementation or
                 a storage string; mutually exclusive with ``config``.
             **kwargs: Additional wire fields for the keyword form
-                (batch_size, flush_interval_ms, filter).
+                (batch_size, flush_interval_ms, max_events, max_bytes,
+                unbounded, filter).
         """
         if config is not None and storage is not None:
             raise ValueError("event_log accepts either config or storage=..., not both")
@@ -408,10 +419,14 @@ class MetaBuilder:
         The same root is the user-global convention root of the agents the
         gateway builds, which Meerkat consults when it resolves skill
         repositories. Pass an absolute path: the gateway takes the path as it
-        is given and does not check that the directory exists. Opt-in:
-        without this call the gateway keeps the per-user default as before.
-        Mirrors the TypeScript builder's ``sessionIdentityConfigRoot`` and
-        the Rust builder's ``session_identity_config_root``.
+        is given and does not check that the directory exists. A relative
+        path is not refused: it resolves against the working directory of
+        the gateway process, which is this host's own when the SDK starts
+        the gateway, so a host started from another directory looks for the
+        key pairs in another place. Opt-in: without this call the gateway
+        keeps the per-user default as before. Mirrors the TypeScript
+        builder's ``sessionIdentityConfigRoot`` and the Rust builder's
+        ``session_identity_config_root``.
         """
         text = str(path)
         if not text.strip():

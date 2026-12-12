@@ -61,8 +61,11 @@
 //! resident until the runtime is archived.
 //! Resident memory is therefore bounded by the bodies of the runtimes
 //! opened since the process started and not archived since, plus every
-//! runtime's pinned head entries. The store's obligation scan asks the same
-//! predicate as the boot and answers from memory, with no host read.
+//! runtime's pinned head entries, plus a view of the status of each runtime
+//! that a read or a call has named since the process started (see "Reads
+//! during a save"). The store's obligation scan asks
+//! the same predicate as the boot and answers from memory, with no host
+//! read.
 //!
 //! The boot reads the runtimes up to 16 at once (the head entries a runtime
 //! keeps as chunks, and the bodies it loads at boot); one runtime's reads
@@ -85,6 +88,71 @@
 //! call that saves segmented session documents whole does, so that no row
 //! that carried a segment stays on the host.
 //!
+//! # Reads during a save
+//!
+//! A save changes memory first and holds its runtime's scope until its
+//! batch settled, so memory is provisional meanwhile and a reader must not
+//! be told it. For the store reads a read of one session makes, the runtime
+//! adapter therefore keeps a committed view per runtime: the answers memory
+//! gave for those reads when the adapter last held the scope with no change
+//! of memory in flight. The reads answer from it without the store's gate
+//! and without the scope, so they wait for no save.
+//!
+//! A view has two parts. The session's status (its catalog entry, its
+//! lifecycle record and what the record observes) is what memory holds of
+//! every runtime, loaded or not: every view has it. The answers that need
+//! the runtime's body (the two authorities, the resume observation, the
+//! committed document) are in a view only once the body is in memory; a view
+//! published while the body is on the host has no such part, and a read of
+//! the body does not answer from it.
+//!
+//! A runtime has no view until something asks about it: the open builds
+//! none. A read that finds no view takes the runtime's scope when it is
+//! free, by a try that joins no queue and takes no share of the gate,
+//! publishes what memory holds of the runtime and answers from that; the
+//! host is asked nothing. The id a read names gets a view whether or not it
+//! names a runtime: for an id that names none, the view holds what the
+//! status reads answer while there is none.
+//!
+//! A call publishes the status of a runtime as soon as it has taken its
+//! scope, before it waits for anything else (another scope, the host),
+//! publishes the full view once it has loaded the body and before it
+//! changes anything, and publishes the view again once its batch landed,
+//! before it lets the scope go. A read the view cannot answer waits for the
+//! scope while it listens for the next published view. A read that found
+//! the scope just taken answers at that call's publish, and only memory's
+//! own reads come before it. A read of a body that is being loaded answers
+//! when the load ends, not when the save that loaded it has settled.
+//!
+//! So a read of a runtime's status never waits for a call that has the
+//! runtime's scope, on one condition that every function taking a scope has
+//! to keep: it publishes the status of a runtime it takes before it waits
+//! for anything, or it holds the scope for no wait at all. A row of the
+//! adapter's tests names the functions that take a scope, and fails when
+//! another one does.
+//!
+//! The view is the committed state because the realm, which owns the slot,
+//! takes it out wherever a scope's committed state changes or stops being
+//! known: at every adopted batch (a delete included), at every poison and
+//! at a quarantine; the adapter takes it out before a body leaves memory. A
+//! realm that loses its fence takes every view out, and publishes none
+//! after that. A view is published only for a usable scope, a realm that
+//! lost its fence refuses before the view is asked, and a runtime without a
+//! view is read under its scope's lock. So a path that changes a scope and
+//! publishes nothing leaves the runtime without a view, never with a stale
+//! one. A scope that refuses its calls has no view: a read of it answers the
+//! scope's refusal, under the scope's lock when the scope is free and from
+//! the realm's record of the scope when a call has it. A read that is
+//! waiting when the scope, or the realm, starts to refuse is woken and
+//! answers that refusal. The view holds no copy of the session's document:
+//! it shares the allocation memory holds.
+//!
+//! A step that changes what memory or the host holds for a runtime scope
+//! must run under that scope's lock; where the scope can be usable at that
+//! moment it takes the view out first (`SpiRealm::withdraw_committed_view`),
+//! and where it leaves the scope usable it publishes the view again before
+//! it lets the scope go.
+//!
 //! # Limits of this adapter
 //!
 //! - OAuth login flow snapshots are process-local: the three snapshot
@@ -104,9 +172,12 @@
 //!   scope's rows until its next checkpoint, which writes every live segment
 //!   again, so a load can read several times the document.
 //! - A call that names a runtime waits for that runtime's scope, and a save
-//!   holds the scope until its batch settled: a read of a session's state
-//!   queues behind the save in flight, whatever the layout. With segmented
-//!   documents that save is one small batch.
+//!   holds the scope until its batch settled, whatever the layout. The reads
+//!   of one session's committed state do not wait for it (see "Reads during a
+//!   save"). A read that answers for every runtime still waits for the
+//!   saves in flight, and so does a read with an argument of its own (one
+//!   input's state, one receipt). With segmented documents a save is one
+//!   small batch.
 
 #![cfg(not(target_arch = "wasm32"))]
 

@@ -1812,7 +1812,11 @@ const PACKAGE_TEST_FEATURES: &[(&str, &[&str])] = &[
     ),
     (
         "meerkat-machine-kernels",
-        &["test-oracle", "transition-exclusivity-checks"],
+        &[
+            "test-oracle",
+            "transition-exclusivity-checks",
+            "typed-records",
+        ],
     ),
     ("meerkat-machine-schema", &["transition-exclusivity-checks"]),
     ("meerkat-mcp", &["workspace-tests"]),
@@ -7360,11 +7364,13 @@ mod tests {
     #[test]
     fn package_test_features_match_cargo_metadata() {
         let cargo = repo_cargo();
-        if !cargo.exists() {
-            // The Bazel unit target's runfiles do not carry scripts/; the
-            // Cargo unit lane runs this drift gate on every CI push.
+        if !cargo.exists() || !workspace_root().join(".git").exists() {
+            // scripts/repo-cargo asks git for the checkout, and the Bazel
+            // unit target runs in a runfiles tree, which is none (it may
+            // carry scripts/, it never carries .git); the Cargo unit lane
+            // runs this drift gate on every CI push.
             eprintln!(
-                "skipping the test-feature table check: {} not present in this sandbox",
+                "skipping the test-feature table check: {} cannot run in this sandbox",
                 cargo.display()
             );
             return;

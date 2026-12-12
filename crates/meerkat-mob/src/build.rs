@@ -111,19 +111,17 @@ pub(crate) fn default_member_mob_operator_authority(
 ///
 /// A member's build stamps each of these from the member's own typed
 /// [`meerkat_core::MobMemberBinding`], over any application label of the same
-/// key, so on a build they only ever name the member being built. This is the
-/// one owner of the set: [`stamp_standard_mob_member_labels`] writes exactly
-/// these keys, and a fork-derived member inherits every source label except
-/// these (see `ForkBuildInheritance`), because they name a member: `mob_id`,
-/// `role`, `profile_name`, and `meerkat_id` / `agent_identity`, which an
-/// embedder may also use as the member's durable identity (Meta does).
-pub(crate) const STANDARD_MOB_MEMBER_LABEL_KEYS: [&str; 5] = [
-    "mob_id",
-    "role",
-    "profile_name",
-    "meerkat_id",
-    "agent_identity",
-];
+/// key, so on a build they only ever name the member being built. The set has
+/// one list, Core's [`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`], and this
+/// is that list: [`stamp_standard_mob_member_labels`] writes exactly these
+/// keys, each paired with its value by its place in the list
+/// ([`standard_mob_member_labels`]), and a fork-derived member inherits every
+/// source label except these (see `ForkBuildInheritance`), because they name
+/// a member: `mob_id`, `role`, `profile_name`, and `meerkat_id` /
+/// `agent_identity`, which an embedder may also use as the member's durable
+/// identity (Meta does).
+pub(crate) const STANDARD_MOB_MEMBER_LABEL_KEYS: [&str; 5] =
+    meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS;
 
 /// Whether `key` is one of the [`STANDARD_MOB_MEMBER_LABEL_KEYS`].
 pub(crate) fn is_standard_mob_member_label(key: &str) -> bool {
@@ -1567,6 +1565,7 @@ pub(crate) mod tests {
                     rust_bundles: vec![],
                     bundles: Vec::new(),
                     grant_gated: Default::default(),
+                    placed_work_orders: false,
                 },
                 peer_description: "Orchestrates the mob".into(),
                 external_addressable: true,
@@ -1608,6 +1607,7 @@ pub(crate) mod tests {
                     rust_bundles: vec![],
                     bundles: Vec::new(),
                     grant_gated: Default::default(),
+                    placed_work_orders: false,
                 },
                 peer_description: "Does work".into(),
                 external_addressable: false,
@@ -3207,6 +3207,44 @@ pub(crate) mod tests {
             assert!(is_standard_mob_member_label(key));
         }
         assert!(!is_standard_mob_member_label("domain"));
+        // Each key is paired with its value by its place in Core's list:
+        // this is the value each key carries.
+        let expected: BTreeMap<String, String> = [
+            ("mob_id", "team"),
+            ("role", "worker"),
+            ("profile_name", "worker"),
+            ("meerkat_id", "w-1"),
+            ("agent_identity", "w-1"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        assert_eq!(
+            stamped.labels, expected,
+            "each standard key carries its own value of the binding"
+        );
+    }
+
+    /// The keys this crate stamps on a member's build are the keys Core
+    /// names as a mob's to state
+    /// ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`]): a door that takes
+    /// none of a mob's keys asks Core's list, so a key stamped here and not
+    /// listed there would be taken at that door.
+    #[test]
+    fn the_stamped_keys_are_the_keys_core_names_as_a_mobs_to_state() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(
+            STANDARD_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
+        for key in STANDARD_MOB_MEMBER_LABEL_KEYS {
+            assert!(meerkat_core::is_stamped_mob_member_label_key(key), "{key}");
+        }
     }
 
     #[tokio::test]

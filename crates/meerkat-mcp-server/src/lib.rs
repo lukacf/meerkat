@@ -1918,7 +1918,9 @@ impl MeerkatMcpState {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| realm_store_path(&realms_root, &realm_id, manifest.backend));
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         // Whether this host's agents may write a schedule that creates a
         // session, from the host's own configuration.
         schedule_service
@@ -2962,6 +2964,23 @@ fn maybe_event_channel(
     (Some(tx), Some(rx))
 }
 
+/// The payload of a successful run, before its text-content envelope.
+fn run_result_payload(result: meerkat_core::types::RunResult) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": result.text
+        }],
+        "session_id": result.session_id.to_string(),
+        "turns": result.turns,
+        "tool_calls": result.tool_calls,
+        "structured_output": result.structured_output,
+        "extraction_error": result.extraction_error,
+        "schema_warnings": result.schema_warnings,
+        "skill_diagnostics": result.skill_diagnostics
+    })
+}
+
 /// Format an agent run result (success, callback pending, or error) into an MCP response.
 ///
 /// The `session_id` parameter is the pre-claimed ID, used as fallback when the
@@ -2971,22 +2990,7 @@ fn format_agent_result(
     session_id: &meerkat::SessionId,
 ) -> Result<Value, String> {
     match result {
-        Ok(result) => {
-            let payload = json!({
-                "content": [{
-                    "type": "text",
-                    "text": result.text
-                }],
-                "session_id": result.session_id.to_string(),
-                "turns": result.turns,
-                "tool_calls": result.tool_calls,
-                "structured_output": result.structured_output,
-                "extraction_error": result.extraction_error,
-                "schema_warnings": result.schema_warnings,
-                "skill_diagnostics": result.skill_diagnostics
-            });
-            wrap_tool_payload(payload)
-        }
+        Ok(result) => wrap_tool_payload(run_result_payload(result)),
         Err(SessionError::Agent(meerkat::AgentError::CallbackPending {
             tool_use_id,
             tool_name,
@@ -3135,6 +3139,12 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// - A level refused inside the turn (at the run's start, or between two
 ///   of its requests): the typed refusal, as a build answers it
 ///   ([`reasoning_effort_refused_tool_error`]).
+/// - A provider request that failed on a credential whose sign-in has to be
+///   made again (the reason `auth_reauth_required`, which names the
+///   session's binding): the code (-32603) and the message this failure
+///   always had here, and the turn error as data, `{"error": <turn error>}`,
+///   as JSON-RPC carries it. A host reads the binding from the data and
+///   never from the text.
 ///
 /// `None` for a turn error with any other reason, or none: the turn is
 /// answered from `error` alone, as before. That includes a turn whose build
@@ -3143,13 +3153,19 @@ fn typed_session_tool_error(error: &SessionError) -> Option<ToolCallError> {
 /// did (the builds this server answers before a turn stay typed, see
 /// [`provider_auth_tool_error`]).
 fn failed_live_turn_tool_error(
-    _error: &SessionError,
+    error: &SessionError,
     turn_error: &meerkat_core::TurnErrorMetadata,
 ) -> Option<ToolCallError> {
     match turn_error.reason.as_ref()? {
         meerkat_core::event::AgentErrorReason::ReasoningEffortRefused { refusal } => {
             reasoning_effort_refused_tool_error(&SessionError::Agent(
                 meerkat::AgentError::ReasoningEffortRefused(refusal.clone()),
+            ))
+        }
+        meerkat_core::event::AgentErrorReason::AuthReauthRequired { .. } => {
+            Some(ToolCallError::internal_with_data(
+                format!("Agent error: {error}"),
+                json!({ "error": turn_error }),
             ))
         }
         _ => None,
@@ -3170,6 +3186,51 @@ fn format_agent_result_tool(
         },
         result => format_agent_result(result, session_id).map_err(ToolCallError::internal),
     }
+}
+
+/// Whether a `meerkat_run` or `meerkat_resume` call took its turn's events:
+/// it asked for them (`stream`) and its transport can deliver them. Such a
+/// call reads a skill its session's build left out from the
+/// `skill_resolution_failed` event; any other call reads it in its answer.
+fn call_took_its_events(stream: bool, notifier: Option<&EventNotifier>) -> bool {
+    stream && notifier.is_some()
+}
+
+/// The answer of a successful `meerkat_run` or `meerkat_resume`: the run
+/// result's payload and, beside it, `skill_resolution_failures`, the skills
+/// the session's build left out, for a call that did not take its turn's
+/// events. With nothing left out, or for a call that took its events, it is
+/// the payload [`format_agent_result`] writes.
+async fn format_run_answer_tool(
+    state: &MeerkatMcpState,
+    result: meerkat_core::types::RunResult,
+    session_id: &meerkat::SessionId,
+    took_its_events: bool,
+) -> Result<Value, ToolCallError> {
+    let skill_resolution_failures: Vec<meerkat_contracts::WireSkillResolutionFailure> =
+        if took_its_events {
+            Vec::new()
+        } else {
+            state
+                .service
+                .build_skill_resolution_failures(session_id)
+                .await
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+    let mut payload = run_result_payload(result);
+    if !skill_resolution_failures.is_empty()
+        && let Value::Object(members) = &mut payload
+    {
+        let failures = serde_json::to_value(&skill_resolution_failures).map_err(|err| {
+            ToolCallError::internal(format!(
+                "Failed to serialize skill resolution failures: {err}"
+            ))
+        })?;
+        members.insert("skill_resolution_failures".to_string(), failures);
+    }
+    wrap_tool_payload(payload).map_err(ToolCallError::internal)
 }
 
 /// The typed tool error of a refused help-session rebuild.
@@ -6218,6 +6279,7 @@ async fn handle_meerkat_run_with_help_tools(
     }
 
     // Set up event forwarding
+    let took_its_events = call_took_its_events(input.stream, notifier.as_ref());
     let (event_tx, event_rx) = maybe_event_channel(input.verbose, input.stream);
     let event_task = event_rx.map(|rx| {
         let stream_notifier = if input.stream { notifier.clone() } else { None };
@@ -6461,7 +6523,9 @@ async fn handle_meerkat_run_with_help_tools(
             })?;
     }
     match result {
-        Ok(run_result) => format_agent_result_tool(Ok(run_result), &session_id),
+        Ok(run_result) => {
+            format_run_answer_tool(state, run_result, &session_id, took_its_events).await
+        }
         Err(err) => {
             if should_attach_runtime {
                 Err(post_commit_session_created_error(&session_id, &err))
@@ -7223,6 +7287,7 @@ async fn handle_meerkat_resume(
     };
 
     // Set up event forwarding
+    let took_its_events = call_took_its_events(input.stream, notifier.as_ref());
     let (event_tx, event_rx) = maybe_event_channel(input.verbose, input.stream);
     let event_task = event_rx.map(|rx| {
         let stream_notifier = if input.stream { notifier.clone() } else { None };
@@ -7540,7 +7605,15 @@ async fn handle_meerkat_resume(
     {
         return Err(typed);
     }
-    format_agent_result_tool(result, &session_id)
+    match result {
+        // A resume that rebuilt the session answers for that build as a
+        // run does; one that ran a later turn of a live session finds no
+        // report to answer.
+        Ok(run_result) => {
+            format_run_answer_tool(state, run_result, &session_id, took_its_events).await
+        }
+        Err(error) => format_agent_result_tool(Err(error), &session_id),
+    }
 }
 
 fn callback_resume_is_already_applied(disposition: StageToolResultsDisposition) -> bool {
@@ -7710,6 +7783,7 @@ mod tests {
     mod compaction_near_notice_config_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod live_turn_failure_tests;
+    mod preload_skill_left_out_tests;
     mod schedule_stored_session_rows;
     mod secret_slot_subject_tests;
     mod skill_resources_config_tests;
@@ -17173,6 +17247,43 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert!(committed.contains("parent = \"org\""), "{committed}");
     }
 
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state serves: the schedule
+    /// service states it, and it is the realm this host's schedule session
+    /// host builds a session in when a create spec names none. The service
+    /// is the one the host's persistence gives. It commissions its
+    /// schedules for no agent: this host starts on no governed realm
+    /// (`mcp_server_startup_refuses_a_governed_realm`), and every other
+    /// realm's service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_serves() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "schedule-home".into(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+        let state = MeerkatMcpState::new_with_bootstrap_options_and_llm(
+            bootstrap,
+            false,
+            Some(Arc::new(TestClient::for_provider(Provider::Anthropic))),
+            None,
+        )
+        .await
+        .expect("the realm serves");
+        assert_eq!(state.realm_id.as_str(), "schedule-home");
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm_id.clone()),
+            "the schedule service states the realm the state serves"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
+    }
+
     /// A `meerkat_config` write cannot cut the served realm from the parent
     /// whose `[governance]` it composes: a patch that removes the realm's
     /// parent edge, or a full replace without it, is refused with the
@@ -18849,6 +18960,102 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             json!({"org": "acme", "tier": "gold"}),
             "the session carries the caller's labels"
         );
+    }
+
+    /// The session list answers the labels of a session whose run has ended,
+    /// a label filter returns it, and a filter on another value does not. A
+    /// restarted server over the same stores answers the same, and
+    /// `meerkat_resume`, which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_meerkat_sessions_lists_and_filters_a_run_session_by_its_labels() {
+        /// The list under each filter and `meerkat_read` answer `labels` for
+        /// `session_id`, and a filter on another value does not return it.
+        async fn assert_answers(
+            state: &MeerkatMcpState,
+            session_id: &meerkat::SessionId,
+            labels: &Value,
+            stage: &str,
+        ) {
+            let id = session_id.to_string();
+            for (filter, returned) in [
+                (json!({}), true),
+                (json!({"labels": {"org": "acme"}}), true),
+                (json!({"labels": {"org": "acme", "tier": "gold"}}), true),
+                (json!({"labels": {"org": "another"}}), false),
+            ] {
+                let listed = Box::pin(handle_tools_call(state, "meerkat_sessions", &filter))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{stage}: the sessions list answers: {}", err.message)
+                    });
+                let listed = unwrap_payload(listed);
+                let session = listed["sessions"]
+                    .as_array()
+                    .expect("the list holds its sessions")
+                    .iter()
+                    .find(|session| session["session_id"] == id.as_str());
+                assert_eq!(
+                    session.map(|session| &session["labels"]),
+                    returned.then_some(labels),
+                    "{stage}: the list under {filter} {} the session: {listed}",
+                    if returned {
+                        "returns"
+                    } else {
+                        "does not return"
+                    }
+                );
+            }
+            let read = Box::pin(handle_tools_call(
+                state,
+                "meerkat_read",
+                &json!({ "session_id": id }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{stage}: the read answers: {}", err.message));
+            assert_eq!(
+                &unwrap_payload(read)["state"]["labels"],
+                labels,
+                "{stage}: the read answers the session's labels"
+            );
+        }
+
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        let labels = json!({"org": "acme", "tier": "gold"});
+        // A restarted test server opens a fresh realm, and a WorkGraph
+        // namespace grant is bound to its realm, so the session leaves
+        // WorkGraph off to stay resumable there.
+        let run_input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "hello",
+            "model": "claude-sonnet-4-5",
+            "provider": "anthropic",
+            "enable_workgraph": false,
+            "labels": labels,
+        }))
+        .expect("run input");
+        let session_id = session_id_of(
+            Box::pin(handle_meerkat_run(&state, run_input, None, None))
+                .await
+                .expect("meerkat_run succeeds"),
+        );
+        assert_answers(&state, &session_id, &labels, "after the run").await;
+
+        drop(state);
+        let llm = Arc::new(ToolCallScriptLlmClient::default());
+        let state = mcp_server_over(&store, &runtime_store, &llm).await;
+        assert_answers(&state, &session_id, &labels, "a restarted server").await;
+
+        resume_with_client_tools(&state, &session_id, vec![]).await;
+        assert_answers(
+            &state,
+            &session_id,
+            &labels,
+            "resumed without naming labels",
+        )
+        .await;
     }
 
     #[cfg(feature = "comms")]
@@ -20854,6 +21061,122 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         .await
         .expect("profile get should succeed");
         assert_eq!(unwrap_tool_payload_json(kept)["revision"], 1);
+    }
+
+    /// A profile may give its placed members the work order tools
+    /// (`tools.placed_work_orders`). The realm profile tools take the key, and
+    /// a profile read back shows it where it is set and not otherwise;
+    /// `meerkat_mob_create` takes a definition whose profile states it, and the
+    /// mob holds the profile as it was stated; the three tools advertise the
+    /// key in their input schemas.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_public_mcp_server_takes_a_profiles_placed_work_orders_key() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let profile = |tools: Value| json!({ "model": "claude-sonnet-4-6", "tools": tools });
+        let shown = |answer: &Value| {
+            answer["profile"]["tools"]
+                .get("placed_work_orders")
+                .and_then(Value::as_bool)
+        };
+
+        for (name, tools, expected) in [
+            (
+                "order-taker",
+                json!({ "comms": true, "placed_work_orders": true }),
+                Some(true),
+            ),
+            ("plain", json!({ "comms": true }), None),
+        ] {
+            let created = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_create",
+                &json!({ "name": name, "profile": profile(tools) }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{name}: the profile is stored: {}", err.message));
+            let created = unwrap_tool_payload_json(created);
+            assert_eq!(shown(&created), expected, "{name}: {created}");
+            let read = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_get",
+                &json!({ "name": name }),
+            ))
+            .await
+            .expect("the profile is read");
+            let read = unwrap_tool_payload_json(read);
+            assert_eq!(shown(&read), expected, "{name}: {read}");
+        }
+
+        // An update states the key for a profile that did not have it.
+        let updated = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_profile_update",
+            &json!({
+                "name": "plain",
+                "profile": profile(json!({ "comms": true, "placed_work_orders": true })),
+                "expected_revision": 1,
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the update is stored: {}", err.message));
+        let updated = unwrap_tool_payload_json(updated);
+        assert_eq!(shown(&updated), Some(true), "{updated}");
+
+        let created = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "order-mob",
+                    "profiles": {
+                        "keeper": profile(json!({ "comms": true, "placed_work_orders": true })),
+                        "clerk": profile(json!({ "comms": true })),
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the definition is taken: {}", err.message));
+        assert_eq!(unwrap_tool_payload_json(created)["mob_id"], "order-mob");
+        let handle = state
+            .mob_state
+            .handle_for(&meerkat_mob::MobId::from("order-mob"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            held["profiles"]["keeper"]["tools"]["placed_work_orders"],
+            json!(true),
+            "the mob holds the key the definition stated: {}",
+            held["profiles"]["keeper"]
+        );
+        assert!(
+            held["profiles"]["clerk"]["tools"]
+                .get("placed_work_orders")
+                .is_none(),
+            "a profile that does not state the key holds none: {}",
+            held["profiles"]["clerk"]
+        );
+
+        let advertised = tools_list();
+        for tool in [
+            "meerkat_mob_create",
+            "meerkat_mob_profile_create",
+            "meerkat_mob_profile_update",
+        ] {
+            let schema = advertised
+                .iter()
+                .find(|listed| listed["name"] == tool)
+                .unwrap_or_else(|| panic!("{tool} is advertised"));
+            assert!(
+                schema["inputSchema"]
+                    .to_string()
+                    .contains("\"placed_work_orders\""),
+                "{tool} advertises the key in its input schema"
+            );
+        }
     }
 
     /// The unified server's `tools/call` answers a reserved label or context

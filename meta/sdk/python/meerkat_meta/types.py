@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from .errors import ContractMismatchError
 from .identity_first_models import WakeRefusal
@@ -123,6 +123,30 @@ def _storage_summary_from(data: dict[str, Any]) -> StorageSummary | None:
 
 
 @dataclass(frozen=True)
+class RetryingMember:
+    """A member whose last wake ended with a retryable failure and that has
+    not come up since.
+
+    Such a member is not broken. It serves nothing until a wake of it ends
+    live. The runtime wakes it again itself where it owes the member its
+    start; a member that is owed none is woken by its next delivery.
+    ``kind`` is the kind of that failure, never its text:
+    ``resume_gate_unavailable``, ``hosting_claim_held``, ``wake_timed_out``
+    or ``build_preparation_refused``. A later gateway may name another kind.
+    """
+
+    member_id: str
+    kind: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RetryingMember:
+        return cls(
+            member_id=str(data.get("member_id", "")),
+            kind=str(data.get("kind", "")),
+        )
+
+
+@dataclass(frozen=True)
 class StatusResult:
     contract_version: str
     running: bool
@@ -131,10 +155,19 @@ class StatusResult:
     # ``None`` when mob announcements are disabled, their store could not be
     # read, or the gateway predates the object.
     mob_announcements: MobAnnouncementsStatus | None = None
+    # The members whose last wake ended retryable and that have not come up
+    # since (``retrying_members``). Empty when there is none, and for a
+    # gateway that predates the list.
+    retrying_members: list[RetryingMember] = field(default_factory=list)
+    # Set when the gateway could not list those members
+    # (``retrying_members_error``): the list is then unknown, not empty.
+    retrying_members_error: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StatusResult:
         announcements = data.get("mob_announcements")
+        retrying = data.get("retrying_members")
+        retrying_error = data.get("retrying_members_error")
         return cls(
             contract_version=data["contract_version"],
             running=data["running"],
@@ -142,6 +175,16 @@ class StatusResult:
             storage=_storage_summary_from(data),
             mob_announcements=MobAnnouncementsStatus.from_dict(announcements)
             if isinstance(announcements, dict)
+            else None,
+            retrying_members=[
+                RetryingMember.from_dict(entry)
+                for entry in retrying
+                if isinstance(entry, dict)
+            ]
+            if isinstance(retrying, list)
+            else [],
+            retrying_members_error=retrying_error
+            if isinstance(retrying_error, str)
             else None,
         )
 
@@ -251,6 +294,32 @@ class SpawnResult:
 
 # Alias for backward compat within SDK — both spawn paths return SpawnResult
 SpawnMemberResult = SpawnResult
+
+
+#: Whether the phases of a spawned member's kickoff are told to its wired
+#: peers: ``"wired_peers"``, which is what a spawn that states nothing does,
+#: or ``"off"``.
+KickoffNotices = Literal["wired_peers", "off"]
+
+#: The values of :data:`KickoffNotices`.
+KICKOFF_NOTICES: tuple[str, ...] = ("wired_peers", "off")
+
+
+@dataclass(frozen=True)
+class ProfileMemberSpawnResult:
+    """Result of spawning a member from one of the mob's profiles.
+
+    ``meerkat_id`` is the member the gateway seated.
+    """
+    accepted: bool
+    meerkat_id: str
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ProfileMemberSpawnResult:
+        return cls(
+            accepted=data["accepted"],
+            meerkat_id=data["meerkat_id"],
+        )
 
 
 @dataclass(frozen=True)
@@ -3033,7 +3102,15 @@ class MemberProgressSnapshot:
 
 @dataclass(frozen=True)
 class RichMemberSnapshot:
-    """Rich execution snapshot from meta/member_status."""
+    """Rich execution snapshot from meta/member_status.
+
+    ``kickoff`` is the member's kickoff state as the gateway answered it,
+    when the member has one: ``phase`` (``pending``, ``starting``,
+    ``callback_pending``, ``started``, ``failed`` or ``cancelled``), ``error``
+    when the kickoff failed, and ``updated_at``. It is the place a host reads
+    a kickoff's outcome for a member spawned with ``kickoff_notices="off"``,
+    whose peers are told nothing of it.
+    """
     status: str
     output_preview: str | None
     error: str | None
@@ -3042,11 +3119,13 @@ class RichMemberSnapshot:
     current_session_id: str | None
     peer_connectivity: PeerConnectivitySnapshot | None = None
     progress: MemberProgressSnapshot | None = None
+    kickoff: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RichMemberSnapshot:
         pc_raw = data.get("peer_connectivity")
         progress_raw = data.get("progress")
+        kickoff_raw = data.get("kickoff")
         return cls(
             status=data.get("status", "unknown"),
             output_preview=data.get("output_preview"),
@@ -3056,6 +3135,7 @@ class RichMemberSnapshot:
             current_session_id=data.get("current_session_id"),
             peer_connectivity=PeerConnectivitySnapshot.from_dict(pc_raw) if pc_raw else None,
             progress=MemberProgressSnapshot.from_dict(progress_raw) if progress_raw else None,
+            kickoff=dict(kickoff_raw) if isinstance(kickoff_raw, dict) else None,
         )
 
 
@@ -4902,6 +4982,27 @@ def supports_mob_addressing(capabilities: CapabilitiesResult | list[str] | tuple
     return MOB_ADDRESSING in features
 
 
+EVENT_LOG_RETENTION = "event_log_retention"
+
+
+def supports_event_log_retention(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway reads how much a declared event log keeps: its
+    ``feature_capabilities`` name ``"event_log_retention"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``. A
+    gateway without it ignores ``max_events``, ``max_bytes`` and
+    ``unbounded`` in the event log declaration and keeps every event, and it
+    never refuses a query's cursor. A launch that declared one of those keys
+    checks this once ``meta/init`` has settled and is refused without it.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return EVENT_LOG_RETENTION in features
+
+
 HOSTED_MOBS = "hosted_mobs"
 
 
@@ -5613,7 +5714,9 @@ class MobHostCapabilities:
     member for; the vocabulary is open, and a name this SDK does not know
     is kept. ``live_endpoint`` is the host's live base URL, and ``None``
     for a host that serves no live channel. ``tracked_input_cancel`` is
-    false for a host that did not state it.
+    false for a host that did not state it. ``member_work_orders`` is true
+    for a host that declared that members placed on it may act on work
+    orders offered to them, and false for a host that did not state it.
     """
 
     protocol_min: int
@@ -5628,6 +5731,7 @@ class MobHostCapabilities:
     tracked_input_cancel: bool = False
     resolvable_providers: tuple[str, ...] = ()
     live_endpoint: str | None = None
+    member_work_orders: bool = False
 
     @classmethod
     def from_dict(cls, data: Any, owner: str = "MobHostCapabilities") -> MobHostCapabilities:
@@ -5656,6 +5760,11 @@ class MobHostCapabilities:
             ),
             resolvable_providers=tuple(providers),
             live_endpoint=_host_optional_text(answer, "live_endpoint", owner),
+            member_work_orders=(
+                _host_flag(answer, "member_work_orders", owner)
+                if "member_work_orders" in answer
+                else False
+            ),
         )
 
 

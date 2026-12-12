@@ -22,6 +22,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,6 +35,9 @@ pub const RPC_TIMEOUT: Duration = Duration::from_mins(1);
 pub const SETTLE_TIMEOUT: Duration = Duration::from_mins(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_mins(3);
 const EXIT_TIMEOUT: Duration = Duration::from_mins(1);
+/// The thread that reads the gateway's standard error keeps this many lines
+/// and drops the ones after them.
+const STDERR_LINES_KEPT: usize = 4_000;
 
 /// Every request the loopback model received, in arrival order.
 pub type ModelLog = Arc<Mutex<Vec<Value>>>;
@@ -331,6 +335,33 @@ pub fn start_model(log: ModelLog) -> String {
 // Child gateway process
 // ---------------------------------------------------------------------------
 
+/// The door a launch's host gives its members' tools through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostToolsDoor {
+    /// The host's session builder (`callback/build_agent`): the tools are in
+    /// the member's build.
+    SessionBuilder,
+    /// The host's agent customizer
+    /// (`callback/agent_customizer/customize_build`).
+    AgentCustomizer,
+    /// A host's agent customizer that answers every build of a member with
+    /// an error: it never gives its tools, so the gateway never publishes
+    /// them to a member.
+    RefusingAgentCustomizer,
+}
+
+/// The tools a launch's host gives each of its members, and what it answers
+/// a call of one.
+#[derive(Clone, Debug)]
+pub struct HostTools {
+    /// The door the host gives them through.
+    pub door: HostToolsDoor,
+    /// The tools' specs: `name`, `description` and `input_schema`.
+    pub tools: Vec<Value>,
+    /// The content the host answers a call of one of them with.
+    pub answer: String,
+}
+
 /// What one launch is given.
 pub struct Launch<'a> {
     /// A name for the launch in failure messages.
@@ -351,6 +382,9 @@ pub struct Launch<'a> {
     /// More members of `runtime_options`, laid over the launch's own; `None`
     /// for none.
     pub runtime_options: Option<Value>,
+    /// The tools the launch's host gives its members; `None` for a host that
+    /// gives none and has neither a session builder nor an agent customizer.
+    pub host_tools: Option<HostTools>,
 }
 
 pub struct Gateway {
@@ -359,8 +393,14 @@ pub struct Gateway {
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// Set by the thread that reads the gateway's standard error when the
+    /// stream has ended: `stderr` then holds every line it will keep.
+    stderr_ended: Arc<AtomicBool>,
     next_id: u64,
     roster: Vec<Value>,
+    host_tools: Option<HostTools>,
+    host_tool_calls: Vec<Value>,
+    callbacks: Vec<String>,
     http_base_url: String,
     init_result: Value,
 }
@@ -368,7 +408,12 @@ pub struct Gateway {
 impl Gateway {
     /// One gateway process. Its session identities go below `xdg_state`, a
     /// directory of the test, and no provider key reaches it.
-    fn start(label: &str, xdg_state: &Path, roster: Vec<Value>) -> Self {
+    fn start(
+        label: &str,
+        xdg_state: &Path,
+        roster: Vec<Value>,
+        host_tools: Option<HostTools>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"));
         command
             .arg("--persistent")
@@ -405,14 +450,20 @@ impl Gateway {
         });
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
+        let stderr_ended = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&stderr_ended);
         thread::spawn(move || {
             for line in BufReader::new(child_stderr).lines() {
-                let Ok(line) = line else { break };
-                let Ok(mut sink) = sink.lock() else { break };
-                if sink.len() < 4_000 {
+                // A line that cannot be read ends the reading without the
+                // mark below: the lines held are then not all the process
+                // wrote.
+                let Ok(line) = line else { return };
+                let Ok(mut sink) = sink.lock() else { return };
+                if sink.len() < STDERR_LINES_KEPT {
                     sink.push(line);
                 }
             }
+            ended.store(true, Ordering::Release);
         });
         Self {
             label: label.to_string(),
@@ -420,8 +471,12 @@ impl Gateway {
             stdin: Some(stdin),
             lines: rx,
             stderr,
+            stderr_ended,
             next_id: 0,
             roster,
+            host_tools,
+            host_tool_calls: Vec::new(),
+            callbacks: Vec::new(),
             http_base_url: String::new(),
             init_result: Value::Null,
         }
@@ -430,7 +485,13 @@ impl Gateway {
     /// Launch the gateway: the mob with its roster, and the Console over
     /// HTTP, Open or under the launch's sign-in configuration.
     pub fn boot(launch: Launch<'_>) -> Self {
-        let mut gateway = Self::start(launch.label, launch.xdg_state, launch.roster);
+        let door = launch.host_tools.as_ref().map(|host_tools| host_tools.door);
+        let mut gateway = Self::start(
+            launch.label,
+            launch.xdg_state,
+            launch.roster,
+            launch.host_tools,
+        );
         let mut runtime_options = json!({
             "meerkat_config_path": launch.host_config,
             "identity_bootstrap_mode": { "mode": "eager_materialize" },
@@ -451,16 +512,20 @@ impl Gateway {
                 runtime_options[key.as_str()] = value;
             }
         }
-        let response = gateway.request(
-            "meta/init",
-            json!({
-                "persistent_state": launch.state,
-                "mob_config": launch.mob_config,
-                "has_roster_provider": true,
-                "runtime_options": runtime_options,
-            }),
-            INIT_TIMEOUT,
-        );
+        let mut params = json!({
+            "persistent_state": launch.state,
+            "mob_config": launch.mob_config,
+            "has_roster_provider": true,
+            "runtime_options": runtime_options,
+        });
+        match door {
+            Some(HostToolsDoor::SessionBuilder) => params["has_session_builder"] = json!(true),
+            Some(HostToolsDoor::AgentCustomizer | HostToolsDoor::RefusingAgentCustomizer) => {
+                params["has_agent_customizer"] = json!(true);
+            }
+            None => {}
+        }
+        let response = gateway.request("meta/init", params, INIT_TIMEOUT);
         assert!(
             response.get("error").is_none(),
             "[{}] init failed: {response}\n{}",
@@ -481,6 +546,18 @@ impl Gateway {
         &self.init_result
     }
 
+    /// The parameters of every call of a host tool the gateway sent this
+    /// launch (`callback/call_tool`), in order.
+    pub fn host_tool_calls(&self) -> &[Value] {
+        &self.host_tool_calls
+    }
+
+    /// The method of every callback the gateway asked of this launch's host,
+    /// in order.
+    pub fn callbacks(&self) -> &[String] {
+        &self.callbacks
+    }
+
     /// The lines of the gateway's standard error so far that hold `needle`.
     pub fn stderr_lines_with(&self, needle: &str) -> Vec<String> {
         let Ok(sink) = self.stderr.lock() else {
@@ -490,6 +567,59 @@ impl Gateway {
             .filter(|line| line.contains(needle))
             .cloned()
             .collect()
+    }
+
+    /// The lines of the gateway's standard error that hold `needle`, read
+    /// once `count` of them are there or `deadline` has passed. A line the
+    /// gateway wrote before an answer can arrive here after that answer:
+    /// the two travel on different pipes, each read by a thread of its own.
+    /// The gateway's callbacks are answered meanwhile.
+    pub fn stderr_lines_with_at_least(
+        &mut self,
+        needle: &str,
+        count: usize,
+        deadline: Duration,
+    ) -> Vec<String> {
+        let sink = Arc::clone(&self.stderr);
+        self.eventually(deadline, || {
+            sink.lock().is_ok_and(|lines| {
+                lines.iter().filter(|line| line.contains(needle)).count() >= count
+            })
+        });
+        self.stderr_lines_with(needle)
+    }
+
+    /// Every line of the gateway's standard error that holds `needle`, read
+    /// after the stream has ended, so the lines are all the process wrote.
+    /// The stream ends when the process has ended: call it after
+    /// [`Self::shutdown_and_reap`]. Panics when the stream has not been read
+    /// to its end within `deadline`, and when as many lines were kept as are
+    /// kept at most: the process may then have written lines that were
+    /// dropped.
+    pub fn whole_stderr_lines_with(&self, needle: &str, deadline: Duration) -> Vec<String> {
+        let start = Instant::now();
+        while !self.stderr_ended.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < deadline,
+                "[{}] the gateway's standard error did not end within {deadline:?}, or a line \
+                 of it could not be read\n{}",
+                self.label,
+                self.stderr_tail()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let kept = self
+            .stderr
+            .lock()
+            .expect("the standard error lines are readable")
+            .len();
+        assert!(
+            kept < STDERR_LINES_KEPT,
+            "[{}] {kept} lines of the gateway's standard error were kept, the limit; later \
+             ones may have been dropped, so the whole stream cannot be counted",
+            self.label
+        );
+        self.stderr_lines_with(needle)
     }
 
     fn send(&mut self, value: &Value) {
@@ -558,7 +688,10 @@ impl Gateway {
         response["result"].clone()
     }
 
-    /// The launch's roster callback is answered with the launch's roster.
+    /// The launch's roster callback is answered with the launch's roster. A
+    /// launch whose host gives tools answers the gateway's other callbacks
+    /// too: its door gives the tools, a call of one is answered and kept,
+    /// and every other callback is answered with nothing.
     fn answer_callback(&mut self, message: &Value) {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return;
@@ -566,17 +699,55 @@ impl Gateway {
         let Some(id) = message.get("id").cloned() else {
             return;
         };
-        match method {
-            "callback/roster_provider/roster" => {
-                let roster = self.roster.clone();
-                self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": roster }));
-            }
-            other if other.starts_with("callback/") => panic!(
-                "[{}] unexpected host callback {other}: this harness provides only a roster",
-                self.label
-            ),
-            _ => {}
+        if !method.starts_with("callback/") {
+            return;
         }
+        self.callbacks.push(method.to_string());
+        let result = if method == "callback/roster_provider/roster" {
+            Value::Array(self.roster.clone())
+        } else {
+            let Some(host_tools) = self.host_tools.clone() else {
+                panic!(
+                    "[{}] unexpected host callback {method}: this launch's host provides only a \
+                     roster",
+                    self.label
+                );
+            };
+            match method {
+                "callback/build_agent" => match host_tools.door {
+                    HostToolsDoor::SessionBuilder => json!({ "tools": host_tools.tools }),
+                    HostToolsDoor::AgentCustomizer | HostToolsDoor::RefusingAgentCustomizer => {
+                        json!({})
+                    }
+                },
+                "callback/agent_customizer/customize_build"
+                    if host_tools.door == HostToolsDoor::RefusingAgentCustomizer =>
+                {
+                    self.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "the host's customizer gives no tools yet",
+                        },
+                    }));
+                    return;
+                }
+                "callback/agent_customizer/customize_build" => {
+                    let mut draft = message["params"]["draft"].clone();
+                    if host_tools.door == HostToolsDoor::AgentCustomizer {
+                        draft["external_tools"] = Value::Array(host_tools.tools);
+                    }
+                    draft
+                }
+                "callback/call_tool" => {
+                    self.host_tool_calls.push(message["params"].clone());
+                    json!({ "content": host_tools.answer })
+                }
+                _ => Value::Null,
+            }
+        };
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     }
 
     fn pump(&mut self) {

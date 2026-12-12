@@ -23830,6 +23830,12 @@ pub mod effects {
     pub struct CompletionNoticeOwedClassified {
         pub owed: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveHeldProviderTurnAbandoned {
+        pub channel_id: String,
+        pub superseding_interaction_id: String,
+        pub superseding_provider_turn_ref: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24126,6 +24132,7 @@ pub enum Effect {
     AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
     InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
     CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
+    LiveHeldProviderTurnAbandoned(effects::LiveHeldProviderTurnAbandoned),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24409,6 +24416,7 @@ pub enum EffectKind {
     AgentCompletionCarryOutstandingClassified,
     InputAcknowledgeResolved,
     CompletionNoticeOwedClassified,
+    LiveHeldProviderTurnAbandoned,
 }
 
 pub mod command_capabilities {
@@ -25374,14 +25382,14 @@ pub enum TransitionId {
     ResolveRuntimeCompletionCleanupArchivedRetired,
     ResolveRuntimeCompletionCleanupArchivedStopped,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedInitializing,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedIdle,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedAttached,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRunning,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRetired,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedStopped,
@@ -28154,6 +28162,9 @@ pub enum TransitionId {
     ResolveLiveContextAppendAmbiguousRevokedAttached,
     ResolveLiveContextAppendAmbiguousRevokedRunning,
     DestroyUnbound,
+    ObserveLiveProviderTurnStartedOverHeldTurnIdle,
+    ObserveLiveProviderTurnStartedOverHeldTurnAttached,
+    ObserveLiveProviderTurnStartedOverHeldTurnRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

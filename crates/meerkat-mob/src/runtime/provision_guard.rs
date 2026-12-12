@@ -207,6 +207,14 @@ impl PendingProvision {
                         "a rolled-back rebuild's staged run-start hold could not be removed"
                     );
                 }
+                // What the rolled-back build left to the release of that
+                // hold goes with the hold: nothing is left to judge.
+                #[cfg(feature = "runtime-adapter")]
+                if self.rollback_origin == RollbackOrigin::RevivalOrRebuild
+                    || self.session_origin == ProvisionSessionOrigin::Fresh
+                {
+                    self.provisioner.forget_held_build_gate(&member_ref);
+                }
                 Ok(())
             }
             Err(error) => {

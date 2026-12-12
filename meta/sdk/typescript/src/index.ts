@@ -91,6 +91,7 @@ export {
 export {
   AGENT_SEATS,
   AGENT_TOOL_REASONS,
+  DISPLAY_GROUP_LABEL,
   IDENTITY_CHANGES,
   IDENTITY_OUTCOMES,
   INSTRUCTION_NEXT_SESSION_REASONS,
@@ -203,13 +204,14 @@ export { textBlock, imageBlock, imageBlobBlock, toolContent, ToolResultContent }
 export type { ContentBlock } from "./tool-content.js";
 export { parseToolCallRequester } from "./tool-requester.js";
 export type { RequesterPrincipal, ToolCallRequester } from "./tool-requester.js";
-// One call of a host tool: its time limit, and its cut.
+// One call of a host tool: its time limit, its cut, and its dedupe key.
 export {
   HOST_TOOL_CALL_CUT_REASONS,
   HostToolCallCutError,
   parseHostToolCallCut,
+  parseToolCallDedupeKey,
 } from "./host-tool-call.js";
-export type { HostToolCall, HostToolCallCut } from "./host-tool-call.js";
+export type { HostToolCall, HostToolCallCut, ToolCallDedupeKey } from "./host-tool-call.js";
 
 export {
   parseForkBuildSource,
@@ -305,6 +307,12 @@ export {
   RpcError,
   MobEventsStaleError,
   MOB_EVENTS_STALE_CURSOR_CODE,
+  EventLogCursorRefusedError,
+  EventLogHistoryTrimmedError,
+  EventLogCursorAheadError,
+  EVENT_LOG_CURSOR_REFUSED_CODE,
+  EVENT_LOG_HISTORY_TRIMMED_KIND,
+  EVENT_LOG_CURSOR_AHEAD_KIND,
   CAPABILITY_UNAVAILABLE_CODE,
   CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE,
   STALE_DELIVERY_SCOPE_CODE,
@@ -429,6 +437,9 @@ export {
   MetaRpcError,
   isRpcError,
   isMobEventsStaleError,
+  isEventLogCursorRefusedError,
+  isEventLogHistoryTrimmedError,
+  isEventLogCursorAheadError,
 } from "./errors.js";
 export type { GatewayCleanup } from "./errors.js";
 
@@ -449,6 +460,8 @@ export {
   parseCapabilitiesResult,
   parseReconcileResult,
   parseSpawnResult,
+  parseProfileMemberSpawnResult,
+  KICKOFF_NOTICES,
   parseKeepAliveConfig,
   parseEventEnvelope,
   parseSubscribeResult,
@@ -547,6 +560,7 @@ export {
   parseAgentBuildDraft,
   agentBuildDraftToDict,
   parseIdentityStatus,
+  parseConsoleIdentityRecord,
   parseWakeRefusal,
   parseReplacedSession,
   parseIdentityConvergence,
@@ -618,6 +632,8 @@ export {
   supportsFlowRunIdempotencyKey,
   MOB_ADDRESSING,
   supportsMobAddressing,
+  EVENT_LOG_RETENTION,
+  supportsEventLogRetention,
   HOSTED_MOBS,
   supportsHostedMobs,
   WORK_ORDERS_V1,
@@ -670,6 +686,7 @@ export {
 
 export type {
   StatusResult,
+  RetryingMember,
   StorageDoctorResult,
   StorageDoctorFinding,
   StorageSummary,
@@ -731,6 +748,9 @@ export type {
   ReconcileResult,
   SpawnResult,
   SpawnMemberResult,
+  KickoffNotices,
+  ProfileMemberSpawnOptions,
+  ProfileMemberSpawnResult,
   KeepAliveConfig,
   EventEnvelope,
   SubscribeResult,
@@ -834,6 +854,7 @@ export type {
   LoopRecord,
   LoopIterationRecord,
   EventQuery,
+  QueryEventsOptions,
   ErrorEvent,
   ErrorCategoryValue,
   SessionCreatedContext,
@@ -856,6 +877,7 @@ export type {
   AgentBuildDraft,
   AgentBuildDraftToolOptions,
   IdentityStatus,
+  ConsoleIdentityRecord,
   IdentityViewState,
   WakeRefusal,
   ReplacedSession,
@@ -1018,6 +1040,12 @@ export {
   isRunFailed,
   isTurnCompleted,
   isToolCallRequested,
+  MODEL_FALLBACK_SKIP_REASONS,
+  isModelFallbackEvent,
+  isModelFallbackStaged,
+  isModelFallbackSkipped,
+  isModelFallbackCommitted,
+  isModelFallbackTargetFailed,
   EventStream,
 } from "./events.js";
 
@@ -1039,6 +1067,14 @@ export type {
   ToolExecutionStartedEvent,
   ToolExecutionCompletedEvent,
   UnknownEvent,
+  ModelFallbackEvent,
+  ModelFallbackStagedEvent,
+  ModelFallbackSkippedEvent,
+  ModelFallbackCommittedEvent,
+  ModelFallbackTargetFailedEvent,
+  ModelFallbackModel,
+  ModelFallbackRetry,
+  ModelFallbackSkipReason,
   MobEventEnvelope,
   AgentEventEnvelope,
 } from "./events.js";

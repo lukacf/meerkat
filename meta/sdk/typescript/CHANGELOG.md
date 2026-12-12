@@ -37,6 +37,50 @@
     the typed path for an instance of `DecisionPresentation` only: a
     camelCase object that was not passed through its constructor is a
     record, and the gateway refuses its members.
+- `eventLog.memory()` takes `maxEvents`, `maxBytes` and `unbounded`: how
+  much the gateway's in-memory event log keeps. The log keeps its newest
+  events within both limits; a limit left out has the gateway's default,
+  and `unbounded: true` keeps every event and cannot be combined with a
+  limit. The options type is exported as `eventLog.MemoryEventLogOptions`,
+  and the raw form `eventLog({ storage: "memory", max_events: ... })`
+  sends the keys too.
+  - The declaration sends only what was named: `unbounded: false` sends
+    nothing, as leaving it out does.
+  - A limit that is not a positive safe integer, an `unbounded` that is
+    not a boolean, and `unbounded: true` beside a limit throw when the
+    declaration is made.
+  - A gateway reads the three keys when it lists the `event_log_retention`
+    feature capability (`EVENT_LOG_RETENTION`, `supportsEventLogRetention`).
+    An earlier gateway ignores them and keeps every event, so a start that
+    names one of them against a gateway without the capability rejects
+    with `CapabilityUnavailableError` (`data.capability` is
+    `"event_log_retention"`, `method` `"meta/init"`) once `meta/init` has
+    settled, and the gateway is stopped. A declaration that names none of
+    them asks the gateway nothing.
+- `queryEvents` throws the gateway's refusal of a cursor (`-32063`) typed:
+  `EventLogHistoryTrimmedError` when a row the query could have selected
+  was dropped after its `afterSeq`, and `EventLogCursorAheadError` when
+  `afterSeq` is past the newest row. Both are an
+  `EventLogCursorRefusedError`, an `RpcError`, with `afterSeq`,
+  `earliestRetainedSeq`, `latestSeq` and `resumeAfterSeq`, the cursor the
+  gateway names to read on with (one below the oldest row kept;
+  `undefined` while the log holds no row: send no `afterSeq`). Test with
+  `isEventLogCursorRefusedError` and pass `resumeAfterSeq` as the next
+  query's `afterSeq`: one branch handles both. A refusal of a kind this SDK
+  does not list stays the plain `RpcError`. The guards
+  `isEventLogCursorRefusedError`,
+  `isEventLogHistoryTrimmedError` and `isEventLogCursorAheadError`, and
+  `EVENT_LOG_CURSOR_REFUSED_CODE`, `EVENT_LOG_HISTORY_TRIMMED_KIND` and
+  `EVENT_LOG_CURSOR_AHEAD_KIND`, are exported with the three classes.
+- `queryEvents` takes a second argument, `QueryEventsOptions`. With
+  `{ requireComplete: true }` a query with no `afterSeq` rejects with
+  `EventLogHistoryTrimmedError` (`afterSeq` 0) when rows of its selection
+  were dropped, where it is otherwise answered the rows the log holds.
+  `require_complete` is sent only when it is `true`; a gateway that does
+  not know it ignores it. A value that is not a boolean throws a
+  `TypeError` and sends nothing.
+- See the Meta changelog for what changes for a reader of a gateway's
+  event log on an upgrade.
 - `MetaBuilder.sessionIdentityConfigRoot(path)`: the root of the members'
   comms key pairs, sent as `runtime_options.session_identity_config_root`.
   With it the gateway keeps each member session's key pair under
@@ -50,6 +94,102 @@
   state recorded, and a start that does not find the key pairs brings every
   restored member up broken. An empty path throws. The Python builder has
   the same method, `session_identity_config_root(path)`.
+- `AgentSpec.displayGroup` and `AgentSet.displayGroup`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clearDisplayGroup` takes it off,
+  and `AgentRecord.displayGroup` reads it back, absent where the agent has
+  none. `displayGroup` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character throws a `TypeError`.
+  - The member beside a `labels.group` that names another group throws a
+    `TypeError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labelsRemove` contradicts. The same group named twice
+    is fine.
+  - `labels: { group: ... }` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.displayGroup` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The Python SDK has the same
+    members, `display_group` and `clear_display_group`, with the same rule.
+- `rt.listIdentities()`: the roster as the Console lists it
+  (`meta/console/list_identities`), one `ConsoleIdentityRecord` per member.
+  Each record names the member's current session (`sessionId`), which makes
+  the listing the identity to session map. Beside it a record holds
+  `identity`, `displayName`, `memberId`, `runtimeKey`, `runtimeMemberId`,
+  `visibility`, `addressable`, `health`, `topologyPeers` and `labels`. The
+  Python SDK has the call as `list_identities()`; the TypeScript SDK had
+  none.
+  - The gateway serves the listing on its Console HTTP route alone, and the
+    call carries no token. So only a Console the host opened
+    (`consoleAuthRequired(false)`) answers it. A Console that requires a
+    signed-in caller, which is the default, refuses it, and the call rejects
+    with the gateway's error: an `RpcError` (`-32600`, data `kind`
+    `unauthenticated`).
+  - Before the gateway is started the call rejects with `NotConnectedError`.
+    An answer that is no JSON-RPC answer is a `TransportError`, as is a
+    route that cannot be reached. A record that names no identity is a
+    `ContractMismatchError`.
+  - `labels` are display data: under `role` the Console lists the member's
+    role in its mob, whatever label named `role` the member carries.
+  - The listing is a read model. For a moment after a create an answer can
+    predate the agent, or hold only its member's record, without its
+    `memberId`; a caller that lists right after a create reads again.
+  - The listing is the host's whichever mob is named: the call is on the
+    runtime, not on a `MobHandle`.
+  - `ConsoleIdentityRecord` and `parseConsoleIdentityRecord` are exported.
+- `HostToolCall.dedupeKey`: the dedupe key of a host tool call, on the
+  handler's third argument. It is a `ToolCallDedupeKey` (`runId`, `round`,
+  `callId`, `callDigest`; on the wire `run_id`, `round`, `call_id`,
+  `call_digest`). A run that is resumed after a restart sends a call again
+  under the same key; a tool whose effect must not happen twice deduplicates
+  on all four members. The member is optional, so an object a host built to
+  the interface as it was still type-checks. A call has no `dedupeKey` when
+  it was made outside a run's tool round, under a gateway that sends no key,
+  and where the key that arrived is not complete: the key never fails a
+  call. `ToolCallDedupeKey` and `parseToolCallDedupeKey`, which reads the
+  `dedupe_key` object of a `callback/call_tool` request, are exported. A
+  handler that takes fewer arguments is called as before.
+- Typed model-fallback events: `ModelFallbackSkippedEvent`,
+  `ModelFallbackStagedEvent`, `ModelFallbackCommittedEvent` and
+  `ModelFallbackTargetFailedEvent` (any of them: `ModelFallbackEvent`) are
+  members of the event union, with the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, the types
+  `ModelFallbackModel`, `ModelFallbackRetry` and `ModelFallbackSkipReason`,
+  and the list `MODEL_FALLBACK_SKIP_REASONS`. A skipped event names the
+  target and the reason in `data.target`. The SDK delivers the same object
+  as before, an unknown event with the wire payload in `data`, so code that
+  reads `data` itself is unchanged; a guard answers `false` for a payload
+  it cannot type.
+- `MobHandle.spawnProfileMember(profile, meerkatId, options?)`: the typed
+  call for the member form of `meta/spawn_member`, which spawns a member
+  from a profile of the mob's definition that no roster row declares.
+  `options` is a `ProfileMemberSpawnOptions` (`initialMessage`,
+  `kickoffNotices`); the call answers a `ProfileMemberSpawnResult`
+  (`accepted`, and `meerkatId`, the member the gateway seated).
+  - `kickoffNotices` is `"wired_peers"` or `"off"` (the type
+    `KickoffNotices`; `KICKOFF_NOTICES` holds the two): whether the phases
+    of the member's kickoff are told to its wired peers. Left out, the spawn
+    states nothing and the peers are told. With `"off"` they are told
+    nothing, and nothing else changes: the first message is recorded and run
+    as before. A value outside the two throws a `TypeError` before anything
+    is sent. A gateway of 0.9.22 or earlier does not read the option: the
+    request is served and the notices are sent.
+  - The option is per spawn and exists on this method only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    `ensureMember()` spawns.
+- `RichMemberSnapshot.kickoff`: the member's kickoff state as the gateway
+  answers it in `meta/member_status` (`phase`, `error` when the kickoff
+  failed, `updated_at`), or `null` for a member that has no kickoff. The
+  typed snapshot left it out before; the member is optional in the type, and
+  `memberStatus()` always sets it. It is where a host that turned a member's
+  kickoff notices off reads the kickoff's outcome.
 - `MetaBuilder.onInitProgress(handler)`, with the types `InitProgress` and
   `InitProgressHandler`: a host observes the gateway's startup phases while
   `connect()` waits. The handler is called once for each
@@ -89,6 +229,19 @@
 
 ### Fixed
 
+- `workOrderMember(name)`, and an offer whose acceptor is a member's name,
+  reach a member whose name is no member id. A member id starts with an
+  ASCII letter or `_` and holds ASCII letters, digits, `-` and `_`; a member
+  whose name has another shape (a colon, a dot or a non-ASCII letter in it,
+  or a digit first) is seated under the id the mob's name rule gives the
+  name (`team:alice` under `mk--team_calice`). A 0.9.21 or 0.9.22 gateway
+  lowered the name into the member's key as it was written, so an offer by
+  the name was answered `authority_not_live` and only the member id was
+  admitted. The gateway now reads the name by that rule: the offer is
+  admitted, and the member finds the order pending and can accept it. The
+  member id is admitted as before, and a name that begins with `mk--` is
+  read as a member id. The change is the gateway's; the SDK sends what it
+  sent.
 - `initDeadline(ms)` no longer fails an init that the gateway settled while
   the process's event loop was busy. The deadline is noticed on that loop.
   Held by blocking work in an I/O callback or what follows one (or by an

@@ -676,6 +676,133 @@ impl MeerkatMachine {
             == crate::meerkat_machine::dsl::RegistrationPhase::Draining)
     }
 
+    /// Whether the provisional tail `store` holds for `run_id` of
+    /// `session_id` holds committed work of that run: work the store keeps,
+    /// which may have carried a call out or put the run's inputs into the
+    /// committed body, and which a replay of the run's inputs would ask for
+    /// again, or append again, without it.
+    ///
+    /// The one answer to that question. The session layer asks it before it
+    /// discards the tail of a failed run whose inputs would be replayed, the
+    /// runtime loop asks it before it hands such a failure over as
+    /// replayable, and the release of a run marked resumable
+    /// ([`Self::release_resumable_run`]) asks it before it discards the
+    /// run's tail: a run whose tail holds committed work is never replayed.
+    /// A release of such a run is refused. Its failure is settled in the
+    /// process, as a failed resumed run's is: its inputs end with it, in the
+    /// commit of its terminal, and its tail is closed as an interrupted run
+    /// with every row kept.
+    ///
+    /// On a WholeBlob store the answer is read from the tail's document
+    /// (`Self::whole_blob_tail_holds_committed_work`): a call of the run,
+    /// written or staged, or a cursor that records the run's re-base. On a
+    /// HeadCanonical store it is whether the run's provisional checkpoint is
+    /// applied to the physical head, which the store never discards
+    /// (`Self::head_canonical_checkpoint_holds_committed_work`). Two
+    /// readings fail closed: a document that does not decode counts, and a
+    /// store that cannot say counts as applied. The tail of another run and
+    /// no tail at all hold none.
+    pub async fn run_tail_holds_committed_work(
+        store: &dyn crate::store::RuntimeStore,
+        session_id: &meerkat_core::types::SessionId,
+        run_id: &meerkat_core::lifecycle::RunId,
+    ) -> Result<bool, crate::store::RuntimeStoreError> {
+        let runtime_id = crate::identifiers::LogicalRuntimeId::for_session(session_id);
+        match store.session_persistence_profile() {
+            crate::store::RuntimeSessionPersistenceProfile::WholeBlobV1 => Ok(store
+                .load_whole_blob_provisional_tail(&runtime_id)
+                .await?
+                .filter(|tail| tail.authority().run_id() == run_id)
+                .is_some_and(|tail| {
+                    Self::whole_blob_tail_holds_committed_work(run_id, tail.candidate_bytes())
+                })),
+            crate::store::RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
+                let Some(provisional) = store
+                    .load_head_canonical_provisional_tail(&runtime_id)
+                    .await?
+                    .filter(|provisional| provisional.run_id() == run_id)
+                else {
+                    return Ok(false);
+                };
+                // What the store says of this checkpoint: its recovery
+                // source, when it names the checkpoint just read. A source
+                // that names another, and no source, say nothing of it.
+                let store_says_applied = store
+                    .load_durable_tail_recovery_source(&runtime_id)
+                    .await?
+                    .filter(|source| source.provisional_authority() == Some(&provisional))
+                    .map(|source| source.provisional_target_applied());
+                Ok(Self::head_canonical_checkpoint_holds_committed_work(
+                    store_says_applied,
+                ))
+            }
+        }
+    }
+
+    /// Whether `candidate`, the document of `run_id`'s WholeBlob provisional
+    /// tail, holds committed work of the run.
+    ///
+    /// It does when the document holds an assistant message of the run that
+    /// asks for a tool call (the round's second commit, or a later save,
+    /// wrote it); when its run cursor names the run and stages such a
+    /// message (the round's first commit, which lands before the call is
+    /// dispatched); and when its run cursor names the run and records that
+    /// the run re-based, so that the run's inputs are in the committed body
+    /// since the re-base. The tail of a run that asked for no tool and never
+    /// re-based holds none.
+    ///
+    /// A document that does not decode counts: nothing proves that no call
+    /// of the run ran, or that its inputs are not committed. So do a cursor
+    /// that does not decode and a cursor that names another run.
+    pub(crate) fn whole_blob_tail_holds_committed_work(
+        run_id: &meerkat_core::lifecycle::RunId,
+        candidate: &[u8],
+    ) -> bool {
+        let Ok(document) = meerkat_core::Session::decode_whole_blob_document(candidate) else {
+            return true;
+        };
+        let session = document.session();
+        match session.try_run_cursor() {
+            Err(_) => return true,
+            Ok(Some(cursor)) => {
+                if cursor.run_id != *run_id
+                    || cursor.rebased
+                    || matches!(
+                        cursor.resume_point,
+                        meerkat_core::RunResumePoint::ToolsPending { .. }
+                    )
+                {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+        }
+        session.messages().iter().any(|message| {
+            matches!(
+                message,
+                meerkat_core::Message::BlockAssistant(assistant)
+                    if assistant.identity.run_id.as_ref() == Some(run_id)
+                        && assistant.blocks.iter().any(|block| {
+                            matches!(block, meerkat_core::AssistantBlock::ToolUse { .. })
+                        })
+            )
+        })
+    }
+
+    /// Whether a run's HeadCanonical provisional checkpoint holds committed
+    /// work of the run, given what the store says of whether that checkpoint
+    /// is applied to the physical head: `Some(true)` applied, `Some(false)`
+    /// an incomplete intent, which the store discards whole, and `None` when
+    /// the store has nothing to say of this checkpoint.
+    ///
+    /// An applied checkpoint holds it: the store never discards one. A store
+    /// that cannot say counts as applied.
+    pub(crate) fn head_canonical_checkpoint_holds_committed_work(
+        store_says_applied: Option<bool>,
+    ) -> bool {
+        store_says_applied.unwrap_or(true)
+    }
+
     /// Release the run `session_id`'s registration marked resumable to
     /// ordinary requeue: its provisional tail is discarded first, by its
     /// exact authority, and then its bound inputs go back to their lanes,
@@ -686,9 +813,16 @@ impl MeerkatMachine {
     /// nothing and fails. A registration that no longer marks `run_id`
     /// releases nothing.
     ///
-    /// A run whose tail records that it re-based is refused, and nothing is
-    /// released: its inputs are already in the committed body, so running
-    /// them again would duplicate them. Settle such a run instead.
+    /// A run whose tail holds committed work of the run
+    /// ([`Self::run_tail_holds_committed_work`]) is refused, and nothing is
+    /// released: the run stays marked, with its tail and its inputs as they
+    /// were. A call of the run that the tail holds, written or staged, may
+    /// have run: a release would discard its record and begin the run's
+    /// inputs again from a transcript without it. The inputs of a run whose
+    /// tail records that it re-based are already in the committed body, so
+    /// running them again would duplicate them. Resume such a run, or settle
+    /// it ([`Self::settle_retained_run`]). A tail that cannot be read
+    /// refuses the release too.
     pub async fn release_resumable_run(
         &self,
         session_id: &meerkat_core::types::SessionId,
@@ -712,6 +846,19 @@ impl MeerkatMachine {
             if driver.run_tail_records_rebase(run_id).await? {
                 return Err(RuntimeDriverError::Internal(format!(
                     "run {run_id} of session {session_id} is not released: its provisional tail records its re-base, so its inputs are already committed; settle it instead"
+                )));
+            }
+            let holds_committed_work = driver
+                .run_tail_holds_committed_work(session_id, run_id)
+                .await
+                .map_err(|error| {
+                    RuntimeDriverError::Internal(format!(
+                        "run {run_id} of session {session_id} is not released: its provisional tail could not be read: {error}"
+                    ))
+                })?;
+            if holds_committed_work {
+                return Err(RuntimeDriverError::Internal(format!(
+                    "run {run_id} of session {session_id} is not released: its provisional tail holds committed work of the run, so a call of the run may have run; resume the run or settle it instead"
                 )));
             }
             if !driver.discard_run_provisional_tail(run_id).await? {
@@ -1081,12 +1228,70 @@ impl super::driver::DriverEntry {
         session_id: &meerkat_core::types::SessionId,
         run_id: &meerkat_core::lifecycle::RunId,
     ) -> bool {
+        self.repair_run_tail(session_id, run_id, None).await
+    }
+
+    /// [`Self::repair_settled_run_tail`] for a run this registration ran and
+    /// whose failure it has just committed with `ended_inputs`, the run's
+    /// inputs, ended. The recovery is told those inputs
+    /// (`crate::recovery::recover_durable_tail_for_ended_run`): the run's exit
+    /// wrote its closing save without a run cursor, so the tail itself no
+    /// longer names them, and without them the recovery could not tell an
+    /// input queued beside the run from the tail's own.
+    pub(crate) async fn repair_ended_run_tail(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+        run_id: &meerkat_core::lifecycle::RunId,
+        ended_inputs: &[meerkat_core::lifecycle::InputId],
+    ) -> bool {
+        self.repair_run_tail(session_id, run_id, Some(ended_inputs))
+            .await
+    }
+
+    /// Whether the provisional tail this driver's store holds for `run_id`
+    /// holds committed work of the run
+    /// ([`super::MeerkatMachine::run_tail_holds_committed_work`], the one
+    /// answer to that question). An ephemeral runtime keeps no tail.
+    pub(crate) async fn run_tail_holds_committed_work(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+        run_id: &meerkat_core::lifecycle::RunId,
+    ) -> Result<bool, crate::store::RuntimeStoreError> {
+        let super::driver::DriverEntry::Persistent(driver) = self else {
+            return Ok(false);
+        };
+        super::MeerkatMachine::run_tail_holds_committed_work(driver.store_ref(), session_id, run_id)
+            .await
+    }
+
+    async fn repair_run_tail(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+        run_id: &meerkat_core::lifecycle::RunId,
+        ended_inputs: Option<&[meerkat_core::lifecycle::InputId]>,
+    ) -> bool {
         let super::driver::DriverEntry::Persistent(driver) = self else {
             return false;
         };
-        let outcome =
-            crate::recovery::recover_durable_tail_for_run(driver.store_ref(), session_id, run_id)
-                .await;
+        let outcome = match ended_inputs {
+            Some(ended_inputs) => {
+                crate::recovery::recover_durable_tail_for_ended_run(
+                    driver.store_ref(),
+                    session_id,
+                    run_id,
+                    ended_inputs,
+                )
+                .await
+            }
+            None => {
+                crate::recovery::recover_durable_tail_for_run(
+                    driver.store_ref(),
+                    session_id,
+                    run_id,
+                )
+                .await
+            }
+        };
         let left = match &outcome {
             Ok(Some(crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. })) => {
                 return false;

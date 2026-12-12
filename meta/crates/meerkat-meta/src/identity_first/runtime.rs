@@ -22047,6 +22047,14 @@ mod admission_first_topology_tests {
         unwire_calls: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
         /// The wires Core refuses to take away ([`Self::refuse_unwire`]).
         refused_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// Whether a complete roster unlists the identities it does not
+        /// list ([`Self::unlist_with_complete_rosters`]).
+        unlists: std::sync::atomic::AtomicBool,
+        /// The identities Core holds declared, for a bridge that unlists.
+        declared: crate::identity_first::core_test_bridge::DeclaredSet,
+        /// The identities whose member Core does not retire
+        /// ([`Self::refuse_retirement_of`]).
+        refused_retirements: StdTestMutex<BTreeSet<AgentIdentity>>,
         /// The physical wires the inspection reports (a late-landing wire is
         /// simulated by adding to it).
         live_wires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
@@ -22083,6 +22091,9 @@ mod admission_first_topology_tests {
                 wire_calls: StdTestMutex::new(Vec::new()),
                 unwire_calls: StdTestMutex::new(Vec::new()),
                 refused_unwires: StdTestMutex::new(Vec::new()),
+                unlists: std::sync::atomic::AtomicBool::new(false),
+                declared: crate::identity_first::core_test_bridge::DeclaredSet::default(),
+                refused_retirements: StdTestMutex::new(BTreeSet::new()),
                 live_wires: StdTestMutex::new(Vec::new()),
                 events: StdTestMutex::new(Vec::new()),
                 inspection_entered: Notify::new(),
@@ -22143,6 +22154,20 @@ mod admission_first_topology_tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((a.clone(), b.clone()));
+        }
+
+        /// From now on, a complete roster unlists each identity Core holds
+        /// declared that it does not list, as Core's declared apply does.
+        fn unlist_with_complete_rosters(&self) {
+            self.unlists.store(true, Ordering::SeqCst);
+        }
+
+        /// From now on, Core does not retire `identity`'s member.
+        fn refuse_retirement_of(&self, identity: &AgentIdentity) {
+            self.refused_retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(identity.clone());
         }
 
         fn bind_session(&self, runtime_id: &AgentRuntimeId, session_id: &SessionId) {
@@ -22369,7 +22394,24 @@ mod admission_first_topology_tests {
             ))
         }
 
+        /// Core retires the member, unless it is the live member of an
+        /// identity [`Self::refuse_retirement_of`] names: that retirement
+        /// fails and changes nothing.
         async fn retire_member(&self, runtime_id: &AgentRuntimeId) -> Result<(), BridgeError> {
+            let refused = self
+                .refused_retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for identity in &refused {
+                if self
+                    .core
+                    .live_member(identity)?
+                    .is_some_and(|live| live.agent_runtime_id == *runtime_id)
+                {
+                    return Err(BridgeError::Mob("the retirement is refused".to_string()));
+                }
+            }
             self.core.retire(runtime_id);
             Ok(())
         }
@@ -22428,8 +22470,14 @@ mod admission_first_topology_tests {
             roster: crate::identity_first::DeclaredRosterRequest,
         ) -> Result<crate::identity_first::DeclaredRosterAnswer, crate::identity_first::BridgeError>
         {
-            crate::identity_first::core_test_bridge::apply_through_seats(self, &roster, None, None)
-                .await
+            let mut answer = crate::identity_first::core_test_bridge::apply_through_seats(
+                self, &roster, None, None,
+            )
+            .await?;
+            if self.unlists.load(Ordering::SeqCst) {
+                answer.unlisted = self.declared.apply(self, &roster).await?;
+            }
+            Ok(answer)
         }
     }
 
@@ -23007,8 +23055,8 @@ mod admission_first_topology_tests {
         async fn compute_edges(
             &self,
             _target_identities: &[AgentIdentity],
-            _context: &crate::identity_first::contracts::TopologyContext,
-        ) -> Result<Vec<ManagedPeerEdge>, crate::identity_first::contracts::TopologyError> {
+            _context: &crate::identity_first::TopologyContext,
+        ) -> Result<Vec<ManagedPeerEdge>, crate::identity_first::TopologyError> {
             Ok(self.0.clone())
         }
     }
@@ -23118,6 +23166,87 @@ mod admission_first_topology_tests {
             "the withdrawn edge is gone: {live:?}"
         );
         assert_eq!(bridge.unwire_calls().len(), 2, "Core was asked again");
+        Ok(())
+    }
+
+    /// An edge with an end the roster stopped listing is not an edge the
+    /// topology withdrew: the pass was to take that member away. When Core
+    /// keeps the member and refuses the unwire, the whole roster's pass ends
+    /// with the unwire's error, as it did, the edge stays wired, and nothing
+    /// is reported as an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_whole_roster_pass_ends_on_the_refused_unwire_of_an_identity_it_dropped()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        bridge.unlist_with_complete_rosters();
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-dropped-identity")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The whole roster lists all three, and the topology names the wire.
+        let wire = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let whole = [spec(&lead), spec(&member), spec(&peer_member)];
+        let named = NamedEdges(vec![wire.clone()]);
+        super::super::orchestrator::restore_roster(&runtime, &whole, &[], Some(&named), None, true)
+            .await?;
+        assert_eq!(bridge.unwire_calls().len(), 0, "the named wire stays");
+
+        // The roster stops listing the member. Core keeps its member, and
+        // refuses to take its wire away.
+        bridge.refuse_retirement_of(&member);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reduced = [spec(&lead), spec(&peer_member)];
+        let none_named = NamedEdges(Vec::new());
+        let ended = super::super::orchestrator::restore_roster(
+            &runtime,
+            &reduced,
+            &[],
+            Some(&none_named),
+            None,
+            true,
+        )
+        .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these identities unlisted: {:?}",
+                    answered.unlisted.keys().collect::<Vec<_>>()
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with the unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&wire), "the wire stays: {live:?}");
+
+        // No incomplete edge reconcile is reported for it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let incomplete = reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count();
+        assert_eq!(incomplete, 0, "no incomplete edge reconcile is reported");
         Ok(())
     }
 

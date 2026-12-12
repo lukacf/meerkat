@@ -1606,7 +1606,8 @@ them.
   texts although its gate keeps those tools closed until a grant. A read-only
   profile is not read either: a member whose WorkGraph switch is on and whose
   profile is read-only is preloaded the WorkGraph texts, although every
-  WorkGraph call that writes is refused. Apart from
+  WorkGraph call it makes is refused: the WorkGraph tools declare none of
+  their calls read-only. Apart from
   the reworded task workflow text and the added `mob-communication-core`, the
   stock skills a member may load on request are unchanged by this change, and
   some of them still name WorkGraph; the full `mob-communication` text stays

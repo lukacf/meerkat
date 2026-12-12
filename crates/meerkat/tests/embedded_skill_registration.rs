@@ -181,9 +181,8 @@ async fn mob_communication_core_renders_without_workgraph_and_the_full_text_with
         .resolve_and_render(&[builtin_skill_key("mob-communication-core")])
         .await
         .expect("render mob-communication-core");
-    let [core] = core.as_slice() else {
-        panic!("one rendered section expected: {core:?}");
-    };
+    assert_eq!(core.len(), 1, "one rendered section expected: {core:?}");
+    let core = core.first().expect("one rendered section");
     assert!(
         core.rendered_body
             .contains("Use comms for live coordination.")
@@ -201,9 +200,8 @@ async fn mob_communication_core_renders_without_workgraph_and_the_full_text_with
         .resolve_and_render(&[builtin_skill_key("mob-communication")])
         .await
         .expect("render mob-communication");
-    let [full] = full.as_slice() else {
-        panic!("one rendered section expected: {full:?}");
-    };
+    assert_eq!(full.len(), 1, "one rendered section expected: {full:?}");
+    let full = full.first().expect("one rendered section");
     assert!(
         full.rendered_body
             .contains("Persist shared work in WorkGraph"),
@@ -221,9 +219,8 @@ async fn task_workflow_renders_without_workgraph() {
         .resolve_and_render(&[builtin_skill_key("task-workflow")])
         .await
         .expect("render task-workflow");
-    let [task] = rendered.as_slice() else {
-        panic!("one rendered section expected: {rendered:?}");
-    };
+    assert_eq!(rendered.len(), 1, "one rendered section expected: {rendered:?}");
+    let task = rendered.first().expect("one rendered section");
     assert!(
         task.rendered_body
             .contains("Use builtin task tools for lightweight project work tracking"),

@@ -4608,7 +4608,8 @@ pub(crate) mod tests {
     /// A read-only member counts as a holder: read-only intent is decided per
     /// call on each dispatcher's declaration, so a member whose WorkGraph
     /// switch is on and whose profile is read-only is given the WorkGraph
-    /// texts, although every WorkGraph call that writes is refused. This
+    /// texts, although every WorkGraph call it makes is refused: the
+    /// WorkGraph tools declare none of their calls read-only. This
     /// pins what such a member is given; it is a stated limit, not a cure.
     #[tokio::test]
     async fn test_a_read_only_member_is_given_the_workgraph_texts() {
@@ -4621,6 +4622,61 @@ pub(crate) mod tests {
                 "workgraph-workflow".to_string()
             ],
         );
+    }
+
+    /// The launch form of the row above: a member whose WorkGraph switch is
+    /// on and whose spawn carries a read-only tool access policy is given the
+    /// WorkGraph texts too.
+    #[tokio::test]
+    async fn test_a_read_only_launch_policy_member_is_given_the_workgraph_texts() {
+        let profile = lead_profile_with(true, false, Vec::new());
+        assert_eq!(
+            preloads_for(
+                &profile,
+                Some(meerkat_core::ops::ToolAccessPolicy::ReadOnly)
+            )
+            .await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
+    /// The limit above, by a run: under a read-only policy a WorkGraph READ
+    /// is refused with the access refusal, because the WorkGraph tools
+    /// declare none of their calls read-only; without the policy the same
+    /// call is taken.
+    #[tokio::test]
+    async fn test_a_read_only_policy_refuses_a_workgraph_read() {
+        let grant = meerkat::WorkGraphNamespaceGrant::new("mob.test-mob", "default")
+            .expect("test WorkGraph grant must match the mob realm");
+        let tools = test_workgraph_tools(grant);
+        let args = serde_json::value::RawValue::from_string("{}".to_string())
+            .expect("empty arguments");
+        let call = || meerkat_core::ToolCallView {
+            id: "call-1",
+            name: "workgraph_list",
+            args: &args,
+        };
+
+        let without_policy = tools.dispatch(call()).await;
+        assert!(
+            !matches!(&without_policy, Err(err) if err.error_code() == "access_denied"),
+            "without a policy the read is taken: {without_policy:?}"
+        );
+
+        let gated = meerkat_core::ExecutionPolicyGatedDispatcher::new(
+            Arc::clone(&tools),
+            meerkat_core::ToolExecutionPolicy::resolve(
+                meerkat_core::ops::ToolAccessPolicy::ReadOnly,
+            )
+            .expect("read-only resolves"),
+        );
+        let err = meerkat_core::AgentToolDispatcher::dispatch(&gated, call())
+            .await
+            .expect_err("a read-only policy refuses the WorkGraph read");
+        assert_eq!(err, meerkat_core::ToolError::access_denied("workgraph_list"));
     }
 
     /// R7: an inherited tool filter is read too: an inherited allow list

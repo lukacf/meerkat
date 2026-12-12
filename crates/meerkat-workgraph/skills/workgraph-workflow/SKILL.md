@@ -211,10 +211,11 @@ scratch space and not semantic memory.
   lightweight scratch tracking.
 - Use WorkGraph for shared durable commitments, dependencies, readiness, claims,
   and evidence.
-- Use Schedule for time-based wakeups and recurrence. A schedule can wake an
-  agent, but WorkGraph remains the live work state.
-- Use memory for knowledge retrieval and historical context. Memory does not
-  own live work state.
+- If your tools include the `meerkat_schedule_*` tools, use them for time-based
+  wakeups and recurrence. A schedule can wake an agent, but WorkGraph remains
+  the live work state.
+- If your tools include `memory_search`, use it for knowledge retrieval and
+  historical context. Memory does not own live work state.
 
 ## Typical Loop
 

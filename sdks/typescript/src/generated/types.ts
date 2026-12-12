@@ -2886,6 +2886,7 @@ export interface WireMobToolConfig {
   mcp?: string[];
   memory?: boolean;
   mob?: boolean;
+  placed_work_orders?: boolean;
   read_only?: boolean;
   schedule?: boolean;
   shell?: boolean;
@@ -3658,6 +3659,7 @@ export interface WireHostCapabilityFlags {
   hard_cancel_member: boolean;
   live_endpoint?: string | null;
   mcp: boolean;
+  member_work_orders?: boolean;
   memory_store: boolean;
   protocol_max: number;
   protocol_min: number;
@@ -3919,6 +3921,7 @@ export interface MobToolConfigInput {
   mcp?: string[];
   memory?: boolean;
   mob?: boolean;
+  placed_work_orders?: boolean;
   read_only?: boolean;
   schedule?: boolean;
   shell?: boolean;
@@ -4714,6 +4717,7 @@ export interface BridgeCapabilities {
   hard_cancel_member?: boolean;
   interrupt_member?: boolean;
   mcp?: boolean;
+  member_work_orders?: boolean;
   memory_store?: boolean;
   observe_member?: boolean;
   resolvable_providers?: Provider[];

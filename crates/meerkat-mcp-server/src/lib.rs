@@ -21142,6 +21142,122 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(unwrap_tool_payload_json(kept)["revision"], 1);
     }
 
+    /// A profile may give its placed members the work order tools
+    /// (`tools.placed_work_orders`). The realm profile tools take the key, and
+    /// a profile read back shows it where it is set and not otherwise;
+    /// `meerkat_mob_create` takes a definition whose profile states it, and the
+    /// mob holds the profile as it was stated; the three tools advertise the
+    /// key in their input schemas.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_public_mcp_server_takes_a_profiles_placed_work_orders_key() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let profile = |tools: Value| json!({ "model": "claude-sonnet-4-6", "tools": tools });
+        let shown = |answer: &Value| {
+            answer["profile"]["tools"]
+                .get("placed_work_orders")
+                .and_then(Value::as_bool)
+        };
+
+        for (name, tools, expected) in [
+            (
+                "order-taker",
+                json!({ "comms": true, "placed_work_orders": true }),
+                Some(true),
+            ),
+            ("plain", json!({ "comms": true }), None),
+        ] {
+            let created = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_create",
+                &json!({ "name": name, "profile": profile(tools) }),
+            ))
+            .await
+            .unwrap_or_else(|err| panic!("{name}: the profile is stored: {}", err.message));
+            let created = unwrap_tool_payload_json(created);
+            assert_eq!(shown(&created), expected, "{name}: {created}");
+            let read = Box::pin(handle_tools_call(
+                &state,
+                "meerkat_mob_profile_get",
+                &json!({ "name": name }),
+            ))
+            .await
+            .expect("the profile is read");
+            let read = unwrap_tool_payload_json(read);
+            assert_eq!(shown(&read), expected, "{name}: {read}");
+        }
+
+        // An update states the key for a profile that did not have it.
+        let updated = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_profile_update",
+            &json!({
+                "name": "plain",
+                "profile": profile(json!({ "comms": true, "placed_work_orders": true })),
+                "expected_revision": 1,
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the update is stored: {}", err.message));
+        let updated = unwrap_tool_payload_json(updated);
+        assert_eq!(shown(&updated), Some(true), "{updated}");
+
+        let created = Box::pin(handle_tools_call(
+            &state,
+            "meerkat_mob_create",
+            &json!({
+                "definition": {
+                    "id": "order-mob",
+                    "profiles": {
+                        "keeper": profile(json!({ "comms": true, "placed_work_orders": true })),
+                        "clerk": profile(json!({ "comms": true })),
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!("the definition is taken: {}", err.message));
+        assert_eq!(unwrap_tool_payload_json(created)["mob_id"], "order-mob");
+        let handle = state
+            .mob_state
+            .handle_for(&meerkat_mob::MobId::from("order-mob"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            held["profiles"]["keeper"]["tools"]["placed_work_orders"],
+            json!(true),
+            "the mob holds the key the definition stated: {}",
+            held["profiles"]["keeper"]
+        );
+        assert!(
+            held["profiles"]["clerk"]["tools"]
+                .get("placed_work_orders")
+                .is_none(),
+            "a profile that does not state the key holds none: {}",
+            held["profiles"]["clerk"]
+        );
+
+        let advertised = tools_list();
+        for tool in [
+            "meerkat_mob_create",
+            "meerkat_mob_profile_create",
+            "meerkat_mob_profile_update",
+        ] {
+            let schema = advertised
+                .iter()
+                .find(|listed| listed["name"] == tool)
+                .unwrap_or_else(|| panic!("{tool} is advertised"));
+            assert!(
+                schema["inputSchema"]
+                    .to_string()
+                    .contains("\"placed_work_orders\""),
+                "{tool} advertises the key in its input schema"
+            );
+        }
+    }
+
     /// The unified server's `tools/call` answers a reserved label or context
     /// key on the two public mob spawn tools as invalid params with the
     /// shared metadata rule's message, and the mob seats nobody; ordinary

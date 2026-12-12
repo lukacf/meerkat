@@ -2042,6 +2042,11 @@ const MACHINE_TRANSITION_ENUM_LATE_TAILS: &[(&str, &[&str])] = &[
             // name and place.
             "RevokeHostNotRunningStopped",
             "RevokeHostNotRunningCompleted",
+            // The refusal of a placed spawn that requires member work orders
+            // on a host that did not declare them: after every variant
+            // before it. In the catalog it sits in the opener's chain,
+            // behind the MCP refusal.
+            "BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders",
         ],
     ),
     // The end of a grant with its subject (0.9.11), after every arm 0.9.10

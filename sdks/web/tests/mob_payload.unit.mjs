@@ -322,6 +322,38 @@ test('Mob.spawn sends kickoff_notices only for a spec that states it', async () 
   ]);
 });
 
+test("createMob hands a profile's placed_work_orders key to the runtime as written", async () => {
+  const handed = [];
+  const { runtime } = await makeRuntimeMob(
+    makeSubscriptionRuntime({
+      async mob_create(definitionJson) {
+        const definition = JSON.parse(definitionJson);
+        handed.push(definition);
+        return definition.id;
+      },
+    }),
+  );
+
+  await runtime.createMob({
+    id: 'mob-orders',
+    profiles: {
+      keeper: {
+        model: 'claude-sonnet-4-5',
+        tools: { comms: true, placed_work_orders: true },
+      },
+      clerk: { model: 'claude-sonnet-4-5', tools: { comms: true } },
+    },
+  });
+
+  const definition = handed.find(entry => entry.id === 'mob-orders');
+  assert.deepEqual(definition.profiles.keeper.tools, {
+    comms: true,
+    placed_work_orders: true,
+  });
+  // A tool table that does not set the key hands none.
+  assert.deepEqual(definition.profiles.clerk.tools, { comms: true });
+});
+
 test('Mob.spawn rejects malformed typed wasm result envelopes', async () => {
   const malformedPayloads = [
     [

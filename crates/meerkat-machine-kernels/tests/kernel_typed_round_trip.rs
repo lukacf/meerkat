@@ -1052,6 +1052,10 @@ fn begin_spawn_multi_host_fields() -> Vec<(FieldId, KernelValue)> {
         ),
         (field("entry_custody"), KernelValue::Bool(false)),
         (field("created_custody"), KernelValue::Bool(false)),
+        (
+            field("member_work_orders_required"),
+            KernelValue::Bool(false),
+        ),
     ])
     .collect()
 }
@@ -4389,6 +4393,7 @@ mod placed_recovery_oracle_rows {
                     autonomous_members: true,
                     hard_cancel_member: true,
                     tracked_input_cancel: true,
+                    member_work_orders: false,
                     memory_store: true,
                     mcp: true,
                     resolvable_providers: std::collections::BTreeSet::from(["anthropic".into()]),
@@ -4416,6 +4421,7 @@ mod placed_recovery_oracle_rows {
                         (field("autonomous_members"), KernelValue::Bool(true)),
                         (field("hard_cancel_member"), KernelValue::Bool(true)),
                         (field("tracked_input_cancel"), KernelValue::Bool(true)),
+                        (field("member_work_orders"), KernelValue::Bool(false)),
                         (field("memory_store"), KernelValue::Bool(true)),
                         (field("mcp"), KernelValue::Bool(true)),
                         (
@@ -4464,6 +4470,7 @@ mod placed_recovery_oracle_rows {
                 external_addressable: false,
                 provision_operation_id: format!("operation-{name}"),
                 operation_owner_session_id: native::SessionId("owner-session".into()),
+                member_work_orders: false,
             },
             KernelSignal {
                 variant: signal("RecoverCommittedPlacedSpawn"),
@@ -4500,6 +4507,7 @@ mod placed_recovery_oracle_rows {
                         field("operation_owner_session_id"),
                         named_string("SessionId", "owner-session"),
                     ),
+                    (field("member_work_orders"), KernelValue::Bool(false)),
                 ]),
             },
         )
@@ -4783,6 +4791,7 @@ mod placed_recovery_oracle_rows {
                 replacing: None,
                 placement: Some(native::HostId("placed-host".into())),
                 workgraph_required: false,
+                member_work_orders_required: false,
                 rust_bundles_present: false,
                 per_spawn_external_tools_present: false,
                 mob_default_external_tools_present: false,
@@ -4834,6 +4843,7 @@ mod placed_recovery_oracle_rows {
         for name in [
             "external_addressable",
             "workgraph_required",
+            "member_work_orders_required",
             "rust_bundles_present",
             "per_spawn_external_tools_present",
             "mob_default_external_tools_present",

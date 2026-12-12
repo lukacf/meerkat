@@ -2493,7 +2493,7 @@ manifest cannot be read.
 |--------|--------|--------|
 | `meta/status_identity` | `{identity}` | `IdentityStatus`: `identity`, `state`, `agent_runtime_id` (`null` when not live), `session_id` and `generation` (Core's last binding; `null` when it holds none), `member_id` (Core's mob member id of that binding, live or retired: the identity's roster member id, which is the identity itself when it is already a valid comms name and its `mk--...` encoding otherwise, as for an identity with a `:`; absent when Core holds no binding), `profile`, `runtime_mode` (the runtime mode Core runs the identity's member in; `null` while Core holds no member of it), `addressability`, `display_name`, `labels`, `intent_managed` (`true` when Core drives the identity itself, so Meta's lifecycle verbs refuse it: a host adopted it through an identity intent row, or Core holds an intent row for it that this build cannot read; `false` for every other identity; from 0.9.15 also for one whose record is its row in the mob's identity store, which reads `true` through 0.9.14), `customizer_tools_pending` (`null` once the identity's customizer tools are published) and `delivery_scope` (see [Scope-bound dispatch](#scope-bound-dispatch)); `convergence` (host-adopted identities), `wake_refusal`, `replaced_session` and `roster_listing_superseded` (from 0.9.15; `true` while the host's roster lists the name of an agent that is served from its record in the mob's identity store, so the roster's entry for it is not applied) only when set; `archived` (from 0.9.15; `true` for an archived agent: it has no member and a delivery to it is refused until its unarchive) and `preparation_pending` (from 0.9.15; `true` for an agent that waits for its host's preparation: it has no member yet), each written only when `true` and read from Core's entry of the agent's name, so the read builds and wakes nothing. An agent's spec digest and revision, who asked for it and the operations open for it are not on its status: [`meta/identity/get` and `meta/identity/list`](#meta%2Fidentity%2Flist-and-meta%2Fidentity%2Fget) answer them, to each caller what it may read |
 | `meta/inspect_identity` | `{identity}` | The execution view: `identity`, `state`, `profile`, `addressability`, `display_name`, `labels`, `generation`, `agent_runtime_id`, `session_id`, `intent_managed`, `output_preview`, `preview_unavailable`, `is_final`, `peer_reachable_count`, `completion_cursor`, and the optional keys of the status |
-| `meta/retire` | `{identity}` | `{identity, cleanup_warning}`. Releases the member's live materialization: the identity stays a member of Core's mob, on the same session at the same generation, and still reads `active`; its next delivery materializes it again, and a delivery scope captured before stays valid. A member that is not materialized is left as it is. No `spawned_by` descendant of the member is retired (earlier releases retired them), and a completion wait on the identity goes on to its next completion. A member that is being woken or has work in flight is refused with `-32052`: nothing is interrupted (earlier releases interrupted its run), and the retire succeeds once it is quiescent. An identity Core holds no member for is refused as invalid state. A retire ends no incarnation: a reset or a delete ends it, with Core's rotation onto a fresh session, and so does a respawn, which wakes the member on its session at a new generation. A member that no identity of the gateway holds and no host adopted (a Console side chat, a member made on the worker plane) is retired instead, by Core's retire: it leaves the roster with its `spawned_by` descendants, work in flight is interrupted rather than refused with `-32052`, and the answer carries no `cleanup_warning`. A member a host adopted is refused (`-32053`) whether or not an identity of the gateway holds it |
+| `meta/retire` | `{identity}` | `{identity, cleanup_warning}`. Releases the member's live materialization: the identity stays a member of Core's mob, on the same session at the same generation, and still reads `active`; its next delivery materializes it again, and a delivery scope captured before stays valid. A member that is not materialized is left as it is. No `spawned_by` descendant of the member is retired (earlier releases retired them), and a completion wait on the identity goes on to its next completion. A member that is being woken or has work in flight is refused with `-32052`: nothing is interrupted (earlier releases interrupted its run), and the retire succeeds once it is quiescent. A placed agent, and an agent of the gateway that is wired to a placed agent, are not released: the retire is refused with an internal error (`-32603`), the agent stays as it was, and a later call answers the same. The message of that error is no contract (see [An agent placed on a member host](#an-agent-placed-on-a-member-host)). An identity Core holds no member for is refused as invalid state. A retire ends no incarnation: a reset or a delete ends it, with Core's rotation onto a fresh session, and so does a respawn, which wakes the member on its session at a new generation. A member that no identity of the gateway holds and no host adopted (a Console side chat, a member made on the worker plane) is retired instead, by Core's retire: it leaves the roster with its `spawned_by` descendants, work in flight is interrupted rather than refused with `-32052`, and the answer carries no `cleanup_warning`. A member a host adopted is refused (`-32053`) whether or not an identity of the gateway holds it |
 | `meta/respawn` | `{identity}` | `{identity, agent_runtime_id, session_id, generation, live_respawn_warning, cleanup_warning}`. From 0.9.15 the member is replaced by its successor on the same session at the next generation, in one step, and the successor is then woken: the identity is never without a member, and a delivery scope captured before is refused as stale. Through 0.9.14, and still for a member the same-session step does not serve (the changelog's Known limitations name them), the live member is retired and then woken on the same session at a new generation. A successor under the member's own profile keeps its wiring and a retirement ends it; either way Meta wires the identity's managed edges (the roster's and the topology controller's) again once the wake answers, bounded, as a reset does; a re-wire that fails is logged and the next reconcile retries it. The atoms are `null` for a peer-only member. A side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` above). Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14) for the affected releases, how it happens and what to do. |
 | `meta/reset` | `{identity}` | `{identity, agent_runtime_id, session_id, generation, cleanup_warning}`. Starts the identity on a fresh session at a new generation, in one Core rotation: Core retires the current incarnation and seats the identity on the fresh empty session in the same step, so it is never without a member. Meta materializes nothing: the fresh life starts on the identity's next delivery or, when its spec owes a kickoff (an autonomous identity's kickoff turn, or an initial message), on that kickoff, which Core runs exactly once on the new session. A reset is not refused while the member has work in flight, as `meta/retire` is: it ends the run in flight and every queued input, typed (see [Reset and work in flight](#reset-and-work-in-flight)). Core's rotation ends the identity's wiring with its incarnation, so Meta wires its managed edges (the roster's and the topology controller's) again at once, bounded; a re-wire that fails is logged and the next reconcile retries it. A cross-mob edge (`wire_cross_mob_by_identity`) ends with the incarnation it named: wire it again for the new one. A reset Core refuses before any of it starts (the mob is not running, or another lifecycle operation of the member is in progress) answers `-32052` and is not carried out later, and so does a reset whose step cannot read the head of Core's member lifecycle journal or record the side effects it owes, before Core is asked. A reset whose rotation failed after any of it reached Core (or where Core's journal cannot tell) answers an internal error (`-32603`) saying it may have started: the identity's next roster compile drives it to its end, so read the identity's status and do not repeat the reset. If Core committed the fresh session but its binding cannot be read back, the reset answers an internal error (`-32603`) that says so: read the identity's status, and do not repeat the reset. A side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` above) |
 | `meta/delete_identity` | `{identity}` | `{identity, cleanup_warning}`; see below |
@@ -4435,6 +4435,11 @@ carries `member_id`, Core's mob member id of the identity's last binding, as
 on `meta/status_identity`; it is absent when unknown and on a raw
 runtime-alias record.
 
+In this release an agent placed on a member host is listed twice: once by
+its member's row, a record with no `member_id` and no `session_id`, and once
+by its registration, a record that carries both. A local agent is listed
+once. See [An agent placed on a member host](#an-agent-placed-on-a-member-host).
+
 ### `meta/console/inspect_identity`
 
 Return `{identity: ConsoleIdentityRecord, peers: string[]}` for one console identity. From 0.9.15 an agent for which no member is seated is decided on its own record (its profile as its role, and its labels), as a seated agent is decided on its member. The record includes health and addressability; affordances are projected by `/console/experience`, not this response. An identity whose last wake Core held for the audited-endpoint repair (a `session_repair_required` hold) reports `health: "needs_repair"`, and the console status and inspect payloads carry the hold as `session_repair` (the same object as `meta/member_health.session_repair_required`), which the console renders as the **needs repair** state with the two repair commands. Older servers may only support the legacy `meta/inspect_identity`; the headless console controller keeps that as a compatibility fallback.
@@ -4558,6 +4563,19 @@ as ordinary work. The `user_input` frame of an accepted urgent send records
 `"operator_notice": "urgent"`, and a caller who may read the frame reads
 it there; a dispatch made again from the stored frame carries the notice.
 `meta/console/recover_send` takes no `notice`.
+
+A person's message to an agent whose record places it on another host is
+refused with invalid params (`POST /console/send` answers 400
+`invalid_request`) before anything is recorded: "invalid request: this agent
+runs on another host; a person's message is not delivered to an agent on
+another host". The
+gateway's runtime does not serve such an agent's member, so the message
+would reach nobody. The refusal comes before the idempotency key is looked
+up: a replay of a key whose send an earlier release accepted for such an
+agent is refused too, and the frames that send left are not touched. Not
+refused here: a governed send, a send to an externally bound agent, and a
+send to a member that is no registered long-term agent, which is accepted
+and settled by its dispatch.
 
 `origin` and `idempotency_key` are required, non-empty strings after trimming.
 Deduplication is scoped by `(caller, runtime, identity, origin,
@@ -7785,15 +7803,88 @@ and with that host's own Meerkat configuration: the member host resolves the
 agent's model route, not the gateway. The mob lists the agent beside its
 other members, `list` counts it in the host's `materialized_member_count`,
 `meta/send` to it runs its turn on the member host and
-`meta/status_identity` answers for it.
+`meta/status_identity` answers for it. The launch's member account
+(`runtime_options.member_auth_binding`) is not filled in for a placed agent:
+it runs on the account its member host's configuration resolves. Its
+session is kept by its member host.
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
-can: the four "not yet" entries are limits of this release, not the design.
+can: the "not yet" entries below are limits of this release, not the design.
 
 - **The gateway's base prompt.** A placed agent whose profile has no skill of
   its own is built with the base system prompt of the gateway's Meerkat
   configuration.
+- **Not yet: its preview and token count in a status read.**
+  `meta/member_status` does not read a placed agent's session, which its
+  member host keeps: `output_preview` is absent and `tokens_used` is 0, and
+  no `preview_unavailable` says that they were not read. For a placed agent
+  the two mean "not read here", not an agent that has said nothing.
+  `progress` and the resolved model capabilities are absent too. Its
+  detached jobs are not in the answer either: on stdio `detached_jobs` and
+  `awaiting_detached` are taken from the gateway's own job projection, and a
+  placed agent's jobs run on its member host. What the status does carry is
+  where the agent runs and whether its host answers: `placement`,
+  `control_reachability`, `comms_reachability`, `last_seen_ms` and
+  `freshness_reason`.
+- **Not yet: gating.** [Gating](/concepts/gating) evaluates what a caller
+  submits, and the callers that submit for an agent are tools of the
+  gateway's host process, of which a placed agent is offered none (below).
+  So nothing a placed agent does reaches the gateway's risk policy, its
+  "Needs you" inbox or its gating audit. What its tools may do is decided
+  on its member host.
+- **Not yet: the Console.** The Console lists a placed agent, and its
+  timeline holds the frames of the agent's turns. It does not show that
+  the agent is placed, it does not load the agent's earlier conversation,
+  and it shows no inline app of the agent's tools (MCP Apps). The gateway
+  does not replay such an agent's earlier history: the first read of the
+  agent's identity record (the identity listing, or
+  `meta/console/inspect_identity`, which the Console's Details pane asks)
+  writes one frame of kind `replay_unavailable` into its timeline in place
+  of it, where the timeline stands at that read. It is a frame of the
+  timeline, neither the `-32013` error nor the stream's event of that
+  name. The identity
+  listing ([`meta/console/list_identities`](#meta/console/list_identities))
+  holds a placed agent twice in this release, once by its member's row and
+  once by its registration; the Console's own page shows it once. A
+  person's chat message to it is refused at
+  the door as an invalid request, before anything is recorded (see
+  [`meta/console/send`](#meta/console/send)). A governed send is not judged
+  at that door: it goes to the host's binder. A schedule defined from the
+  agent's details in the Console fires as such a send and is refused the
+  same way: its occurrence ends `delivery_failed`. Send to a placed agent
+  from the host, with `meta/send`.
+- **Not yet: a wire between a placed agent and a local one.** A placed
+  agent and a local agent of the gateway's mob that are wired to each other
+  cannot message each other, in either direction. For a member host to
+  deliver to a member that stays local, Meerkat needs a listener on the
+  controlling process (`[mob_host]` `listen_tcp` and `advertise_tcp`, see
+  [Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+  The gateway opens no such listener and uses neither key, and its
+  `member_comms_address` option does not open one either, so the route to
+  the local agent is not installed on the member host: the placed agent has
+  no route to that peer. Its `peers` tool lists none, and a send to the
+  local agent's peer id is refused (`execution_failed`,
+  `peer_not_found_or_not_trusted`). The local agent is shown the placed one
+  as a peer, and its `send_message` to it fails after a wait
+  (`execution_failed`, "peer delivery acknowledgement was not observed");
+  nothing reaches the placed agent. The wiring itself succeeds and every
+  read shows the edge: `meta/reconcile_edges` lists it as wired with no
+  failure, the roster shows each agent wired to the other, and
+  `meta/topology/query` shows the edge as actual. The sign of it is in the
+  gateway's log: a warning, repeated every few seconds, that begins
+  "route-install drain left obligation pending". The warning advises an
+  explicit listen and advertised address. That advice is for Meerkat's own
+  hosts: the gateway uses no `[mob_host]` table, so setting one in its
+  Meerkat configuration does not install the route in this release.
+  While the wire stands, the gateway's agent of it stays built: an agent
+  that is at rest when the wire is made is built by the wiring, and
+  `meta/retire` releases neither it nor the placed agent. The call is
+  refused with an internal error (`-32603`) and the agent stays as it was;
+  the message of that error is no contract. To take such a wire away, stop
+  naming the placed agent in the roster and reconcile the roster
+  (`meta/reconcile_identity`): the placed agent is retired and the wire
+  goes with it. While the wire stands, keep naming it in the topology.
 - **Not yet: the tools a build callback registers.** The tools a build
   callback registers (`callback/build_agent`, the SDKs' agent customizer)
   are served by the gateway's host process, and no tool of that process
@@ -7806,10 +7897,22 @@ can: the four "not yet" entries are limits of this release, not the design.
   and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
   too. A placed agent is offered neither, where a local agent of the same
   profile is offered both.
+- **Not yet: the identity tools.** The tools with which an agent creates,
+  changes, archives and reads long-term agents (`identity_create`,
+  `identity_update`, `identity_archive`, `identity_unarchive`,
+  `identity_remove`, `identity_list`, `identity_get` and
+  `identity_directory`) are tools of the gateway's process as well. A placed
+  agent is offered none of them.
 - **Not yet: agent memory.** Agent memory is kept by the gateway's process
   and does not follow an agent to a member host yet. A placed agent is given
   no `memory` tool, none of its protocol text and no memory section in its
   prompt, whatever its profile's memory switch says.
+- **Not yet: announcements.** A placed agent cannot use the announcement
+  tools, and it cannot be subscribed: a subscription that names it is
+  refused `unusable_member`, and a delivery to a subscribed agent that
+  is placed is suspended with the cause `placed_on_host` and is not made
+  while it is placed (see the delivery causes under
+  [Mob announcements](#mob-announcements-optional)).
 - **Not yet: a profile with the mob tools.** An agent whose profile sets
   `tools.mob` is not placed: built on a member host, it would hold the mob's
   operator tools with nothing of the gateway bounding what it spawns or
@@ -7825,12 +7928,81 @@ outcome for the agent is `refused`, `-32603`, naming
 `NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
 agent customizer sets on the agent's build, which is passed on with the
 spawn and which Meerkat refuses on a placed spawn ("compaction curator
-overrides are in-process host behavior").
+overrides are in-process host behavior"). Nor are a side chat
+(`meta/fork_member` answers `-32055`, `fork_source_unavailable` with the
+cause `no_session`), voice, a governed send or dispatch, a held start, and
+a create that names a `placement` (`meta/identity/create` answers
+`unsupported`). A placed agent is declared in the host's roster and changed
+there: an update, an archive and a removal of it answer `owner_read_only`,
+and an adopt answers `not_adoptable` with the reason `placed`.
+
+### A work order for a placed agent
+
+The WorkGraph stays with the gateway, so an agent built on a member host has
+none of its own. Four work order tools can reach it there, so that it can be
+handed work and answer the offer as itself: `workgraph_order_pending`,
+`workgraph_order_get`, `workgraph_order_accept` and `workgraph_order_decline`.
+A call of one travels to the gateway's host and runs there as that agent, on
+the gateway's WorkGraph.
+
+Both sides choose it, and a deployment that chooses nothing behaves as
+before:
+
+- **The mob's definition** gives a profile's placed agents the tools with
+  `placed_work_orders = true` in the profile's tool table (see
+  [Mob profile tools](/reference/configuration#mob-profile-tools)). It gives
+  a local agent of the profile nothing.
+- **The member host** is started with `rkat mob host --member-work-orders`.
+  The bind's answer and `list` report it as `capabilities.member_work_orders`.
+
+The host's side is the calls it already has. `meta/workgraph/exchanges/apply`
+with the placed agent as an acceptor pins the agent's seat,
+`meta/workgraph/orders/offer` hands it an order, and once the agent's own
+turn has called `workgraph_order_accept` the order reads `accepted`, its
+decision made by that agent as a member of the mob.
+
+What is refused:
+
+- A placed agent of a profile that does not set the key is built, and its
+  turn is offered none of the four tools. The exchange declaration reports it
+  not pinned (`no_live_seat`), and an offer to it is refused `-32061`
+  (`authority_not_live`).
+- A placed agent of a profile that sets the key is not built on a member host
+  that was started without the option: the reconcile's outcome for it is
+  `refused`, in Meerkat's words ("did not declare member work orders"), and
+  nothing is sent to the host.
+- A placed agent of a profile that sets the key is not built by a gateway
+  whose WorkGraph is switched off (`runtime_options.workgraph: false`): the
+  reconcile's outcome for it is `refused`, `-32603`, with `WorkGraph tools
+  enabled without a host-issued namespace grant` in the message, and nothing
+  is sent to the host.
+
+Give a member host the option only after every gateway that binds it runs
+this release. An earlier gateway cannot read the answers of a host that
+declares member work orders: its bind of such a host does not end (the SDKs
+raise `MobHostOutcomeUncertainError`), the mob stops taking work until the
+gateway is started again, and no later bind of that host by that gateway
+ends either, also after the host is started again without the option. The
+bind ends once the gateway runs this release.
+
+Before a member host that was started with the option goes back to an
+earlier release, stop naming the placed agents that were given the tools in
+the roster and reconcile it, which retires them (`meta/retire` does not
+release a placed agent), start
+the host once on this release without the option, then revoke it and bind it
+again (`meta/mob_hosts/revoke`, `meta/mob_hosts/bind`). The host's stored
+binding record names its declaration until a new bind replaces it, and an
+earlier release's `rkat mob host` does not start on a record that names it.
+
+The rules of the four tools (who acts, the key of an accept, what happens
+when the gateway cannot be reached), mixed versions and the steps before a
+host goes back to an earlier release are Meerkat's: see
+[Work order tools for a placed member](https://docs.rkat.ai/guides/mobs#work-order-tools-for-a-placed-member).
 
 ### When a bind or a revoke is refused
 
-A refusal changes nothing on the member host, and the mob keeps running:
-its members, their sessions and its other hosts are as they were.
+A refusal changes nothing on the member host, and a mob that runs keeps
+running: its members, their sessions and its other hosts are as they were.
 
 | Code | `data` | When | What the mob then holds |
 |------|--------|------|-------------------------|
@@ -7839,6 +8011,7 @@ its members, their sessions and its other hosts are as they were.
 | `-32602` | none | The host rejected the bind: the token is not the host's or an earlier bind used it (`InvalidBootstrapToken`), or another supervisor holds the host's binding for this mob id (`AlreadyBound`). The message names the host's reason | The host is listed `requested`; a `revoke` clears it |
 | `-32028` | `{}` | The host rejected the bind as naming a binding it has since ended (`StaleFence`): the mob's `requested` entry was made while another supervisor held the host, and that one has revoked | The entry stays; `revoke` it, then `bind` again |
 | `-32602` | none | A `bind` of a host whose revoke is still owed, a `revoke` of a host whose bind is unfinished (below), a descriptor whose identity is no key, a `host_id` the mob does not track | Unchanged |
+| `-32602` | none | A `bind` of a host the mob has not bound, asked of a mob that is not running (a mob of the host that `meta/mobs/lifecycle` stopped, for one). The message begins `invalid state transition:` and then names the mob's state: `Stopped -> Running`, `Completed -> Running`, or `Running -> Running` when a stop has begun and still waits for a member's turn. Match the beginning, not the whole message | Nothing of the bind: the host is not listed, so a `revoke` finds no entry, the descriptor's token is unused, and a mob without an owner is given none. Resume a stopped mob, then `bind` |
 | `-32025` | `{required, presented}` | The mob's control scopes do not allow the change (`required` is `admin_host`) | Unchanged |
 
 A `bind` refused `-32026` reached no host and used no token. Bind again
@@ -8231,7 +8404,7 @@ Offers a work order as the caller, exactly once under `operation_key`.
 |-------|---------|
 | `operation_key` | Required, a non-empty string the caller chooses. It makes the offer happen once (see [Sending a write twice](#sending-a-write-twice)) |
 | `kind` | Required. `transfer`: the subject is an existing item the caller holds the claim of, and accepting moves the whole item to the acceptor. `assign`: the subject is an item the offer proposes, and accepting creates it, claimed by the acceptor |
-| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
+| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An agent key that holds a name alone (`{kind: "agent", id: "team:alice"}`, with no `mob/<mob_id>/agent/` before the name) names the member of the request's mob that the name names, read as `member` is. A 0.9.21 or 0.9.22 gateway committed such an offer to that key as written, which no caller can act as, so the order reached nobody. An agent key whose id holds a slash and has not the member form names no member and is stored as written. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
 | `subject` | Required. For a transfer `{item: {item_id, item_revision}}`: the item and the revision the offer pins. For an assign `{proposed: {title, description?}}` |
 | `terms` | Optional `{offer_expires_at?, holder_lease_seconds?, note?}`. `offer_expires_at` (RFC 3339, whole milliseconds) is when the offer runs out; `holder_lease_seconds` is the lease the acceptor's claim gets at acceptance; `note` is free text for the acceptor |
 | `parent` | Optional, on an assign only: `{item_id, order_id?}`, the parent item the caller holds, under which the accepted item is linked |

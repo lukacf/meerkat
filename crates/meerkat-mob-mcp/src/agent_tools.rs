@@ -5407,7 +5407,14 @@ fn build_tool_defs_with_profile_support(
                tools.web_search is an optional bool: omit it to leave web search to the \
                member's build, true enables web search, false disables it. \
                read_only enforces at the execution gate that the member may only call tools \
-               declared read-only (shell and MCP tools are refused; a spawn cannot widen it).\n\
+               declared read-only (shell and MCP tools are refused; a spawn cannot widen it). \
+               tools.placed_work_orders is an optional bool: true gives the members of this \
+               profile that are placed on another host the four work order tools of a placed \
+               member (workgraph_order_pending, workgraph_order_get, workgraph_order_accept, \
+               workgraph_order_decline). It is read from the profile a role names, never from \
+               a spawn's own override profile, changes nothing for a member on this host, and \
+               needs a member host that serves work orders and a mob with a WorkGraph \
+               service.\n\
              - skills: Array of skill names to load.\n\
              - peer_description: Human-readable role description visible to other members.\n\
              - runtime_mode: \"autonomous_host\" (default) or \"turn_driven\".\n\
@@ -17099,6 +17106,155 @@ mod tests {
         )
         .await;
         assert_refused_as_argument_error(&bundles, "rust_bundles");
+    }
+
+    // A profile's work order choice for its placed members.
+
+    fn placed_work_orders_of(tools: &serde_json::Value) -> Option<bool> {
+        tools
+            .get("placed_work_orders")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    async fn dispatch_ok(
+        surface: &AgentMobToolSurface,
+        name: &'static str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+        let outcome = surface
+            .dispatch(ToolCallView {
+                id: "placed-work-orders",
+                name,
+                args: &raw,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{name} is accepted: {error:?}"));
+        serde_json::from_str(&outcome.result.text_content()).unwrap()
+    }
+
+    /// The profile tools take `tools.placed_work_orders` from an agent's
+    /// arguments: the stored profile holds the choice, and the answers show
+    /// the key only where it is set.
+    #[tokio::test]
+    async fn agent_profile_tools_take_and_show_the_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let surface = surface_with_profiles(Arc::clone(&state));
+        let profile = |placed: bool| {
+            let mut profile = json!({ "model": "claude-sonnet-4-5", "tools": { "comms": true } });
+            if placed {
+                profile["tools"]["placed_work_orders"] = json!(true);
+            }
+            profile
+        };
+        for (name, placed) in [("order-taker", true), ("plain", false)] {
+            let expected = placed.then_some(true);
+            let created = dispatch_ok(
+                &surface,
+                "mob_profile_create",
+                json!({ "name": name, "profile": profile(placed) }),
+            )
+            .await;
+            assert_eq!(
+                placed_work_orders_of(&created["profile"]["tools"]),
+                expected,
+                "{name}: the create answers the profile as it was written: {created}"
+            );
+            let read = dispatch_ok(&surface, "mob_profile_get", json!({ "name": name })).await;
+            assert_eq!(
+                placed_work_orders_of(&read["profile"]["tools"]),
+                expected,
+                "{name}: a read shows the key only where it is set: {read}"
+            );
+            let stored = state
+                .realm_profile_get(name)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} is stored"));
+            assert_eq!(
+                stored.profile.tools.placed_work_orders, placed,
+                "{name}: the stored profile holds the choice"
+            );
+        }
+        let updated = dispatch_ok(
+            &surface,
+            "mob_profile_update",
+            json!({ "name": "plain", "profile": profile(true), "expected_revision": 1 }),
+        )
+        .await;
+        assert_eq!(
+            placed_work_orders_of(&updated["profile"]["tools"]),
+            Some(true),
+            "an update can state the key: {updated}"
+        );
+    }
+
+    /// `mob_create` takes the key in a definition's profile, and the mob
+    /// holds it for that profile alone.
+    #[tokio::test]
+    async fn agent_mob_create_keeps_a_profiles_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let surface = surface_with_profiles(Arc::clone(&state));
+        dispatch_ok(
+            &surface,
+            "mob_create",
+            json!({ "definition": {
+                "id": "agent-placed-work-orders",
+                "profiles": {
+                    "keeper": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true, "placed_work_orders": true }
+                    },
+                    "clerk": { "model": "claude-sonnet-4-5", "tools": { "comms": true } }
+                }
+            } }),
+        )
+        .await;
+        let handle = state
+            .handle_for(&MobId::from("agent-placed-work-orders"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["keeper"]["tools"]),
+            Some(true),
+            "the mob holds the key for the profile that states it: {held}"
+        );
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["clerk"]["tools"]),
+            None,
+            "and for no other: {held}"
+        );
+    }
+
+    /// A spawn's own inline profile may state the key: the tooling input
+    /// takes it, and the resolved spawn carries it in its own profile. The
+    /// mob asks the role's profile alone for the choice, so that profile
+    /// gives the spawned member no work order tool.
+    #[tokio::test]
+    async fn an_agent_spawns_own_profile_carries_the_placed_work_orders_key() {
+        let surface = surface_with_parent_tools().await;
+        let tooling: SpawnToolingInput = serde_json::from_value(json!({
+            "mode": "profile",
+            "source": {
+                "type": "inline",
+                "model": "claude-sonnet-4-5",
+                "tools": { "placed_work_orders": true }
+            }
+        }))
+        .expect("the tooling input takes the key");
+        let tooling = tooling.decode().expect("the inline profile decodes");
+        let resolved = surface
+            .resolve_spawn_tooling(&tooling)
+            .await
+            .expect("the tooling resolves");
+        let profile = resolved
+            .override_profile
+            .expect("an inline source is the spawn's own profile");
+        assert!(
+            profile.tools.placed_work_orders,
+            "the spawn's own profile carries the key as it was written"
+        );
     }
 
     fn surface_with_profiles(state: Arc<MobMcpState>) -> AgentMobToolSurface {

@@ -22,6 +22,7 @@ mod dormant_wiring;
 pub(super) mod explicit_resume;
 #[cfg(feature = "runtime-adapter")]
 mod held_build_gate;
+mod host_member_work_orders;
 #[cfg(feature = "runtime-adapter")]
 mod host_preparation_hold;
 mod identity_change;
@@ -7479,6 +7480,7 @@ mod deferred_host_facts_refreshes_tests {
                 mcp: false,
                 resolvable_providers: std::collections::BTreeSet::new(),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -19838,6 +19840,7 @@ impl MobActor {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
             "spawn_command_admission",
         )
@@ -20597,6 +20600,7 @@ impl MobActor {
             // A policy auto-spawn is a worker: it never acts for an entry.
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         };
         mob_dsl::MobMachineMutator::apply(&mut authority, begin_spawn)
             .map_err(|_| self.invalid_transition_to(MobState::Running))?;
@@ -42769,6 +42773,39 @@ impl MobActor {
         if !self.definition.profiles.contains_key(&profile_name) {
             fail!(MobError::ProfileNotFound(profile_name.clone()));
         }
+        // The host's declaration, by profile name: nothing the spawn
+        // request or the member states gives the work order tools. Either
+        // the host's builder names the profile, or the role's own profile,
+        // as the definition holds it now, sets `placed_work_orders`: the
+        // spawn's override profile is not asked.
+        let placed_work_orders = if self
+            .member_residency
+            .placed_member_work_order_profiles
+            .contains(&profile_name)
+        {
+            true
+        } else {
+            match build::current_role_profile(
+                &self.definition,
+                &profile_name,
+                self.realm_profile_store.as_ref(),
+            )
+            .await
+            {
+                Ok(role_profile) => {
+                    role_profile.is_some_and(|profile| profile.tools.placed_work_orders)
+                }
+                Err(error) => fail!(error),
+            }
+        };
+        // A placed member does not differ from a local one where the mob
+        // holds no WorkGraph service. A local member whose build enables
+        // the WorkGraph tools is refused at that build; a placed member
+        // that would be given the work order tools is refused here in the
+        // same words, before anything is compiled, recorded or sent.
+        if placed_work_orders && !self.member_residency.workgraph_service_present {
+            fail!(crate::work_order_host::placed_work_orders_without_a_workgraph());
+        }
         // The digest-covered portable profile is the cold-recovery source of
         // truth. For a combined full-profile + model override, persist the
         // final composed profile (not the pre-model input) in MemberSpawned.
@@ -43023,6 +43060,9 @@ impl MobActor {
                 base_prompt: base_prompt.as_deref(),
                 non_portable_disabled: Vec::new(),
                 operator_authority_ceiling: operator_authority_ceiling.as_ref(),
+                // The host's declaration, read above before anything was
+                // compiled.
+                work_orders: placed_work_orders,
             },
         )
         .await
@@ -43140,6 +43180,13 @@ impl MobActor {
                 effective_model_override_present: effective_model_override.is_some(),
                 entry_custody,
                 created_custody,
+                // The choice for the member's profile, read above (the
+                // host's builder or the role's `placed_work_orders` key):
+                // the same fact that puts the work order tools into the
+                // member's spec. The machine refuses the spawn where the
+                // member's host did not declare member work orders, and
+                // records the member as one admitted with them otherwise.
+                member_work_orders_required: placed_work_orders,
             },
             "enqueue_spawn_remote_open",
         ) {
@@ -43185,15 +43232,10 @@ impl MobActor {
             Some(handoff) => handoff,
             None => {
                 // Denial arms accept the input, mutate nothing, and emit
-                // the typed admission verdict.
-                let admission = transition.effects().iter().find_map(|effect| match effect {
-                    mob_dsl::MobMachineEffect::SpawnMemberAdmissionResolved { admission } => {
-                        Some(*admission)
-                    }
-                    _ => None,
-                });
-                match admission {
-                        Some(admission) => fail!(MobError::SpawnMemberAdmissionDenied { admission }),
+                // their verdict: the typed admission kind, or the refusal
+                // for a host that did not declare member work orders.
+                match host_member_work_orders::remote_spawn_refusal(transition.effects()) {
+                        Some(refusal) => fail!(refusal),
                         None => fail!(MobError::Internal(
                             "BeginSpawnExec(remote) emitted neither materialization handoff nor admission verdict"
                                 .to_string(),
@@ -45251,6 +45293,7 @@ impl MobActor {
                 // when its spec carried entry custody.
                 entry_custody: ctx.entry_custody,
                 created_custody: ctx.created_custody,
+                member_work_orders_required: false,
             },
             "start_spawn_activation_begin_spawn_exec",
         );
@@ -62295,6 +62338,7 @@ impl MobActor {
                 .map(|provider| provider.as_str().to_string())
                 .collect(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         })
     }
@@ -62404,6 +62448,7 @@ impl MobActor {
                 mcp: capabilities.mcp,
                 resolvable_providers: capabilities.resolvable_providers.clone(),
                 approval_forwarding: capabilities.approval_forwarding,
+                member_work_orders: capabilities.member_work_orders,
             },
             live_endpoint: capabilities.live_endpoint.clone(),
         }
@@ -62446,6 +62491,8 @@ impl MobActor {
                 == Some(&record.capabilities.resolvable_providers)
             && state.host_approval_forwarding.get(host_id).copied()
                 == Some(record.capabilities.approval_forwarding)
+            && state.host_member_work_orders.get(host_id).copied()
+                == Some(record.capabilities.member_work_orders)
             && state
                 .host_live_endpoints
                 .get(host_id)
@@ -62613,6 +62660,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let input_debug = format!("{input:?}");
@@ -62908,6 +62956,14 @@ impl MobActor {
                 bind.live_endpoint.clone(),
             )?;
             Self::enforce_host_capability_contract(&host_id, required_capabilities, &capabilities)?;
+            // Nothing is written yet: a host that no longer declares the
+            // member work orders a placed member was admitted under is
+            // answered with the violation, and its recorded record stays.
+            host_member_work_orders::enforce_member_work_orders_contract(
+                self.dsl_authority.state(),
+                &host_id,
+                &capabilities,
+            )?;
             if let HostFactsRefresh::Deferred { phase } = self
                 .refresh_current_host_facts(
                     &host_id,
@@ -62946,6 +63002,20 @@ impl MobActor {
                 capabilities,
             });
         }
+
+        // A bind of a host that is not bound opens the bind window or serves
+        // it again, and MobMachine takes that only while the mob runs and no
+        // lifecycle step has closed it: each of its four `BeginHostBind`
+        // arms carries those two guards. They are the conditions of
+        // MobMachine's member-operation eligibility (a mob whose destroy is
+        // admitted never gets here: it is answered at the top), so that
+        // question is asked first and its refusal is the bind's: an invalid
+        // transition to `Running`, before a binding generation is reserved
+        // and before anything is written or sent. The machine's other
+        // refusals of the input (a retry of a replacement bind at another
+        // address, for one) are not state refusals and are answered as they
+        // were.
+        self.require_member_operation_eligible()?;
 
         // BeginHostBind → RequestHostBind handoff, mirrored fail-closed.
         let binding_generation = {
@@ -63209,6 +63279,18 @@ impl MobActor {
         {
             return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
         }
+        // A host bound anew while a member admitted under its member work
+        // orders declaration is still placed there must declare them again.
+        // MobMachine would refuse the commit; the violation names the
+        // capability, and the bind is quarantined as any refused commit
+        // after the host's acknowledgement is.
+        if let Err(capability_error) = host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            &host_id,
+            &capabilities,
+        ) {
+            return Err(self.quarantine_uncertain_host_bind(&peer, capability_error));
+        }
         let live_endpoint = match bind
             .live_endpoint
             .as_deref()
@@ -63264,6 +63346,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint: live_endpoint.clone(),
         };
         let prepared =
@@ -64130,6 +64213,18 @@ impl MobActor {
             // is the only boundary allowed to re-establish the contract.
             return Err(self.durable_uncertainty_fail_stop.record(error));
         }
+        // Member work orders are judged apart, and a violation does not end
+        // the actor: the host answered, the member it can no longer serve
+        // work orders for stays placed, and the mob runs on so that the
+        // member can be retired, which ends the requirement. The recorded
+        // declaration stays (no refresh below), nothing else of this answer
+        // is absorbed, and the observation fails with the violation for as
+        // long as it lasts: it is the host's failure reason.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         // A refresh MobMachine deferred (the mob does not run) is no failure
         // of this observation: the host answered and authenticated, the
         // recorded record stays, and nothing below reads a capability fact.
@@ -65281,6 +65376,14 @@ impl MobActor {
             Self::required_host_capabilities(self.dsl_authority.state(), host_id),
             &capabilities,
         )?;
+        // The rebind re-declares the whole record, the member work orders
+        // declaration among it; a violation ends the actor here as every
+        // rebind acknowledgement that cannot be absorbed does.
+        host_member_work_orders::enforce_member_work_orders_contract(
+            self.dsl_authority.state(),
+            host_id,
+            &capabilities,
+        )?;
         if recorded_epoch == Some(next.epoch) {
             // Replay-converged: an earlier accepted attempt already recorded
             // the attempted epoch in the machine and the durable record. This
@@ -65355,6 +65458,7 @@ impl MobActor {
             mcp: capabilities.mcp,
             resolvable_providers: capabilities.resolvable_providers.clone(),
             approval_forwarding: capabilities.approval_forwarding,
+            member_work_orders: capabilities.member_work_orders,
             live_endpoint,
         };
         let prepared = self.prepare_dsl_input_transition(input, "rotate_supervisor host rebind")?;
@@ -74359,6 +74463,7 @@ mod runtime_observation_tests {
                 mcp: true,
                 resolvable_providers: BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
             },
             live_endpoint: None,
         }
@@ -74596,6 +74701,7 @@ mod runtime_observation_tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("BeginSpawnExec should open the spawn-exec phase");

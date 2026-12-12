@@ -812,6 +812,15 @@ the evidence it rests on:
 - Not verified: state written with the key by this version, read by a
   released 0.9.18 runtime.
 
+### Work orders for placed members
+
+`tools.placed_work_orders = true` gives the members of the profile that are
+placed on another host the four work order tools of a placed member. It is
+off when the key is omitted, changes nothing for a member on the controlling
+host, and needs the member host's own choice as well:
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member)
+has the whole of it.
+
 ### Profile model and provider fields
 
 Beyond `model`, a profile can pin provider identity and per-member behavior:
@@ -4282,6 +4291,19 @@ and can be made again, and a destroy of a mob with a bound host that is down
 answers incomplete, naming the host's refused revoke, and goes through once the
 host answers.
 
+A mob that is not running takes no new bind. `bind-host` of a host the mob has
+not bound is refused (`invalid state transition: Stopped -> Running`, or
+`Completed -> Running`) before anything of the bind is recorded or sent, and
+the descriptor's token stays unused. Resume a stopped mob, or reset a completed
+one, and bind then. A bind asked while a stop is still waiting for a member's
+turn is refused the same way and reads `invalid state transition: Running ->
+Running`: the stop has closed the mob to new work although it still runs. The
+mob is stopped once that wait ends, so resume it and bind then. Repeating the
+bind of a host that is already bound is answered on a stopped mob as on a
+running one, with one exception: a bound host that now declares another
+capability record than the recorded one is refused, because a mob takes a bound
+host's new record only while it runs.
+
 A first bind that the host refuses changes nothing either: the descriptor's
 token is not the host's current one, or the host is already bound for this
 mob's id by another supervisor. The command fails with the host's rejection,
@@ -4357,9 +4379,36 @@ members.
 Placement does not transfer mob authority to the member host. The controlling
 host remains the sole owner of roster, topology, placement, route obligations,
 grants, merged observation, and teardown. The member host owns realm-local
-execution, session history, credentials, compaction, and memory. A remote
-member therefore uses its host's realm even when the controller has a realm
-with the same name.
+execution, session history, credentials, compaction, memory and blobs. A
+remote member therefore uses its host's realm even when the controller has a
+realm with the same name.
+
+A placed member is meant to differ from a local one as little as it can. In
+this release it differs in the following, beyond the refusals listed under
+[Placed-member portability](#placed-member-portability). These are limits of
+this release, not the design.
+
+- **A status read does not read its session.** `mob/member_status` answers
+  `output_preview` null and `tokens_used` 0 for a placed member, and no
+  `preview_unavailable` says that they were not read: for such a member the
+  two mean "not read here", not a member that has said nothing. The status
+  carries no `progress` and no `resolved_capabilities`, and
+  `peer_connectivity` is not applicable. What it does carry is where the
+  member runs and whether its host answers: `placement`,
+  `control_reachability`, `comms_reachability`, `last_seen_ms` and
+  `freshness_reason`. The member's token usage is in its events.
+- **Hooks are not carried.** The portable spec has no hook, so the
+  controlling realm's hooks do not run for a placed member.
+- **Its schedules are its member host's.** Its schedule tools write the
+  schedule store of that host's realm, and that host fires them. The
+  controlling realm does not hold them, and nothing carries a schedule from
+  one realm to the other.
+- **Approvals do not cross hosts.** A governed input to a placed member is
+  refused (`UnsupportedForMode`), and the member host forwards no approval
+  to the controlling host.
+- **The host's run-start reads leave it out.** `members_holding_run_starts`,
+  `member_holds_run_starts` and `members_with_pending_resumed_runs` never
+  list a placed member: its session lives on its host.
 
 From 0.9.15: do not use a reasoning effort level on a placed member if you
 may ever go back to 0.9.14. While the member's host runs 0.9.14, the
@@ -4404,6 +4453,13 @@ A placed member's mob operator tools (`spawn_member`, `list_members`,
 admits each one against the operator authority it recorded when it compiled
 the member. A session build hook on the member host does not change that
 authority.
+
+The operator tools are all a placed member gets of the mob tools. On the
+member host this repository ships, the agent-facing mob tools (`delegate`,
+`fork_off`, `council`, `mob_create`, `mob_spawn_member` and the rest of that
+surface) are not mounted for it, though its profile sets `tools.mob` as a
+local member's does. Nothing refuses the placement for it: the member is
+built without them.
 
 A placed member whose profile enables mob tools and that has no ceiling keeps
 manage scope over its mob, including the privileged spawn arguments: it can
@@ -4480,12 +4536,22 @@ Placement is also mutually exclusive with an explicit `backend` or
 `RuntimeBinding`: one member has one execution transport story.
 
 WorkGraph commitments and stores stay on the controller, so a profile that
-requests WorkGraph tools cannot be placed remotely. Schedule tools are
+requests WorkGraph tools cannot be placed remotely. Four work order tools can
+be given to a placed member all the same, where both hosts choose it: see
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member).
+Schedule tools are
 portable. Memory and declarative MCP servers can be portable, but only when
 the bound host advertises the required capability and the MCP declaration does
 not carry secret environment or header values. The same admission ladder
 fails closed when the host lacks required autonomous-member, durable-session,
 tracked-cancel, protocol-v4, memory-store, or MCP capability.
+
+No capability stands for shell, schedule, image generation or web search. A
+host declares none of them and the admission checks none, so a profile that
+sets them is placed whatever its host can do with them: what the member then
+has of them is what that host's own configuration and credentials give.
+Nothing refuses the placement for it. Check the member host before you place
+such a profile.
 
 Operator surface boundaries are intentional:
 
@@ -4525,6 +4591,163 @@ scopes. Stock v1 RPC, REST, stdio, MCP, and CLI entrypoints mint the owning
 console principal; manage narrower delegated principals with `rkat mob grant`,
 `rkat mob revoke-grant`, and `rkat mob grants`. Scope denials and
 host/cursor/fence failures are typed consistently across console surfaces.
+
+### Work order tools for a placed member
+
+A work graph stays with the controlling host, so a placed member has no
+WorkGraph service and its profile cannot ask for the WorkGraph tools. Four
+work order tools can reach it all the same, so that a member on another host
+can be offered work by a colleague and answer the offer as itself:
+
+| Tool | What the member does with it |
+| --- | --- |
+| `workgraph_order_pending` | Lists the orders that wait for its answer |
+| `workgraph_order_get` | Reads one of its orders whole |
+| `workgraph_order_accept` | Accepts an offer made to it |
+| `workgraph_order_decline` | Declines one, with its reason |
+
+Both hosts choose it, and a deployment that chooses nothing behaves as before:
+
+- The controlling host's side names the profiles whose placed members get the
+  tools. The mob's definition makes the choice with a key in the profile's
+  tool table:
+
+  ```toml
+  [profiles.worker.tools]
+  comms = true
+  placed_work_orders = true
+  ```
+
+  The key is the role's. Each placed spawn reads it from the role's profile:
+  an inline profile as the definition the mob was created or resumed with
+  states it, a realm profile the role names as the realm holds it at that
+  spawn. It is stored with the definition, or with the realm profile, so a
+  resumed mob has it. A spawn's
+  own profile is not asked: it can switch the tools neither on nor off, and
+  no member states the key. On the
+  wire it is the member `placed_work_orders` of a profile's tool config,
+  left out when it is false, so a definition that does not state it is the
+  definition earlier releases took. It changes nothing for a member on the
+  controlling host, whose WorkGraph tools are the `workgraph` key, and a
+  profile that sets `workgraph` is still refused on a placement. The key
+  acts where a host places members; which hosts do is said above, under
+  "Not every host places a member": through the stock JSON-RPC server and
+  the CLI it is taken and stored and has nothing to act on. A Rust host
+  can make the same choice on its builder,
+  `MobBuilder::with_placed_member_work_order_tools(["worker"])`, and the two
+  add up: a placed member is given the tools when either names its profile.
+  The builder's choice is kept nowhere else, so a host that resumes the mob
+  makes it again. A member of a named profile that is spawned with a
+  placement is compiled with the tools, and the mob gives it a seat, so a
+  colleague's offer to it is admitted as an offer to a local member is. The
+  spec of a member whose profile is not named is, byte for byte, the spec
+  earlier releases compile, and such a member has no seat: an offer to it is
+  refused `authority_not_live`. What a member already placed was given is on
+  its spawn's record and stays with it until it is spawned again. The mob
+  needs a WorkGraph service
+  (`MobBuilder::with_workgraph_service`), as a local member with the
+  WorkGraph tools does: without one the placed spawn of a member of a named
+  profile is refused before anything is sent to its host, with the build
+  error a local member's build ends with when no namespace grant is issued
+  for its WorkGraph tools (`WorkGraph tools enabled without a host-issued
+  namespace grant`).
+- The member host states that it serves the tools: it is started with member
+  work orders declared, `rkat mob host --member-work-orders`, or in a Rust
+  host `MobHostActorOptions::with_member_work_orders(true)` passed to
+  `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor` declares
+  nothing). The one option does both things: the host states the
+  capability in its bind, rebind and status answers, and it builds the
+  members that were given the tools with them. A bind the host has already
+  taken is answered again from the record it stored then, so a host that
+  was started with or without the option after its bind shows that at the
+  next status poll of the running mob. The controlling host refuses
+  to place a member of a named profile on a host that did not state it,
+  before anything is sent to that host
+  (`MobError::MemberWorkOrdersNotDeclared`, naming the host), and a member
+  host that does not serve the tools refuses to build or revive a member
+  that was given them (`unsupported`, naming the member): a member is never
+  built without the tools its spawn recorded. A member host that is
+  restarted without the choice still starts; that one member is reported
+  unhealthy and its other members are revived. Started again with the
+  choice, the host revives that member too.
+
+The member host mounts the four tools as forwarding tools. Each call travels
+to the controlling host as one typed request, signed with the member's own
+key, on the lane a placed member's operator tools already use. The
+controlling host admits it as that member (its key, its current generation
+and its host's binding are judged by the mob's machine on every request),
+requires that the member's placed spawn recorded the tools, binds the mob's
+WorkGraph service to that member in its seat, and runs the order tool's own
+handler. What follows from it:
+
+- **Who acts is never an argument.** A request carries the order id, the
+  version the member read, the member's key for the input, a decline's reason
+  and a page of the pending list. It has no member for a realm, a namespace,
+  a party or a seat, and a call that states one is refused as an invalid
+  argument before anything is sent. The acceptor recorded on the order is
+  the member that signed the request, in the seat the mob placed it in.
+- **The tools are the local tools with three arguments less.** `realm_id`,
+  `namespace` and `answer` are not offered: the order is always in the mob's
+  own scope, a write answers its receipt and the pending list its short
+  rows. The names and the other arguments are the local ones.
+- **A placed member is not given the work order guidance text.** It has the
+  four tools' descriptions. The `work-orders` guidance is matched to a build
+  that composes the eight tools it names, and a placed member composes
+  four, so its host adds no such text. A host that wants the protocol in a
+  placed member's context puts it into the profile's instructions.
+- **An accept or a decline is made once, by the order's own key.**
+  `input_key` is the member's key for one input. A repeat with the same key,
+  whether the same call delivered twice or the member asking again after a
+  lost reply, is answered the first receipt with `outcome: "replayed"` and
+  writes nothing. A work order request takes no row of the member operator
+  request ledger and counts against none of its limits: the four requests
+  have no quota of their own, and what bounds them is the order service (a
+  page of the pending list holds at most 1,000 orders, 100 when no limit is
+  given; a write is made once per input key). The key is recorded for the
+  member in its seat, so a retry after the member was spawned again (a new
+  generation) is another caller's key: it is judged as a new input, on the
+  order's state and version, and is refused with nothing written.
+- **When the controlling host cannot be reached,** the call ends as the
+  tool's typed timeout after its budget (two attempts within 90 seconds). The
+  member does not learn from it whether an accept arrived; asking again with
+  the same `input_key` reads the answer.
+- **What is refused, with nothing written.** A request of a member whose
+  placed spawn did not record the tools (`unsupported`, naming the member),
+  every request once the member's host is revoked, a request under a
+  generation that is not the member's current one, and a request signed by a
+  key that is not that member's. An order offered to another member answers
+  `order_not_found`, exactly as an order that does not exist. The WorkGraph
+  item tools and the other order tools (`workgraph_order_offer`, `withdraw`,
+  `close`, `sever` and `list`) have no request on this lane.
+- **Mixed versions.** A member host of an earlier release never states the
+  capability, so no member of a named profile is placed on it. A controlling
+  host of an earlier release names no profile and gives no member the tools;
+  it does not know the four requests, and one that reaches it is answered
+  `unsupported`, with nothing run.
+- **Before a host of either side goes back to an earlier release,** retire
+  the placed members that were given the tools, while their host can be
+  reached. Each host keeps such a member's spec in the member's stored
+  spawn record, and an earlier release refuses a spec that states the
+  tools: a member host whose store holds such a record does not start, and
+  a controlling host does not resume that mob. The retirement removes the
+  record on both hosts. A member host of an earlier release that holds no
+  such record starts; it cannot decode a command that carries such a spec
+  and answers it `unsupported`. The host's own declaration is recorded
+  apart from the members and has steps of its own before a rollback: see
+  `--member-work-orders` in the [CLI reference](/cli/commands).
+- **A member host keeps the option while it holds such a member.** Retire a
+  member that was given the tools before its host is started without the
+  option for good. The controlling host keeps the host's declaration as it
+  was recorded: while the host no longer states it, every status poll of
+  that host records a capability violation that names `member_work_orders`,
+  the hosts list shows the host `unreachable` with the reason
+  `host_capability_contract_violation` (a bind or a supervisor rotation is
+  refused for the same reason, see `--member-work-orders` in the
+  [CLI reference](/cli/commands)), and the retire still works. A revival of
+  that member is refused by its host. The refusal breaks that member alone:
+  it reads `broken` with the refusal as its error, it is not tried again,
+  and the mob runs on. Retire it, and spawn it again once its host states
+  the option.
 
 ## External Members
 

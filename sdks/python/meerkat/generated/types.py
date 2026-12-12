@@ -3683,6 +3683,7 @@ class WireMobToolConfig:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None
@@ -4823,6 +4824,7 @@ advertising a provider this build's enum lacks must stay representable
     protocol_max: int
     protocol_min: int
     live_endpoint: Optional[str] = None
+    member_work_orders: Optional[bool] = None
     resolvable_providers: Optional[list[str]] = None
     tracked_input_cancel: Optional[bool] = None
 
@@ -5185,6 +5187,7 @@ class MobToolConfigInput:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None
@@ -6711,6 +6714,7 @@ class BridgeCapabilities:
     hard_cancel_member: Optional[bool] = None
     interrupt_member: Optional[bool] = None
     mcp: Optional[bool] = None
+    member_work_orders: Optional[bool] = None
     memory_store: Optional[bool] = None
     observe_member: Optional[bool] = None
     resolvable_providers: Optional[list[Provider]] = None

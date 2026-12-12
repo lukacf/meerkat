@@ -54628,7 +54628,9 @@ var LAYERED = {
   /** Between a block's linked cards and its wrapped ones. */
   wrapTop: 16,
   /** Columns of wrapped cards when the layout is given no width. */
-  wrapColumns: 4
+  wrapColumns: 4,
+  /** Comfortable reading width of a single wrapped card. */
+  maxLooseWidth: 320
 };
 function rankItems(items, edges) {
   const ids = new Set(items.map((node2) => node2.id));
@@ -54812,7 +54814,7 @@ function layoutBlock(items, edges, wrapWidth, clearSkips) {
   const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
   const fluid = loose.every((node2) => node2.itemTitleWidth !== void 0);
-  const cellW = fluid ? Math.max(minimum, Math.min(320, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap)) : minimum;
+  const cellW = fluid ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap)) : minimum;
   const centres = new Map(block.centres);
   let y4 = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
   const fixedH = fluid ? 0 : Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
@@ -54964,11 +54966,11 @@ function layoutLayered(nodes, edges, frames, options) {
     }
   };
   const measureFrame = (tree) => {
-    const minWidth = card.w + 2 * LAYERED.padX;
+    const minWidth2 = card.w + 2 * LAYERED.padX;
     if (tree.frame.collapsed) {
       hideAll(tree, headers.has(tree.frame.id) ? tree.frame.id : null);
       return {
-        w: minWidth,
+        w: minWidth2,
         h: header,
         place: (x3, y5, width2) => {
           placedFrames.push({
@@ -54992,20 +54994,20 @@ function layoutLayered(nodes, edges, frames, options) {
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
-    const gap = block.h > 0 && children.length > 0 ? LAYERED.nestedGap : 0;
-    const contentH = block.h + gap + childrenH;
+    const gap2 = block.h > 0 && children.length > 0 ? LAYERED.nestedGap : 0;
+    const contentH = block.h + gap2 + childrenH;
     const h2 = header + contentH + (contentH > 0 ? LAYERED.padBottom : 0);
     return {
-      w: Math.max(minWidth, contentW + 2 * LAYERED.padX),
+      w: Math.max(minWidth2, contentW + 2 * LAYERED.padX),
       h: h2,
-      place: (x3, y5, width2) => {
+      place: (x3, y5, width2, rowHeight = h2) => {
         const innerX = x3 + LAYERED.padX;
         const innerW = width2 - 2 * LAYERED.padX;
-        const top = y5 + header;
+        const top = y5 + header + (rowHeight - h2) / 2;
         for (const [id, box] of block.centres) {
           boxes.set(id, { ...box, x: innerX + box.x, y: top + box.y });
         }
-        let childY = top + block.h + gap;
+        let childY = top + block.h + gap2;
         tree.children.forEach((_2, index3) => {
           children[index3].place(innerX, childY, innerW);
           childY += children[index3].h + LAYERED.nestedGap;
@@ -55020,7 +55022,7 @@ function layoutLayered(nodes, edges, frames, options) {
           x: x3,
           y: y5,
           w: width2,
-          h: h2,
+          h: rowHeight,
           header,
           itemCount: countItems(tree)
         });
@@ -55035,10 +55037,28 @@ function layoutLayered(nodes, edges, frames, options) {
     boxes.set(id, { ...box, x: LAYERED.pad + box.x, y: y4 + box.y });
   }
   if (rootBlock.h > 0) y4 += rootBlock.h + (measured2.length > 0 ? LAYERED.frameGap : 0);
-  measured2.forEach((frame2, index3) => {
-    frame2.place(LAYERED.pad, y4, width);
-    y4 += frame2.h + (index3 < measured2.length - 1 ? LAYERED.frameGap : 0);
-  });
+  const gap = LAYERED.frameGap;
+  const minWidth = LAYERED.maxLooseWidth + 2 * LAYERED.padX;
+  const columns = options.wrapSmallFrames ? Math.floor((options.width + gap) / (minWidth + gap)) : 1;
+  const small = (i2) => headers.has(roots[i2].frame.id) && measured2[i2].w <= minWidth && (roots[i2].frame.collapsed || roots[i2].children.length === 0 && roots[i2].items.length <= 1);
+  for (let first = 0; first < measured2.length; ) {
+    let end = first + 1;
+    if (columns > 1 && small(first)) {
+      while (end < measured2.length && small(end) && measured2[end].h === header === (measured2[first].h === header)) end++;
+    }
+    const count3 = Math.max(1, Math.min(columns, end - first));
+    const cellW = count3 > 1 ? (options.width + gap) / count3 - gap : width;
+    for (let start2 = first; start2 < end; start2 += count3) {
+      const stop = Math.min(end, start2 + count3);
+      let height = measured2[start2].h;
+      for (let i2 = start2 + 1; i2 < stop; i2++) height = Math.max(height, measured2[i2].h);
+      for (let i2 = start2; i2 < stop; i2++) {
+        measured2[i2].place(LAYERED.pad + (i2 - start2) * (cellW + gap), y4, cellW, height);
+      }
+      y4 += height + (stop < measured2.length ? gap : 0);
+    }
+    first = end;
+  }
   placedFrames.sort((a2, b2) => a2.depth - b2.depth);
   for (const frame2 of placedFrames) {
     const node2 = headers.get(frame2.id);
@@ -55218,6 +55238,7 @@ function computeGraphLayout(input) {
     height: input.height ?? 0,
     density,
     wrapLoose: input.wrapLoose,
+    wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows
   };
   const kind = effectiveLayoutKind(input.layout, nodes.length);
@@ -57405,6 +57426,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     lanes,
     frames,
     wrapLoose = false,
+    wrapSmallFrames = false,
     wrapItemTitles = false,
     clearSkippedRows = false,
     center,
@@ -57513,6 +57535,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       measure: measures.label,
       measureItemTitle: expandedCards ? measures.title : void 0,
       wrapLoose,
+      wrapSmallFrames,
       clearSkippedRows
     };
     const first = computeGraphLayout(input);
@@ -57526,7 +57549,7 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapItemTitles, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
   const layoutRef = import_react54.default.useRef(layout);
   layoutRef.current = layout;
   import_react54.default.useEffect(() => {
@@ -100415,6 +100438,7 @@ function WorkGraphGraphView({
           frames: graph.frames,
           layout: "layered",
           wrapLoose: true,
+          wrapSmallFrames: true,
           wrapItemTitles: true,
           clearSkippedRows: true,
           density,
@@ -113514,7 +113538,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8ccf12df2c11".trim() : "";
+  const named = true ? "7bf6f1718a10".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

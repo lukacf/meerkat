@@ -134,6 +134,31 @@ describe("layered layout, wrapped", () => {
     expect(wide.nodes.get("a")!.y).toBe(wide.nodes.get("b")!.y);
   });
 
+  it("packs adjacent single-item goals in reading order without crowding the next row", () => {
+    const input = {
+      layout: "layered" as const, wrapLoose: true, wrapSmallFrames: true,
+      nodes: [goal("g1"), card("a", "g1"), goal("g2"), card("b", "g2"), goal("g3"), card("c", "g3"),
+        goal("last"), card("d", "last"), card("e", "last")],
+      edges: [blocks("a", "b")], measureItemTitle: (text: string) => text === "a" ? 400 : 100,
+    };
+    const wide = computeGraphLayout({ ...input, width: 996 });
+    const [left, right, third, last] = wide.frames;
+    expect(wide.frames.map(frame => frame.id)).toEqual(["g1", "g2", "g3", "last"]);
+    expect(right).toMatchObject({ y: left.y, h: left.h, x: left.x + left.w + 16, w: 490 });
+    expect(wide.nodes.get("a")!.y).toBe(wide.nodes.get("b")!.y);
+    expect(third).toMatchObject({ y: left.y + left.h + 16, x: left.x, w: 490 });
+    expect(last).toMatchObject({ y: third.y + third.h + 16, x: left.x, w: 996 });
+    expect(overlapping(wide.nodes, ["a", "b", "c", "d", "e"])).toEqual([]);
+    expect(wide.routes.has("blocks:a:b")).toBe(true);
+    for (const width of [390, 719]) {
+      const narrow = computeGraphLayout({ ...input, width });
+      expect(narrow.frames.every(frame => frame.w === width)).toBe(true);
+      narrow.frames.slice(1).forEach((frame, i) => {
+        expect(frame.y).toBe(narrow.frames[i].y + narrow.frames[i].h + 16);
+      });
+    }
+  });
+
   it("wraps inside a nested frame at the narrower width the nesting leaves", () => {
     const outer = range(8, "outer-");
     const inner = range(8, "inner-");

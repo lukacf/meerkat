@@ -265,6 +265,8 @@ export interface GraphViewProps {
    * grid at the view's width instead of stacking in one column.
    */
   wrapLoose?: boolean;
+  /** Layered: let adjacent small goal frames share a row on wide screens. */
+  wrapSmallFrames?: boolean;
   /** Comfortable SVG cards: give long item titles a second line. */
   wrapItemTitles?: boolean;
   /**

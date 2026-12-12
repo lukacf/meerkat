@@ -40,6 +40,8 @@ export const LAYERED = {
   wrapTop: 16,
   /** Columns of wrapped cards when the layout is given no width. */
   wrapColumns: 4,
+  /** Comfortable reading width of a single wrapped card. */
+  maxLooseWidth: 320,
 } as const;
 
 interface Block {
@@ -270,7 +272,7 @@ function layoutBlock(
   // title before deciding whether the row needs a second line.
   const fluid = loose.every(node => node.itemTitleWidth !== undefined);
   const cellW = fluid
-    ? Math.max(minimum, Math.min(320, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
+    ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
     : minimum;
   const centres = new Map(block.centres);
   let y = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
@@ -310,8 +312,8 @@ interface FrameTree {
 interface FrameBox {
   w: number;
   h: number;
-  /** Lays the frame out with its top-left at (x, y) and the given width. */
-  place: (x: number, y: number, width: number) => void;
+  /** Adjacent single-card frames share a row height. */
+  place: (x: number, y: number, width: number, rowHeight?: number) => void;
 }
 
 /** A cubic route between two boxes: side to side when apart, else bottom to top. */
@@ -498,10 +500,10 @@ export function layoutLayered(
     return {
       w: Math.max(minWidth, contentW + 2 * LAYERED.padX),
       h,
-      place: (x, y, width) => {
+      place: (x, y, width, rowHeight = h) => {
         const innerX = x + LAYERED.padX;
         const innerW = width - 2 * LAYERED.padX;
-        const top = y + header;
+        const top = y + header + (rowHeight - h) / 2;
         for (const [id, box] of block.centres) {
           boxes.set(id, { ...box, x: innerX + box.x, y: top + box.y });
         }
@@ -520,7 +522,7 @@ export function layoutLayered(
           x,
           y,
           w: width,
-          h,
+          h: rowHeight,
           header,
           itemCount: countItems(tree),
         });
@@ -537,10 +539,31 @@ export function layoutLayered(
     boxes.set(id, { ...box, x: LAYERED.pad + box.x, y: y + box.y });
   }
   if (rootBlock.h > 0) y += rootBlock.h + (measured.length > 0 ? LAYERED.frameGap : 0);
-  measured.forEach((frame, index) => {
-    frame.place(LAYERED.pad, y, width);
-    y += frame.h + (index < measured.length - 1 ? LAYERED.frameGap : 0);
-  });
+  // Pack short, consecutive goals without reordering them. Use the
+  // pane width here, even if a long chain elsewhere is many screens wide.
+  const gap = LAYERED.frameGap;
+  const minWidth = LAYERED.maxLooseWidth + 2 * LAYERED.padX;
+  const columns = options.wrapSmallFrames ? Math.floor((options.width + gap) / (minWidth + gap)) : 1;
+  const small = (i: number) => headers.has(roots[i].frame.id) && measured[i].w <= minWidth
+    && (roots[i].frame.collapsed || (roots[i].children.length === 0 && roots[i].items.length <= 1));
+  for (let first = 0; first < measured.length;) {
+    let end = first + 1;
+    if (columns > 1 && small(first)) {
+      while (end < measured.length && small(end) && (measured[end].h === header) === (measured[first].h === header)) end++;
+    }
+    const count = Math.max(1, Math.min(columns, end - first));
+    const cellW = count > 1 ? (options.width + gap) / count - gap : width;
+    for (let start = first; start < end; start += count) {
+      const stop = Math.min(end, start + count);
+      let height = measured[start].h;
+      for (let i = start + 1; i < stop; i++) height = Math.max(height, measured[i].h);
+      for (let i = start; i < stop; i++) {
+        measured[i].place(LAYERED.pad + (i - start) * (cellW + gap), y, cellW, height);
+      }
+      y += height + (stop < measured.length ? gap : 0);
+    }
+    first = end;
+  }
   // Frames are pushed child first; draw parents first.
   placedFrames.sort((a, b) => a.depth - b.depth);
 

@@ -155,6 +155,8 @@ export interface LayoutOptions {
    * grid at `width`, instead of stacking in the block's first column.
    */
   wrapLoose?: boolean;
+  /** Layered: let adjacent small goal frames share a row on wide screens. */
+  wrapSmallFrames?: boolean;
   /**
    * Layered: a link that skips ranks runs straight along its lower end's
    * row, and the ranks between leave that row free, so the link does not

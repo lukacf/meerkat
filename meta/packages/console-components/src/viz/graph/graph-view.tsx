@@ -295,6 +295,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     lanes,
     frames,
     wrapLoose = false,
+    wrapSmallFrames = false,
     wrapItemTitles = false,
     clearSkippedRows = false,
     center,
@@ -414,6 +415,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       measure: measures.label,
       measureItemTitle: expandedCards ? measures.title : undefined,
       wrapLoose,
+      wrapSmallFrames,
       clearSkippedRows,
     };
     const first = computeGraphLayout(input);
@@ -433,7 +435,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapItemTitles, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 

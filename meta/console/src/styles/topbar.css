@@ -323,11 +323,15 @@
     width: 100%;
     max-width: none;
     min-width: 0;
-    padding: 4px 10px;
+    /* Both lines of a warning and the retry action fit in one stable row.
+       A reconnect can cycle through these states during a pointer press. */
+    min-height: 36px;
+    padding: 2px 10px;
     justify-content: flex-start;
     border-top: 1px solid var(--line);
     background: var(--bg-sunken);
   }
+  .meta-topbar > .cc-transport-status button { min-height: 28px; }
   .meta-topbar > .cc-transport-status:not([data-phase="live"]) .cc-transport-status__label {
     white-space: normal;
     overflow-wrap: anywhere;

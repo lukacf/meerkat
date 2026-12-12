@@ -23772,6 +23772,16 @@ function splitConsoleDockPanel(state, panelId, direction, options) {
     focusedPanelId: nextPanel.id
   };
 }
+function neighbourOfPanel(node2, id) {
+  if (node2.kind === "panel") return null;
+  if (node2.first.kind === "panel" && node2.first.panelId === id) return findConsoleDockFirstPanelId(node2.second);
+  if (node2.second.kind === "panel" && node2.second.panelId === id) {
+    let last = node2.first;
+    while (last.kind === "split") last = last.second;
+    return last.panelId;
+  }
+  return neighbourOfPanel(node2.first, id) ?? neighbourOfPanel(node2.second, id);
+}
 function closeConsoleDockPanel(state, panelId) {
   const normalized = normalizeConsoleDockState(state);
   const activeTab = normalized.tabs.find((tab2) => tab2.id === normalized.activeTabId) || null;
@@ -23779,7 +23789,9 @@ function closeConsoleDockPanel(state, panelId) {
   if (!activeTab || !panel) {
     return normalized;
   }
-  if (collectConsoleDockPanelIds(activeTab.layout).length <= 1) {
+  const ids = collectConsoleDockPanelIds(activeTab.layout);
+  if (!ids.includes(panelId)) return normalized;
+  if (ids.length <= 1) {
     return {
       ...normalized,
       panels: normalized.panels.map((entry) => entry.id === panelId ? {
@@ -23800,7 +23812,7 @@ function closeConsoleDockPanel(state, panelId) {
       layout: nextLayout
     } : tab2),
     panels: normalized.panels.filter((entry) => entry.id !== panelId),
-    focusedPanelId: findConsoleDockFirstPanelId(nextLayout)
+    focusedPanelId: normalized.focusedPanelId && normalized.focusedPanelId !== panelId && ids.includes(normalized.focusedPanelId) ? normalized.focusedPanelId : neighbourOfPanel(activeTab.layout, panelId) ?? findConsoleDockFirstPanelId(nextLayout)
   };
 }
 function applyConsoleDockPreset(state, options) {
@@ -33285,7 +33297,7 @@ function ResizeHandle({
   const sign = reverse ? -1 : 1;
   const value = clamp(saved);
   function preview2(handle2, next) {
-    onPreview(handle2, next);
+    onPreview(handle2, next, value);
     handle2.setAttribute("aria-valuenow", String(next));
     handle2.setAttribute("aria-valuetext", next + unit);
   }
@@ -106800,22 +106812,23 @@ function WorkspaceTabs({
     switcher
   ] });
 }
-function useCompactSplit(dock, layout) {
-  const [compact3, setCompact] = import_react119.default.useState(false);
-  const size = layout?.kind === "split" ? minimumSize(layout) : null;
-  const minWidth = size?.width ?? 0;
-  const minHeight = size?.height ?? 0;
+function useSplitSize(ref, split) {
+  const [size, setSize] = import_react119.default.useState(null);
   import_react119.default.useLayoutEffect(() => {
-    const host = dock.current;
-    if (!host || !minWidth || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      if (width && height) setCompact(width < minWidth || height < minHeight);
-    });
+    const host = ref.current;
+    if (!host || !split) return;
+    function update({ width, height }) {
+      if (!width || !height) return;
+      setSize((old) => old?.width === width && old.height === height ? old : { width, height });
+    }
+    update(host.getBoundingClientRect());
+    const Observer = host.ownerDocument.defaultView?.ResizeObserver;
+    if (!Observer) return;
+    const observer = new Observer(([entry]) => update(entry.contentRect));
     observer.observe(host);
     return () => observer.disconnect();
-  }, [dock, minWidth, minHeight]);
-  return compact3 && !!minWidth;
+  }, [ref, split]);
+  return split ? size : null;
 }
 function PaneSwitcher({ layout, viewState, onFocusPanel }) {
   const ids = collectConsoleDockPanelIds(layout);
@@ -106834,6 +106847,38 @@ function PaneSwitcher({ layout, viewState, onFocusPanel }) {
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(IconButton, { size: "sm", label: "Next pane", glyph: "chevron", onClick: () => move(1) })
   ] });
+}
+function useSplitFocus(dock, tab2, focused) {
+  const previous3 = import_react119.default.useRef(null);
+  const openers = import_react119.default.useRef(/* @__PURE__ */ new Map());
+  import_react119.default.useLayoutEffect(() => {
+    const host = dock.current;
+    const before = previous3.current;
+    const ids = collectConsoleDockPanelIds(tab2?.layout);
+    previous3.current = tab2 ? { tab: tab2.id, ids, focused } : null;
+    const saved = openers.current;
+    if (!host || !tab2 || !focused || before?.tab !== tab2.id) {
+      saved.clear();
+      return;
+    }
+    const opening = ids.length > before.ids.length && !before.ids.includes(focused);
+    const closing = before.focused && !ids.includes(before.focused) && ids.length < before.ids.length;
+    const restore = closing && before.focused ? saved.get(before.focused) : null;
+    for (const [id, control] of saved) {
+      if (!ids.includes(id) || !host.contains(control)) saved.delete(id);
+    }
+    if (!opening && !closing) return;
+    const current = host.querySelector(".pane.is-focused");
+    const doc = host.ownerDocument;
+    const active = doc.activeElement;
+    if (!current || current.contains(active) || active !== doc.body && !host.contains(active)) return;
+    if (opening && doc.defaultView && active instanceof doc.defaultView.HTMLElement && active.closest(".pane")) {
+      saved.set(focused, active);
+    }
+    const target = restore && current.contains(restore) && !restore.matches(":disabled") ? restore : current.querySelector(".pane__title");
+    target?.focus({ preventScroll: true });
+    if (target && doc.activeElement !== target) current.querySelector(".pane__title")?.focus({ preventScroll: true });
+  }, [dock, tab2?.id, tab2?.layout, focused]);
 }
 function MetaDock({
   viewState,
@@ -106856,7 +106901,15 @@ function MetaDock({
   const tabs = viewState.tabs;
   const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
   const focusedId = viewState.focusedPanelId;
-  const compact3 = useCompactSplit(dockRef, activeTab?.layout);
+  const surface = import_react119.default.useRef(null);
+  const split = activeTab?.layout.kind === "split";
+  const size = useSplitSize(surface, split);
+  const { sizes, min } = import_react119.default.useMemo(() => {
+    const sizes2 = /* @__PURE__ */ new Map();
+    return { sizes: sizes2, min: activeTab ? sizeTree(activeTab.layout, sizes2) : null };
+  }, [activeTab?.layout]);
+  const compact3 = !!size && !!min && (size.width < min.width || size.height < min.height);
+  useSplitFocus(dockRef, activeTab, focusedId);
   const keyHandler = import_react119.default.useRef(() => {
   });
   import_react119.default.useLayoutEffect(() => {
@@ -106866,10 +106919,12 @@ function MetaDock({
       if (!root4 || root4.closest("[inert]")) return;
       const target = event.target;
       const doc = root4.ownerDocument;
+      const view = doc.defaultView;
+      if (!view) return;
       const scope = root4.closest(".meta-shell") ?? root4.parentElement;
-      if (target instanceof Element && target !== doc.body && !scope?.contains(target)) return;
+      if (target instanceof view.Element && target !== doc.body && !scope?.contains(target)) return;
       if (target === doc.body && doc.querySelectorAll(".mkdock").length > 1) return;
-      if (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu], .cc-popover"))) return;
+      if (target instanceof view.HTMLElement && (target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu], .cc-popover"))) return;
       if (root4.ownerDocument.querySelector("[aria-modal=true]")) return;
       const key = event.key.toLowerCase();
       if (key === "k" && !event.shiftKey) {
@@ -106898,8 +106953,9 @@ function MetaDock({
   });
   import_react119.default.useEffect(() => {
     const listener = (event) => keyHandler.current(event);
-    window.addEventListener("keydown", listener);
-    return () => window.removeEventListener("keydown", listener);
+    const view = dockRef.current?.ownerDocument.defaultView;
+    view?.addEventListener("keydown", listener);
+    return () => view?.removeEventListener("keydown", listener);
   }, []);
   return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", children: [
     /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
@@ -106914,10 +106970,12 @@ function MetaDock({
         onCreateTab
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || void 0, role: "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || void 0, role: "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       DockLayout,
       {
         node: activeTab.layout,
+        sizes,
+        size: split ? compact3 ? min : size ?? min : null,
         viewState,
         agents,
         visibleControls,
@@ -106930,64 +106988,76 @@ function MetaDock({
         onResizeSplit,
         onOpenTargetInPanel
       }
-    ) })
+    ) }) })
   ] });
 }
-function DockLayout(props) {
-  const { node: node2 } = props;
-  if (node2.kind === "panel") {
-    return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PaneView, { panelId: node2.panelId, ...props });
-  }
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(SplitView, { ...props });
-}
-function minimumSize(node2) {
+function sizeTree(node2, sizes) {
   if (node2.kind === "panel") return { width: 264, height: 320 };
-  const a2 = minimumSize(node2.first);
-  const b2 = minimumSize(node2.second);
-  return node2.direction === "horizontal" ? { width: a2.width + b2.width + 6, height: Math.max(a2.height, b2.height) } : { width: Math.max(a2.width, b2.width), height: a2.height + b2.height + 6 };
+  const first = sizeTree(node2.first, sizes);
+  const second = sizeTree(node2.second, sizes);
+  sizes.set(node2.first, first);
+  sizes.set(node2.second, second);
+  return node2.direction === "horizontal" ? { width: first.width + second.width + 6, height: Math.max(first.height, second.height) } : { width: Math.max(first.width, second.width), height: first.height + second.height + 6 };
 }
-function SplitView(props) {
-  const { node: node2 } = props;
-  if (node2.kind !== "split") return null;
-  const horizontal = node2.direction === "horizontal";
-  const size = minimumSize(node2);
-  const axis = horizontal ? "width" : "height";
-  const first = minimumSize(node2.first)[axis];
-  const second = minimumSize(node2.second)[axis];
-  const percent = typeof node2.ratio === "number" && Number.isFinite(node2.ratio) ? Math.round(Math.max(12, Math.min(88, node2.ratio * 100))) : 50;
-  const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
-  const tracks = (value) => "minmax(".concat(first, "px, ").concat(value, "fr) 6px minmax(").concat(second, "px, ").concat(100 - value, "fr)");
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
-    "div",
-    {
-      className: horizontal ? "split split--h" : "split split--v",
-      style: { [property]: tracks(percent), minWidth: size.width, minHeight: size.height },
-      children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(DockLayout, { ...props, node: node2.first }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
-          ResizeHandle,
-          {
-            className: horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v",
-            testId: "split-handle:".concat(node2.id),
-            axis: horizontal ? "x" : "y",
-            label: horizontal ? "Resize columns" : "Resize rows",
-            min: 12,
-            max: 88,
-            unit: "%",
-            value: percent,
-            step: 2,
-            minimumPixels: [first, second],
-            onPreview: (handle2, next) => {
-              if (handle2.parentElement) handle2.parentElement.style[property] = tracks(next);
-            },
-            onCommit: (next) => props.onResizeSplit(node2.id, next / 100),
-            onReset: () => props.onResizeSplit(node2.id, 0.5)
-          }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(DockLayout, { ...props, node: node2.second })
-      ]
+function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
+  const [preview2, setPreview] = import_react119.default.useState(null);
+  const elements = [];
+  function place(branch, box) {
+    if (branch.kind === "panel") {
+      elements.push(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "dock__slot", style: size ? box : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StablePane, { ...props, panelId: branch.panelId }) }, "pane:".concat(branch.panelId))
+      );
+      return;
     }
-  );
+    const horizontal = branch.direction === "horizontal";
+    const axis = horizontal ? "width" : "height";
+    const start2 = horizontal ? "left" : "top";
+    const first = sizes.get(branch.first)[axis];
+    const second = sizes.get(branch.second)[axis];
+    const percent = typeof branch.ratio === "number" && Number.isFinite(branch.ratio) ? Math.round(Math.max(12, Math.min(88, branch.ratio * 100))) : 50;
+    const span2 = box[axis] - 6;
+    const ratio = (preview2?.id === branch.id ? preview2.percent : percent) / 100;
+    const offset = Math.max(first, Math.min(span2 - second, span2 * ratio));
+    const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
+    place(branch.first, { ...box, [axis]: offset });
+    elements.push(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+        "div",
+        {
+          className: horizontal ? "split split--h" : "split split--v",
+          style: { ...box, [property]: "".concat(offset, "px 6px auto") },
+          children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+            ResizeHandle,
+            {
+              className: horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v",
+              testId: "split-handle:".concat(branch.id),
+              axis: horizontal ? "x" : "y",
+              label: horizontal ? "Resize columns" : "Resize rows",
+              min: 12,
+              max: 88,
+              unit: "%",
+              value: percent,
+              step: 2,
+              minimumPixels: [first, second],
+              onPreview: (_2, next, original) => setPreview(next === original ? null : { id: branch.id, percent: next }),
+              onCommit: (next) => {
+                setPreview(null);
+                onResizeSplit(branch.id, next / 100);
+              },
+              onReset: () => {
+                setPreview(null);
+                onResizeSplit(branch.id, 0.5);
+              }
+            }
+          )
+        },
+        "split:".concat(branch.id)
+      )
+    );
+    place(branch.second, { ...box, [start2]: box[start2] + offset + 6, [axis]: span2 - offset });
+  }
+  place(node2, { left: 0, top: 0, width: size?.width ?? 0, height: size?.height ?? 0 });
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(import_jsx_runtime141.Fragment, { children: elements });
 }
 function paneTargetIcon(target) {
   if (!target) return null;
@@ -106999,6 +107069,7 @@ function paneTargetIcon(target) {
   if (target.kind === "operator-panel") return "i-open";
   return null;
 }
+var StablePane = import_react119.default.memo(PaneView);
 function PaneView({
   panelId,
   viewState,
@@ -108207,7 +108278,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "0f70754f7f19".trim() : "";
+  const named = true ? "13bc8bec12bb".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

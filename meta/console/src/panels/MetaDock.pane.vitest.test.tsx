@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { buildConsoleDockViewState, createConsoleDockState } from "@console-core";
+import { buildConsoleDockViewState, createConsoleDockState, splitConsoleDockPanel } from "@console-core";
 import type { ConsoleAgent, ConsoleSidebarButtonConfig } from "../types";
 import { buildDockTarget, type MetaDockTarget } from "../lib/adapters";
 import { MetaDock } from "./MetaDock";
@@ -55,6 +55,40 @@ const ids = (container: HTMLElement, prefix: string) => [...container.querySelec
   .map((node) => node.getAttribute("data-testid")?.slice(prefix.length));
 
 describe("MetaDock pane menu (B16)", () => {
+  it("keeps live pane contents and restores keyboard focus when a split comes and goes", () => {
+    let next = 1;
+    const target = buildDockTarget(agent("router", "Router"));
+    const make = {
+      createPanelState: () => ({ id: `panel-${next++}`, target, mode: "console" as const }),
+      createSplitId: () => `split-${next++}`,
+      createTabId: () => `tab-${next++}`,
+    };
+    const state = createConsoleDockState<MetaDockTarget>({ initialTarget: target, initialPresetId: "single", ...make });
+    const pane = state.focusedPanelId!;
+    const split = splitConsoleDockPanel(state, pane, "down", make);
+    const child = split.focusedPanelId!;
+    const dock = (snapshot: typeof state) => (
+      <MetaDock
+        viewState={buildConsoleDockViewState(snapshot)}
+        agents={[]}
+        renderPanelBody={panel => <input aria-label={panel.id} />}
+        onFocusPanel={vi.fn()} onSplitPanel={vi.fn()} onResizeSplit={vi.fn()} onClosePanel={vi.fn()}
+        onCreateTab={vi.fn()} onSelectTab={vi.fn()} onCloseTab={vi.fn()} onOpenTargetInPanel={vi.fn()}
+      />
+    );
+    const view = render(dock(state));
+    const input = view.getByLabelText(pane) as HTMLInputElement;
+    input.value = "unsaved";
+    input.focus();
+    view.rerender(dock(split));
+    expect(view.getByLabelText(pane) === input).toBe(true);
+    expect(document.activeElement === view.getByTestId(`pane-title:${child}`)).toBe(true);
+    view.getByTestId(`pane-close:${child}`).focus();
+    view.rerender(dock(state));
+    expect(document.activeElement === input).toBe(true);
+    expect(input.value).toBe("unsaved");
+  });
+
   it("lists every view the sidebar lists, in its order and with icons", () => {
     // The host's controls arrive in its own order; the menu shows the nav's.
     const { view, chatPaneId } = renderDock([agent("router", "Router")], ["schedules", "workorders", "memory", "topology", "access", "workgraph", "gating"]);

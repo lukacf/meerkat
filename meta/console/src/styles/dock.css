@@ -166,20 +166,26 @@
   overflow: auto;
   overscroll-behavior: contain;
 }
-.dock > * { flex: 1; min-width: 0; min-height: 0; }
-/* A landscape phone or an onscreen keyboard may leave less than a
-   header and a composer. Keep the pane reachable by vertical scrolling. */
-.dock > .pane, .dock[data-compact-split] .pane.is-focused { min-height: 234px; }
-
-.split {
-  display: grid;
-  width: 100%; height: 100%;
-  min-width: 0; min-height: 0;
+/* A single surface keeps each live pane mounted while splits change.
+   Leave room for a header and composer even with a phone keyboard open. */
+.dock__surface {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 238px;
 }
-.split--h { grid-template-rows: 1fr; }
-.split--v { grid-template-columns: 1fr; }
+.dock__slot { position: absolute; inset: 0; display: flex; }
+.dock__slot > .pane { flex: 1; }
+.split {
+  position: absolute;
+  display: grid;
+  pointer-events: none;
+}
+.split--h > .split__handle { grid-column: 2; }
+.split--v > .split__handle { grid-row: 2; }
 
 .split__handle {
+  pointer-events: auto;
   background: transparent;
   position: relative;
   z-index: 2;
@@ -418,10 +424,10 @@
 
 /* Keep the split and its drafts mounted on a phone. Only the focused pane
    takes up space until the user's saved arrangement fits again. */
-.dock[data-compact-split] .split { display: contents; }
-.dock[data-compact-split] .split__handle,
+.dock[data-compact-split] .split,
 .dock[data-compact-split] .pane:not(.is-focused) { display: none; }
-.dock[data-compact-split] .pane.is-focused { flex: 1; }
+.dock[data-compact-split] .dock__slot { display: contents; }
+.dock[data-compact-split] .pane.is-focused { position: absolute; inset: 0; }
 .pane-switcher {
   display: flex;
   align-items: center;

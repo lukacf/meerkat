@@ -13,7 +13,7 @@ interface ResizeHandleProps {
   unit: "px" | "%";
   reverse?: boolean;
   minimumPixels?: [number, number];
-  onPreview: (handle: HTMLDivElement, value: number) => void;
+  onPreview: (handle: HTMLDivElement, value: number, original: number) => void;
   onCommit: (value: number) => void;
   onReset: () => void;
 }
@@ -45,7 +45,7 @@ export function ResizeHandle({
   const sign = reverse ? -1 : 1;
   const value = clamp(saved);
   function preview(handle: HTMLDivElement, next: number) {
-    onPreview(handle, next);
+    onPreview(handle, next, value);
     handle.setAttribute("aria-valuenow", String(next));
     handle.setAttribute("aria-valuetext", next + unit);
   }

@@ -14647,10 +14647,14 @@ svg[data-svg=fit],
     width: 100%;
     max-width: none;
     min-width: 0;
-    padding: 4px 10px;
+    min-height: 36px;
+    padding: 2px 10px;
     justify-content: flex-start;
     border-top: 1px solid var(--line);
     background: var(--bg-sunken);
+  }
+  .meta-topbar > .cc-transport-status button {
+    min-height: 28px;
   }
   .meta-topbar > .cc-transport-status:not([data-phase=live]) .cc-transport-status__label {
     white-space: normal;
@@ -16641,29 +16645,33 @@ svg[data-svg=fit],
   overflow: auto;
   overscroll-behavior: contain;
 }
-.dock > * {
+.dock__surface {
+  position: relative;
   flex: 1;
   min-width: 0;
-  min-height: 0;
+  min-height: 238px;
 }
-.dock > .pane,
-.dock[data-compact-split] .pane.is-focused {
-  min-height: 234px;
+.dock__slot {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+.dock__slot > .pane {
+  flex: 1;
 }
 .split {
+  position: absolute;
   display: grid;
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  min-height: 0;
+  pointer-events: none;
 }
-.split--h {
-  grid-template-rows: 1fr;
+.split--h > .split__handle {
+  grid-column: 2;
 }
-.split--v {
-  grid-template-columns: 1fr;
+.split--v > .split__handle {
+  grid-row: 2;
 }
 .split__handle {
+  pointer-events: auto;
   background: transparent;
   position: relative;
   z-index: 2;
@@ -16972,15 +16980,16 @@ svg[data-svg=fit],
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }
-.dock[data-compact-split] .split {
-  display: contents;
-}
-.dock[data-compact-split] .split__handle,
+.dock[data-compact-split] .split,
 .dock[data-compact-split] .pane:not(.is-focused) {
   display: none;
 }
+.dock[data-compact-split] .dock__slot {
+  display: contents;
+}
 .dock[data-compact-split] .pane.is-focused {
-  flex: 1;
+  position: absolute;
+  inset: 0;
 }
 .pane-switcher {
   display: flex;

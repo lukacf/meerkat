@@ -1534,6 +1534,23 @@ async function runWorkspaceKeyboardProof() {
     assert.ok(Number(await columns.getAttribute("aria-valuenow")) > 50);
     assert.ok(await page.locator(".dock").evaluate(node => node.scrollWidth === node.clientWidth));
 
+    // Nest a horizontal divider in the second column. Resizing and
+    // closing it must leave the other column and its draft intact.
+    const chatPane = page.locator(".pane").first();
+    const first = await chatPane.boundingBox();
+    const other = page.locator(".pane").nth(1);
+    await other.locator(".pane__bar").hover();
+    await other.getByRole("button", { name: "Split down" }).click();
+    const rows = page.getByRole("separator", { name: "Resize rows" });
+    await rows.press("End");
+    assert.equal(await page.locator(".pane:visible").count(), 3);
+    const resized = await chatPane.boundingBox();
+    assert.ok(Math.abs(first.width - resized.width) < 1 && Math.abs(first.height - resized.height) < 1);
+    await page.locator(".pane.is-focused .pane__close").click();
+    await rows.waitFor({ state: "detached" });
+    assert.equal(await chatPane.getByTestId("chat-composer:identity:luka").inputValue(), "Keep this draft");
+    await chatPane.locator(".pane__bar").click({ position: { x: 5, y: 5 } });
+
     // Forced colors discard background fills and box shadows. Focus, the
     // currently selected row, and status shapes must still be distinguishable.
     await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
@@ -1912,6 +1929,21 @@ async function runLargeColonyProof() {
     await id("health-view:cards").click();
     await id("health-tile:operator-520").waitFor();
     assert.equal(await page.locator(".health__cell").count(), 1);
+
+    // Opening details next to Health must not rebuild its controls. Closing
+    // returns focus to the same worker even after switching to a compact split.
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("health-view:hourly").click();
+    const worker = heat.getByRole("button", { name: "Transfer worker 520" });
+    await worker.press("Enter");
+    await page.locator(".pane.is-focused .pane__title").filter({ hasText: /520/ }).waitFor();
+    assert.equal(await id("health-search").inputValue(), "transfer 520");
+    assert.equal(await id("health-view:hourly").getAttribute("aria-pressed"), "true");
+    await page.setViewportSize({ width: 390, height: 812 });
+    await page.getByRole("button", { name: "Previous pane" }).waitFor();
+    await page.locator(".pane.is-focused .pane__close").click();
+    assert.equal(await id("health-search").inputValue(), "transfer 520");
+    assert.ok(await worker.evaluate(node => document.activeElement === node));
   });
 }
 

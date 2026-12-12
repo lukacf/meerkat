@@ -137,22 +137,27 @@ function WorkspaceTabs({
   );
 }
 
-function useCompactSplit(dock: React.RefObject<HTMLDivElement | null>, layout?: ConsoleDockNode) {
-  const [compact, setCompact] = React.useState(false);
-  const size = layout?.kind === "split" ? minimumSize(layout) : null;
-  const minWidth = size?.width ?? 0;
-  const minHeight = size?.height ?? 0;
+interface Size { width: number; height: number }
+interface Box extends Size { left: number; top: number }
+
+/** Measure only split workspaces. A single pane always fills the surface. */
+function useSplitSize(ref: React.RefObject<HTMLDivElement | null>, split: boolean) {
+  const [size, setSize] = React.useState<Size | null>(null);
   React.useLayoutEffect(() => {
-    const host = dock.current;
-    if (!host || !minWidth || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      if (width && height) setCompact(width < minWidth || height < minHeight);
-    });
+    const host = ref.current;
+    if (!host || !split) return;
+    function update({ width, height }: Size) {
+      if (!width || !height) return;
+      setSize(old => old?.width === width && old.height === height ? old : { width, height });
+    }
+    update(host.getBoundingClientRect());
+    const Observer = host.ownerDocument.defaultView?.ResizeObserver;
+    if (!Observer) return;
+    const observer = new Observer(([entry]) => update(entry.contentRect));
     observer.observe(host);
     return () => observer.disconnect();
-  }, [dock, minWidth, minHeight]);
-  return compact && !!minWidth;
+  }, [ref, split]);
+  return split ? size : null;
 }
 
 function PaneSwitcher({ layout, viewState, onFocusPanel }: Pick<MetaDockProps, "viewState" | "onFocusPanel"> & { layout: ConsoleDockNode }) {
@@ -169,6 +174,43 @@ function PaneSwitcher({ layout, viewState, onFocusPanel }: Pick<MetaDockProps, "
       <IconButton size="sm" label="Next pane" glyph="chevron" onClick={() => move(1)} />
     </div>
   );
+}
+
+/** Focus follows a split initiated inside the dock. On closing a pane,
+ * return to the control that opened it when that control still exists. */
+function useSplitFocus(dock: React.RefObject<HTMLDivElement | null>, tab?: ConsoleDockTabView, focused?: string | null) {
+  const previous = React.useRef<{ tab: string; ids: string[]; focused?: string | null } | null>(null);
+  const openers = React.useRef(new Map<string, HTMLElement>());
+  React.useLayoutEffect(() => {
+    const host = dock.current;
+    const before = previous.current;
+    const ids = collectConsoleDockPanelIds(tab?.layout);
+    previous.current = tab ? { tab: tab.id, ids, focused } : null;
+    const saved = openers.current;
+    if (!host || !tab || !focused || before?.tab !== tab.id) {
+      saved.clear();
+      return;
+    }
+    const opening = ids.length > before.ids.length && !before.ids.includes(focused);
+    const closing = before.focused && !ids.includes(before.focused) && ids.length < before.ids.length;
+    const restore = closing && before.focused ? saved.get(before.focused) : null;
+    for (const [id, control] of saved) {
+      if (!ids.includes(id) || !host.contains(control)) saved.delete(id);
+    }
+    if (!opening && !closing) return;
+    const current = host.querySelector<HTMLElement>(".pane.is-focused");
+    const doc = host.ownerDocument;
+    const active = doc.activeElement;
+    // Keep an explicit focus choice in a new pane or outside this workspace.
+    if (!current || current.contains(active) || (active !== doc.body && !host.contains(active))) return;
+    if (opening && doc.defaultView && active instanceof doc.defaultView.HTMLElement && active.closest(".pane")) {
+      saved.set(focused, active);
+    }
+    const target = restore && current.contains(restore) && !restore.matches(":disabled")
+      ? restore : current.querySelector<HTMLElement>(".pane__title");
+    target?.focus({ preventScroll: true });
+    if (target && doc.activeElement !== target) current.querySelector<HTMLElement>(".pane__title")?.focus({ preventScroll: true });
+  }, [dock, tab?.id, tab?.layout, focused]);
 }
 
 export function MetaDock({
@@ -193,7 +235,15 @@ export function MetaDock({
   const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
   const focusedId = viewState.focusedPanelId;
 
-  const compact = useCompactSplit(dockRef, activeTab?.layout);
+  const surface = React.useRef<HTMLDivElement>(null);
+  const split = activeTab?.layout.kind === "split";
+  const size = useSplitSize(surface, split);
+  const { sizes, min } = React.useMemo(() => {
+    const sizes = new Map<ConsoleDockNode, Size>();
+    return { sizes, min: activeTab ? sizeTree(activeTab.layout, sizes) : null };
+  }, [activeTab?.layout]);
+  const compact = !!size && !!min && (size.width < min.width || size.height < min.height);
+  useSplitFocus(dockRef, activeTab, focusedId);
 
   // Subscribe once. Streaming updates replace the view state and callbacks
   // frequently, even when the workspace and keyboard routing are unchanged.
@@ -206,10 +256,12 @@ export function MetaDock({
       const target = event.target;
       // Do not take shortcuts from a host page or another embedded console.
       const doc = root.ownerDocument;
+      const view = doc.defaultView;
+      if (!view) return;
       const scope = root.closest(".meta-shell") ?? root.parentElement;
-      if (target instanceof Element && target !== doc.body && !scope?.contains(target)) return;
+      if (target instanceof view.Element && target !== doc.body && !scope?.contains(target)) return;
       if (target === doc.body && doc.querySelectorAll(".mkdock").length > 1) return;
-      if (target instanceof HTMLElement && (
+      if (target instanceof view.HTMLElement && (
         target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu], .cc-popover")
       )) return;
       if (root.ownerDocument.querySelector("[aria-modal=true]")) return;
@@ -240,8 +292,9 @@ export function MetaDock({
   });
   React.useEffect(() => {
     const listener = (event: KeyboardEvent) => keyHandler.current(event);
-    window.addEventListener("keydown", listener);
-    return () => window.removeEventListener("keydown", listener);
+    const view = dockRef.current?.ownerDocument.defaultView;
+    view?.addEventListener("keydown", listener);
+    return () => view?.removeEventListener("keydown", listener);
   }, []);
 
   return (
@@ -258,22 +311,26 @@ export function MetaDock({
         onCreateTab={onCreateTab}
       />
       <div className="dock" ref={dockRef} data-compact-split={compact || undefined} role="tabpanel" id={workspaceId} aria-label={activeTab?.title || "Workspace"}>
-        {activeTab && (
-          <DockLayout
-            node={activeTab.layout}
-            viewState={viewState}
-            agents={agents}
-            visibleControls={visibleControls}
-            customPanels={customPanels}
-            sidebarButtons={sidebarButtons}
-            renderPanelBody={renderPanelBody}
-            onFocusPanel={onFocusPanel}
-            onSplitPanel={onSplitPanel}
-            onClosePanel={onClosePanel}
-            onResizeSplit={onResizeSplit}
-            onOpenTargetInPanel={onOpenTargetInPanel}
-          />
-        )}
+        <div ref={surface} className="dock__surface">
+          {activeTab && (
+            <DockLayout
+              node={activeTab.layout}
+              sizes={sizes}
+              size={split ? (compact ? min : size ?? min) : null}
+              viewState={viewState}
+              agents={agents}
+              visibleControls={visibleControls}
+              customPanels={customPanels}
+              sidebarButtons={sidebarButtons}
+              renderPanelBody={renderPanelBody}
+              onFocusPanel={onFocusPanel}
+              onSplitPanel={onSplitPanel}
+              onClosePanel={onClosePanel}
+              onResizeSplit={onResizeSplit}
+              onOpenTargetInPanel={onOpenTargetInPanel}
+            />
+          )}
+        </div>
       </div>
     </div>
   );
@@ -284,58 +341,73 @@ interface DockLayoutProps extends Pick<MetaDockProps,
   "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onResizeSplit" | "onOpenTargetInPanel"
 > {
   node: ConsoleDockNode;
+  sizes: Map<ConsoleDockNode, Size>;
+  size: Size | null;
 }
 
-function DockLayout(props: DockLayoutProps): React.JSX.Element | null {
-  const { node } = props;
-  if (node.kind === "panel") {
-    return <PaneView panelId={node.panelId} {...props} />;
-  }
-  return <SplitView {...props} />;
-}
-
-// A split can outgrow a small screen. Preserve usable panes, scroll the
-// workspace and keep the layout saved for a wider screen intact.
-function minimumSize(node: ConsoleDockNode): { width: number; height: number } {
+/** Compute each branch's minimum size once per layout, bottom up. */
+function sizeTree(node: ConsoleDockNode, sizes: Map<ConsoleDockNode, Size>): Size {
   if (node.kind === "panel") return { width: 264, height: 320 };
-  const a = minimumSize(node.first);
-  const b = minimumSize(node.second);
+  const first = sizeTree(node.first, sizes);
+  const second = sizeTree(node.second, sizes);
+  sizes.set(node.first, first);
+  sizes.set(node.second, second);
   return node.direction === "horizontal"
-    ? { width: a.width + b.width + 6, height: Math.max(a.height, b.height) }
-    : { width: Math.max(a.width, b.width), height: a.height + b.height + 6 };
+    ? { width: first.width + second.width + 6, height: Math.max(first.height, second.height) }
+    : { width: Math.max(first.width, second.width), height: first.height + second.height + 6 };
 }
 
-function SplitView(props: DockLayoutProps): React.JSX.Element | null {
-  const { node } = props;
-  if (node.kind !== "split") return null;
-  const horizontal = node.direction === "horizontal";
-  const size = minimumSize(node);
-  const axis = horizontal ? "width" : "height";
-  const first = minimumSize(node.first)[axis];
-  const second = minimumSize(node.second)[axis];
-  const percent = typeof node.ratio === "number" && Number.isFinite(node.ratio) ? Math.round(Math.max(12, Math.min(88, node.ratio * 100))) : 50;
-  const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
-  const tracks = (value: number) => `minmax(${first}px, ${value}fr) 6px minmax(${second}px, ${100 - value}fr)`;
-  return (
-    <div
-      className={horizontal ? "split split--h" : "split split--v"}
-      style={{ [property]: tracks(percent), minWidth: size.width, minHeight: size.height }}
-    >
-      <DockLayout {...props} node={node.first} />
-      <ResizeHandle
-        className={horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v"}
-        testId={`split-handle:${node.id}`}
-        axis={horizontal ? "x" : "y"} label={horizontal ? "Resize columns" : "Resize rows"}
-        min={12} max={88} unit="%" value={percent} step={2} minimumPixels={[first, second]}
-        onPreview={(handle, next) => {
-          if (handle.parentElement) handle.parentElement.style[property] = tracks(next);
-        }}
-        onCommit={next => props.onResizeSplit(node.id, next / 100)}
-        onReset={() => props.onResizeSplit(node.id, 0.5)}
-      />
-      <DockLayout {...props} node={node.second} />
-    </div>
-  );
+/**
+ * Each pane stays in a keyed slot at the same depth. Nesting React
+ * subtrees as the split tree changes would unmount live chats, inputs,
+ * embedded apps and scroll positions when a neighbour opens or closes.
+ * Only slot geometry changes during a drag. A memoized pane does no work.
+ */
+function DockLayout({ node, size, sizes, onResizeSplit, ...props }: DockLayoutProps): React.JSX.Element {
+  const [preview, setPreview] = React.useState<{ id: string; percent: number } | null>(null);
+  const elements: React.ReactNode[] = [];
+  function place(branch: ConsoleDockNode, box: Box) {
+    if (branch.kind === "panel") {
+      elements.push(
+        <div className="dock__slot" key={`pane:${branch.panelId}`} style={size ? box : undefined}>
+          <StablePane {...props} panelId={branch.panelId} />
+        </div>,
+      );
+      return;
+    }
+    const horizontal = branch.direction === "horizontal";
+    const axis = horizontal ? "width" : "height";
+    const start = horizontal ? "left" : "top";
+    const first = sizes.get(branch.first)![axis];
+    const second = sizes.get(branch.second)![axis];
+    const percent = typeof branch.ratio === "number" && Number.isFinite(branch.ratio)
+      ? Math.round(Math.max(12, Math.min(88, branch.ratio * 100))) : 50;
+    const span = box[axis] - 6;
+    const ratio = (preview?.id === branch.id ? preview.percent : percent) / 100;
+    const offset = Math.max(first, Math.min(span - second, span * ratio));
+    const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
+    place(branch.first, { ...box, [axis]: offset });
+    elements.push(
+      <div
+        key={`split:${branch.id}`}
+        className={horizontal ? "split split--h" : "split split--v"}
+        style={{ ...box, [property]: `${offset}px 6px auto` }}
+      >
+        <ResizeHandle
+          className={horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v"}
+          testId={`split-handle:${branch.id}`}
+          axis={horizontal ? "x" : "y"} label={horizontal ? "Resize columns" : "Resize rows"}
+          min={12} max={88} unit="%" value={percent} step={2} minimumPixels={[first, second]}
+          onPreview={(_, next, original) => setPreview(next === original ? null : { id: branch.id, percent: next })}
+          onCommit={next => { setPreview(null); onResizeSplit(branch.id, next / 100); }}
+          onReset={() => { setPreview(null); onResizeSplit(branch.id, 0.5); }}
+        />
+      </div>,
+    );
+    place(branch.second, { ...box, [start]: box[start] + offset + 6, [axis]: span - offset });
+  }
+  place(node, { left: 0, top: 0, width: size?.width ?? 0, height: size?.height ?? 0 });
+  return <>{elements}</>;
 }
 
 interface PaneViewProps extends Pick<MetaDockProps,
@@ -356,6 +428,8 @@ function paneTargetIcon(target: MetaDockTarget | null | undefined): string | nul
   if (target.kind === "operator-panel") return "i-open";
   return null;
 }
+
+const StablePane = React.memo(PaneView);
 
 function PaneView({
   panelId, viewState, agents, renderPanelBody, visibleControls, customPanels, sidebarButtons,

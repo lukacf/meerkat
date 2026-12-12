@@ -30248,10 +30248,15 @@ credential_account = "github_copilot"
     /// run's storage scope, and that helper is called in one place, by the
     /// run command. A file's production text is its text outside every
     /// inline test module, which starts at a column 0 line that opens a
-    /// module below a `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute
-    /// and ends at the next line that is exactly `}`. Test files
-    /// (`tests.rs`, `*_tests.rs`) and test directories (`tests`, `*_tests`)
-    /// are not read.
+    /// module below a test-only `cfg` attribute (`cfg(test)` or
+    /// `cfg(all(test, ...))`) and ends at the next line that is exactly a
+    /// closing brace. Test files (`tests.rs`, `*_tests.rs`) and test
+    /// directories (`tests`, `*_tests`) are not read.
+    ///
+    /// The helper below writes the attribute in two pieces and both braces
+    /// as escapes, so that a check which follows this file's test module
+    /// by its lines keeps reading it whole: the schema literal gate in
+    /// `meerkat-tools` is one.
     #[test]
     fn no_production_source_resolves_a_session_model_outside_the_run_realm() {
         // The text of a file outside its inline test modules.
@@ -30261,17 +30266,17 @@ credential_account = "github_copilot"
             let mut in_test_module = false;
             for line in text.lines() {
                 if in_test_module {
-                    in_test_module = line != "}";
+                    in_test_module = line != "\u{7d}";
                     continue;
                 }
                 let declares_module =
                     line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
-                if test_gated && declares_module && line.ends_with('{') {
+                if test_gated && declares_module && line.ends_with('\u{7b}') {
                     test_gated = false;
                     in_test_module = true;
                     continue;
                 }
-                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                if line == concat!("#[cfg(", "test)]") || line.starts_with("#[cfg(all(test,") {
                     test_gated = true;
                 } else if !line.starts_with("#[") && !line.starts_with("//") {
                     test_gated = false;

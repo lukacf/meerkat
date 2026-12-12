@@ -50,6 +50,10 @@
  *   wiring. The wire goes with the placed agent: once the roster names the
  *   placed agent no longer and is reconciled, the placed agent is retired,
  *   the wire is gone, and a retire of the gateway's agent is taken again.
+ *   A wire the topology names no longer is not taken away by a gateway that
+ *   names no address for its own agents: the wiring call reports the failed
+ *   unwire on that edge and is not complete, and a gateway that is started
+ *   again in that state comes up, with the wire and the same report.
  *   The wire is committed and delivers in neither direction: the gateway
  *   names no address at which a member host reaches the gateway's own
  *   agents.
@@ -102,7 +106,12 @@ import {
   WorkOrderRefusedError,
   workOrderAssign,
 } from "../src/index.js";
-import type { AgentCustomizer, MetaRuntime, TopologyProvider } from "../src/index.js";
+import type {
+  AgentCustomizer,
+  MetaRuntime,
+  ReconcileEdgesReport,
+  TopologyProvider,
+} from "../src/index.js";
 
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
@@ -2378,6 +2387,8 @@ interface WireScene {
   runtime: MetaRuntime;
   model: StandInModel;
   roster: PlacedRoster;
+  /** The host's topology: the wire, while a row has it on. */
+  wire: TheWire;
   /** The row's scratch directory: the gateway logs into `gateway.log` under it. */
   dir: string;
   /** The id the mob knows the bound member host by. */
@@ -2390,19 +2401,70 @@ interface WireScene {
    * both agents.
    */
   makeTheWire(): Promise<void>;
+  /** The gateway applies the host's topology, and resolves its report. */
+  reconcileEdges(): Promise<ReconcileEdgesReport>;
   /** A message to the local agent runs its turn: the model is asked with it. */
   aTurnOfTheLocalAgent(token: string): Promise<void>;
   /** Have `agent` call its `peers` tool, and resolve the peers the tool listed. */
   thePeersOf(agent: string, key: string): Promise<Array<{ name: string; peer_id: string }>>;
 }
 
+/** The scene over one start of the gateway. */
+function wireSceneOver(
+  runtime: MetaRuntime,
+  model: StandInModel,
+  roster: PlacedRoster,
+  wire: TheWire,
+  dir: string,
+  hostId: string,
+): WireScene {
+  const mob = runtime.mobHandle();
+  const wired = async (): Promise<Record<string, string[]>> =>
+    Object.fromEntries(
+      (await mob.listMembers()).map((member) => [
+        member.agentIdentity,
+        [...member.wiredTo].sort(),
+      ]),
+    );
+  return {
+    runtime,
+    model,
+    roster,
+    wire,
+    dir,
+    hostId,
+    wired,
+    async makeTheWire() {
+      wire.on = true;
+      const report = await mob.reconcileEdges();
+      assert.equal(report.isComplete, true, JSON.stringify(report));
+      assert.deepEqual(report.wiredEdges, [{ a: LOCAL, b: PLACED }]);
+      assert.deepEqual(await wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
+    },
+    reconcileEdges: () => mob.reconcileEdges(),
+    async aTurnOfTheLocalAgent(token) {
+      await runtime.send(LOCAL, `Report ${token} in one word.`);
+      await model.theTurnThatReports(token);
+    },
+    async thePeersOf(agent, key) {
+      await runtime.send(agent, `LIST-PEERS key=${key}`);
+      const answer = JSON.parse(await model.theResultOf(`call-${key}`)) as {
+        peers: Array<{ name: string; peer_id: string }>;
+      };
+      return answer.peers;
+    },
+  };
+}
+
 /**
  * Run `run` over a gateway and a bound member host with one local agent and
  * one placed agent, not wired yet. The placed agent is built by a message of
- * its own.
+ * its own. With `startedAgain`, the gateway is then started again on its
+ * state, and `startedAgain` runs over that start.
  */
 async function withAGatewayAndAPlacedAgent(
   run: (scene: WireScene) => Promise<void>,
+  startedAgain?: (scene: WireScene) => Promise<void>,
 ): Promise<void> {
   await inScratch(async (dir) => {
     const model = await StandInModel.start();
@@ -2413,59 +2475,27 @@ async function withAGatewayAndAPlacedAgent(
       const descriptor = await host.descriptor();
       const roster = new PlacedRoster();
       const wire = new TheWire();
-      await withGatewayAndModel(
-        dir,
-        model.baseUrl,
-        roster,
-        { skill: true, topology: wire },
-        async (runtime) => {
-          const mob = runtime.mobHandle();
-          const bound = await mob.bindHost(descriptor);
-          roster.placement = bound.hostId;
-          const reconciled = (await runtime.reconcileIdentity()) as {
-            outcomes: Record<string, { error?: unknown }>;
-          };
-          const placed = reconciled.outcomes[PLACED];
-          assert.ok(placed, JSON.stringify(reconciled));
-          assert.equal(placed.error ?? null, null, JSON.stringify(placed));
-          await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
-          await model.theTurnThatReports(PLACED_TOKEN);
-
-          const wired = async (): Promise<Record<string, string[]>> =>
-            Object.fromEntries(
-              (await mob.listMembers()).map((member) => [
-                member.agentIdentity,
-                [...member.wiredTo].sort(),
-              ]),
-            );
-          await run({
-            runtime,
-            model,
-            roster,
-            dir,
-            hostId: bound.hostId,
-            wired,
-            async makeTheWire() {
-              wire.on = true;
-              const report = await mob.reconcileEdges();
-              assert.equal(report.isComplete, true, JSON.stringify(report));
-              assert.deepEqual(report.wiredEdges, [{ a: LOCAL, b: PLACED }]);
-              assert.deepEqual(await wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
-            },
-            async aTurnOfTheLocalAgent(token) {
-              await runtime.send(LOCAL, `Report ${token} in one word.`);
-              await model.theTurnThatReports(token);
-            },
-            async thePeersOf(agent, key) {
-              await runtime.send(agent, `LIST-PEERS key=${key}`);
-              const answer = JSON.parse(await model.theResultOf(`call-${key}`)) as {
-                peers: Array<{ name: string; peer_id: string }>;
-              };
-              return answer.peers;
-            },
-          });
-        },
-      );
+      const launch: PlacedLaunch = { skill: true, topology: wire };
+      let hostId = "";
+      await withGatewayAndModel(dir, model.baseUrl, roster, launch, async (runtime) => {
+        const bound = await runtime.mobHandle().bindHost(descriptor);
+        hostId = bound.hostId;
+        roster.placement = bound.hostId;
+        const reconciled = (await runtime.reconcileIdentity()) as {
+          outcomes: Record<string, { error?: unknown }>;
+        };
+        const placed = reconciled.outcomes[PLACED];
+        assert.ok(placed, JSON.stringify(reconciled));
+        assert.equal(placed.error ?? null, null, JSON.stringify(placed));
+        await runtime.send(PLACED, `Report ${PLACED_TOKEN} in one word.`);
+        await model.theTurnThatReports(PLACED_TOKEN);
+        await run(wireSceneOver(runtime, model, roster, wire, dir, hostId));
+      });
+      if (startedAgain !== undefined) {
+        await withGatewayAndModel(dir, model.baseUrl, roster, launch, async (runtime) => {
+          await startedAgain(wireSceneOver(runtime, model, roster, wire, dir, hostId));
+        });
+      }
     } finally {
       try {
         await host.stop();
@@ -2496,6 +2526,24 @@ async function theRetireOf(
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
+}
+
+/**
+ * The wiring call's report of a wire the topology names no longer and the
+ * gateway could not take away: one failed operation, the unwire of that
+ * edge, and a report that is not complete. The wire is listed neither as
+ * taken away nor as waiting for a member.
+ */
+function theFailedUnwireOfTheWire(report: ReconcileEdgesReport): void {
+  assert.equal(report.isComplete, false, JSON.stringify(report));
+  assert.deepEqual(
+    report.failures.map((failure) => [failure.edge, failure.operation]),
+    [[{ a: LOCAL, b: PLACED }, "unwire"]],
+    JSON.stringify(report),
+  );
+  assert.ok(report.failures[0].error, JSON.stringify(report));
+  assert.deepEqual(report.unwiredEdges, []);
+  assert.deepEqual(report.skippedMissingMembers, []);
 }
 
 describe("a wire between a placed agent and an agent of the gateway", () => {
@@ -2584,6 +2632,54 @@ describe("a wire between a placed agent and an agent of the gateway", () => {
         assert.deepEqual(await theRetireOf(scene.runtime, LOCAL), RETIRED);
         await scene.aTurnOfTheLocalAgent("clerk-after-the-wire-9f02");
       });
+    },
+  );
+
+  it(
+    "a wire the topology names no longer is not taken away, and the wiring call says so",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(async (scene) => {
+        await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+        await scene.makeTheWire();
+
+        // The host's topology names the wire no longer. A gateway that names
+        // no address for its own agents does not take such a wire away, and
+        // the wiring call says so.
+        scene.wire.on = false;
+        theFailedUnwireOfTheWire(await scene.reconcileEdges());
+        assert.deepEqual(await scene.wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
+        // A second call reports the same: the wire is asked for again.
+        theFailedUnwireOfTheWire(await scene.reconcileEdges());
+      });
+    },
+  );
+
+  it(
+    "a gateway starts again while its topology does not name the wire",
+    { skip: skipMemberHost },
+    async () => {
+      await withAGatewayAndAPlacedAgent(
+        async (scene) => {
+          await scene.aTurnOfTheLocalAgent(LOCAL_TOKEN);
+          await scene.makeTheWire();
+          // The topology stops naming the wire, and nothing is asked of the
+          // gateway before it goes down: the start is the first to meet the
+          // wire it cannot take away.
+          scene.wire.on = false;
+        },
+        async (scene) => {
+          // The gateway is up, and the wire stands. The start itself said
+          // which operation failed, in the gateway's log (no wiring call
+          // was made since the topology changed); the wiring call reports
+          // it, and the local agent takes a message.
+          assert.deepEqual(await scene.wired(), { [LOCAL]: [PLACED], [PLACED]: [LOCAL] });
+          const log = readFileSync(join(scene.dir, "gateway.log"), "utf8");
+          assert.match(log, /edge reconcile operation failed/);
+          theFailedUnwireOfTheWire(await scene.reconcileEdges());
+          await scene.aTurnOfTheLocalAgent("clerk-after-the-start-5e1a");
+        },
+      );
     },
   );
 

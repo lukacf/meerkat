@@ -807,7 +807,9 @@ pub(crate) async fn reconcile_edges_over_members(
 /// the counts, with `skipped` counting the edges skipped beside the
 /// failures. An edge skipped because an endpoint is not a member yet failed
 /// nothing: it stays pending until both endpoints are members.
-fn reconcile_incomplete_alert(report: &UnifiedRuntimeReconcileEdgesReport) -> Option<ErrorEvent> {
+pub(crate) fn reconcile_incomplete_alert(
+    report: &UnifiedRuntimeReconcileEdgesReport,
+) -> Option<ErrorEvent> {
     if report.failures.is_empty() {
         return None;
     }
@@ -832,7 +834,7 @@ const LOGGED_RECONCILE_FAILURES: usize = 5;
 /// edge endpoints and error, for the first [`LOGGED_RECONCILE_FAILURES`], then
 /// one line counting the rest. They use the alert line's target, so a filter
 /// that shows the alert shows them too.
-fn log_reconcile_failures(failures: &[EdgeReconcileFailure]) {
+pub(crate) fn log_reconcile_failures(failures: &[EdgeReconcileFailure]) {
     for failure in failures.iter().take(LOGGED_RECONCILE_FAILURES) {
         let (edge_a, edge_b) = failure.edge.endpoints();
         tracing::error!(

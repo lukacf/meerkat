@@ -761,6 +761,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An edge reconcile says which unwire the mob refused, and a gateway starts
+  past a wire to a placed agent that the mob keeps. On an identity-first
+  gateway, when the topology no longer names an edge and the mob refuses to
+  unwire it, the failure was filed under every edge the topology still
+  named, each with `operation` `reconcile`, and under no edge when it named
+  none: `meta/reconcile_edges` then answered a report with every list empty,
+  which reads complete, and an interrupted topology operation whose rollback
+  unwires an edge was settled as rolled back. In the default bootstrap mode
+  the roster's reconcile (`meta/reconcile_identity`) answered `-32603` for
+  the same refusal, and a gateway whose mob held such an edge did not start
+  (`identity-first bootstrap failed`). In this release the one such refusal
+  a gateway's reconcile is known to meet is of a wire between a placed agent
+  and an agent of the gateway. Now `meta/reconcile_edges` lists a refused
+  unwire as that edge's own failure, with `operation` `unwire` and the mob's
+  error, for every edge: the edge stays wired and is in neither
+  `unwired_edges` nor
+  `skipped_missing_members`, the other edges of the reconcile are wired,
+  unwired and reported as they are, the report is not complete, and an
+  interrupted operation stays pending until a reconcile in which the mob
+  takes the unwire. A reconcile that fails for another cause while the
+  topology names no edge is one failure with `operation` `reconcile` on a
+  placeholder edge, where it was an empty report. In the default bootstrap
+  mode the roster's reconcile and a gateway's start go on past a refused
+  unwire of one kind of edge: a wire the topology no longer names between a
+  placed agent and an agent that runs in the gateway's own process (not
+  placed, and not bound to an external runtime), both still served (listed
+  in the roster, or served from their record in the mob's identity store).
+  The identities' outcomes stand, the edge stays wired, and the failure is
+  reported on the host's error hook (`reconcile_incomplete`) and in the
+  gateway's log. The answer of `meta/reconcile_identity` does not list it;
+  `meta/reconcile_edges` does. Not changed: what the mob refuses; a refused
+  unwire between two local agents, between two placed agents (either wire
+  still delivers), or to an agent bound to an external runtime still fails
+  the roster's reconcile (`-32603`) and the start, also in a pass that
+  meets a refused unwire of the first kind as well; so does, for the
+  roster's reconcile, a refused unwire of an edge whose agent the roster
+  stopped listing; an unwire that does not answer within its bound still
+  ends the reconcile with its error; a flow run's start, which reconciles
+  the edges when the topology names any, still fails on a refused unwire;
+  and the lazy bootstrap modes, which log any failed edge reconcile and go
+  on, still report nothing on the hook.
 - A work order can be offered to a member by its name where the name is no
   member id. A member id starts with an ASCII letter or `_` and holds ASCII
   letters, digits, `-` and `_`. A member whose name has another shape (a

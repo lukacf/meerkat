@@ -22,6 +22,10 @@
   min-width: 0;
   border-bottom: 1px solid var(--_cc-viz-grid);
 }
+.cc-agenda__group {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
 .cc-agenda__row--axis { border-bottom-color: var(--_cc-border-soft); }
 .cc-agenda__head {
   display: flex;

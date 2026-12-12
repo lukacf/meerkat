@@ -91752,6 +91752,50 @@ function shortIntervalWords(everySeconds) {
 
 // src/panels/SchedulesSection.tsx
 var import_jsx_runtime126 = require("react/jsx-runtime");
+function ScheduleDelete({ id, name: name2, confirming, onChange, onDelete, busy, inline = false }) {
+  const prefix = inline ? "schedule-delete" : "schedules-delete";
+  const toggle = import_react101.default.useRef(null);
+  const escape = (event) => {
+    if (!confirming || event.key !== "Escape" || event.nativeEvent.isComposing || busy) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggle.current?.focus();
+    onChange(false);
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
+    confirming && /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+      Button,
+      {
+        size: "sm",
+        variant: "danger",
+        "aria-label": "Confirm deleting ".concat(name2),
+        "data-testid": "".concat(prefix, "-confirm:").concat(id),
+        disabled: busy,
+        onClick: onDelete,
+        onKeyDown: escape,
+        children: "Confirm delete"
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+      Button,
+      {
+        ref: toggle,
+        size: "sm",
+        variant: inline && !confirming ? "danger" : "ghost",
+        className: !inline && !confirming ? "schedules__delete" : void 0,
+        "aria-label": confirming ? "Keep ".concat(name2) : "Delete ".concat(name2),
+        "data-testid": "".concat(prefix).concat(confirming ? "-cancel" : "", ":").concat(id),
+        disabled: busy,
+        onKeyDown: escape,
+        onClick: () => {
+          toggle.current?.focus();
+          onChange(!confirming);
+        },
+        children: confirming ? "Keep" : "Delete"
+      }
+    )
+  ] });
+}
 var AUTO_REFRESH_INTERVAL_MS = 15e3;
 var WEEKDAYS3 = [
   { day: 1, label: "Mon" },
@@ -92397,39 +92441,16 @@ function SchedulesSection({
             children: "Resume"
           }
         ) : null,
-        confirmingDelete === id ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "cc-btn cc-btn--sm cc-btn--danger",
-              "aria-label": "Confirm deleting ".concat(label2),
-              "data-testid": "schedule-delete-confirm:".concat(id),
-              disabled: working,
-              onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete),
-              children: "Confirm delete"
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
-            "button",
-            {
-              type: "button",
-              className: "cc-btn cc-btn--sm cc-btn--ghost",
-              "data-testid": "schedule-delete-cancel:".concat(id),
-              onClick: () => setConfirmingDelete(null),
-              children: "Keep"
-            }
-          )
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
-          "button",
+        /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+          ScheduleDelete,
           {
-            type: "button",
-            className: "cc-btn cc-btn--sm cc-btn--danger",
-            "aria-label": "Delete ".concat(label2),
-            "data-testid": "schedule-delete:".concat(id),
-            disabled: working,
-            onClick: () => setConfirmingDelete(id),
-            children: "Delete"
+            inline: true,
+            id,
+            name: label2,
+            busy: working,
+            confirming: confirmingDelete === id,
+            onChange: (confirming) => setConfirmingDelete(confirming ? id : null),
+            onDelete: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)
           }
         )
       ] }) : null
@@ -92511,9 +92532,13 @@ function Agenda({
   testId
 }) {
   const [laneRef, laneWidth] = useLaneWidth(640);
-  const width = Math.max(120, laneWidth);
+  const width = laneWidth;
   const scale = (0, import_react102.useMemo)(() => createTimeScale({ start: start2, end, range: [EDGE_PX, width - EDGE_PX] }), [start2, end, width]);
   const ticks = (0, import_react102.useMemo)(() => axisTicks(start2, end), [start2, end]);
+  const nowLabel = placeAxisLabel(EDGE_PX, "now", width);
+  const tickLabels = placeTickLabels(ticks.map((tick) => ({ ...tick, x: scale.x(tick.t) })), width, {
+    avoid: [nowLabel]
+  });
   const lanes = (0, import_react102.useMemo)(
     () => rows2.map((row) => {
       const items = [
@@ -92523,7 +92548,8 @@ function Agenda({
           return { kind: "band", key: "".concat(row.key, ":").concat(band.id), t, x: scale.x(t), dy: 0, band };
         })
       ].sort((a2, b2) => a2.t - b2.t);
-      return { row, items: stackRuns(items, rowHeight) };
+      const height = row.height ?? rowHeight;
+      return { row, height, items: stackRuns(items, height) };
     }),
     [rows2, scale, start2, end, rowHeight]
   );
@@ -92532,7 +92558,6 @@ function Agenda({
   const [active, setActive] = (0, import_react102.useState)(null);
   const tabKey = focusKey && lanes.some((lane) => lane.items.some((item) => item.key === focusKey)) ? focusKey : firstKey;
   const rootRef = (0, import_react102.useRef)(null);
-  const cy = rowHeight / 2;
   const locate = (key) => {
     if (!key) return null;
     for (let lane = 0; lane < lanes.length; lane += 1) {
@@ -92602,7 +92627,9 @@ function Agenda({
         return;
     }
   };
-  const nearest = (laneIndex, clientX, element2) => {
+  const nearest = (laneIndex, clientX, element2, target) => {
+    const key = target instanceof Element ? target.closest("[data-agenda-key]")?.getAttribute("data-agenda-key") : null;
+    if (key) return lanes[laneIndex].items.find((item) => item.key === key) ?? null;
     const box = element2.getBoundingClientRect();
     const x3 = (clientX - box.left) / Math.max(1, box.width) * width;
     let best = null;
@@ -92624,120 +92651,129 @@ function Agenda({
   };
   const activeItem = active ? lanes.flatMap((lane) => lane.items).find((item) => item.key === active) ?? null : null;
   const activeLane = activeItem ? lanes.findIndex((lane) => lane.items.includes(activeItem)) : -1;
-  const totalRuns = lanes.reduce((sum, lane) => sum + lane.items.filter((item) => item.kind === "run").length, 0);
+  const countRuns2 = (items) => items.reduce((sum, item) => {
+    if (item.kind === "band") return item.band.paused ? sum : sum + (item.band.count ?? 0);
+    return item.run.paused ? sum : sum + 1;
+  }, 0);
+  const totalRuns = lanes.reduce((sum, lane) => sum + countRuns2(lane.items), 0);
   return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { ref: rootRef, className: cx("cc-agenda", onSelect && "is-selectable", className), role: "group", "aria-label": label2, "data-testid": testId, "data-runs": totalRuns, children: [
     /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "cc-agenda__row cc-agenda__row--axis", "aria-hidden": "true", children: [
       /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "cc-agenda__head" }),
       /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("div", { ref: laneRef, className: "cc-agenda__lane", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("svg", { className: "cc-agenda__svg", width, height: 18, style: { width, height: 18 }, viewBox: "0 0 ".concat(width, " 18"), focusable: "false", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-viz-tick cc-agenda__now-label", x: EDGE_PX, y: 12, children: "now" }),
-        ticks.filter((tick) => scale.x(tick.t) > EDGE_PX + 28 && scale.x(tick.t) <= width - 4).map((tick) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-viz-tick", x: scale.x(tick.t), y: 12, textAnchor: scale.x(tick.t) > width - 24 ? "end" : "middle", children: tick.label }, tick.t))
+        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-viz-tick cc-agenda__now-label", x: nowLabel.labelX, textAnchor: "middle", y: 12, children: "now" }),
+        tickLabels.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-viz-tick", x: tick.labelX, y: 12, textAnchor: "middle", children: tick.label }, tick.t))
       ] }) })
     ] }),
-    lanes.map((lane, laneIndex) => /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
-      "div",
-      {
-        className: "cc-agenda__row",
-        "data-testid": rowTestIdPrefix ? "".concat(rowTestIdPrefix, ":").concat(lane.row.key) : void 0,
-        style: { minHeight: rowHeight },
-        children: [
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "cc-agenda__head", children: lane.row.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "cc-agenda__lane", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
-              "svg",
-              {
-                className: "cc-agenda__svg",
-                width,
-                height: rowHeight,
-                style: { width, height: rowHeight },
-                viewBox: "0 0 ".concat(width, " ").concat(rowHeight),
-                role: "group",
-                "aria-label": "".concat(lane.row.labelText, ": ").concat(lane.items.filter((item) => item.kind === "run").length, " planned runs"),
-                onKeyDown,
-                onPointerMove: (event) => {
-                  const item = nearest(laneIndex, event.clientX, event.currentTarget);
-                  setActive(item ? item.key : null);
-                },
-                onPointerLeave: () => setActive(null),
-                onClick: (event) => {
-                  const item = nearest(laneIndex, event.clientX, event.currentTarget);
-                  if (item) {
-                    setFocusKey(item.key);
-                    select(item, lane.row);
-                  }
-                },
-                onBlur: (event) => {
-                  if (!rootRef.current?.contains(event.relatedTarget)) setActive(null);
-                },
-                children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
-                  ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: cx("cc-agenda__grid", tick.major && "is-major"), x1: scale.x(tick.t), x2: scale.x(tick.t), y1: 2, y2: rowHeight - 2 }, tick.t)),
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-dots__now", x1: EDGE_PX, x2: EDGE_PX, y1: 2, y2: rowHeight - 2 }),
-                  !lane.items.length && emptyText ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-agenda__empty", x: EDGE_PX + 8, y: cy - 5, children: emptyText }) : null,
-                  lane.items.map((item) => {
-                    const isActive = active === item.key;
-                    const common = {
-                      "data-agenda-key": item.key,
-                      tabIndex: item.key === tabKey ? 0 : -1,
-                      onFocus: () => {
-                        setFocusKey(item.key);
-                        setActive(item.key);
+    lanes.map(({ row, items, height }, laneIndex) => {
+      const cy = height / 2;
+      const count3 = countRuns2(items);
+      return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+        "div",
+        {
+          className: "cc-agenda__row",
+          "data-testid": row.testId ?? (rowTestIdPrefix ? "".concat(rowTestIdPrefix, ":").concat(row.key) : void 0),
+          style: { minHeight: height },
+          children: [
+            row.groupLabel != null && /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("div", { className: "cc-agenda__group", children: row.groupLabel }),
+            /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "cc-agenda__head", children: row.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "cc-agenda__lane", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+                "svg",
+                {
+                  className: "cc-agenda__svg",
+                  width,
+                  height,
+                  style: { width, height },
+                  viewBox: "0 0 ".concat(width, " ").concat(height),
+                  role: "group",
+                  "aria-label": "".concat(row.labelText, ": ").concat(count3, " planned ").concat(count3 === 1 ? "run" : "runs"),
+                  onKeyDown,
+                  onPointerMove: (event) => {
+                    const item = nearest(laneIndex, event.clientX, event.currentTarget, event.target);
+                    setActive(item ? item.key : null);
+                  },
+                  onPointerLeave: () => setActive(null),
+                  onClick: (event) => {
+                    const item = nearest(laneIndex, event.clientX, event.currentTarget, event.target);
+                    if (item) {
+                      focusItem(item.key);
+                      select(item, row);
+                    }
+                  },
+                  onBlur: (event) => {
+                    if (!rootRef.current?.contains(event.relatedTarget)) setActive(null);
+                  },
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
+                    ticks.map((tick) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: cx("cc-agenda__grid", tick.major && "is-major"), x1: scale.x(tick.t), x2: scale.x(tick.t), y1: 2, y2: height - 2 }, tick.t)),
+                    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-dots__now", x1: EDGE_PX, x2: EDGE_PX, y1: 2, y2: height - 2 }),
+                    !items.length && emptyText ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-agenda__empty", x: EDGE_PX + 8, y: cy - 5, children: emptyText }) : null,
+                    items.map((item) => {
+                      const isActive = active === item.key;
+                      const common = {
+                        "data-agenda-key": item.key,
+                        tabIndex: item.key === tabKey ? 0 : -1,
+                        onFocus: () => {
+                          setFocusKey(item.key);
+                          setActive(item.key);
+                        }
+                      };
+                      if (item.kind === "band") {
+                        const x0 = scale.x(Math.max(start2, item.band.from));
+                        const x1 = scale.x(Math.min(end, item.band.to));
+                        return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+                          "g",
+                          {
+                            ...common,
+                            className: cx("cc-agenda__band", item.band.paused && "is-paused", isActive && "is-active", selectedId === item.key && "is-selected"),
+                            role: onSelect ? "button" : "img",
+                            "aria-label": item.band.label,
+                            "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(item.band.id) : void 0,
+                            children: [
+                              /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-agenda__band-line", x1: x0, x2: x1, y1: cy, y2: cy }),
+                              /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { className: "cc-agenda__band-hit", x: x0, y: cy - 6, width: Math.max(1, x1 - x0), height: 12 }),
+                              /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-agenda__band-words", x: Math.max(4, Math.min(width - item.band.words.length * 6.5 - 4, item.x + 4)), y: cy - 5, children: item.band.words })
+                            ]
+                          },
+                          item.key
+                        );
                       }
-                    };
-                    if (item.kind === "band") {
-                      const x0 = scale.x(Math.max(start2, item.band.from));
-                      const x1 = scale.x(Math.min(end, item.band.to));
-                      return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
-                        "g",
-                        {
-                          ...common,
-                          className: cx("cc-agenda__band", item.band.paused && "is-paused", isActive && "is-active", selectedId === item.key && "is-selected"),
-                          role: onSelect ? "button" : "img",
-                          "aria-label": item.band.label,
-                          "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(item.band.id) : void 0,
-                          children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("line", { className: "cc-agenda__band-line", x1: x0, x2: x1, y1: cy, y2: cy }),
-                            /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { className: "cc-agenda__band-hit", x: x0, y: cy - 6, width: Math.max(1, x1 - x0), height: 12 })
-                          ]
-                        },
-                        item.key
-                      );
-                    }
-                    const { run } = item;
-                    const x3 = item.x;
-                    const my = cy + item.dy;
-                    const props = {
-                      ...common,
-                      className: cx(
-                        "cc-dots__mark",
-                        "cc-agenda__mark",
-                        run.next && !run.paused && "is-live",
-                        isActive && "is-active",
-                        selectedId === item.key && "is-selected"
-                      ),
-                      "data-shape": run.shape,
-                      "data-paused": run.paused ? "true" : void 0,
-                      role: onSelect ? "button" : "img",
-                      "aria-label": run.label,
-                      "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(run.id) : void 0
-                    };
-                    if (run.shape === "tick") {
-                      return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { ...props, x: x3 - 0.75, y: my - 6, width: 1.5, height: 12 }, item.key);
-                    }
-                    if (run.shape === "diamond") {
-                      return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("path", { ...props, d: "M".concat(x3, " ").concat(my - 5, " L").concat(x3 + 5, " ").concat(my, " L").concat(x3, " ").concat(my + 5, " L").concat(x3 - 5, " ").concat(my, " Z") }, item.key);
-                    }
-                    return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { ...props, x: x3 - 4, y: my - 4, width: 8, height: 8 }, item.key);
-                  }),
-                  lane.items.filter((item) => item.kind === "band").map((item) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("text", { className: "cc-agenda__band-words", x: scale.x(Math.max(start2, item.band.from)) + 4, y: cy - 5, children: item.band.words }, "".concat(item.key, ":words")))
-                ]
-              }
-            ),
-            activeItem && activeLane === laneIndex ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(ChartTooltip, { x: activeItem.x, y: 0, width, children: activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label }) : null
-          ] })
-        ]
-      },
-      lane.row.key
-    )),
+                      const { run } = item;
+                      const x3 = item.x;
+                      const my = cy + item.dy;
+                      const props = {
+                        ...common,
+                        className: cx(
+                          "cc-dots__mark",
+                          "cc-agenda__mark",
+                          run.next && !run.paused && "is-live",
+                          isActive && "is-active",
+                          selectedId === item.key && "is-selected"
+                        ),
+                        "data-shape": run.shape,
+                        "data-paused": run.paused ? "true" : void 0,
+                        role: onSelect ? "button" : "img",
+                        "aria-label": run.label,
+                        "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(run.id) : void 0
+                      };
+                      if (run.shape === "tick") {
+                        return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { ...props, x: x3 - 0.75, y: my - 6, width: 1.5, height: 12 }, item.key);
+                      }
+                      if (run.shape === "diamond") {
+                        return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("path", { ...props, d: "M".concat(x3, " ").concat(my - 5, " L").concat(x3 + 5, " ").concat(my, " L").concat(x3, " ").concat(my + 5, " L").concat(x3 - 5, " ").concat(my, " Z") }, item.key);
+                      }
+                      return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("rect", { ...props, x: x3 - 4, y: my - 4, width: 8, height: 8 }, item.key);
+                    })
+                  ]
+                }
+              ),
+              activeItem && activeLane === laneIndex ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(ChartTooltip, { x: activeItem.x, y: 0, width, children: activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label }) : null
+            ] })
+          ]
+        },
+        row.key
+      );
+    }),
     /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("table", { className: "cc-visually-hidden", children: [
       /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("caption", { children: caption ?? label2 }),
       /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("tr", { children: [
@@ -92760,8 +92796,58 @@ function Agenda({
 var import_jsx_runtime128 = require("react/jsx-runtime");
 var LIST_CACHE_MS = 15e3;
 var LIST_CONCURRENCY = 4;
+function scheduleReadPool() {
+  let active = 0;
+  const waiting = [];
+  return (read, priority) => new Promise((resolve, reject) => {
+    const start2 = () => {
+      active += 1;
+      void read().then(resolve, reject).finally(() => {
+        active -= 1;
+        waiting.shift()?.();
+      });
+    };
+    if (active < LIST_CONCURRENCY) start2();
+    else if (priority) waiting.unshift(start2);
+    else waiting.push(start2);
+  });
+}
 var DAY_MS6 = 24 * 36e5;
-var BAND_THRESHOLD = 48;
+var BAND_THRESHOLD = 32;
+function scheduleKey(identity, scheduleId) {
+  return JSON.stringify([identity, scheduleId]);
+}
+var SCHEDULE_PAGE_SIZE = 24;
+var agentNames = new Intl.Collator(void 0, { numeric: true });
+function schedulePages(plans, nameOf, view) {
+  const groups = /* @__PURE__ */ new Map();
+  const first = /* @__PURE__ */ new Map();
+  for (const plan of plans) {
+    const id = plan.schedule.identity;
+    const entries = groups.get(id);
+    if (entries) entries.push(plan);
+    else groups.set(id, [plan]);
+    first.set(id, Math.min(first.get(id) ?? Infinity, plan.next ?? Infinity));
+  }
+  const byName3 = (a2, b2) => agentNames.compare(nameOf(a2), nameOf(b2));
+  const sorted = [...groups].sort(([a2], [b2]) => view === "agenda" && first.get(a2) - first.get(b2) || byName3(a2, b2));
+  const pages = [];
+  let end = 0;
+  for (const [id, entries] of sorted) {
+    for (let at = 0; at < entries.length; at += SCHEDULE_PAGE_SIZE) {
+      const shown = entries.slice(at, at + SCHEDULE_PAGE_SIZE);
+      let page = pages[pages.length - 1];
+      if (!page || page.end - page.start + shown.length > SCHEDULE_PAGE_SIZE) {
+        page = { start: end, end, groups: [] };
+        pages.push(page);
+      }
+      page.groups.push({ identity: id, plans: shown, offset: at, total: entries.length });
+      end += shown.length;
+      page.end = end;
+    }
+  }
+  return pages;
+}
 var VIEWS = ["agenda", "week", "list"];
 var RANGES = ["day", "week"];
 function rpcKind(error48) {
@@ -92829,60 +92915,86 @@ function SchedulesPanel({
   const [takeover, setTakeover] = import_react103.default.useState(null);
   const [confirmingDelete, setConfirmingDelete] = import_react103.default.useState(null);
   const [phaseFilter, setPhaseFilter] = import_react103.default.useState("all");
+  const [query, setQuery] = import_react103.default.useState("");
+  const [page, setPage] = import_react103.default.useState(0);
+  const mainRef = import_react103.default.useRef(null);
+  const goToPage = (index3) => {
+    setPage(index3);
+    setConfirmingDelete(null);
+    const list6 = mainRef.current?.parentElement;
+    if (list6) list6.scrollTop = 0;
+  };
+  const clearFilters = () => {
+    goToPage(0);
+    setQuery("");
+    setPhaseFilter("all");
+  };
   const [drawerFocus, setDrawerFocus] = import_react103.default.useState(true);
   const [weekRef, weekWidth] = useMeasuredWidth3(640);
   const runRef = import_react103.default.useRef(run);
   runRef.current = run;
   const nowRef = import_react103.default.useRef(now3);
   nowRef.current = now3;
-  const entriesRef = import_react103.default.useRef(entries);
-  entriesRef.current = entries;
-  const loading = import_react103.default.useRef(/* @__PURE__ */ new Set());
+  const enqueue = import_react103.default.useMemo(scheduleReadPool, []);
+  const latest = import_react103.default.useRef(/* @__PURE__ */ new Map());
+  const loading = import_react103.default.useRef(/* @__PURE__ */ new Map());
+  const publishTimer = import_react103.default.useRef(null);
   const alive = import_react103.default.useRef(true);
   import_react103.default.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
+      if (publishTimer.current !== null) clearTimeout(publishTimer.current);
+      publishTimer.current = null;
     };
   }, []);
   const visible = import_react103.default.useMemo(
     () => agents.filter((agent) => !isAgentRetired(agent) && Boolean(agent.identity || agent.member_id)),
     [agents]
   );
-  const identities = import_react103.default.useMemo(() => visible.map((agent) => agent.identity || agent.member_id), [visible]);
-  const identitiesKey = identities.join("\n");
-  const agentOf = import_react103.default.useCallback(
-    (identity) => visible.find((agent) => (agent.identity || agent.member_id) === identity),
-    [visible]
-  );
-  const nameOf = (identity) => {
+  const byIdentity = import_react103.default.useMemo(() => new Map(visible.map((agent) => [agent.identity || agent.member_id, agent])), [visible]);
+  const identities = import_react103.default.useMemo(() => [...byIdentity.keys()], [byIdentity]);
+  const identitiesKey = JSON.stringify(identities);
+  const scope = import_react103.default.useRef(byIdentity);
+  scope.current = byIdentity;
+  const enabled = import_react103.default.useRef(offer.list);
+  enabled.current = offer.list;
+  const agentOf = import_react103.default.useCallback((identity) => byIdentity.get(identity), [byIdentity]);
+  const nameOf = import_react103.default.useCallback((identity) => {
     const agent = agentOf(identity);
     return agent ? agentDisplayTitle(agent) : agentDisplayName(identity, directory) || identity;
-  };
+  }, [agentOf, directory]);
   const editingOf = (identity) => consoleScheduleEditing({ offer, readOnly, accessEnforcing, agent: agentOf(identity) });
   const clock3 = () => nowRef.current ? nowRef.current().getTime() : Date.now();
-  const load = import_react103.default.useCallback(async (targets, force) => {
+  const publish = import_react103.default.useCallback(() => {
+    if (publishTimer.current !== null) clearTimeout(publishTimer.current);
+    publishTimer.current = null;
+    if (!alive.current) return;
+    setEntries(Object.fromEntries(latest.current));
+    setInFlight(loading.current.size);
+  }, []);
+  const load = import_react103.default.useCallback(async (targets, force, afterWrite = false) => {
+    if (!alive.current || !enabled.current) return;
     const started = clock3();
-    const due = targets.filter((identity) => {
-      if (loading.current.has(identity)) return false;
-      const entry = entriesRef.current[identity];
-      return force || !entry || started - entry.at >= LIST_CACHE_MS;
-    });
-    if (!due.length) return;
-    for (const identity of due) loading.current.add(identity);
-    setInFlight((count3) => count3 + due.length);
-    let next2 = 0;
-    const worker = async () => {
-      while (next2 < due.length) {
-        const identity = due[next2];
-        next2 += 1;
+    const reads = [];
+    for (const identity of targets) {
+      const pending = loading.current.get(identity);
+      if (pending) {
+        if (!afterWrite) continue;
+        await pending;
+        if (!alive.current || !enabled.current || !scope.current.has(identity)) continue;
+      }
+      const previous3 = latest.current.get(identity);
+      if (!force && previous3 && started - previous3.at < LIST_CACHE_MS) continue;
+      const task = enqueue(async () => {
+        const inScope = () => alive.current && enabled.current && scope.current.has(identity);
+        if (!inScope()) return;
         let entry;
         try {
           const result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC);
           const at = clock3();
           entry = { status: "ready", schedules: parseConsoleScheduleList(result), error: null, at, okAt: at };
         } catch (error48) {
-          const previous3 = entriesRef.current[identity];
           const refused3 = isRefusal(error48);
           entry = {
             status: refused3 ? "refused" : "failed",
@@ -92893,18 +93005,31 @@ function SchedulesPanel({
             okAt: refused3 ? null : previous3?.okAt ?? null
           };
         }
+        if (inScope()) {
+          latest.current.set(identity, entry);
+          if (previous3?.schedules.length && entry.status === "refused") publish();
+        }
+      }, afterWrite).finally(() => {
         loading.current.delete(identity);
         if (!alive.current) return;
-        setEntries((current) => ({ ...current, [identity]: entry }));
-        setInFlight((count3) => Math.max(0, count3 - 1));
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, due.length) }, worker));
-  }, []);
+        if (afterWrite || loading.current.size === 0) publish();
+        else if (publishTimer.current === null) publishTimer.current = setTimeout(publish, 100);
+      });
+      loading.current.set(identity, task);
+      reads.push(task);
+    }
+    if (!reads.length) return;
+    setInFlight(loading.current.size);
+    await Promise.all(reads);
+  }, [enqueue, publish]);
   import_react103.default.useEffect(() => {
-    if (!offer.list) return;
-    void load(identities, false);
-  }, [offer.list, identitiesKey, refreshToken, load]);
+    const previousSize = latest.current.size;
+    for (const identity of latest.current.keys()) {
+      if (!offer.list || !scope.current.has(identity)) latest.current.delete(identity);
+    }
+    if (latest.current.size !== previousSize) publish();
+    if (offer.list) void load(identities, false);
+  }, [offer.list, identitiesKey, refreshToken, load, publish]);
   const refresh = () => {
     setActionError(null);
     void load(identities, true);
@@ -92916,29 +93041,61 @@ function SchedulesPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, identitiesKey]
   );
-  const plans = import_react103.default.useMemo(
-    () => schedules.map((schedule) => planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS)),
-    [schedules, nowMinute]
+  const planFor = import_react103.default.useMemo(() => {
+    const cache2 = /* @__PURE__ */ new WeakMap();
+    return (schedule) => {
+      const known = cache2.get(schedule);
+      if (known) return known;
+      const plan = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      cache2.set(schedule, plan);
+      return plan;
+    };
+  }, [nowMinute]);
+  const plans = import_react103.default.useMemo(() => schedules.map(planFor), [schedules, planFor]);
+  const filtered = import_react103.default.useMemo(() => {
+    const matches = phaseFilter === "all" ? plans : plans.filter(({ schedule }) => schedule.phase === "active" === (phaseFilter === "active"));
+    return filterWords(matches, query, ({ schedule, kind }) => [
+      nameOf(schedule.identity),
+      schedule.identity,
+      schedule.name || "Untitled schedule",
+      schedule.scheduleId,
+      scheduleKindWords(kind),
+      describeSchedulePhase(schedule.phase)
+    ].join(" "));
+  }, [plans, phaseFilter, query, nameOf]);
+  const pages = import_react103.default.useMemo(
+    () => view === "week" ? [] : schedulePages(filtered, nameOf, view),
+    [filtered, nameOf, view]
   );
-  const filtered = plans.filter(
-    (plan) => phaseFilter === "all" ? true : phaseFilter === "active" ? plan.schedule.phase === "active" : plan.schedule.phase !== "active"
-  );
+  const pageInfo = groupedPageRange(pages, page);
+  const groups = pages[pageInfo.index]?.groups ?? [];
   const total = schedules.length;
   const active = schedules.filter((schedule) => schedule.phase === "active").length;
   const paused = total - active;
   const next = nextPlannedRun(plans);
-  const nextDay = countRunsBetween(plans, nowMinute, nowMinute + DAY_MS6);
+  const nextDay = import_react103.default.useMemo(() => plans.reduce((sum, plan) => {
+    if (plan.schedule.phase !== "active") return sum;
+    if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS6);
+    return sum + plan.runs.filter((run2) => run2 <= nowMinute + DAY_MS6).length;
+  }, 0), [plans, nowMinute]);
+  const weekRows = import_react103.default.useMemo(
+    () => view === "week" ? runsPerHour(filtered, nowMinute) : [],
+    [view, filtered, nowMinute]
+  );
   const refused2 = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
-  const updatedAt = shown.reduce((latest, identity) => {
+  const updatedAt = shown.reduce((latest2, identity) => {
     const at = entries[identity]?.okAt ?? null;
-    return at !== null && (latest === null || at > latest) ? at : latest;
+    return at !== null && (latest2 === null || at > latest2) ? at : latest2;
   }, null);
   const firstLoad = offer.list && shown.length < identities.length && total === 0 && inFlight > 0;
   const allFailed = offer.list && identities.length > 0 && shown.length === identities.length && failed.length > 0 && failed.length + refused2 === identities.length && total === 0;
   const changeable = identities.filter((identity) => editingOf(identity).canChange);
   const canCreate = changeable.length > 0;
-  const planOf = (scheduleId) => plans.find((plan) => plan.schedule.scheduleId === scheduleId);
+  const ownerMissing = drawer?.kind === "form" && !changeable.includes(drawer.identity);
+  const editMissing = drawer?.kind === "form" && drawer.schedule && !plans.some(({ schedule }) => schedule.identity === drawer.identity && schedule.scheduleId === drawer.schedule?.scheduleId);
+  const blockedForm = editMissing ? "This schedule is no longer available." : ownerMissing ? drawer.schedule || !canCreate ? "This agent is no longer available for scheduling." : "This agent is no longer available. Choose another agent to continue." : null;
+  const planOf = (identity, scheduleId) => plans.find(({ schedule }) => schedule.identity === identity && schedule.scheduleId === scheduleId);
   async function write(identity, command, params, key) {
     setBusy(key);
     setActionError(null);
@@ -92963,12 +93120,12 @@ function SchedulesPanel({
         }
       }
     }
+    await load([identity], true, true);
     if (alive.current) setBusy(null);
-    await load([identity], true);
     return done;
   }
   function confirmTakeover() {
-    if (!takeover || busy) return;
+    if (!takeover || busy || !changeable.includes(takeover.identity) || blockedForm) return;
     const { identity, command, params, key } = takeover;
     void write(identity, command, scheduleTakeoverParams(params), key).then((done) => {
       if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setDrawer(null);
@@ -93002,10 +93159,10 @@ function SchedulesPanel({
       error: null
     });
   }
-  function openDetail(schedule) {
+  function openDetail(schedule, mark2) {
     setDrawerFocus(true);
     setConfirmingDelete(null);
-    setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId });
+    setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId, mark: mark2 });
   }
   function patchForm(patch2) {
     if (patch2.draft) setTakeover((current) => current?.command === CONSOLE_SCHEDULE_COMMANDS.update ? null : current);
@@ -93013,7 +93170,7 @@ function SchedulesPanel({
   }
   function submit(event) {
     event.preventDefault();
-    if (drawer?.kind !== "form" || busy) return;
+    if (drawer?.kind !== "form" || busy || blockedForm) return;
     const form = drawer;
     const at = new Date(clock3());
     const request = form.schedule ? scheduleUpdateParams(form.schedule, form.draft, at) : scheduleCreateParams(form.draft, at);
@@ -93033,7 +93190,7 @@ function SchedulesPanel({
       if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.delete) {
         setConfirmingDelete(null);
         setDrawer(
-          (current) => current && "scheduleId" in current && current.scheduleId === schedule.scheduleId ? null : current?.kind === "form" && current.schedule?.scheduleId === schedule.scheduleId ? null : current
+          (current) => current?.kind === "detail" && current.identity === schedule.identity && current.scheduleId === schedule.scheduleId ? null : current?.kind === "form" && current.identity === schedule.identity && current.schedule?.scheduleId === schedule.scheduleId ? null : current
         );
       }
     });
@@ -93073,7 +93230,10 @@ function SchedulesPanel({
       summaryTestId: "schedules-summary",
       freshness: offer.list ? { at: updatedAt ?? void 0, updating: inFlight > 0, testId: "schedules-freshness" } : void 0,
       refreshing: inFlight > 0,
-      view: offer.list ? { ariaLabel: "Schedules view", options: viewOptions, value: view, onChange: setView, testId: "schedules-view" } : void 0,
+      view: offer.list ? { ariaLabel: "Schedules view", options: viewOptions, value: view, onChange: (value) => {
+        goToPage(0);
+        setView(value);
+      }, testId: "schedules-view" } : void 0,
       tools: offer.list ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
         canCreate ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(IconButton, { label: "New schedule", glyph: "plus", onClick: () => openNew(), "data-testid": "schedules-new-tool" }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(IconButton, { label: "Refresh schedules", glyph: "refresh", onClick: refresh, "data-testid": "schedules-refresh" })
@@ -93117,7 +93277,10 @@ function SchedulesPanel({
         value: active,
         of: total || void 0,
         tone: active ? "ok" : void 0,
-        onActivate: () => setPhaseFilter((current) => current === "active" ? "all" : "active"),
+        onActivate: () => {
+          goToPage(0);
+          setPhaseFilter((current) => current === "active" ? "all" : "active");
+        },
         pressed: phaseFilter === "active",
         loading: firstLoad,
         testId: "schedules-glance:active"
@@ -93150,7 +93313,10 @@ function SchedulesPanel({
         label: "Paused",
         value: paused,
         tone: paused ? "warn" : void 0,
-        onActivate: () => setPhaseFilter((current) => current === "paused" ? "all" : "paused"),
+        onActivate: () => {
+          goToPage(0);
+          setPhaseFilter((current) => current === "paused" ? "all" : "paused");
+        },
         pressed: phaseFilter === "paused",
         loading: firstLoad,
         testId: "schedules-glance:paused"
@@ -93159,57 +93325,89 @@ function SchedulesPanel({
   ] });
   const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS6;
   const windowEnd = nowMinute + windowMs;
-  const byAgent = /* @__PURE__ */ new Map();
-  for (const plan of filtered) {
-    const list6 = byAgent.get(plan.schedule.identity) ?? [];
-    list6.push(plan);
-    byAgent.set(plan.schedule.identity, list6);
-  }
-  const agendaRows = [...byAgent.entries()].map(([identity, agentPlans]) => {
-    const runs = [];
-    const bands = [];
-    for (const plan of agentPlans) {
-      const { schedule } = plan;
+  const selectedKey = drawer?.kind === "detail" ? scheduleKey(drawer.identity, drawer.scheduleId) : null;
+  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
+  let agendaRuns = 0;
+  const countInGroup = ({ plans: plans2, total: total2, offset }) => plans2.length < total2 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "schedules__group-range", children: [
+    offset + 1,
+    "\u2013",
+    offset + plans2.length,
+    " of ",
+    total2
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Count, { value: total2 });
+  const agendaRows = view !== "agenda" ? [] : groups.flatMap((group) => {
+    const { identity, plans: agentPlans, total: total2 } = group;
+    const shared = total2 > 1;
+    return agentPlans.map(({ schedule, runs, kind, next: next2, truncated }, index3) => {
+      const key = scheduleKey(identity, schedule.scheduleId);
       const name2 = schedule.name || "Untitled schedule";
-      const isPaused = schedule.phase !== "active";
-      const inWindow2 = plan.runs.filter((t) => t <= windowEnd);
+      const paused2 = schedule.phase !== "active";
+      const inWindow2 = runs.filter((t) => t <= windowEnd);
       const trigger = schedule.trigger;
-      if (trigger?.type === "interval" && trigger.every_seconds * 1e3 < windowMs / BAND_THRESHOLD && inWindow2.length) {
-        const step = trigger.every_seconds * 1e3;
-        const endAt = trigger.end_at_utc ? Date.parse(trigger.end_at_utc) : Number.NaN;
-        const to = Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd;
-        const count3 = Math.floor((to - inWindow2[0]) / step) + 1;
-        const words3 = shortIntervalWords(trigger.every_seconds);
+      const count3 = truncated && inWindow2.length === runs.length ? countRuns(trigger, nowMinute, windowEnd) : inWindow2.length;
+      if (!paused2) agendaRuns += count3;
+      const marks = [];
+      const bands = [];
+      if (count3 > BAND_THRESHOLD && inWindow2.length) {
+        const interval2 = trigger?.type === "interval" ? trigger : null;
+        const endAt = interval2?.end_at_utc ? Date.parse(interval2.end_at_utc) : Number.NaN;
+        const words3 = interval2 ? shortIntervalWords(interval2.every_seconds) : plural(count3, "run");
+        const detail = interval2 ? words3 + ", " : "";
         bands.push({
           id: "".concat(schedule.scheduleId, ":band"),
           from: inWindow2[0],
-          to,
+          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
           words: words3,
-          label: "".concat(name2, " \xB7 ").concat(words3, ", ").concat(plural(count3, "run"), " in the ").concat(range === "week" ? "next 7 days" : "next 24 hours").concat(isPaused ? " (paused)" : ""),
-          paused: isPaused,
+          count: count3,
+          label: "".concat(name2, " \xB7 ").concat(detail).concat(plural(count3, "run"), " in ").concat(rangeWords).concat(paused2 ? " (paused)" : ""),
+          paused: paused2,
           data: schedule
         });
-        continue;
-      }
-      inWindow2.forEach((t, index3) => {
-        runs.push({
-          id: "".concat(schedule.scheduleId, ":").concat(index3),
+      } else {
+        inWindow2.forEach((t, i2) => marks.push({
+          id: "".concat(schedule.scheduleId, ":").concat(i2),
           t,
-          shape: AGENDA_SHAPE[plan.kind],
-          next: !isPaused && plan.next === t,
-          paused: isPaused,
-          label: "".concat(name2, " \xB7 ").concat(formatRunTime(t, schedule)).concat(isPaused ? " (paused)" : ""),
+          shape: AGENDA_SHAPE[kind],
+          next: !paused2 && next2 === t,
+          paused: paused2,
+          label: "".concat(name2, " \xB7 ").concat(formatRunTime(t, schedule)).concat(paused2 ? " (paused)" : ""),
           data: schedule
-        });
-      });
-    }
-    const firstNext = agentPlans.reduce((min, plan) => plan.next !== null && plan.next < min ? plan.next : min, Infinity);
-    return { identity, row: { key: identity, label: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: identity, link: true, avatar: 18 }), labelText: nameOf(identity), runs, bands }, firstNext };
-  }).sort((a2, b2) => a2.firstNext - b2.firstNext || a2.row.labelText.localeCompare(b2.row.labelText)).map((entry) => entry.row);
-  const agendaRuns = agendaRows.reduce((sum, row) => sum + row.runs.length, 0);
-  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
-  const agendaLabel = "".concat(plural(agendaRuns, "planned run"), " in ").concat(rangeWords, " across ").concat(plural(agendaRows.length, "agent")) + (next ? "; next: ".concat(next.plan.schedule.name || "Untitled schedule", " ").concat(formatCountdown(next.at - nowMs)) : "");
-  const selectedKey = drawer?.kind === "detail" ? drawer.scheduleId : null;
+        }));
+      }
+      const label2 = /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "schedules__lane", children: [
+        !shared && /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "schedules__lane-name",
+            title: name2,
+            "aria-label": "Open ".concat(name2, " for ").concat(nameOf(identity)).concat(paused2 ? " (paused)" : ""),
+            "aria-current": key === selectedKey ? "true" : void 0,
+            onClick: () => openDetail(schedule),
+            children: [
+              paused2 && /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "schedules__paused-mark", "aria-hidden": "true" }),
+              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(NumberedName, { children: name2 })
+            ]
+          }
+        )
+      ] });
+      return {
+        key,
+        label: label2,
+        labelText: nameOf(identity) + " \xB7 " + name2,
+        testId: index3 === 0 ? "schedules-agenda-row:".concat(identity) : void 0,
+        groupLabel: shared && index3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__group-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
+          countInGroup(group)
+        ] }) : null,
+        height: shared ? density === "compact" ? 29 : 36 : void 0,
+        runs: marks,
+        bands
+      };
+    });
+  });
+  const agendaLabel = "".concat(plural(agendaRuns, "planned run"), " in ").concat(rangeWords, " across ").concat(plural(groups.length, "agent")) + (pageInfo.total > 1 ? " on this page" : "");
   const agenda = /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__agenda", "data-testid": "schedules-agenda-view", children: [
     /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__toolbar", children: [
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
@@ -93234,13 +93432,13 @@ function SchedulesPanel({
         start: nowMinute,
         end: windowEnd,
         label: agendaLabel,
-        onSelect: (item) => openDetail(item.data),
-        selectedId: null,
+        onSelect: (item, row) => openDetail(item.data, "".concat(row.key, ":").concat(item.id)),
+        selectedId: drawer?.kind === "detail" ? drawer.mark : null,
         testIdPrefix: "schedules-agenda-run",
         rowTestIdPrefix: "schedules-agenda-row",
         testId: "schedules-agenda",
-        rowHeight: density === "compact" ? 30 : 40,
-        emptyText: "Nothing in ".concat(rangeWords),
+        rowHeight: density === "compact" ? 42 : 50,
+        emptyText: "No runs in range",
         className: selectedKey ? "has-selection" : void 0
       }
     ) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
@@ -93254,7 +93452,6 @@ function SchedulesPanel({
       }
     )
   ] });
-  const weekRows = runsPerHour(filtered, nowMinute);
   let busiest = null;
   for (const row of weekRows) {
     row.hours.forEach((count3, hour) => {
@@ -93264,7 +93461,7 @@ function SchedulesPanel({
   const weekTotal = weekRows.reduce((sum, row) => sum + row.hours.reduce((a2, b2) => a2 + b2, 0), 0);
   const pad4 = (value) => String(value).padStart(2, "0");
   const peak = busiest;
-  const weekLabel = "".concat(plural(weekTotal, "planned run"), " over the next 7 days") + (peak ? ", busiest ".concat(peak.label, " at ").concat(pad4(peak.hour), ":00 with ").concat(plural(peak.count, "run")) : "");
+  const weekLabel = "".concat(plural(weekTotal, "planned run"), " from now through ").concat(weekRows.at(-1)?.label) + (peak ? ", busiest ".concat(peak.label, " at ").concat(pad4(peak.hour), ":00 with ").concat(plural(peak.count, "run")) : "");
   const cell = Math.max(10, Math.min(26, Math.floor((weekWidth - 72 - 23 * 3) / 24)));
   const week = /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "schedules__week", ref: weekRef, "data-testid": "schedules-week-view", children: weekTotal ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
@@ -93286,16 +93483,17 @@ function SchedulesPanel({
       ". ",
       phaseFilter === "paused" ? "Paused schedules plan no runs." : "Paused schedules are not counted."
     ] })
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(EmptyState, { inline: true, illustration: "timeline", title: "Nothing runs in the next 7 days.", testId: "schedules-week-empty" }) });
-  const listGroups = [...byAgent.entries()].sort((a2, b2) => nameOf(a2[0]).localeCompare(nameOf(b2[0])));
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(EmptyState, { inline: true, illustration: "timeline", title: "Nothing runs from now through ".concat(weekRows.at(-1)?.label, "."), testId: "schedules-week-empty" }) });
+  const listGroups = view === "list" ? groups : [];
   const list5 = /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__list", "data-testid": "schedules-list", children: [
     canCreate ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "schedules__toolbar", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => openNew(), "data-testid": "schedules-new", icon: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(KitGlyph, { name: "plus" }), children: "New schedule" }) }) : null,
-    listGroups.map(([identity, agentPlans]) => {
+    listGroups.map((group) => {
+      const { identity, plans: agentPlans } = group;
       const editing = editingOf(identity);
       return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("section", { className: "schedules__group", "data-testid": "schedules-group:".concat(identity), "aria-label": "".concat(nameOf(identity), "'s schedules"), children: [
         /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__group-head", children: [
           /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: identity, link: true, avatar: 22 }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Count, { value: agentPlans.length }),
+          countInGroup(group),
           editing.note ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "schedules__group-note", children: editing.note }) : null
         ] }),
         agentPlans.map((plan) => renderRow(plan, editing))
@@ -93305,50 +93503,48 @@ function SchedulesPanel({
   function renderRow(plan, editing) {
     const { schedule } = plan;
     const id = schedule.scheduleId;
+    const key = scheduleKey(schedule.identity, id);
     const name2 = schedule.name || "Untitled schedule";
     const isPaused = schedule.phase !== "active";
     const working = busy !== null;
     const sender2 = schedule.senderHidden ? null : describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity));
     const pauseReason = describeSchedulePause(schedule);
-    const actions = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "schedules__actions", children: confirmingDelete === id ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+    const actions = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "schedules__actions", children: [
+      confirmingDelete !== key && /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
+        isPaused ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          Button,
+          {
+            size: "sm",
+            variant: "ghost",
+            "aria-label": "Resume ".concat(name2),
+            title: "Resuming makes you its sender",
+            "data-testid": "schedules-resume:".concat(id),
+            disabled: working,
+            onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.resume),
+            children: "Resume"
+          }
+        ) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Pause ".concat(name2), "data-testid": "schedules-pause:".concat(id), disabled: working, onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), children: "Pause" })
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
-        Button,
+        ScheduleDelete,
         {
-          size: "sm",
-          variant: "danger",
-          "aria-label": "Confirm deleting ".concat(name2),
-          "data-testid": "schedules-delete-confirm:".concat(id),
-          disabled: working,
-          autoFocus: true,
-          onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete),
-          children: "Confirm delete"
+          id,
+          name: name2,
+          busy: working,
+          confirming: confirmingDelete === key,
+          onChange: (confirming) => setConfirmingDelete(confirming ? key : null),
+          onDelete: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)
         }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "data-testid": "schedules-delete-cancel:".concat(id), onClick: () => setConfirmingDelete(null), children: "Keep" })
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
-      isPaused ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
-        Button,
-        {
-          size: "sm",
-          variant: "ghost",
-          "aria-label": "Resume ".concat(name2),
-          title: "Resuming makes you its sender",
-          "data-testid": "schedules-resume:".concat(id),
-          disabled: working,
-          onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.resume),
-          children: "Resume"
-        }
-      ) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Pause ".concat(name2), "data-testid": "schedules-pause:".concat(id), disabled: working, onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), children: "Pause" }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", className: "schedules__delete", "aria-label": "Delete ".concat(name2), "data-testid": "schedules-delete:".concat(id), disabled: working, onClick: () => setConfirmingDelete(id), children: "Delete" })
-    ] }) }) : void 0;
+      )
+    ] }) : void 0;
     return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
       EntityRow,
       {
         kind: "rule",
         testId: "schedules-row:".concat(id),
         dataAttributes: { "data-phase": schedule.phase },
-        className: confirmingDelete === id ? "is-confirming" : void 0,
+        className: confirmingDelete === key ? "is-confirming" : void 0,
         mark: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(ScheduleKindMark, { kind: plan.kind, paused: isPaused }),
         title: name2,
         subtitle: /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
@@ -93359,7 +93555,7 @@ function SchedulesPanel({
         status: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", variant: "quiet", testId: "schedules-phase:".concat(id), children: describeSchedulePhase(schedule.phase) }),
         time: plan.next !== null ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Countdown, { to: plan.next, now: now3 ? nowMs : void 0, testId: "schedules-next:".concat(id) }) : isPaused ? void 0 : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "schedules__no-run", children: "No run planned" }),
         actions,
-        selected: selectedKey === id,
+        selected: selectedKey === key,
         onActivate: () => openDetail(schedule),
         activateLabel: "".concat(name2, ", ").concat(scheduleKindWords(plan.kind).toLowerCase(), ", ").concat(describeSchedulePhase(schedule.phase).toLowerCase())
       },
@@ -93387,17 +93583,41 @@ function SchedulesPanel({
   let drawerNode = null;
   if (drawer?.kind === "form") {
     const form = drawer;
-    const agentChoice = !form.schedule && changeable.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: "console-schedules__field", children: [
+    const agentChoice = !form.schedule && changeable.length > 12 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "console-schedules__field", children: [
+      "Agent",
+      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        SearchPicker,
+        {
+          noun: "agent",
+          label: "Choose an agent",
+          caption: nameOf(form.identity),
+          value: form.identity,
+          testId: "schedule-form-agent",
+          className: "schedules__agent-choice",
+          choices: () => changeable.map((key) => {
+            const agent = byIdentity.get(key);
+            const label2 = nameOf(key);
+            const group = agent?.group || agent?.labels?.console_group;
+            const search2 = [key, label2, group, agent?.subgroup, agent?.agent_id, agent?.member_id].join(" ").toLowerCase();
+            return { key, label: label2, detail: group ? "".concat(group, " \xB7 ").concat(key) : key, search: search2 };
+          }),
+          onChange: (identity) => patchForm({ identity, error: null })
+        }
+      )
+    ] }) : !form.schedule && (changeable.length > 1 || ownerMissing && canCreate) ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: "console-schedules__field", children: [
       "Agent",
       /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "cc-select", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
           "select",
           {
             className: "cc-select__control",
             "data-testid": "schedule-form-agent",
             value: form.identity,
             onChange: (event) => patchForm({ identity: event.target.value, error: null }),
-            children: changeable.map((identity) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("option", { value: identity, children: nameOf(identity) }, identity))
+            children: [
+              ownerMissing && /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("option", { value: form.identity, disabled: true, children: "Choose an agent" }),
+              changeable.map((identity) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("option", { value: identity, children: nameOf(identity) }, identity))
+            ]
           }
         ),
         /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
@@ -93422,8 +93642,8 @@ function SchedulesPanel({
             agentName: nameOf(form.identity),
             schedule: form.schedule,
             draft: form.draft,
-            error: form.error,
-            busy: busy !== null,
+            error: blockedForm ?? form.error,
+            busy: busy !== null || Boolean(blockedForm),
             saving: busy === "form",
             onChange: (patch2) => patchForm({ draft: { ...form.draft, ...patch2 }, error: null }),
             onToggleWeekday: (day) => patchForm({ draft: toggleDraftWeekday(form.draft, day), error: null }),
@@ -93431,14 +93651,14 @@ function SchedulesPanel({
             onCancel: closeForm,
             formatTime: formatTime2,
             lead: agentChoice,
-            notice: takeoverInForm ? takeoverNotice : null,
+            notice: !blockedForm && takeoverInForm ? takeoverNotice : null,
             className: "schedules__form"
           }
         )
       }
     );
   } else if (drawer?.kind === "detail") {
-    const plan = planOf(drawer.scheduleId);
+    const plan = planOf(drawer.identity, drawer.scheduleId);
     if (plan) {
       const { schedule } = plan;
       const name2 = schedule.name || "Untitled schedule";
@@ -93483,7 +93703,8 @@ function SchedulesPanel({
             schedule.senderHidden ? null : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(DrawerSection, { label: "Sends as", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("p", { className: "schedules__detail-text", title: schedule.sender || void 0, children: describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity)) }) }),
             schedule.senderHistory.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(DrawerSection, { label: "Earlier senders", count: schedule.senderHistory.length, children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ol", { className: "schedules__runs", "data-testid": "schedules-sender-history:".concat(schedule.scheduleId), children: schedule.senderHistory.map((former, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("li", { title: former.sender || void 0, children: describeFormerSender(former, senderLabelOf(schedule.identity), formatTime2) }, "".concat(index3, ":").concat(former.replacedAt ?? ""))) }) }) : null
           ]
-        }
+        },
+        selectedKey
       );
     }
   }
@@ -93513,12 +93734,46 @@ function SchedulesPanel({
         testId: "schedules-empty"
       }
     );
+  } else if (total > 0 && !filtered.length) {
+    main = /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+      EmptyState,
+      {
+        kind: "filtered",
+        illustration: "search",
+        title: "No matching schedules",
+        action: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" }),
+        testId: "schedules-no-matches"
+      }
+    );
   } else {
     main = view === "week" ? week : view === "list" ? list5 : agenda;
   }
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(PanelShell, { className: "schedules", testId: "schedules-panel", density, showTechnicalIds: showIds, children: [
     header,
     total > 0 || firstLoad ? glance : null,
+    total > 8 || query || phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+      FilterBar,
+      {
+        className: "schedules__search",
+        ariaLabel: "Filter schedules",
+        search: {
+          label: "Search schedules",
+          placeholder: "Schedule or agent",
+          testId: "schedules-search",
+          value: query,
+          onChange: (value) => {
+            goToPage(0);
+            setQuery(value);
+          }
+        },
+        modified: phaseFilter !== "all",
+        onClear: clearFilters,
+        children: [
+          phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "schedules__filter-state", children: phaseFilter === "paused" ? "Paused" : "Active" }) : null,
+          pageInfo.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RangePager, { label: "schedules", range: pageInfo, onChange: goToPage }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "record-pages__count", role: "status", children: plural(filtered.length, "schedule") })
+        ]
+      }
+    ) : null,
     /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "schedules__frame", children: [
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
         StatusRow,
@@ -93535,10 +93790,10 @@ function SchedulesPanel({
       /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
         DrawerLayout,
         {
-          main: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "schedules__main", children: main }),
+          main: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "schedules__main", ref: mainRef, children: main }),
           drawer: drawerNode,
           open: Boolean(drawerNode),
-          onClose: () => setDrawer(null),
+          onClose: drawer?.kind === "form" ? closeForm : () => setDrawer(null),
           persistKey: "schedules",
           backLabel: "All schedules",
           backTestId: "schedules-drawer-back",
@@ -109205,7 +109460,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "dbeb08b8e948".trim() : "";
+  const named = true ? "c3327cd7d22e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -40,6 +40,7 @@ import {
   type ScheduleRunPlan,
 } from "../lib/schedule-runs";
 import {
+  Button,
   Chip,
   Countdown,
   DotStrip,
@@ -51,6 +52,51 @@ import {
   type DotShape,
   type DotStripItem,
 } from "../../../packages/console-components/src/panel-kit";
+
+/** Keep the same button focused while a deletion is pending. A repeated
+ * keystroke or click on Delete then keeps the schedule. */
+export function ScheduleDelete({ id, name, confirming, onChange, onDelete, busy, inline = false }: {
+  id: string;
+  name: string;
+  confirming: boolean;
+  onChange: (confirming: boolean) => void;
+  onDelete: () => void;
+  busy: boolean;
+  inline?: boolean;
+}) {
+  const prefix = inline ? "schedule-delete" : "schedules-delete";
+  const toggle = React.useRef<HTMLButtonElement>(null);
+  const escape = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!confirming || event.key !== "Escape" || event.nativeEvent.isComposing || busy) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggle.current?.focus();
+    onChange(false);
+  };
+  return (
+    <>
+      {confirming && (
+        <Button
+          size="sm" variant="danger" aria-label={`Confirm deleting ${name}`}
+          data-testid={`${prefix}-confirm:${id}`} disabled={busy}
+          onClick={onDelete} onKeyDown={escape}
+        >
+          Confirm delete
+        </Button>
+      )}
+      <Button
+        ref={toggle} size="sm" variant={inline && !confirming ? "danger" : "ghost"}
+        className={!inline && !confirming ? "schedules__delete" : undefined}
+        aria-label={confirming ? `Keep ${name}` : `Delete ${name}`}
+        data-testid={`${prefix}${confirming ? "-cancel" : ""}:${id}`}
+        disabled={busy} onKeyDown={escape}
+        onClick={() => { toggle.current?.focus(); onChange(!confirming); }}
+      >
+        {confirming ? "Keep" : "Delete"}
+      </Button>
+    </>
+  );
+}
 
 /// The least time between two list reads the pane's refreshes cause: the
 /// list reads the whole schedule store, and the pane refreshes on activity.
@@ -877,39 +923,11 @@ export function SchedulesSection({
                 Resume
               </button>
             ) : null}
-            {confirmingDelete === id ? (
-              <>
-                <button
-                  type="button"
-                  className="cc-btn cc-btn--sm cc-btn--danger"
-                  aria-label={`Confirm deleting ${label}`}
-                  data-testid={`schedule-delete-confirm:${id}`}
-                  disabled={working}
-                  onClick={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
-                >
-                  Confirm delete
-                </button>
-                <button
-                  type="button"
-                  className="cc-btn cc-btn--sm cc-btn--ghost"
-                  data-testid={`schedule-delete-cancel:${id}`}
-                  onClick={() => setConfirmingDelete(null)}
-                >
-                  Keep
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="cc-btn cc-btn--sm cc-btn--danger"
-                aria-label={`Delete ${label}`}
-                data-testid={`schedule-delete:${id}`}
-                disabled={working}
-                onClick={() => setConfirmingDelete(id)}
-              >
-                Delete
-              </button>
-            )}
+            <ScheduleDelete
+              inline id={id} name={label} busy={working} confirming={confirmingDelete === id}
+              onChange={confirming => setConfirmingDelete(confirming ? id : null)}
+              onDelete={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
+            />
           </div>
         ) : null}
       </li>

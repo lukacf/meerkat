@@ -8,7 +8,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SchedulesPanel, type SchedulesPanelProps } from "./SchedulesPanel";
-import { DEMO_SCHEDULE_AGENTS, createDemoScheduleTransport } from "./schedule-fixtures";
+import { DEMO_SCHEDULE_AGENTS, createDemoScheduleTransport, demoScheduleRows } from "./schedule-fixtures";
 import { agentDirectoryEntry } from "../lib/agents";
 import type { ConsoleAgent } from "../types";
 import type { ConsoleScheduleCommand } from "../lib/schedules";
@@ -105,6 +105,95 @@ describe("SchedulesPanel", () => {
     expect(run.mock.calls.every((call) => call[1] === "listSchedules")).toBe(true);
   });
 
+  it("shares the four read slots across roster changes and skips queued workers that leave", async () => {
+    const agents = Array.from({ length: 10 }, (_, index) => ({
+      ...DEMO_SCHEDULE_AGENTS[0], identity: `worker-${index}`, label: `Worker ${index}`,
+    }));
+    const pending: Array<() => void> = [];
+    const run = vi.fn((identity: string) => new Promise(resolve => {
+      pending.push(() => resolve({ identity, schedules: [] }));
+    }));
+    const view = render(panel({ run }, agents.slice(0, 6)));
+    expect(run.mock.calls.length).toBe(4);
+    view.rerender(panel({ run }, [...agents.slice(0, 4), ...agents.slice(6)]));
+    expect(run.mock.calls.length).toBe(4);
+    await act(async () => { pending.shift()?.(); });
+    expect(run.mock.calls.map(([id]) => id)).toEqual(["worker-0", "worker-1", "worker-2", "worker-3", "worker-6"]);
+    expect(pending.length).toBe(4);
+    view.unmount();
+    await act(async () => { for (const resolve of pending.splice(0)) resolve(); });
+    expect(run.mock.calls.length).toBe(5);
+  });
+
+  it("keeps every schedule selectable when one agent owns many simultaneous repeats", async () => {
+    const agent = DEMO_SCHEDULE_AGENTS[0];
+    const template = demoScheduleRows(NOW).find(row => row.schedule_id === "sch_heartbeat");
+    const run = async (identity: string) => ({
+      identity,
+      schedules: Array.from({ length: 52 }, (_, index) => ({
+        ...template, identity, schedule_id: `check_${index}`, name: `Check ${index}`,
+      })),
+    });
+    const view = render(panel({ run }, [agent]));
+    await loaded(view);
+    const agenda = view.getByTestId("schedules-agenda");
+    expect(agenda.querySelectorAll(".cc-agenda__row:not(.cc-agenda__row--axis)").length).toBe(24);
+    expect(agenda.querySelectorAll(".cc-agenda__group").length).toBe(1);
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(24);
+    expect(agenda.textContent?.includes("1–24 of 52")).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of schedules"), { target: { value: "2" } });
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(4);
+    fireEvent.change(view.getByTestId("schedules-search"), { target: { value: "51 Check" } });
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(1);
+    const band = view.getByTestId("schedules-agenda-run:check_51:band");
+    fireEvent.click(band.querySelector("text")!);
+    expect(view.getByTestId("schedules-detail:check_51").textContent?.includes("Check 51")).toBe(true);
+  });
+
+  it("scopes details and delete confirmation to the owner even when IDs coincide", async () => {
+    const agents = DEMO_SCHEDULE_AGENTS.slice(0, 2);
+    const run = vi.fn(async (identity: string, _command: ConsoleScheduleCommand) => ({
+      identity,
+      schedules: [{ ...demoScheduleRows(NOW)[0], identity, schedule_id: "shared", name: `On ${identity}` }],
+    }));
+    const identity = agents[1].identity!;
+    const view = render(panel({ run }, agents));
+    await loaded(view);
+    fireEvent.click(view.getByRole("button", { name: new RegExp(`Open On ${identity} for`) }));
+    expect(view.getByTestId("schedules-detail:shared").textContent?.includes(`On ${identity}`)).toBe(true);
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    fireEvent.click(view.getByTestId("schedules-view:list"));
+    const group = within(view.getByTestId(`schedules-group:${identity}`));
+    const button = group.getByTestId("schedules-delete:shared");
+    fireEvent.click(button);
+    expect(document.activeElement === group.getByTestId("schedules-delete-cancel:shared")).toBe(true);
+    expect(view.getAllByTestId("schedules-delete-confirm:shared").length).toBe(1);
+    fireEvent.keyDown(group.getByTestId("schedules-delete-confirm:shared"), { key: "Escape" });
+    expect(document.activeElement === group.getByTestId("schedules-delete:shared")).toBe(true);
+    expect(run.mock.calls.every(([, command]) => command === "listSchedules")).toBe(true);
+    fireEvent.click(button);
+    fireEvent.click(group.getByTestId("schedules-delete-confirm:shared"));
+    await waitFor(() => expect(run.mock.calls.filter(([, command]) => command === "deleteSchedule")).toHaveLength(1));
+    expect(run.mock.calls.find(([, command]) => command === "deleteSchedule")?.[0]).toBe(identity);
+  });
+
+  it("preserves a draft but never retargets it when its worker disappears", async () => {
+    const { run, calls } = demo();
+    const [first, other] = DEMO_SCHEDULE_AGENTS;
+    const view = render(panel({ run }, [first, other]));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "Keep my draft" } });
+    view.rerender(panel({ run }, [other]));
+    expect((view.getByTestId("schedule-form-save") as HTMLButtonElement).disabled).toBe(true);
+    expect(view.getByTestId("schedule-form-error").textContent?.includes("Choose another agent")).toBe(true);
+    fireEvent.submit(view.getByTestId(`schedule-form:${first.identity}`));
+    expect(calls.some(call => call.command === "createSchedule")).toBe(false);
+    fireEvent.change(view.getByTestId("schedule-form-agent"), { target: { value: other.identity } });
+    expect((view.getByTestId("schedule-form-content") as HTMLTextAreaElement).value).toBe("Keep my draft");
+    expect((view.getByTestId("schedule-form-save") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("leads with the next run and counts active and paused schedules", async () => {
     const { run } = demo();
     const view = render(panel({ run }));
@@ -158,7 +247,7 @@ describe("SchedulesPanel", () => {
     fireEvent.click(view.getByTestId("schedules-view:week"));
     const week = view.getByTestId("schedules-week");
     expect(week.querySelectorAll("tbody tr").length).toBe(7);
-    expect((week.querySelector("svg")?.getAttribute("aria-label") || "").includes("planned runs over the next 7 days, busiest")).toBe(true);
+    expect((week.querySelector("svg")?.getAttribute("aria-label") || "").includes("planned runs from now through")).toBe(true);
   });
 
   it("lists schedules by agent with the viewer's actions, and confirms a delete", async () => {

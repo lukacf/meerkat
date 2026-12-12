@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNod
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
-import { createTimeScale, timeTicks } from "./time-axis";
+import { createTimeScale, placeAxisLabel, placeTickLabels, timeTicks } from "./time-axis";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -38,6 +38,8 @@ export interface AgendaBand {
   id: string;
   from: number;
   to: number;
+  /** Number of runs conveyed by the band, when known. */
+  count?: number;
   /** "every 5 min". */
   words: string;
   /** "Health digest · every 5 min, 288 runs in the next 24 hours". */
@@ -46,9 +48,14 @@ export interface AgendaBand {
   data?: unknown;
 }
 
-/** One agent's row. */
+/** One lane, optionally introduced by a group heading. */
 export interface AgendaRow {
   key: string;
+  groupLabel?: ReactNode;
+  /** Optional per-lane height when a group shares a heading. */
+  height?: number;
+  /** The row's test id, overriding the derived one. */
+  testId?: string;
   /** The row head: the app passes the agent's name as a link. */
   label: ReactNode;
   /** The row head in words (the lane's name and the table twin). */
@@ -118,7 +125,7 @@ function axisTicks(start: number, end: number): Array<{ t: number; label: string
 const SHAPE_WORDS: Record<AgendaShape, string> = { square: "once", tick: "repeating", diamond: "calendar" };
 
 /**
- * The Schedules agenda (spec B10): one row per agent on a shared time axis
+ * The Schedules agenda (spec B10): rows on a shared time axis
  * that starts now, each planned run a mark (once = a filled square, a
  * repeat = a tick, a calendar = a diamond), each schedule's next run in
  * the accent, a paused schedule's runs hollow and muted, and a repeat too
@@ -165,9 +172,13 @@ export function Agenda({
   testId?: string;
 }) {
   const [laneRef, laneWidth] = useLaneWidth(640);
-  const width = Math.max(120, laneWidth);
+  const width = laneWidth;
   const scale = useMemo(() => createTimeScale({ start, end, range: [EDGE_PX, width - EDGE_PX] }), [start, end, width]);
   const ticks = useMemo(() => axisTicks(start, end), [start, end]);
+  const nowLabel = placeAxisLabel(EDGE_PX, "now", width);
+  const tickLabels = placeTickLabels(ticks.map(tick => ({ ...tick, x: scale.x(tick.t) })), width, {
+    avoid: [nowLabel],
+  });
   const lanes = useMemo(
     () =>
       rows.map((row) => {
@@ -178,7 +189,8 @@ export function Agenda({
             return { kind: "band" as const, key: `${row.key}:${band.id}`, t, x: scale.x(t), dy: 0, band };
           }),
         ].sort((a, b) => a.t - b.t);
-        return { row, items: stackRuns(items, rowHeight) };
+        const height = row.height ?? rowHeight;
+        return { row, height, items: stackRuns(items, height) };
       }),
     [rows, scale, start, end, rowHeight],
   );
@@ -187,7 +199,6 @@ export function Agenda({
   const [active, setActive] = useState<string | null>(null);
   const tabKey = focusKey && lanes.some((lane) => lane.items.some((item) => item.key === focusKey)) ? focusKey : firstKey;
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const cy = rowHeight / 2;
 
   const locate = (key: string | null): { lane: number; index: number } | null => {
     if (!key) return null;
@@ -263,7 +274,11 @@ export function Agenda({
     }
   };
 
-  const nearest = (laneIndex: number, clientX: number, element: Element): Item | null => {
+  const nearest = (laneIndex: number, clientX: number, element: Element, target: EventTarget): Item | null => {
+    // A hit on the actual shape (including a repeat's label) disambiguates
+    // stacked marks that share a time. Otherwise allow a little aiming room.
+    const key = target instanceof Element ? target.closest("[data-agenda-key]")?.getAttribute("data-agenda-key") : null;
+    if (key) return lanes[laneIndex].items.find(item => item.key === key) ?? null;
     const box = element.getBoundingClientRect();
     const x = ((clientX - box.left) / Math.max(1, box.width)) * width;
     let best: Item | null = null;
@@ -286,7 +301,11 @@ export function Agenda({
 
   const activeItem = active ? lanes.flatMap((lane) => lane.items).find((item) => item.key === active) ?? null : null;
   const activeLane = activeItem ? lanes.findIndex((lane) => lane.items.includes(activeItem)) : -1;
-  const totalRuns = lanes.reduce((sum, lane) => sum + lane.items.filter((item) => item.kind === "run").length, 0);
+  const countRuns = (items: Item[]) => items.reduce((sum, item) => {
+    if (item.kind === "band") return item.band.paused ? sum : sum + (item.band.count ?? 0);
+    return item.run.paused ? sum : sum + 1;
+  }, 0);
+  const totalRuns = lanes.reduce((sum, lane) => sum + countRuns(lane.items), 0);
 
   return (
     <div ref={rootRef} className={cx("cc-agenda", onSelect && "is-selectable", className)} role="group" aria-label={label} data-testid={testId} data-runs={totalRuns}>
@@ -294,132 +313,131 @@ export function Agenda({
         <span className="cc-agenda__head" />
         <div ref={laneRef} className="cc-agenda__lane">
           <svg className="cc-agenda__svg" width={width} height={18} style={{ width, height: 18 }} viewBox={`0 0 ${width} 18`} focusable="false">
-            <text className="cc-viz-tick cc-agenda__now-label" x={EDGE_PX} y={12}>
+            <text className="cc-viz-tick cc-agenda__now-label" x={nowLabel.labelX} textAnchor="middle" y={12}>
               now
             </text>
-            {ticks
-              .filter((tick) => scale.x(tick.t) > EDGE_PX + 28 && scale.x(tick.t) <= width - 4)
-              .map((tick) => (
-                <text key={tick.t} className="cc-viz-tick" x={scale.x(tick.t)} y={12} textAnchor={scale.x(tick.t) > width - 24 ? "end" : "middle"}>
-                  {tick.label}
-                </text>
-              ))}
+            {tickLabels.map(tick => (
+              <text key={tick.t} className="cc-viz-tick" x={tick.labelX} y={12} textAnchor="middle">
+                {tick.label}
+              </text>
+            ))}
           </svg>
         </div>
       </div>
-      {lanes.map((lane, laneIndex) => (
-        <div
-          key={lane.row.key}
-          className="cc-agenda__row"
-          data-testid={rowTestIdPrefix ? `${rowTestIdPrefix}:${lane.row.key}` : undefined}
-          style={{ minHeight: rowHeight }}
-        >
-          <span className="cc-agenda__head">{lane.row.label}</span>
-          <div className="cc-agenda__lane">
-            <svg
-              className="cc-agenda__svg"
-              width={width}
-              height={rowHeight}
-              style={{ width, height: rowHeight }}
-              viewBox={`0 0 ${width} ${rowHeight}`}
-              role="group"
-              aria-label={`${lane.row.labelText}: ${lane.items.filter((item) => item.kind === "run").length} planned runs`}
-              onKeyDown={onKeyDown}
-              onPointerMove={(event) => {
-                const item = nearest(laneIndex, event.clientX, event.currentTarget);
-                setActive(item ? item.key : null);
-              }}
-              onPointerLeave={() => setActive(null)}
-              onClick={(event) => {
-                const item = nearest(laneIndex, event.clientX, event.currentTarget);
-                if (item) {
-                  setFocusKey(item.key);
-                  select(item, lane.row);
-                }
-              }}
-              onBlur={(event) => {
-                if (!rootRef.current?.contains(event.relatedTarget as Node | null)) setActive(null);
-              }}
-            >
-              <line className="cc-dots__base" x1={0} x2={width} y1={cy + 0.5} y2={cy + 0.5} />
-              {ticks.map((tick) => (
-                <line key={tick.t} className={cx("cc-agenda__grid", tick.major && "is-major")} x1={scale.x(tick.t)} x2={scale.x(tick.t)} y1={2} y2={rowHeight - 2} />
-              ))}
-              <line className="cc-dots__now" x1={EDGE_PX} x2={EDGE_PX} y1={2} y2={rowHeight - 2} />
-              {!lane.items.length && emptyText ? (
-                <text className="cc-agenda__empty" x={EDGE_PX + 8} y={cy - 5}>
-                  {emptyText}
-                </text>
-              ) : null}
-              {lane.items.map((item) => {
-                const isActive = active === item.key;
-                const common = {
-                  "data-agenda-key": item.key,
-                  tabIndex: item.key === tabKey ? 0 : -1,
-                  onFocus: () => {
-                    setFocusKey(item.key);
-                    setActive(item.key);
-                  },
-                } as const;
-                if (item.kind === "band") {
-                  const x0 = scale.x(Math.max(start, item.band.from));
-                  const x1 = scale.x(Math.min(end, item.band.to));
-                  return (
-                    <g
-                      key={item.key}
-                      {...common}
-                      className={cx("cc-agenda__band", item.band.paused && "is-paused", isActive && "is-active", selectedId === item.key && "is-selected")}
-                      role={onSelect ? "button" : "img"}
-                      aria-label={item.band.label}
-                      data-testid={testIdPrefix ? `${testIdPrefix}:${item.band.id}` : undefined}
-                    >
-                      <line className="cc-agenda__band-line" x1={x0} x2={x1} y1={cy} y2={cy} />
-                      <rect className="cc-agenda__band-hit" x={x0} y={cy - 6} width={Math.max(1, x1 - x0)} height={12} />
-                    </g>
-                  );
-                }
-                const { run } = item;
-                const x = item.x;
-                const my = cy + item.dy;
-                const props = {
-                  ...common,
-                  className: cx(
-                    "cc-dots__mark",
-                    "cc-agenda__mark",
-                    run.next && !run.paused && "is-live",
-                    isActive && "is-active",
-                    selectedId === item.key && "is-selected",
-                  ),
-                  "data-shape": run.shape,
-                  "data-paused": run.paused ? "true" : undefined,
-                  role: onSelect ? "button" : "img",
-                  "aria-label": run.label,
-                  "data-testid": testIdPrefix ? `${testIdPrefix}:${run.id}` : undefined,
-                } as const;
-                if (run.shape === "tick") {
-                  return <rect key={item.key} {...props} x={x - 0.75} y={my - 6} width={1.5} height={12} />;
-                }
-                if (run.shape === "diamond") {
-                  return <path key={item.key} {...props} d={`M${x} ${my - 5} L${x + 5} ${my} L${x} ${my + 5} L${x - 5} ${my} Z`} />;
-                }
-                return <rect key={item.key} {...props} x={x - 4} y={my - 4} width={8} height={8} />;
-              })}
-              {lane.items
-                .filter((item): item is Extract<Item, { kind: "band" }> => item.kind === "band")
-                .map((item) => (
-                  <text key={`${item.key}:words`} className="cc-agenda__band-words" x={scale.x(Math.max(start, item.band.from)) + 4} y={cy - 5}>
-                    {item.band.words}
-                  </text>
+      {lanes.map(({ row, items, height }, laneIndex) => {
+        const cy = height / 2;
+        const count = countRuns(items);
+        return (
+          <div
+            key={row.key}
+            className="cc-agenda__row"
+            data-testid={row.testId ?? (rowTestIdPrefix ? `${rowTestIdPrefix}:${row.key}` : undefined)}
+            style={{ minHeight: height }}
+          >
+            {row.groupLabel != null && <div className="cc-agenda__group">{row.groupLabel}</div>}
+            <span className="cc-agenda__head">{row.label}</span>
+            <div className="cc-agenda__lane">
+              <svg
+                className="cc-agenda__svg"
+                width={width}
+                height={height}
+                style={{ width, height }}
+                viewBox={`0 0 ${width} ${height}`}
+                role="group"
+                aria-label={`${row.labelText}: ${count} planned ${count === 1 ? "run" : "runs"}`}
+                onKeyDown={onKeyDown}
+                onPointerMove={(event) => {
+                  const item = nearest(laneIndex, event.clientX, event.currentTarget, event.target);
+                  setActive(item ? item.key : null);
+                }}
+                onPointerLeave={() => setActive(null)}
+                onClick={(event) => {
+                  const item = nearest(laneIndex, event.clientX, event.currentTarget, event.target);
+                  if (item) {
+                    focusItem(item.key);
+                    select(item, row);
+                  }
+                }}
+                onBlur={(event) => {
+                  if (!rootRef.current?.contains(event.relatedTarget as Node | null)) setActive(null);
+                }}
+              >
+                <line className="cc-dots__base" x1={0} x2={width} y1={cy + 0.5} y2={cy + 0.5} />
+                {ticks.map((tick) => (
+                  <line key={tick.t} className={cx("cc-agenda__grid", tick.major && "is-major")} x1={scale.x(tick.t)} x2={scale.x(tick.t)} y1={2} y2={height - 2} />
                 ))}
-            </svg>
-            {activeItem && activeLane === laneIndex ? (
-              <ChartTooltip x={activeItem.x} y={0} width={width}>
-                {activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label}
-              </ChartTooltip>
-            ) : null}
+                <line className="cc-dots__now" x1={EDGE_PX} x2={EDGE_PX} y1={2} y2={height - 2} />
+                {!items.length && emptyText ? (
+                  <text className="cc-agenda__empty" x={EDGE_PX + 8} y={cy - 5}>
+                    {emptyText}
+                  </text>
+                ) : null}
+                {items.map((item) => {
+                  const isActive = active === item.key;
+                  const common = {
+                    "data-agenda-key": item.key,
+                    tabIndex: item.key === tabKey ? 0 : -1,
+                    onFocus: () => {
+                      setFocusKey(item.key);
+                      setActive(item.key);
+                    },
+                  } as const;
+                  if (item.kind === "band") {
+                    const x0 = scale.x(Math.max(start, item.band.from));
+                    const x1 = scale.x(Math.min(end, item.band.to));
+                    return (
+                      <g
+                        key={item.key}
+                        {...common}
+                        className={cx("cc-agenda__band", item.band.paused && "is-paused", isActive && "is-active", selectedId === item.key && "is-selected")}
+                        role={onSelect ? "button" : "img"}
+                        aria-label={item.band.label}
+                        data-testid={testIdPrefix ? `${testIdPrefix}:${item.band.id}` : undefined}
+                      >
+                        <line className="cc-agenda__band-line" x1={x0} x2={x1} y1={cy} y2={cy} />
+                        <rect className="cc-agenda__band-hit" x={x0} y={cy - 6} width={Math.max(1, x1 - x0)} height={12} />
+                        <text className="cc-agenda__band-words" x={Math.max(4, Math.min(width - item.band.words.length * 6.5 - 4, item.x + 4))} y={cy - 5}>
+                          {item.band.words}
+                        </text>
+                      </g>
+                    );
+                  }
+                  const { run } = item;
+                  const x = item.x;
+                  const my = cy + item.dy;
+                  const props = {
+                    ...common,
+                    className: cx(
+                      "cc-dots__mark",
+                      "cc-agenda__mark",
+                      run.next && !run.paused && "is-live",
+                      isActive && "is-active",
+                      selectedId === item.key && "is-selected",
+                    ),
+                    "data-shape": run.shape,
+                    "data-paused": run.paused ? "true" : undefined,
+                    role: onSelect ? "button" : "img",
+                    "aria-label": run.label,
+                    "data-testid": testIdPrefix ? `${testIdPrefix}:${run.id}` : undefined,
+                  } as const;
+                  if (run.shape === "tick") {
+                    return <rect key={item.key} {...props} x={x - 0.75} y={my - 6} width={1.5} height={12} />;
+                  }
+                  if (run.shape === "diamond") {
+                    return <path key={item.key} {...props} d={`M${x} ${my - 5} L${x + 5} ${my} L${x} ${my + 5} L${x - 5} ${my} Z`} />;
+                  }
+                  return <rect key={item.key} {...props} x={x - 4} y={my - 4} width={8} height={8} />;
+                })}
+              </svg>
+              {activeItem && activeLane === laneIndex ? (
+                <ChartTooltip x={activeItem.x} y={0} width={width}>
+                  {activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label}
+                </ChartTooltip>
+              ) : null}
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
       <table className="cc-visually-hidden">
         <caption>{caption ?? label}</caption>
         <thead>

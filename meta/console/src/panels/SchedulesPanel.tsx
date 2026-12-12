@@ -32,6 +32,7 @@ import {
 } from "../lib/schedules";
 import {
   SCHEDULE_RUN_WINDOW_MS,
+  countRuns,
   countRunsBetween,
   formatRunTime,
   nextPlannedRun,
@@ -43,12 +44,17 @@ import {
   type ScheduleRunPlan,
 } from "../lib/schedule-runs";
 import {
+  ScheduleDelete,
   ScheduleForm,
   ScheduleTakeoverNotice,
   toggleDraftWeekday,
   useMeasuredWidth,
   type PendingScheduleTakeover,
 } from "./SchedulesSection";
+import { filterWords } from "./record-pages";
+import { RangePager, groupedPageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import {
   Agenda,
   type AgendaBand,
@@ -67,6 +73,7 @@ import {
   EmptyState,
   EntityRow,
   FigureTile,
+  FilterBar,
   GlanceStrip,
   HeatStrip,
   IconButton,
@@ -95,13 +102,75 @@ import {
 const LIST_CACHE_MS = 15_000;
 /** At most this many agents' lists are read at once. */
 const LIST_CONCURRENCY = 4;
+
+/** One queue per pane, including requests added while a refresh is
+ * already under way. A write only needs to wait for its own agent. */
+function scheduleReadPool() {
+  let active = 0;
+  const waiting: Array<() => void> = [];
+  return (read: () => Promise<void>, priority: boolean) => new Promise<void>((resolve, reject) => {
+    const start = () => {
+      active += 1;
+      void read().then(resolve, reject).finally(() => {
+        active -= 1;
+        waiting.shift()?.();
+      });
+    };
+    if (active < LIST_CONCURRENCY) start();
+    else if (priority) waiting.unshift(start);
+    else waiting.push(start);
+  });
+}
 const DAY_MS = 24 * 3_600_000;
 /** A repeat with more runs than this in the agenda's window is drawn as a band. */
-const BAND_THRESHOLD = 48;
+const BAND_THRESHOLD = 32;
+
+function scheduleKey(identity: string, scheduleId: string): string {
+  return JSON.stringify([identity, scheduleId]);
+}
 
 export type SchedulesView = "agenda" | "week" | "list";
 type AgendaRange = "day" | "week";
 type PhaseFilter = "all" | "active" | "paused";
+
+const SCHEDULE_PAGE_SIZE = 24;
+const agentNames = new Intl.Collator(undefined, { numeric: true });
+
+type Group = { identity: string; plans: ScheduleRunPlan[]; offset: number; total: number };
+type SchedulePage = { start: number; end: number; groups: Group[] };
+
+/** Keep an agent's schedules together when possible. A single busy
+ * agent can itself fill many pages, so bound schedules, not just agents. */
+function schedulePages(plans: readonly ScheduleRunPlan[], nameOf: (identity: string) => string, view: SchedulesView) {
+  const groups = new Map<string, ScheduleRunPlan[]>();
+  const first = new Map<string, number>();
+  for (const plan of plans) {
+    const id = plan.schedule.identity;
+    const entries = groups.get(id);
+    if (entries) entries.push(plan);
+    else groups.set(id, [plan]);
+    first.set(id, Math.min(first.get(id) ?? Infinity, plan.next ?? Infinity));
+  }
+  const byName = (a: string, b: string) => agentNames.compare(nameOf(a), nameOf(b));
+  const sorted = [...groups].sort(([a], [b]) =>
+    (view === "agenda" && first.get(a)! - first.get(b)!) || byName(a, b));
+  const pages: SchedulePage[] = [];
+  let end = 0;
+  for (const [id, entries] of sorted) {
+    for (let at = 0; at < entries.length; at += SCHEDULE_PAGE_SIZE) {
+      const shown = entries.slice(at, at + SCHEDULE_PAGE_SIZE);
+      let page = pages[pages.length - 1];
+      if (!page || page.end - page.start + shown.length > SCHEDULE_PAGE_SIZE) {
+        page = { start: end, end, groups: [] };
+        pages.push(page);
+      }
+      page.groups.push({ identity: id, plans: shown, offset: at, total: entries.length });
+      end += shown.length;
+      page.end = end;
+    }
+  }
+  return pages;
+}
 
 const VIEWS: readonly SchedulesView[] = ["agenda", "week", "list"];
 const RANGES: readonly AgendaRange[] = ["day", "week"];
@@ -148,7 +217,7 @@ interface AgentSchedules {
 }
 
 type Drawer =
-  | { kind: "detail"; identity: string; scheduleId: string }
+  | { kind: "detail"; identity: string; scheduleId: string; mark?: string }
   | { kind: "form"; identity: string; schedule: ConsoleSchedule | null; draft: ConsoleScheduleDraft; error: string | null };
 
 function rpcKind(error: unknown): string | null {
@@ -251,6 +320,20 @@ export function SchedulesPanel({
   const [takeover, setTakeover] = React.useState<PendingScheduleTakeover | null>(null);
   const [confirmingDelete, setConfirmingDelete] = React.useState<string | null>(null);
   const [phaseFilter, setPhaseFilter] = React.useState<PhaseFilter>("all");
+  const [query, setQuery] = React.useState("");
+  const [page, setPage] = React.useState(0);
+  const mainRef = React.useRef<HTMLDivElement>(null);
+  const goToPage = (index: number) => {
+    setPage(index);
+    setConfirmingDelete(null);
+    const list = mainRef.current?.parentElement;
+    if (list) list.scrollTop = 0;
+  };
+  const clearFilters = () => {
+    goToPage(0);
+    setQuery("");
+    setPhaseFilter("all");
+  };
   // A drawer the viewer opened takes focus (spec A3.10); one a deep link
   // opened on load does not steal it.
   const [drawerFocus, setDrawerFocus] = React.useState(true);
@@ -260,14 +343,17 @@ export function SchedulesPanel({
   runRef.current = run;
   const nowRef = React.useRef(now);
   nowRef.current = now;
-  const entriesRef = React.useRef(entries);
-  entriesRef.current = entries;
-  const loading = React.useRef(new Set<string>());
+  const enqueue = React.useMemo(scheduleReadPool, []);
+  const latest = React.useRef(new Map<string, AgentSchedules>());
+  const loading = React.useRef(new Map<string, Promise<void>>());
+  const publishTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = React.useRef(true);
   React.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
+      if (publishTimer.current !== null) clearTimeout(publishTimer.current);
+      publishTimer.current = null;
     };
   }, []);
 
@@ -275,45 +361,57 @@ export function SchedulesPanel({
     () => agents.filter((agent) => !isAgentRetired(agent) && Boolean(agent.identity || agent.member_id)),
     [agents],
   );
-  const identities = React.useMemo(() => visible.map((agent) => agent.identity || agent.member_id), [visible]);
-  const identitiesKey = identities.join("\n");
-  const agentOf = React.useCallback(
-    (identity: string) => visible.find((agent) => (agent.identity || agent.member_id) === identity),
-    [visible],
-  );
-  const nameOf = (identity: string) => {
+  const byIdentity = React.useMemo(() =>
+    new Map(visible.map(agent => [agent.identity || agent.member_id, agent])), [visible]);
+  const identities = React.useMemo(() => [...byIdentity.keys()], [byIdentity]);
+  const identitiesKey = JSON.stringify(identities);
+  const scope = React.useRef(byIdentity);
+  scope.current = byIdentity;
+  const enabled = React.useRef(offer.list);
+  enabled.current = offer.list;
+  const agentOf = React.useCallback((identity: string) => byIdentity.get(identity), [byIdentity]);
+  const nameOf = React.useCallback((identity: string) => {
     const agent = agentOf(identity);
     return agent ? agentDisplayTitle(agent) : agentDisplayName(identity, directory) || identity;
-  };
+  }, [agentOf, directory]);
   const editingOf = (identity: string): ConsoleScheduleEditing =>
     consoleScheduleEditing({ offer, readOnly, accessEnforcing, agent: agentOf(identity) });
 
   const clock = () => (nowRef.current ? nowRef.current().getTime() : Date.now());
 
-  /** Reads the lists of `targets`, four at a time; fresh lists are kept
-   * unless `force`. */
-  const load = React.useCallback(async (targets: readonly string[], force: boolean) => {
+  const publish = React.useCallback(() => {
+    if (publishTimer.current !== null) clearTimeout(publishTimer.current);
+    publishTimer.current = null;
+    if (!alive.current) return;
+    setEntries(Object.fromEntries(latest.current));
+    setInFlight(loading.current.size);
+  }, []);
+
+  const load = React.useCallback(async (targets: readonly string[], force: boolean, afterWrite = false) => {
+    if (!alive.current || !enabled.current) return;
     const started = clock();
-    const due = targets.filter((identity) => {
-      if (loading.current.has(identity)) return false;
-      const entry = entriesRef.current[identity];
-      return force || !entry || started - entry.at >= LIST_CACHE_MS;
-    });
-    if (!due.length) return;
-    for (const identity of due) loading.current.add(identity);
-    setInFlight((count) => count + due.length);
-    let next = 0;
-    const worker = async () => {
-      while (next < due.length) {
-        const identity = due[next];
-        next += 1;
+    const reads: Promise<void>[] = [];
+    for (const identity of targets) {
+      // A write racing an earlier read must still fetch the post-write
+      // state. Routine refreshes join the in-progress read instead.
+      const pending = loading.current.get(identity);
+      if (pending) {
+        if (!afterWrite) continue;
+        await pending;
+        if (!alive.current || !enabled.current || !scope.current.has(identity)) continue;
+      }
+      const previous = latest.current.get(identity);
+      if (!force && previous && started - previous.at < LIST_CACHE_MS) continue;
+      const task = enqueue(async () => {
+        // Hundreds of short-lived workers can disappear before their turn.
+        const inScope = () => alive.current && enabled.current && scope.current.has(identity);
+        if (!inScope()) return;
         let entry: AgentSchedules;
         try {
           const result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC);
           const at = clock();
           entry = { status: "ready", schedules: parseConsoleScheduleList(result), error: null, at, okAt: at };
         } catch (error) {
-          const previous = entriesRef.current[identity];
           const refused = isRefusal(error);
           entry = {
             status: refused ? "refused" : "failed",
@@ -324,23 +422,38 @@ export function SchedulesPanel({
             okAt: refused ? null : previous?.okAt ?? null,
           };
         }
+        if (inScope()) {
+          latest.current.set(identity, entry);
+          if (previous?.schedules.length && entry.status === "refused") publish();
+        }
+      }, afterWrite).finally(() => {
         loading.current.delete(identity);
         if (!alive.current) return;
-        setEntries((current) => ({ ...current, [identity]: entry }));
-        setInFlight((count) => Math.max(0, count - 1));
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, due.length) }, worker));
-    // `clock` reads a ref; the loader stays one function.
+        // Publish groups of replies while the rest are still coming in.
+        // Never delay the end of the read or a change the user just made.
+        if (afterWrite || loading.current.size === 0) publish();
+        else if (publishTimer.current === null) publishTimer.current = setTimeout(publish, 100);
+      });
+      loading.current.set(identity, task);
+      reads.push(task);
+    }
+    if (!reads.length) return;
+    setInFlight(loading.current.size);
+    await Promise.all(reads);
+    // clock reads a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [enqueue, publish]);
 
   React.useEffect(() => {
-    if (!offer.list) return;
-    void load(identities, false);
+    const previousSize = latest.current.size;
+    for (const identity of latest.current.keys()) {
+      if (!offer.list || !scope.current.has(identity)) latest.current.delete(identity);
+    }
+    if (latest.current.size !== previousSize) publish();
+    if (offer.list) void load(identities, false);
     // identitiesKey stands for identities.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [offer.list, identitiesKey, refreshToken, load]);
+  }, [offer.list, identitiesKey, refreshToken, load, publish]);
 
   const refresh = () => {
     setActionError(null);
@@ -355,18 +468,42 @@ export function SchedulesPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, identitiesKey],
   );
-  const plans = React.useMemo(
-    () => schedules.map((schedule) => planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS)),
-    [schedules, nowMinute],
-  );
-  const filtered = plans.filter((plan) =>
-    phaseFilter === "all" ? true : phaseFilter === "active" ? plan.schedule.phase === "active" : plan.schedule.phase !== "active",
-  );
+  // A new list only changes that identity's schedule objects. Reuse plans
+  // for unchanged schedules until the clock crosses a minute boundary.
+  const planFor = React.useMemo(() => {
+    const cache = new WeakMap<ConsoleSchedule, ScheduleRunPlan>();
+    return (schedule: ConsoleSchedule) => {
+      const known = cache.get(schedule);
+      if (known) return known;
+      const plan = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      cache.set(schedule, plan);
+      return plan;
+    };
+  }, [nowMinute]);
+  const plans = React.useMemo(() => schedules.map(planFor), [schedules, planFor]);
+  const filtered = React.useMemo(() => {
+    const matches = phaseFilter === "all" ? plans : plans.filter(({ schedule }) =>
+      (schedule.phase === "active") === (phaseFilter === "active"));
+    return filterWords(matches, query, ({ schedule, kind }) => [
+      nameOf(schedule.identity), schedule.identity, schedule.name || "Untitled schedule",
+      schedule.scheduleId, scheduleKindWords(kind), describeSchedulePhase(schedule.phase),
+    ].join(" "));
+  }, [plans, phaseFilter, query, nameOf]);
+  const pages = React.useMemo(() => view === "week" ? [] : schedulePages(filtered, nameOf, view),
+    [filtered, nameOf, view]);
+  const pageInfo = groupedPageRange(pages, page);
+  const groups = pages[pageInfo.index]?.groups ?? [];
   const total = schedules.length;
   const active = schedules.filter((schedule) => schedule.phase === "active").length;
   const paused = total - active;
   const next = nextPlannedRun(plans);
-  const nextDay = countRunsBetween(plans, nowMinute, nowMinute + DAY_MS);
+  const nextDay = React.useMemo(() => plans.reduce((sum, plan) => {
+    if (plan.schedule.phase !== "active") return sum;
+    if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS);
+    return sum + plan.runs.filter(run => run <= nowMinute + DAY_MS).length;
+  }, 0), [plans, nowMinute]);
+  const weekRows = React.useMemo(() => view === "week" ? runsPerHour(filtered, nowMinute) : [],
+    [view, filtered, nowMinute]);
   const refused = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
   const updatedAt = shown.reduce<number | null>((latest, identity) => {
@@ -378,7 +515,17 @@ export function SchedulesPanel({
     && failed.length > 0 && failed.length + refused === identities.length && total === 0;
   const changeable = identities.filter((identity) => editingOf(identity).canChange);
   const canCreate = changeable.length > 0;
-  const planOf = (scheduleId: string) => plans.find((plan) => plan.schedule.scheduleId === scheduleId);
+  // Do not silently substitute the first remaining agent in a native
+  // select when a worker disappears or its access changes mid-draft.
+  const ownerMissing = drawer?.kind === "form" && !changeable.includes(drawer.identity);
+  const editMissing = drawer?.kind === "form" && drawer.schedule &&
+    !plans.some(({ schedule }) => schedule.identity === drawer.identity && schedule.scheduleId === drawer.schedule?.scheduleId);
+  const blockedForm = editMissing ? "This schedule is no longer available."
+    : ownerMissing ? (drawer.schedule || !canCreate
+      ? "This agent is no longer available for scheduling."
+      : "This agent is no longer available. Choose another agent to continue.") : null;
+  const planOf = (identity: string, scheduleId: string) =>
+    plans.find(({ schedule }) => schedule.identity === identity && schedule.scheduleId === scheduleId);
 
   // ── Writes ──────────────────────────────────────────────────────────
   async function write(identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, key: string): Promise<boolean> {
@@ -407,15 +554,15 @@ export function SchedulesPanel({
         }
       }
     }
+    await load([identity], true, true);
     if (alive.current) setBusy(null);
-    await load([identity], true);
     return done;
   }
 
   /** Repeat the held-back change as a takeover; an edit's drawer closes once
    * it is saved. */
   function confirmTakeover() {
-    if (!takeover || busy) return;
+    if (!takeover || busy || !changeable.includes(takeover.identity) || blockedForm) return;
     const { identity, command, params, key } = takeover;
     void write(identity, command, scheduleTakeoverParams(params), key).then((done) => {
       if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setDrawer(null);
@@ -452,10 +599,10 @@ export function SchedulesPanel({
     });
   }
 
-  function openDetail(schedule: ConsoleSchedule) {
+  function openDetail(schedule: ConsoleSchedule, mark?: string) {
     setDrawerFocus(true);
     setConfirmingDelete(null);
-    setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId });
+    setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId, mark });
   }
 
   // A takeover confirms the edit as it was asked: editing the form again
@@ -467,7 +614,7 @@ export function SchedulesPanel({
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (drawer?.kind !== "form" || busy) return;
+    if (drawer?.kind !== "form" || busy || blockedForm) return;
     const form = drawer;
     const at = new Date(clock());
     const request = form.schedule ? scheduleUpdateParams(form.schedule, form.draft, at) : scheduleCreateParams(form.draft, at);
@@ -490,9 +637,9 @@ export function SchedulesPanel({
       if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.delete) {
         setConfirmingDelete(null);
         setDrawer((current) =>
-          current && "scheduleId" in current && current.scheduleId === schedule.scheduleId
+          current?.kind === "detail" && current.identity === schedule.identity && current.scheduleId === schedule.scheduleId
             ? null
-            : current?.kind === "form" && current.schedule?.scheduleId === schedule.scheduleId
+            : current?.kind === "form" && current.identity === schedule.identity && current.schedule?.scheduleId === schedule.scheduleId
               ? null
               : current,
         );
@@ -545,7 +692,7 @@ export function SchedulesPanel({
       summaryTestId="schedules-summary"
       freshness={offer.list ? { at: updatedAt ?? undefined, updating: inFlight > 0, testId: "schedules-freshness" } : undefined}
       refreshing={inFlight > 0}
-      view={offer.list ? { ariaLabel: "Schedules view", options: viewOptions, value: view, onChange: setView, testId: "schedules-view" } : undefined}
+      view={offer.list ? { ariaLabel: "Schedules view", options: viewOptions, value: view, onChange: value => { goToPage(0); setView(value); }, testId: "schedules-view" } : undefined}
       tools={
         offer.list ? (
           <>
@@ -594,7 +741,7 @@ export function SchedulesPanel({
         value={active}
         of={total || undefined}
         tone={active ? "ok" : undefined}
-        onActivate={() => setPhaseFilter((current) => (current === "active" ? "all" : "active"))}
+        onActivate={() => { goToPage(0); setPhaseFilter(current => current === "active" ? "all" : "active"); }}
         pressed={phaseFilter === "active"}
         loading={firstLoad}
         testId="schedules-glance:active"
@@ -618,7 +765,7 @@ export function SchedulesPanel({
         label="Paused"
         value={paused}
         tone={paused ? "warn" : undefined}
-        onActivate={() => setPhaseFilter((current) => (current === "paused" ? "all" : "paused"))}
+        onActivate={() => { goToPage(0); setPhaseFilter(current => current === "paused" ? "all" : "paused"); }}
         pressed={phaseFilter === "paused"}
         loading={firstLoad}
         testId="schedules-glance:paused"
@@ -629,62 +776,76 @@ export function SchedulesPanel({
   // ── Agenda ──────────────────────────────────────────────────────────
   const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS;
   const windowEnd = nowMinute + windowMs;
-  const byAgent = new Map<string, ScheduleRunPlan[]>();
-  for (const plan of filtered) {
-    const list = byAgent.get(plan.schedule.identity) ?? [];
-    list.push(plan);
-    byAgent.set(plan.schedule.identity, list);
-  }
-  const agendaRows: AgendaRow[] = [...byAgent.entries()]
-    .map(([identity, agentPlans]) => {
-      const runs: AgendaRun[] = [];
-      const bands: AgendaBand[] = [];
-      for (const plan of agentPlans) {
-        const { schedule } = plan;
-        const name = schedule.name || "Untitled schedule";
-        const isPaused = schedule.phase !== "active";
-        const inWindow = plan.runs.filter((t) => t <= windowEnd);
-        const trigger = schedule.trigger;
-        if (trigger?.type === "interval" && trigger.every_seconds * 1000 < windowMs / BAND_THRESHOLD && inWindow.length) {
-          const step = trigger.every_seconds * 1000;
-          const endAt = trigger.end_at_utc ? Date.parse(trigger.end_at_utc) : Number.NaN;
-          const to = Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd;
-          const count = Math.floor((to - inWindow[0]) / step) + 1;
-          const words = shortIntervalWords(trigger.every_seconds);
-          bands.push({
-            id: `${schedule.scheduleId}:band`,
-            from: inWindow[0],
-            to,
-            words,
-            label: `${name} · ${words}, ${plural(count, "run")} in the ${range === "week" ? "next 7 days" : "next 24 hours"}${isPaused ? " (paused)" : ""}`,
-            paused: isPaused,
-            data: schedule,
-          });
-          continue;
-        }
-        inWindow.forEach((t, index) => {
-          runs.push({
-            id: `${schedule.scheduleId}:${index}`,
-            t,
-            shape: AGENDA_SHAPE[plan.kind],
-            next: !isPaused && plan.next === t,
-            paused: isPaused,
-            label: `${name} · ${formatRunTime(t, schedule)}${isPaused ? " (paused)" : ""}`,
-            data: schedule,
-          });
-        });
-      }
-      const firstNext = agentPlans.reduce<number>((min, plan) => (plan.next !== null && plan.next < min ? plan.next : min), Infinity);
-      return { identity, row: { key: identity, label: <AgentName id={identity} link avatar={18} />, labelText: nameOf(identity), runs, bands }, firstNext };
-    })
-    .sort((a, b) => a.firstNext - b.firstNext || a.row.labelText.localeCompare(b.row.labelText))
-    .map((entry) => entry.row);
-  const agendaRuns = agendaRows.reduce((sum, row) => sum + row.runs.length, 0);
+  const selectedKey = drawer?.kind === "detail" ? scheduleKey(drawer.identity, drawer.scheduleId) : null;
   const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
-  const agendaLabel = `${plural(agendaRuns, "planned run")} in ${rangeWords} across ${plural(agendaRows.length, "agent")}`
-    + (next ? `; next: ${next.plan.schedule.name || "Untitled schedule"} ${formatCountdown(next.at - nowMs)}` : "");
-  const selectedKey = drawer?.kind === "detail" ? drawer.scheduleId : null;
-
+  // A single agent can run several schedules at exactly the same times.
+  // Give each schedule its own hit targets, retaining the agent grouping.
+  let agendaRuns = 0;
+  const countInGroup = ({ plans, total, offset }: Group) => plans.length < total
+    ? <span className="schedules__group-range">{offset + 1}–{offset + plans.length} of {total}</span>
+    : <Count value={total} />;
+  const agendaRows: AgendaRow[] = view !== "agenda" ? [] : groups.flatMap(group => {
+    const { identity, plans: agentPlans, total } = group;
+    const shared = total > 1;
+    return agentPlans.map(({ schedule, runs, kind, next, truncated }, index) => {
+      const key = scheduleKey(identity, schedule.scheduleId);
+      const name = schedule.name || "Untitled schedule";
+      const paused = schedule.phase !== "active";
+      const inWindow = runs.filter(t => t <= windowEnd);
+      const trigger = schedule.trigger;
+      const count = truncated && inWindow.length === runs.length
+        ? countRuns(trigger, nowMinute, windowEnd) : inWindow.length;
+      if (!paused) agendaRuns += count;
+      const marks: AgendaRun[] = [];
+      const bands: AgendaBand[] = [];
+      if (count > BAND_THRESHOLD && inWindow.length) {
+        const interval = trigger?.type === "interval" ? trigger : null;
+        const endAt = interval?.end_at_utc ? Date.parse(interval.end_at_utc) : Number.NaN;
+        const words = interval ? shortIntervalWords(interval.every_seconds) : plural(count, "run");
+        const detail = interval ? words + ", " : "";
+        bands.push({
+          id: `${schedule.scheduleId}:band`,
+          from: inWindow[0],
+          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
+          words, count,
+          label: `${name} · ${detail}${plural(count, "run")} in ${rangeWords}${paused ? " (paused)" : ""}`,
+          paused, data: schedule,
+        });
+      } else {
+        inWindow.forEach((t, i) => marks.push({
+          id: `${schedule.scheduleId}:${i}`, t,
+          shape: AGENDA_SHAPE[kind], next: !paused && next === t, paused,
+          label: `${name} · ${formatRunTime(t, schedule)}${paused ? " (paused)" : ""}`,
+          data: schedule,
+        }));
+      }
+      const label = (
+        <span className="schedules__lane">
+          {!shared && <AgentName id={identity} link avatar={18} />}
+          <button type="button" className="schedules__lane-name" title={name}
+            aria-label={`Open ${name} for ${nameOf(identity)}${paused ? " (paused)" : ""}`} aria-current={key === selectedKey ? "true" : undefined}
+            onClick={() => openDetail(schedule)}>
+            {paused && <span className="schedules__paused-mark" aria-hidden="true" />}
+            <NumberedName>{name}</NumberedName>
+          </button>
+        </span>
+      );
+      return {
+        key, label, labelText: nameOf(identity) + " · " + name,
+        testId: index === 0 ? `schedules-agenda-row:${identity}` : undefined,
+        groupLabel: shared && index === 0 ? (
+          <div className="schedules__group-head">
+            <AgentName id={identity} link avatar={18} />
+            {countInGroup(group)}
+          </div>
+        ) : null,
+        height: shared ? (density === "compact" ? 29 : 36) : undefined,
+        runs: marks, bands,
+      };
+    });
+  });
+  const agendaLabel = `${plural(agendaRuns, "planned run")} in ${rangeWords} across ${plural(groups.length, "agent")}`
+    + (pageInfo.total > 1 ? " on this page" : "");
   const agenda = (
     <div className="schedules__agenda" data-testid="schedules-agenda-view">
       <div className="schedules__toolbar">
@@ -706,13 +867,13 @@ export function SchedulesPanel({
           start={nowMinute}
           end={windowEnd}
           label={agendaLabel}
-          onSelect={(item) => openDetail(item.data as ConsoleSchedule)}
-          selectedId={null}
+          onSelect={(item, row) => openDetail(item.data as ConsoleSchedule, `${row.key}:${item.id}`)}
+          selectedId={drawer?.kind === "detail" ? drawer.mark : null}
           testIdPrefix="schedules-agenda-run"
           rowTestIdPrefix="schedules-agenda-row"
           testId="schedules-agenda"
-          rowHeight={density === "compact" ? 30 : 40}
-          emptyText={`Nothing in ${rangeWords}`}
+          rowHeight={density === "compact" ? 42 : 50}
+          emptyText="No runs in range"
           className={selectedKey ? "has-selection" : undefined}
         />
       ) : (
@@ -728,7 +889,6 @@ export function SchedulesPanel({
   );
 
   // ── Week ────────────────────────────────────────────────────────────
-  const weekRows = runsPerHour(filtered, nowMinute);
   let busiest: { label: string; hour: number; count: number } | null = null;
   for (const row of weekRows) {
     row.hours.forEach((count, hour) => {
@@ -738,7 +898,7 @@ export function SchedulesPanel({
   const weekTotal = weekRows.reduce((sum, row) => sum + row.hours.reduce((a, b) => a + b, 0), 0);
   const pad = (value: number) => String(value).padStart(2, "0");
   const peak = busiest as { label: string; hour: number; count: number } | null;
-  const weekLabel = `${plural(weekTotal, "planned run")} over the next 7 days`
+  const weekLabel = `${plural(weekTotal, "planned run")} from now through ${weekRows.at(-1)?.label}`
     + (peak ? `, busiest ${peak.label} at ${pad(peak.hour)}:00 with ${plural(peak.count, "run")}` : "");
   const cell = Math.max(10, Math.min(26, Math.floor((weekWidth - 72 - 23 * 3) / 24)));
   const week = (
@@ -761,13 +921,13 @@ export function SchedulesPanel({
           </p>
         </>
       ) : (
-        <EmptyState inline illustration="timeline" title="Nothing runs in the next 7 days." testId="schedules-week-empty" />
+        <EmptyState inline illustration="timeline" title={`Nothing runs from now through ${weekRows.at(-1)?.label}.`} testId="schedules-week-empty" />
       )}
     </div>
   );
 
   // ── List ────────────────────────────────────────────────────────────
-  const listGroups = [...byAgent.entries()].sort((a, b) => nameOf(a[0]).localeCompare(nameOf(b[0])));
+  const listGroups = view === "list" ? groups : [];
   const list = (
     <div className="schedules__list" data-testid="schedules-list">
       {canCreate ? (
@@ -777,13 +937,14 @@ export function SchedulesPanel({
           </Button>
         </div>
       ) : null}
-      {listGroups.map(([identity, agentPlans]) => {
+      {listGroups.map(group => {
+        const { identity, plans: agentPlans } = group;
         const editing = editingOf(identity);
         return (
           <section key={identity} className="schedules__group" data-testid={`schedules-group:${identity}`} aria-label={`${nameOf(identity)}'s schedules`}>
             <div className="schedules__group-head">
               <AgentName id={identity} link avatar={22} />
-              <Count value={agentPlans.length} />
+              {countInGroup(group)}
               {editing.note ? <span className="schedules__group-note">{editing.note}</span> : null}
             </div>
             {agentPlans.map((plan) => renderRow(plan, editing))}
@@ -796,6 +957,7 @@ export function SchedulesPanel({
   function renderRow(plan: ScheduleRunPlan, editing: ConsoleScheduleEditing) {
     const { schedule } = plan;
     const id = schedule.scheduleId;
+    const key = scheduleKey(schedule.identity, id);
     const name = schedule.name || "Untitled schedule";
     const isPaused = schedule.phase !== "active";
     const working = busy !== null;
@@ -803,24 +965,7 @@ export function SchedulesPanel({
     const pauseReason = describeSchedulePause(schedule);
     const actions = editing.canChange ? (
       <span className="schedules__actions">
-        {confirmingDelete === id ? (
-          <>
-            <Button
-              size="sm"
-              variant="danger"
-              aria-label={`Confirm deleting ${name}`}
-              data-testid={`schedules-delete-confirm:${id}`}
-              disabled={working}
-              autoFocus
-              onClick={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
-            >
-              Confirm delete
-            </Button>
-            <Button size="sm" variant="ghost" data-testid={`schedules-delete-cancel:${id}`} onClick={() => setConfirmingDelete(null)}>
-              Keep
-            </Button>
-          </>
-        ) : (
+        {confirmingDelete !== key && (
           <>
             <Button size="sm" variant="ghost" aria-label={`Edit ${name}`} data-testid={`schedules-edit:${id}`} disabled={working} onClick={() => openEdit(schedule)}>
               Edit
@@ -842,11 +987,13 @@ export function SchedulesPanel({
                 Pause
               </Button>
             )}
-            <Button size="sm" variant="ghost" className="schedules__delete" aria-label={`Delete ${name}`} data-testid={`schedules-delete:${id}`} disabled={working} onClick={() => setConfirmingDelete(id)}>
-              Delete
-            </Button>
           </>
         )}
+        <ScheduleDelete
+          id={id} name={name} busy={working} confirming={confirmingDelete === key}
+          onChange={confirming => setConfirmingDelete(confirming ? key : null)}
+          onDelete={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
+        />
       </span>
     ) : undefined;
     return (
@@ -855,7 +1002,7 @@ export function SchedulesPanel({
         kind="rule"
         testId={`schedules-row:${id}`}
         dataAttributes={{ "data-phase": schedule.phase }}
-        className={confirmingDelete === id ? "is-confirming" : undefined}
+        className={confirmingDelete === key ? "is-confirming" : undefined}
         mark={<ScheduleKindMark kind={plan.kind} paused={isPaused} />}
         title={name}
         subtitle={
@@ -878,7 +1025,7 @@ export function SchedulesPanel({
           )
         }
         actions={actions}
-        selected={selectedKey === id}
+        selected={selectedKey === key}
         onActivate={() => openDetail(schedule)}
         activateLabel={`${name}, ${scheduleKindWords(plan.kind).toLowerCase()}, ${describeSchedulePhase(schedule.phase).toLowerCase()}`}
       />
@@ -907,7 +1054,23 @@ export function SchedulesPanel({
   let drawerNode: React.ReactNode = null;
   if (drawer?.kind === "form") {
     const form = drawer;
-    const agentChoice = !form.schedule && changeable.length > 1 ? (
+    const agentChoice = !form.schedule && changeable.length > 12 ? (
+      <div className="console-schedules__field">
+        Agent
+        <SearchPicker
+          noun="agent" label="Choose an agent" caption={nameOf(form.identity)}
+          value={form.identity} testId="schedule-form-agent" className="schedules__agent-choice"
+          choices={() => changeable.map(key => {
+            const agent = byIdentity.get(key);
+            const label = nameOf(key);
+            const group = agent?.group || agent?.labels?.console_group;
+            const search = [key, label, group, agent?.subgroup, agent?.agent_id, agent?.member_id].join(" ").toLowerCase();
+            return { key, label, detail: group ? `${group} · ${key}` : key, search };
+          })}
+          onChange={identity => patchForm({ identity, error: null })}
+        />
+      </div>
+    ) : !form.schedule && (changeable.length > 1 || (ownerMissing && canCreate)) ? (
       <label className="console-schedules__field">
         Agent
         <span className="cc-select">
@@ -917,6 +1080,7 @@ export function SchedulesPanel({
             value={form.identity}
             onChange={(event) => patchForm({ identity: event.target.value, error: null })}
           >
+            {ownerMissing && <option value={form.identity} disabled>Choose an agent</option>}
             {changeable.map((identity) => (
               <option key={identity} value={identity}>
                 {nameOf(identity)}
@@ -941,8 +1105,8 @@ export function SchedulesPanel({
           agentName={nameOf(form.identity)}
           schedule={form.schedule}
           draft={form.draft}
-          error={form.error}
-          busy={busy !== null}
+          error={blockedForm ?? form.error}
+          busy={busy !== null || Boolean(blockedForm)}
           saving={busy === "form"}
           onChange={(patch) => patchForm({ draft: { ...form.draft, ...patch }, error: null })}
           onToggleWeekday={(day) => patchForm({ draft: toggleDraftWeekday(form.draft, day), error: null })}
@@ -950,13 +1114,13 @@ export function SchedulesPanel({
           onCancel={closeForm}
           formatTime={formatTime}
           lead={agentChoice}
-          notice={takeoverInForm ? takeoverNotice : null}
+          notice={!blockedForm && takeoverInForm ? takeoverNotice : null}
           className="schedules__form"
         />
       </DetailDrawer>
     );
   } else if (drawer?.kind === "detail") {
-    const plan = planOf(drawer.scheduleId);
+    const plan = planOf(drawer.identity, drawer.scheduleId);
     if (plan) {
       const { schedule } = plan;
       const name = schedule.name || "Untitled schedule";
@@ -970,6 +1134,7 @@ export function SchedulesPanel({
           status={<StatusPill tone={isPaused ? "warn" : "ok"}>{describeSchedulePhase(schedule.phase)}</StatusPill>}
           subtitle={<>For <AgentName id={schedule.identity} link /></>}
           onClose={() => setDrawer(null)}
+          key={selectedKey}
           testId={`schedules-detail:${schedule.scheduleId}`}
           closeTestId="schedules-drawer-close"
           actions={
@@ -1074,6 +1239,14 @@ export function SchedulesPanel({
         testId="schedules-empty"
       />
     );
+  } else if (total > 0 && !filtered.length) {
+    main = (
+      <EmptyState
+        kind="filtered" illustration="search" title="No matching schedules"
+        action={<Button size="sm" onClick={clearFilters}>Clear filters</Button>}
+        testId="schedules-no-matches"
+      />
+    );
   } else {
     main = view === "week" ? week : view === "list" ? list : agenda;
   }
@@ -1082,6 +1255,21 @@ export function SchedulesPanel({
     <PanelShell className="schedules" testId="schedules-panel" density={density} showTechnicalIds={showIds}>
       {header}
       {total > 0 || firstLoad ? glance : null}
+      {total > 8 || query || phaseFilter !== "all" ? (
+        <FilterBar
+          className="schedules__search"
+          ariaLabel="Filter schedules"
+          search={{ label: "Search schedules", placeholder: "Schedule or agent", testId: "schedules-search", value: query,
+            onChange: value => { goToPage(0); setQuery(value); } }}
+          modified={phaseFilter !== "all"}
+          onClear={clearFilters}
+        >
+          {phaseFilter !== "all" ? <span className="schedules__filter-state">{phaseFilter === "paused" ? "Paused" : "Active"}</span> : null}
+          {pageInfo.total > 1 ? <RangePager label="schedules" range={pageInfo} onChange={goToPage} /> : (
+            <span className="record-pages__count" role="status">{plural(filtered.length, "schedule")}</span>
+          )}
+        </FilterBar>
+      ) : null}
       <div className="schedules__frame">
         <StatusRow
           mode="toast"
@@ -1097,10 +1285,10 @@ export function SchedulesPanel({
         ) : null}
         {takeover && !takeoverInForm ? takeoverNotice : null}
         <DrawerLayout
-          main={<div className="schedules__main">{main}</div>}
+          main={<div className="schedules__main" ref={mainRef}>{main}</div>}
           drawer={drawerNode}
           open={Boolean(drawerNode)}
-          onClose={() => setDrawer(null)}
+          onClose={drawer?.kind === "form" ? closeForm : () => setDrawer(null)}
           persistKey="schedules"
           backLabel="All schedules"
           backTestId="schedules-drawer-back"

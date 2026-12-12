@@ -8648,12 +8648,9 @@ fn ensure_cli_interactive_oauth_config(
             let route_provider = route.provider();
             let default_model = match route {
                 meerkat_copilot::CopilotProviderRoute::Gemini => Some(COPILOT_GEMINI_SAMPLE_MODEL),
-                // The route's own default where the model catalog states
-                // one for its backend kind, else the provider's.
                 meerkat_copilot::CopilotProviderRoute::OpenAi
                 | meerkat_copilot::CopilotProviderRoute::Anthropic => {
-                    meerkat_models::route_default_model(route_provider, route.backend_kind())
-                        .or_else(|| meerkat_models::default_model(route_provider))
+                    meerkat_models::default_model(route_provider)
                 }
             };
             if !section.backend.contains_key(route_id) {

@@ -206,23 +206,37 @@
    The strip also stands above a listed gateway's sign-in state, outside the
    console's own root, so it reads the theme's tokens and not the shell's
    short names. */
-.meta-gateway-strip {
+.meta-gateway-nav {
+  container: gateways / inline-size;
   display: flex;
   align-items: center;
-  gap: 6px;
   flex: none;
-  padding: 6px 14px;
+  min-width: 0;
+  padding: 0 8px;
   background: var(--_cc-surface-card);
   color: var(--_cc-foreground);
   border-bottom: 1px solid var(--_cc-border-soft);
   font-size: 12px;
+}
+.meta-gateway-strip {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  gap: 4px;
+  padding: 5px 0;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
 }
 .meta-gateway-strip__entry {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
+  flex: none;
+  min-width: 0;
+  max-width: min(100%, 326px);
   gap: 8px;
   padding: 4px 10px;
+  min-height: 30px;
   background: none;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -231,13 +245,64 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.meta-gateway-strip__entry:hover { border-color: var(--_cc-border-soft); }
+.meta-gateway-strip__entry:hover {
+  border-color: var(--_cc-border-soft);
+  background: var(--_cc-surface-hover);
+}
 .meta-gateway-strip__entry[aria-current="true"] {
   background: var(--_cc-surface-canvas);
   border-color: var(--_cc-border-strong);
   font-weight: 600;
 }
-.meta-gateway-strip__state { color: var(--_cc-foreground-muted); font-weight: 400; }
+.meta-gateway-strip__entry:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -2px;
+}
+.meta-gateway-strip__name, .meta-gateway-strip__state {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.meta-gateway-strip__name { max-width: 232px; }
+.meta-gateway-strip__state {
+  flex: none;
+  max-width: 55%;
+  color: var(--_cc-foreground-muted);
+  font-weight: 400;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.meta-gateway-nav .meta-gateway-strip__find {
+  flex: none;
+  gap: 6px;
+  min-height: 30px;
+  margin-left: 8px;
+  padding: 0 8px;
+}
+@container gateways (width < 560px) {
+  .meta-gateway-nav .meta-gateway-strip.cc-overflow-strip {
+    -webkit-mask-image: none;
+    mask-image: none;
+    scroll-padding-inline: 0;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+  }
+  .meta-gateway-strip__entry {
+    flex-basis: 100%;
+    max-width: 100%;
+    justify-content: space-between;
+    padding-inline: 8px;
+    scroll-snap-align: start;
+  }
+  .meta-gateway-strip__name { max-width: 100%; }
+}
+@container gateways (width < 300px) {
+  .meta-gateway-strip__find .cc-search-picker__caption { display: none; }
+  .meta-gateway-nav .meta-gateway-strip__find { width: 36px; }
+}
+@media (pointer: coarse) {
+  .meta-gateway-strip__entry, .meta-gateway-nav .meta-gateway-strip__find { min-height: 36px; }
+}
 
 /* A listed gateway that asks for a sign-in, refuses the page, cannot be read
    or has not answered yet: the strip stays above the state, so the person
@@ -290,9 +355,31 @@
 }
 .console-start__loading { display: flex; align-items: center; gap: 10px; }
 .console-start > *, .console-sign-in > * { max-width: 100%; overflow-wrap: anywhere; flex: none; }
-.console-sign-in__title { margin: 0; font-size: 18px; font-weight: 600; }
-.console-sign-in__text { margin: 0; max-width: 32rem; color: var(--_cc-foreground-muted); }
-.console-sign-in__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.console-sign-in__origin {
+  margin: 0;
+  max-width: min(100%, 30rem);
+  font: 12px/1.5 var(--_cc-font-mono, ui-monospace, monospace);
+  color: var(--_cc-foreground-muted);
+}
+.console-sign-in__title {
+  margin: 0;
+  max-width: min(100%, 34rem);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+.console-sign-in__text { margin: 0; max-width: min(100%, 28rem); text-wrap: pretty; color: var(--_cc-foreground-muted); }
+.console-sign-in__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 6px; }
+.console-sign-in__actions .cc-btn {
+  height: auto;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 6px 12px;
+  font-size: 13px;
+  line-height: 1.3;
+  white-space: normal;
+}
 .console-start__details {
   max-width: min(100%, 32rem);
   font-size: var(--_cc-panel-fs-meta);

@@ -96,6 +96,38 @@ describe("the gateway strip", () => {
     expect(screen.getByTestId("console-gateway-east").getAttribute("aria-label")).toBeNull();
   });
 
+  it("roves the full list without switching and searches same-prefix names by address and state", () => {
+    const onShow = vi.fn();
+    const gateways = Array.from({ length: 16 }, (_, index) => ({
+      id: `region-${index}`,
+      name: `Regional operations and planning team ${index}`,
+      baseUrl: `https://site${index}.example.test`,
+    }));
+    render(<GatewayStrip
+      homeName="Home operations" gateways={gateways} states={{ "region-15": { kind: "sign_in" } }}
+      shownId="region-9" onShow={onShow}
+    />);
+    const selected = screen.getByTestId("console-gateway-region-9");
+    const last = screen.getByTestId("console-gateway-region-15");
+    const home = screen.getByTestId("console-gateway-home");
+    fireEvent.keyDown(selected, { key: "End" });
+    expect(document.activeElement).toBe(last);
+    expect(last.tabIndex).toBe(0);
+    expect(selected.tabIndex).toBe(-1);
+    fireEvent.keyDown(last, { key: "ArrowRight" });
+    expect(document.activeElement).toBe(home);
+    fireEvent.keyDown(home, { key: "ArrowLeft", altKey: true });
+    expect(document.activeElement).toBe(home);
+    expect(selected.getAttribute("aria-current")).toBe("true");
+    expect(onShow).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Find gateway" }));
+    const search = screen.getByRole("combobox", { name: "Search gateways" });
+    fireEvent.change(search, { target: { value: "site15 SIGN" } });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onShow.mock.calls).toEqual([["region-15"]]);
+  });
+
   it("asks for the gateway a person chooses: a listed one by its id, the page's own by null", () => {
     const onShow = vi.fn();
     render(<GatewayStrip homeName="Home operations" gateways={[EAST, WEST]} states={{}} shownId="east" onShow={onShow} />);

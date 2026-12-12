@@ -16,7 +16,7 @@ interface Choice {
 }
 
 interface Props {
-  noun: "agent" | "group";
+  noun: "agent" | "group" | "gateway";
   label: string;
   caption: string;
   /** Omit for a finder that opens a result without filtering. */
@@ -117,13 +117,13 @@ function Choices({ choices, reset, noun, value, onChange }: Props) {
   return (
     <>
       <SearchField
-        label={`Search ${noun}s`} placeholder={noun === "agent" ? "Search by name, group or ID" : "Search groups"} autoComplete="off"
+        label={`Search ${noun}s`} placeholder={noun === "agent" ? "Search by name, group or ID" : `Search ${noun}s`} autoComplete="off"
         value={query} onChange={text => { setQuery(text); setHighlighted(null); }}
         role="combobox" aria-autocomplete="list" aria-expanded={true}
         aria-controls={listId} aria-activedescendant={matches.length ? `${listId}-${index}` : undefined}
         onKeyDown={keyDown}
       />
-      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-label={noun === "agent" ? "Agents" : "Groups"}>
+      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
         <VirtualRows items={matches} estimate={estimate} density="picker" scrollRef={scroll} apiRef={api} overscanPx={180}>
           {({ start, end, padTop, padBottom, measureRef }) => (
             <>

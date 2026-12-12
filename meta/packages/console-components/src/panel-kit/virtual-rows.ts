@@ -56,6 +56,7 @@ export function VirtualRows<T extends { key: string }>({
   const [version, setVersion] = React.useState(0);
   const [viewport, setViewport] = React.useState({ top: 0, height: 0, width: 0 });
   const atEnd = React.useRef(false);
+  const jump = React.useRef<{ index: number; key: string; top: number; align: "start" | "center" } | null>(null);
 
   React.useEffect(() => {
     const scroller = scrollRef.current;
@@ -79,6 +80,7 @@ export function VirtualRows<T extends { key: string }>({
     const onScroll = () => {
       // ResizeObserver also fires while the estimates settle. Only a
       // scroll can change which edge the reader chose.
+      if (jump.current && Math.abs(scroller.scrollTop - jump.current.top) > 1) jump.current = null;
       atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
       read();
     };
@@ -102,7 +104,7 @@ export function VirtualRows<T extends { key: string }>({
       for (const entry of entries) {
         const element = entry.target as HTMLElement;
         const key = element.dataset.virtualKey;
-        if (!key || elements.current.get(key) !== element) continue;
+        if (key === undefined || elements.current.get(key) !== element) continue;
         const height = entry.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
         if (height > 0 && heights.get(key) !== height) {
           heights.set(key, height);
@@ -155,25 +157,39 @@ export function VirtualRows<T extends { key: string }>({
   const count = items.length;
   const total = offsets[count];
 
-  // When End takes the reader to unmeasured rows, keep the last row
-  // visible as their estimates are replaced with actual heights.
+  // Jumping into unmeasured, wrapped rows first uses estimated offsets. Keep
+  // the chosen row aligned as those estimates settle, until the reader
+  // scrolls or a different item takes its place.
+  const scrollToIndex = React.useCallback<VirtualRowsApi["scrollToIndex"]>((index, align = "start") => {
+    const scroller = scrollRef.current;
+    if (!scroller || !count) return;
+    const i = Math.max(0, Math.min(count - 1, index));
+    const height = offsets[i + 1] - offsets[i];
+    const top = offsets[i] + listOffset(scroller, listRef?.current);
+    const target = align === "center" ? top - Math.max(0, (scroller.clientHeight - height) / 2) : top;
+    scroller.scrollTop = Math.max(0, target);
+    jump.current = { index: i, key: items[i].key, align, top: scroller.scrollTop };
+    atEnd.current = false;
+  }, [count, offsets, items, scrollRef, listRef]);
+
   React.useLayoutEffect(() => {
     const scroller = scrollRef.current;
-    if (atEnd.current && scroller && scroller.scrollTop > 0) scroller.scrollTop = scroller.scrollHeight;
-  }, [total, scrollRef]);
+    const target = jump.current;
+    if (target && scroller) {
+      if (target.key !== items[target.index]?.key || Math.abs(scroller.scrollTop - target.top) > 1) {
+        jump.current = null;
+      } else {
+        scrollToIndex(target.index, target.align);
+      }
+    } else if (atEnd.current && scroller && scroller.scrollTop > 0) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [scrollToIndex, items, scrollRef, viewport.height]);
 
   React.useImperativeHandle(apiRef, () => ({
     indexAt: offset => firstAfter(offsets, Math.max(0, offset)),
-    scrollToIndex(index, align = "start") {
-      const scroller = scrollRef.current;
-      if (!scroller || !count) return;
-      const clamped = Math.max(0, Math.min(count - 1, index));
-      const height = offsets[clamped + 1] - offsets[clamped];
-      const top = offsets[clamped] + listOffset(scroller, listRef?.current);
-      const target = align === "center" ? top - Math.max(0, (scroller.clientHeight - height) / 2) : top;
-      scroller.scrollTop = Math.max(0, target);
-    },
-  }), [count, offsets, scrollRef, listRef]);
+    scrollToIndex,
+  }), [offsets, scrollToIndex]);
 
   const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
   const start = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;

@@ -239,13 +239,27 @@ async function runListedGatewaysOnePage() {
       await page.getByTestId("console-gateway-strip").waitFor();
       await eventually(async () => (await stripState("east")) === "unreachable", "the strip says EAST cannot be read");
       assert.equal((await strip()).find((entry) => entry.id === "console-gateway-east").says, "Cannot be read");
-      await page.getByTestId("console-gateway-east").click();
+      await page.setViewportSize({ width: 320, height: 550 });
+      await page.getByTestId("console-gateway-home").press("End");
+      assert(await page.getByTestId("console-gateway-west").evaluate(node => document.activeElement === node));
+      assert.equal(await page.getByTestId("console-gateway-home").getAttribute("aria-current"), "true");
+      await page.getByRole("button", { name: "Find gateway" }).click();
+      const search = page.getByRole("combobox", { name: "Search gateways" });
+      await search.fill("east");
+      await search.press("Enter");
       const unread = page.getByTestId("console-gateway-unread");
       await unread.waitFor();
       assert.ok((await unread.innerText()).includes("East operations cannot be read from this console"));
       assert.equal(await page.getByTestId("console-gateway-open").getAttribute("href"), `${fronts.east.origin}/console`);
       assert.equal(await page.getByTestId("meerkat-console").count(), 0, "nothing of a console is shown");
       assert.equal(await page.getByTestId("console-gateway-east").getAttribute("aria-current"), "true", "the strip stays above the state");
+      assert(await page.getByTestId("console-gateway-east").evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        const strip = node.parentElement.getBoundingClientRect();
+        return document.activeElement === node && rect.left >= strip.left - 1 && rect.right <= strip.right + 1;
+      }), "the chosen gateway stays visible and focused across loading and the change of console");
+      assert(await unread.evaluate(node => node.scrollWidth <= node.clientWidth));
+      await page.setViewportSize({ width: 1500, height: 1000 });
       await shot("2-east-cannot-be-read");
     } finally {
       fronts.east.answersUnsignedItself(false);

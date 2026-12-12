@@ -53297,6 +53297,7 @@ function VirtualRows({
   const [version2, setVersion] = import_react49.default.useState(0);
   const [viewport, setViewport] = import_react49.default.useState({ top: 0, height: 0, width: 0 });
   const atEnd = import_react49.default.useRef(false);
+  const jump = import_react49.default.useRef(null);
   import_react49.default.useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
@@ -53315,6 +53316,7 @@ function VirtualRows({
       setViewport({ top: top2, height, width });
     };
     const onScroll = () => {
+      if (jump.current && Math.abs(scroller.scrollTop - jump.current.top) > 1) jump.current = null;
       atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
       read();
     };
@@ -53336,7 +53338,7 @@ function VirtualRows({
       for (const entry of entries) {
         const element2 = entry.target;
         const key = element2.dataset.virtualKey;
-        if (!key || elements.current.get(key) !== element2) continue;
+        if (key === void 0 || elements.current.get(key) !== element2) continue;
         const height = entry.borderBoxSize?.[0]?.blockSize ?? element2.getBoundingClientRect().height;
         if (height > 0 && heights.get(key) !== height) {
           heights.set(key, height);
@@ -53384,22 +53386,34 @@ function VirtualRows({
   }, [items, heights, estimate2, version2]);
   const count3 = items.length;
   const total = offsets[count3];
+  const scrollToIndex = import_react49.default.useCallback((index3, align = "start") => {
+    const scroller = scrollRef.current;
+    if (!scroller || !count3) return;
+    const i2 = Math.max(0, Math.min(count3 - 1, index3));
+    const height = offsets[i2 + 1] - offsets[i2];
+    const top2 = offsets[i2] + listOffset(scroller, listRef?.current);
+    const target = align === "center" ? top2 - Math.max(0, (scroller.clientHeight - height) / 2) : top2;
+    scroller.scrollTop = Math.max(0, target);
+    jump.current = { index: i2, key: items[i2].key, align, top: scroller.scrollTop };
+    atEnd.current = false;
+  }, [count3, offsets, items, scrollRef, listRef]);
   import_react49.default.useLayoutEffect(() => {
     const scroller = scrollRef.current;
-    if (atEnd.current && scroller && scroller.scrollTop > 0) scroller.scrollTop = scroller.scrollHeight;
-  }, [total, scrollRef]);
+    const target = jump.current;
+    if (target && scroller) {
+      if (target.key !== items[target.index]?.key || Math.abs(scroller.scrollTop - target.top) > 1) {
+        jump.current = null;
+      } else {
+        scrollToIndex(target.index, target.align);
+      }
+    } else if (atEnd.current && scroller && scroller.scrollTop > 0) {
+      scroller.scrollTop = scroller.scrollHeight;
+    }
+  }, [scrollToIndex, items, scrollRef, viewport.height]);
   import_react49.default.useImperativeHandle(apiRef, () => ({
     indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
-    scrollToIndex(index3, align = "start") {
-      const scroller = scrollRef.current;
-      if (!scroller || !count3) return;
-      const clamped = Math.max(0, Math.min(count3 - 1, index3));
-      const height = offsets[clamped + 1] - offsets[clamped];
-      const top2 = offsets[clamped] + listOffset(scroller, listRef?.current);
-      const target = align === "center" ? top2 - Math.max(0, (scroller.clientHeight - height) / 2) : top2;
-      scroller.scrollTop = Math.max(0, target);
-    }
-  }), [count3, offsets, scrollRef, listRef]);
+    scrollToIndex
+  }), [offsets, scrollToIndex]);
   const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
   const start2 = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
   const end = viewport.height > 0 ? Math.min(count3, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1) : Math.min(count3, initialRows);
@@ -53516,7 +53530,7 @@ function Choices({ choices, reset, noun, value, onChange }) {
       SearchField,
       {
         label: "Search ".concat(noun, "s"),
-        placeholder: noun === "agent" ? "Search by name, group or ID" : "Search groups",
+        placeholder: noun === "agent" ? "Search by name, group or ID" : "Search ".concat(noun, "s"),
         autoComplete: "off",
         value: query,
         onChange: (text18) => {
@@ -53531,7 +53545,7 @@ function Choices({ choices, reset, noun, value, onChange }) {
         onKeyDown: keyDown
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-label": noun === "agent" ? "Agents" : "Groups", children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime77.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(import_jsx_runtime77.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime77.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
       matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime77.jsxs)(
         "div",
@@ -67578,7 +67592,7 @@ function framesAfterIdleWatermark(frames, watermark) {
 }
 
 // src/ConsoleApp.tsx
-var import_react124 = __toESM(require("react"));
+var import_react125 = __toESM(require("react"));
 
 // src/lib/panel-runtime.ts
 var SHARED_CONSOLE_RUNTIME_ID = "console-aggregator";
@@ -69801,6 +69815,7 @@ function useListedGatewayStates(gateways, shownId) {
 }
 
 // src/panels/GatewayStrip.tsx
+var import_react64 = __toESM(require("react"));
 var import_jsx_runtime92 = require("react/jsx-runtime");
 function listedGatewayStateWords(state) {
   switch (state?.kind) {
@@ -69816,49 +69831,123 @@ function listedGatewayStateWords(state) {
       return "";
   }
 }
-function GatewayStrip({ homeName, gateways, states, shownId, onShow }) {
+function GatewayStrip({ homeName, gateways, states, shownId, onShow, focusOnSwitch }) {
+  const [focused, setFocused] = import_react64.default.useState();
+  const current = shownId ?? "";
+  const tabStop = focused && !gateways.some((gateway) => gateway.id === focused) ? current : focused ?? current;
+  const strip = useOverflowStrip(gateways.length, tabStop, 'button[tabindex="0"]');
+  const choices = import_react64.default.useCallback(() => [
+    { key: "", label: homeName, detail: "Home gateway", search: "".concat(homeName, " home").toLowerCase() },
+    ...gateways.map(({ id, name: name2, baseUrl }) => {
+      const status = id === shownId ? "Current gateway" : listedGatewayStateWords(states[id]);
+      const detail = status ? "".concat(baseUrl, " \xB7 ").concat(status) : baseUrl;
+      return { key: id, label: name2, detail, search: "".concat(name2, " ").concat(id, " ").concat(detail).toLowerCase() };
+    })
+  ], [homeName, gateways, states, shownId]);
+  import_react64.default.useLayoutEffect(() => {
+    const list5 = strip.ref.current;
+    if (list5 && focusOnSwitch?.current && list5.ownerDocument.activeElement === list5.ownerDocument.body) {
+      list5.querySelector('[aria-current="true"]')?.focus({ preventScroll: true });
+    }
+  }, [current, strip.ref, focusOnSwitch]);
   if (gateways.length === 0) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("nav", { className: "meta-gateway-strip", "aria-label": "Gateways", "data-testid": "console-gateway-strip", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
+  const show = (key) => {
+    if (focusOnSwitch) focusOnSwitch.current = key !== current;
+    onShow(key || null);
+  };
+  const move = (event) => {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
+    const entries = Array.from(event.currentTarget.querySelectorAll("button"));
+    const index3 = entries.indexOf(event.target);
+    if (index3 < 0) return;
+    let next;
+    switch (event.key) {
+      case "ArrowLeft":
+        next = (index3 + entries.length - 1) % entries.length;
+        break;
+      case "ArrowRight":
+        next = (index3 + 1) % entries.length;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = entries.length - 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    entries[next].focus({ preventScroll: true });
+  };
+  const entry = (key, name2, url2) => {
+    const shown = key === current;
+    const state = states[key];
+    const words3 = !key || shown ? "" : listedGatewayStateWords(state);
+    return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
       "button",
       {
         type: "button",
         className: "meta-gateway-strip__entry",
-        "aria-current": shownId === null ? "true" : void 0,
-        "data-testid": "console-gateway-home",
-        onClick: () => onShow(null),
-        children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: homeName })
+        "aria-current": shown ? "true" : void 0,
+        "aria-label": words3 ? "".concat(name2, ", ").concat(words3) : void 0,
+        tabIndex: tabStop === key ? 0 : -1,
+        "data-testid": "console-gateway-".concat(key || "home"),
+        "data-state": !key ? void 0 : shown ? "shown" : state?.kind ?? "loading",
+        title: url2 ?? name2,
+        onFocus: () => setFocused(key),
+        onClick: () => show(key),
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(NumberedName, { children: name2 }) }),
+          words3 && /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__state", children: words3 })
+        ]
+      },
+      key
+    );
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)("nav", { className: "meta-gateway-nav", "aria-label": "Gateways", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
+      "div",
+      {
+        ...strip,
+        className: "meta-gateway-strip cc-overflow-strip",
+        "data-testid": "console-gateway-strip",
+        role: "toolbar",
+        "aria-label": "Switch gateway",
+        onKeyDown: move,
+        onBlur: (event) => {
+          const NodeType = event.currentTarget.ownerDocument.defaultView?.Node;
+          if (!NodeType || !(event.relatedTarget instanceof NodeType) || !event.currentTarget.contains(event.relatedTarget)) {
+            setFocused(void 0);
+            if (focusOnSwitch) focusOnSwitch.current = false;
+          }
+        },
+        children: [
+          entry("", homeName),
+          gateways.map(({ id, name: name2, baseUrl }) => entry(id, name2, baseUrl))
+        ]
       }
     ),
-    gateways.map((gateway) => {
-      const shown = shownId === gateway.id;
-      const state = states[gateway.id];
-      const words3 = shown ? "" : listedGatewayStateWords(state);
-      const heard = words3 ? "".concat(gateway.name, ", ").concat(words3) : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime92.jsxs)(
-        "button",
-        {
-          type: "button",
-          className: "meta-gateway-strip__entry",
-          "aria-current": shown ? "true" : void 0,
-          "aria-label": heard,
-          "data-testid": "console-gateway-".concat(gateway.id),
-          "data-state": shown ? "shown" : state?.kind ?? "loading",
-          title: gateway.baseUrl,
-          onClick: () => onShow(gateway.id),
-          children: [
-            /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__name", children: gateway.name }),
-            words3 ? /* @__PURE__ */ (0, import_jsx_runtime92.jsx)("span", { className: "meta-gateway-strip__state", children: words3 }) : null
-          ]
-        },
-        gateway.id
-      );
-    })
+    /* @__PURE__ */ (0, import_jsx_runtime92.jsx)(
+      SearchPicker,
+      {
+        noun: "gateway",
+        label: "Find gateway",
+        caption: "Find gateway",
+        searchIcon: true,
+        value: current,
+        choices,
+        onChange: show,
+        className: "meta-gateway-strip__find",
+        testId: "console-gateway-find"
+      }
+    )
   ] });
 }
 
 // src/lib/preference-scope.ts
-var import_react64 = __toESM(require("react"));
+var import_react65 = __toESM(require("react"));
 var LAST_PREFERENCE_SCOPE_KEY = "meta-console-preference-scope:v1";
 var scopedPreferenceKey = (name2, scope) => "".concat(name2, ":").concat(scope);
 function lastPreferenceScope(storage2) {
@@ -69913,13 +70002,13 @@ function browserPreferenceStorage() {
   }
 }
 function useBrowserPreference(name2, scope) {
-  const [state, setState] = import_react64.default.useState(() => ({ scope, value: readPreference(browserPreferenceStorage(), name2, scope) }));
+  const [state, setState] = import_react65.default.useState(() => ({ scope, value: readPreference(browserPreferenceStorage(), name2, scope) }));
   let value = state.value;
   if (state.scope !== scope) {
     value = readPreference(browserPreferenceStorage(), name2, scope);
     setState({ scope, value });
   }
-  const choose = import_react64.default.useCallback((next) => {
+  const choose = import_react65.default.useCallback((next) => {
     writePreference(browserPreferenceStorage(), name2, scope, next);
     setState({ scope, value: next });
   }, [name2, scope]);
@@ -71310,12 +71399,12 @@ function topologyWiringRoles(capabilities) {
 }
 
 // src/panels/ConsoleNotices.tsx
-var import_react65 = __toESM(require("react"));
+var import_react66 = __toESM(require("react"));
 var import_jsx_runtime93 = require("react/jsx-runtime");
 function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
-  const stack = import_react65.default.useRef(null);
-  const previous3 = import_react65.default.useRef(null);
-  import_react65.default.useLayoutEffect(() => {
+  const stack = import_react66.default.useRef(null);
+  const previous3 = import_react66.default.useRef(null);
+  import_react66.default.useLayoutEffect(() => {
     if (error48 && stack.current) stack.current.scrollTop = 0;
   }, [error48]);
   if (!error48 && !update && !panelErrors.length) return null;
@@ -71359,7 +71448,7 @@ function ConsoleNotices({ error: error48, panelErrors, update, dismiss }) {
 }
 
 // src/panels/workbench-layout.tsx
-var import_react66 = __toESM(require("react"));
+var import_react67 = __toESM(require("react"));
 
 // src/lib/pane-resize.ts
 function findPaneResizeRoot(handle2) {
@@ -71377,13 +71466,13 @@ function layoutFor(width) {
 function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
   const [sidebar, setSidebar] = useBrowserPreference("meta-console-sidebar-collapsed", scope);
   const [rail, setRail] = useBrowserPreference("meta-console-rail-collapsed", scope);
-  const [layout, setLayout] = import_react66.default.useState(() => layoutFor(
+  const [layout, setLayout] = import_react67.default.useState(() => layoutFor(
     typeof document === "undefined" ? 1280 : document.documentElement.clientWidth || 1280
   ));
-  const [drawer, setDrawer] = import_react66.default.useState(null);
-  const shell = import_react66.default.useRef(null);
-  const observer = import_react66.default.useRef(null);
-  const attach = import_react66.default.useCallback((node2) => {
+  const [drawer, setDrawer] = import_react67.default.useState(null);
+  const shell = import_react67.default.useRef(null);
+  const observer = import_react67.default.useRef(null);
+  const attach = import_react67.default.useCallback((node2) => {
     observer.current?.disconnect();
     shell.current = node2;
     if (!node2) return;
@@ -71396,32 +71485,32 @@ function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
       observer.current.observe(node2);
     }
   }, []);
-  import_react66.default.useLayoutEffect(() => setDrawer(null), [layout, scope, railVisible]);
+  import_react67.default.useLayoutEffect(() => setDrawer(null), [layout, scope, railVisible]);
   const sidebarCollapsed = layout === "phone" ? drawer !== "sidebar" : sidebar == null ? sidebarDefault : sidebar === "1";
   const railCollapsed = layout !== "desktop" ? drawer !== "rail" : rail == null ? railDefault : rail === "1";
-  const toggleSidebar = import_react66.default.useCallback(() => {
+  const toggleSidebar = import_react67.default.useCallback(() => {
     if (layout === "phone") setDrawer((current) => current === "sidebar" ? null : "sidebar");
     else {
       setDrawer(null);
       setSidebar(sidebarCollapsed ? "0" : "1");
     }
   }, [layout, setSidebar, sidebarCollapsed]);
-  const toggleRail = import_react66.default.useCallback(() => {
+  const toggleRail = import_react67.default.useCallback(() => {
     if (layout !== "desktop") setDrawer((current) => current === "rail" ? null : "rail");
     else setRail(railCollapsed ? "0" : "1");
   }, [layout, setRail, railCollapsed]);
-  const dismiss = import_react66.default.useCallback(() => {
+  const dismiss = import_react67.default.useCallback(() => {
     if (!drawer) return;
     setDrawer(null);
     const toggle = drawer === "sidebar" ? ".meta-topbar__toggle--left" : ".meta-topbar__toggle--right";
     shell.current?.parentElement?.querySelector(toggle)?.focus({ preventScroll: true });
   }, [drawer]);
-  const navigate = import_react66.default.useCallback(() => {
+  const navigate = import_react67.default.useCallback(() => {
     if (!drawer) return;
     setDrawer(null);
     requestAnimationFrame(() => shell.current?.querySelector(".main")?.focus({ preventScroll: true }));
   }, [drawer]);
-  import_react66.default.useLayoutEffect(() => {
+  import_react67.default.useLayoutEffect(() => {
     if (!drawer) return;
     const pane = shell.current?.querySelector("." + drawer);
     pane?.focus({ preventScroll: true });
@@ -71442,11 +71531,11 @@ var sizing = {
 function PaneResizer({ side, scope }) {
   const { initial, min, max, property, label: label2 } = sizing[side];
   const [saved, choose] = useBrowserPreference("meta-console-" + side + "-width", scope);
-  const handle2 = import_react66.default.useRef(null);
-  const [limit, setLimit] = import_react66.default.useState(max);
+  const handle2 = import_react67.default.useRef(null);
+  const [limit, setLimit] = import_react67.default.useState(max);
   const clamp = (n2) => Math.round(Math.max(min, Math.min(n2, limit)));
   const value = clamp(Number(saved) || initial);
-  import_react66.default.useLayoutEffect(() => {
+  import_react67.default.useLayoutEffect(() => {
     const node2 = handle2.current;
     const root4 = node2 && findPaneResizeRoot(node2);
     if (!root4 || typeof ResizeObserver === "undefined") return;
@@ -71457,7 +71546,7 @@ function PaneResizer({ side, scope }) {
     observer.observe(root4);
     return () => observer.disconnect();
   }, [side, min, max]);
-  import_react66.default.useLayoutEffect(() => {
+  import_react67.default.useLayoutEffect(() => {
     const root4 = handle2.current && findPaneResizeRoot(handle2.current);
     if (!root4) return;
     root4.style.setProperty(property, value + "px");
@@ -72597,7 +72686,7 @@ function resetIdentityLogCore(log) {
 }
 
 // src/panels/TimelinePanel.tsx
-var import_react71 = __toESM(require("react"));
+var import_react72 = __toESM(require("react"));
 
 // src/lib/memory-event-words.ts
 function text15(data, key) {
@@ -73795,7 +73884,7 @@ function frameSentence(classified, nameOf) {
 }
 
 // src/lib/activity-ledger.ts
-var import_react67 = __toESM(require("react"));
+var import_react68 = __toESM(require("react"));
 var LEDGER_WINDOW_MS = 24 * 60 * 60 * 1e3;
 var LEDGER_BUCKET_MS = 6e4;
 var MAX_BUCKETS = LEDGER_WINDOW_MS / LEDGER_BUCKET_MS;
@@ -74623,22 +74712,22 @@ function createActivityLedger(options = {}) {
   return new Ledger(options);
 }
 var EMPTY_LEDGER = createActivityLedger({ notifyMs: 0 });
-var ActivityLedgerContext = import_react67.default.createContext(EMPTY_LEDGER);
+var ActivityLedgerContext = import_react68.default.createContext(EMPTY_LEDGER);
 function ActivityLedgerProvider({ ledger, children }) {
-  return import_react67.default.createElement(ActivityLedgerContext.Provider, { value: ledger }, children);
+  return import_react68.default.createElement(ActivityLedgerContext.Provider, { value: ledger }, children);
 }
 function useActivityLedger(options = {}) {
-  const source = import_react67.default.useContext(ActivityLedgerContext);
+  const source = import_react68.default.useContext(ActivityLedgerContext);
   const ledger = options.paused ? EMPTY_LEDGER : source;
-  const version2 = import_react67.default.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
-  const [nowMs, setNowMs] = import_react67.default.useState(() => Date.now());
+  const version2 = import_react68.default.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
+  const [nowMs, setNowMs] = import_react68.default.useState(() => Date.now());
   const tickMs = options.paused ? void 0 : options.tickMs;
-  import_react67.default.useEffect(() => {
+  import_react68.default.useEffect(() => {
     if (!tickMs || tickMs <= 0) return void 0;
     const timer3 = setInterval(() => setNowMs(Date.now()), tickMs);
     return () => clearInterval(timer3);
   }, [tickMs]);
-  return import_react67.default.useMemo(() => ({
+  return import_react68.default.useMemo(() => ({
     version: version2,
     nowMs: Math.max(nowMs, Date.now()),
     identities: () => ledger.identities(),
@@ -74653,7 +74742,7 @@ function useActivityLedger(options = {}) {
 }
 
 // ../packages/console-components/src/viz/charts/swimlanes.tsx
-var import_react68 = require("react");
+var import_react69 = require("react");
 
 // ../packages/console-components/src/viz/charts/swimlane-layout.ts
 var MESSAGES = "__messages";
@@ -74729,9 +74818,9 @@ var AXIS_H = 20;
 var HIT_PX2 = 6;
 var NO_ITEMS = [];
 function useElementWidth(fallback) {
-  const ref = (0, import_react68.useRef)(null);
-  const [width, setWidth] = (0, import_react68.useState)(fallback);
-  (0, import_react68.useEffect)(() => {
+  const ref = (0, import_react69.useRef)(null);
+  const [width, setWidth] = (0, import_react69.useState)(fallback);
+  (0, import_react69.useEffect)(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const read = () => {
@@ -74782,15 +74871,15 @@ function Swimlanes({
   testId
 }) {
   const [rootRef, measured2] = useElementWidth(defaultWidth);
-  const svgRef = (0, import_react68.useRef)(null);
-  const [active, setActive] = (0, import_react68.useState)(null);
-  const [focusId, setFocusId] = (0, import_react68.useState)(null);
+  const svgRef = (0, import_react69.useRef)(null);
+  const [active, setActive] = (0, import_react69.useState)(null);
+  const [focusId, setFocusId] = (0, import_react69.useState)(null);
   const tid = (part2, id) => testIdPrefix ? "".concat(testIdPrefix, "-").concat(part2).concat(id === void 0 ? "" : ":".concat(id)) : void 0;
   const labelWidth = preferredWidth === "auto" ? Math.min(196, Math.max(104, Math.floor(measured2 * 0.26)), Math.max(124, 38 + 7 * Math.max(0, ...lanes.map((lane) => typeof lane.label === "string" ? lane.label.length : 16)))) : preferredWidth;
   const plotW = Math.max(100, measured2 - labelWidth);
   const messageRow = links.length > Math.max(8, plotW / 34) || links.some((link3) => link3.from === link3.to);
   const showProblems = Boolean(problems && problems.length > 0);
-  const rows2 = (0, import_react68.useMemo)(() => {
+  const rows2 = (0, import_react69.useMemo)(() => {
     const list5 = [];
     if (showProblems) list5.push({ id: PROBLEMS, lane: null });
     if (messageRow) list5.push({ id: MESSAGES, lane: null });
@@ -74798,7 +74887,7 @@ function Swimlanes({
     return list5;
   }, [lanes, showProblems, messageRow]);
   const problemsH = Math.round(laneHeight * 0.8);
-  const rowTop = (0, import_react68.useMemo)(() => {
+  const rowTop = (0, import_react69.useMemo)(() => {
     const tops = /* @__PURE__ */ new Map();
     let y4 = AXIS_H;
     for (const row of rows2) {
@@ -74809,13 +74898,13 @@ function Swimlanes({
   }, [rows2, laneHeight, problemsH]);
   const height = AXIS_H + rows2.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
-  const scale = (0, import_react68.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
+  const scale = (0, import_react69.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
   const nowMs = now3 ?? end;
   const marker = nowMarker(scale, nowMs);
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 19 && tick.x < plotW - 19 && (!marker || Math.abs(marker.x - tick.x) > 46));
-  const laneIds = (0, import_react68.useMemo)(() => new Set(lanes.map((lane) => lane.id)), [lanes]);
-  const folded = (0, import_react68.useMemo)(() => new Set(lanes.filter((lane) => lane.folded).map((lane) => lane.id)), [lanes]);
-  const placed = (0, import_react68.useMemo)(() => {
+  const laneIds = (0, import_react69.useMemo)(() => new Set(lanes.map((lane) => lane.id)), [lanes]);
+  const folded = (0, import_react69.useMemo)(() => new Set(lanes.filter((lane) => lane.folded).map((lane) => lane.id)), [lanes]);
+  const placed = (0, import_react69.useMemo)(() => {
     const out = [];
     for (const span2 of spans) {
       if (!laneIds.has(span2.lane)) continue;
@@ -74838,7 +74927,7 @@ function Swimlanes({
     const order2 = new Map(rows2.map((row, index3) => [row.id, index3]));
     return out.sort((a2, b2) => order2.get(a2.lane) - order2.get(b2.lane) || a2.t - b2.t || (a2.item.id < b2.item.id ? -1 : 1));
   }, [spans, links, marks, problems, showProblems, messageRow, laneIds, rows2, start2, end, plotW, laneHeight]);
-  const { byId, byLane } = (0, import_react68.useMemo)(() => {
+  const { byId, byLane } = (0, import_react69.useMemo)(() => {
     const byId2 = /* @__PURE__ */ new Map();
     const byLane2 = /* @__PURE__ */ new Map();
     for (const entry of placed) {
@@ -74852,7 +74941,7 @@ function Swimlanes({
   const tabStop = focusId && byId.has(focusId) ? focusId : placed[0]?.item.id ?? null;
   const spanEnd = (span2) => scale.x(span2.end ?? Math.min(nowMs, end));
   const combineTurns = Boolean(onSelectGroup);
-  const { painted, groups } = (0, import_react68.useMemo)(
+  const { painted, groups } = (0, import_react69.useMemo)(
     () => groupLaneMarks(placed, byLane, folded, scale, nowMs, combineTurns),
     [placed, byLane, folded, scale, nowMs, combineTurns]
   );
@@ -74862,7 +74951,7 @@ function Swimlanes({
     else if (item.kind === "link" && group && group.length > 1) onSelect?.({ ...item, count: group.length });
     else onSelect?.(item);
   };
-  const bars = (0, import_react68.useMemo)(() => {
+  const bars = (0, import_react69.useMemo)(() => {
     const visible = new Set(painted.map((entry) => entry.item.id));
     const extra = [];
     for (const id of [selectedId, tabStop]) {
@@ -74924,8 +75013,8 @@ function Swimlanes({
     }
     return bestDistance <= HIT_PX2 ? best : null;
   };
-  const requestedFocus = (0, import_react68.useRef)(null);
-  (0, import_react68.useLayoutEffect)(() => {
+  const requestedFocus = (0, import_react69.useRef)(null);
+  (0, import_react69.useLayoutEffect)(() => {
     if (!requestedFocus.current || requestedFocus.current !== tabStop) return;
     requestedFocus.current = null;
     svgRef.current?.querySelector('[data-item][tabindex="0"]')?.focus({ preventScroll: true });
@@ -75824,12 +75913,12 @@ function buildLaneModel(input) {
 }
 
 // src/panels/activity/agent-picker.tsx
-var import_react69 = __toESM(require("react"));
+var import_react70 = __toESM(require("react"));
 var import_jsx_runtime97 = require("react/jsx-runtime");
 var byName2 = new Intl.Collator(void 0, { numeric: true });
 function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused }) {
   const timeline = mode === "timeline";
-  const choices = import_react69.default.useCallback(() => {
+  const choices = import_react70.default.useCallback(() => {
     const roster = /* @__PURE__ */ new Map();
     if (!paused) for (const agent of agents ?? []) {
       const key = (agent.identity || agent.member_id || "").trim();
@@ -75865,7 +75954,7 @@ function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChan
 }
 
 // src/panels/activity/use-history-backfill.ts
-var import_react70 = __toESM(require("react"));
+var import_react71 = __toESM(require("react"));
 
 // src/panels/activity/history-frames.ts
 var LiveActivityHistory = class {
@@ -75958,15 +76047,15 @@ var BACKFILL_AGENTS = 24;
 var BACKFILL_CONCURRENCY = 4;
 var LOADED = /* @__PURE__ */ new WeakMap();
 function useHistoryBackfill(agents, loadHistory, loadedMobs, selected) {
-  const [loading, setLoading] = import_react70.default.useState(false);
-  const [loaded2, setLoaded] = import_react70.default.useState(false);
-  const agentKeys = import_react70.default.useMemo(
+  const [loading, setLoading] = import_react71.default.useState(false);
+  const [loaded2, setLoaded] = import_react71.default.useState(false);
+  const agentKeys = import_react71.default.useMemo(
     () => (agents ?? []).map((agent) => ({ identity: (agent.identity || agent.member_id || "").trim(), lastActivityMs: agent.last_activity_ms })),
     [agents]
   );
-  const pending = import_react70.default.useRef(0);
-  const recent = import_react70.default.useMemo(() => backfillOrder(agentKeys, BACKFILL_AGENTS), [agentKeys]);
-  const run = import_react70.default.useCallback((force) => {
+  const pending = import_react71.default.useRef(0);
+  const recent = import_react71.default.useMemo(() => backfillOrder(agentKeys, BACKFILL_AGENTS), [agentKeys]);
+  const run = import_react71.default.useCallback((force) => {
     if (!loadHistory) return;
     let done = LOADED.get(loadHistory);
     if (!done) {
@@ -75991,10 +76080,10 @@ function useHistoryBackfill(agents, loadHistory, loadedMobs, selected) {
       setLoaded(true);
     });
   }, [agentKeys, loadHistory, recent, selected]);
-  import_react70.default.useEffect(() => {
+  import_react71.default.useEffect(() => {
     run(false);
   }, [run, loadedMobs]);
-  const refresh = import_react70.default.useCallback(() => run(true), [run]);
+  const refresh = import_react71.default.useCallback(() => run(true), [run]);
   return { loading, loaded: loaded2, refresh };
 }
 
@@ -76062,11 +76151,11 @@ function joinWords2(parts) {
 }
 function Sentence({ entry, link: link3 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime98.jsx)(import_jsx_runtime98.Fragment, { children: entry.segments.map(
-    (segment, index3) => typeof segment === "string" ? /* @__PURE__ */ (0, import_jsx_runtime98.jsx)(import_react71.default.Fragment, { children: segment }, index3) : segment.agent === null ? /* @__PURE__ */ (0, import_jsx_runtime98.jsx)("span", { className: "today__who", children: "System" }, index3) : /* @__PURE__ */ (0, import_jsx_runtime98.jsx)(AgentName, { id: segment.agent, link: link3, className: "today__who" }, index3)
+    (segment, index3) => typeof segment === "string" ? /* @__PURE__ */ (0, import_jsx_runtime98.jsx)(import_react72.default.Fragment, { children: segment }, index3) : segment.agent === null ? /* @__PURE__ */ (0, import_jsx_runtime98.jsx)("span", { className: "today__who", children: "System" }, index3) : /* @__PURE__ */ (0, import_jsx_runtime98.jsx)(AgentName, { id: segment.agent, link: link3, className: "today__who" }, index3)
   ) });
 }
-var ActivityChart = import_react71.default.memo(Swimlanes);
-var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
+var ActivityChart = import_react72.default.memo(Swimlanes);
+var TimelinePanel = import_react72.default.memo(function TimelinePanel2({
   frames,
   historyFrames,
   agents,
@@ -76080,63 +76169,63 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const ledger = useActivityLedger({ tickMs: 3e4 });
-  const [view, setView] = import_react71.default.useState("day");
-  const [filter, setFilter] = import_react71.default.useState("all");
-  const [query, setQuery] = import_react71.default.useState("");
+  const [view, setView] = import_react72.default.useState("day");
+  const [filter, setFilter] = import_react72.default.useState("all");
+  const [query, setQuery] = import_react72.default.useState("");
   const [density, setDensity] = usePanelDensity("timeline");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("timeline");
-  const [selection, setSelection] = import_react71.default.useState(null);
-  const [open, setOpen] = import_react71.default.useState(() => /* @__PURE__ */ new Set());
-  const storyRef = import_react71.default.useRef(null);
-  const scrollRef = import_react71.default.useRef(null);
-  const nameOf = import_react71.default.useCallback((key) => agentDisplayName(key, directory) || key, [directory]);
+  const [selection, setSelection] = import_react72.default.useState(null);
+  const [open, setOpen] = import_react72.default.useState(() => /* @__PURE__ */ new Set());
+  const storyRef = import_react72.default.useRef(null);
+  const scrollRef = import_react72.default.useRef(null);
+  const nameOf = import_react72.default.useCallback((key) => agentDisplayName(key, directory) || key, [directory]);
   const canLink = Boolean(navigation?.openAgent);
   const nowMs = ledger.nowMs;
-  const [located, setLocated] = import_react71.default.useState("");
+  const [located, setLocated] = import_react72.default.useState("");
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
-  const merged = import_react71.default.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
-  const activity2 = import_react71.default.useMemo(() => buildActivityEntries(merged, { directory }), [merged, directory]);
-  const allEntries = import_react71.default.useMemo(() => {
+  const merged = import_react72.default.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
+  const activity2 = import_react72.default.useMemo(() => buildActivityEntries(merged, { directory }), [merged, directory]);
+  const allEntries = import_react72.default.useMemo(() => {
     const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
     return approvalEntries.length ? [...approvalEntries, ...activity2].sort((a2, b2) => b2.atMs - a2.atMs) : activity2;
   }, [activity2, approvals, nowMs]);
   const newestMs = allEntries[0]?.atMs;
-  const range = import_react71.default.useMemo(() => {
+  const range = import_react72.default.useMemo(() => {
     const base = todayWindow(view, nowMs);
     if (view === "day" && newestMs !== void 0 && newestMs > base.end && newestMs < base.start + 24 * 36e5) {
       return { start: base.start, end: newestMs };
     }
     return base;
   }, [view, nowMs, newestMs]);
-  const entries = import_react71.default.useMemo(() => allEntries.filter((entry) => inWindow(entry.atMs, range)), [allEntries, range]);
-  const updatedAt = import_react71.default.useRef(null);
+  const entries = import_react72.default.useMemo(() => allEntries.filter((entry) => inWindow(entry.atMs, range)), [allEntries, range]);
+  const updatedAt = import_react72.default.useRef(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
-  const runs = import_react71.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const tools = import_react71.default.useMemo(() => ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const agentsByKey = import_react71.default.useMemo(() => {
+  const runs = import_react72.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const tools = import_react72.default.useMemo(() => ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const agentsByKey = import_react72.default.useMemo(() => {
     const map4 = /* @__PURE__ */ new Map();
     for (const agent of agents ?? []) {
       for (const key of [agent.identity, agent.member_id]) if (key) map4.set(key, agent);
     }
     return map4;
   }, [agents]);
-  const isLive = import_react71.default.useCallback((identity) => {
+  const isLive = import_react72.default.useCallback((identity) => {
     const known = directory.lookup(identity);
     const agent = agentsByKey.get(identity) ?? (known ? agentsByKey.get(known.id) : void 0);
     const openRun = ledger.hasOpenRun(identity);
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
-  const [lanePage, setLanePage] = import_react71.default.useState(0);
-  const [bodyHeight, setBodyHeight] = import_react71.default.useState(0);
-  const [chartOpen, setChartOpen] = import_react71.default.useState(true);
-  const chartId = import_react71.default.useId();
-  const reposition = import_react71.default.useRef(true);
+  const [lanePage, setLanePage] = import_react72.default.useState(0);
+  const [bodyHeight, setBodyHeight] = import_react72.default.useState(0);
+  const [chartOpen, setChartOpen] = import_react72.default.useState(true);
+  const chartId = import_react72.default.useId();
+  const reposition = import_react72.default.useRef(true);
   const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
   const rowSpace = Math.min(bodyHeight * 0.43, bodyHeight - 300);
   const laneLimit = bodyHeight ? Math.max(3, Math.min(12, Math.floor(rowSpace / laneHeight) - 1)) : 12;
-  import_react71.default.useLayoutEffect(() => {
+  import_react72.default.useLayoutEffect(() => {
     const target = storyRef.current?.closest(".cc-drawer-layout__main");
     if (!target || typeof ResizeObserver === "undefined") return;
     const moved = () => {
@@ -76154,11 +76243,11 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
       target.removeEventListener("scroll", moved);
     };
   }, []);
-  const workingAgents = import_react71.default.useMemo(() => (agents ?? []).flatMap((agent) => {
+  const workingAgents = import_react72.default.useMemo(() => (agents ?? []).flatMap((agent) => {
     const id = agent.identity || agent.member_id;
     return id && isAgentWorking(agent) ? [id] : [];
   }), [agents]);
-  const lanes = import_react71.default.useMemo(
+  const lanes = import_react72.default.useMemo(
     () => buildLaneModel({
       entries,
       runs,
@@ -76177,21 +76266,21 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
   const showPager = lanes.pages > 1;
   const showPicker = showPager || Boolean(located) || (agents?.length ?? 0) > BACKFILL_AGENTS;
-  const movePage = import_react71.default.useCallback((page) => {
+  const movePage = import_react72.default.useCallback((page) => {
     setLanePage(page);
     setChartOpen(true);
   }, []);
-  const totals = import_react71.default.useMemo(() => ledger.totals(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const totals = import_react72.default.useMemo(() => ledger.totals(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const bins = todayBins(view, range);
-  const turnTrend = import_react71.default.useMemo(
+  const turnTrend = import_react72.default.useMemo(
     () => ledger.series(null, "turnsStarted", { bins: Math.min(bins.bins, 48), binMs: bins.binMs, endMs: range.end }),
     [ledger, bins.bins, bins.binMs, range.end]
   );
-  const traffic = import_react71.default.useMemo(() => ledger.traffic({ sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const traffic = import_react72.default.useMemo(() => ledger.traffic({ sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const messageCount = traffic.reduce((sum, pair) => sum + pair.count, 0);
   const activeAgents = lanes.active;
   const workingNow = lanes.working;
-  const { crit, warn, failedTurns, toolProblems, counts } = import_react71.default.useMemo(() => {
+  const { crit, warn, failedTurns, toolProblems, counts } = import_react72.default.useMemo(() => {
     let crit2 = 0;
     let warn2 = 0;
     let failedTurns2 = 0;
@@ -76205,9 +76294,9 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
     }
     return { crit: crit2, warn: warn2, failedTurns: failedTurns2, toolProblems: toolProblems2, counts: filterCounts(entries) };
   }, [entries]);
-  const search2 = import_react71.default.useMemo(() => createEntrySearch(nameOf), [nameOf]);
-  const story = import_react71.default.useMemo(() => buildStory(entries, { filter, query, nameOf, search: search2 }), [entries, filter, query, nameOf, search2]);
-  const items = import_react71.default.useMemo(() => {
+  const search2 = import_react72.default.useMemo(() => createEntrySearch(nameOf), [nameOf]);
+  const story = import_react72.default.useMemo(() => buildStory(entries, { filter, query, nameOf, search: search2 }), [entries, filter, query, nameOf, search2]);
+  const items = import_react72.default.useMemo(() => {
     const list5 = [];
     for (const hour of story) {
       list5.push({ kind: "hour", key: hour.key, startMs: hour.startMs, count: hour.count });
@@ -76220,15 +76309,15 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
     }
     return list5;
   }, [story, open]);
-  import_react71.default.useLayoutEffect(() => {
+  import_react72.default.useLayoutEffect(() => {
     scrollRef.current = storyRef.current?.closest(".cc-drawer-layout__main") ?? null;
   });
-  const estimate2 = import_react71.default.useCallback((item) => item.kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density], [density]);
+  const estimate2 = import_react72.default.useCallback((item) => item.kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density], [density]);
   const searching = filter !== "all" || Boolean(query);
-  import_react71.default.useLayoutEffect(() => {
+  import_react72.default.useLayoutEffect(() => {
     reposition.current = true;
   }, [searching, filter, view, density, chartOpen, laneLimit]);
-  import_react71.default.useLayoutEffect(() => {
+  import_react72.default.useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const list5 = storyRef.current;
     if (!scroller || !list5 || !reposition.current) return;
@@ -76244,7 +76333,7 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
     if (navigation?.openAgent) navigation.openAgent(identity, "chat");
     else onOpenAgent?.(identity, "chat");
   };
-  const openDetails = import_react71.default.useCallback((identity) => {
+  const openDetails = import_react72.default.useCallback((identity) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "details");
     else onOpenAgent?.(identity, "details");
   }, [navigation, onOpenAgent]);
@@ -76254,7 +76343,7 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
   };
   const canOpenAgent = Boolean(navigation?.openAgent || onOpenAgent);
   const canOpenApproval = Boolean(navigation?.openApproval || onOpenApproval);
-  const rowByKey = import_react71.default.useMemo(() => {
+  const rowByKey = import_react72.default.useMemo(() => {
     const map4 = /* @__PURE__ */ new Map();
     for (const hour of story) {
       for (const row of hour.rows) {
@@ -76264,8 +76353,8 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
     }
     return map4;
   }, [story]);
-  const entryByKey = import_react71.default.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
-  const onLaneSelect = import_react71.default.useCallback((item, groupItems) => {
+  const entryByKey = import_react72.default.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
+  const onLaneSelect = import_react72.default.useCallback((item, groupItems) => {
     const group2 = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : void 0;
     if (item.kind === "span") {
       const span2 = lanes.spans.find((candidate) => candidate.id === item.id);
@@ -76275,7 +76364,7 @@ var TimelinePanel = import_react71.default.memo(function TimelinePanel2({
     const key = item.kind === "link" ? lanes.links.find((link3) => link3.id === item.id)?.entryKey : [...lanes.marks, ...lanes.problems].find((mark2) => mark2.id === item.id)?.entryKey;
     if (key) setSelection({ kind: "entry", key, group: group2 });
   }, [lanes]);
-  const laneRows = import_react71.default.useMemo(() => lanes.lanes.map((lane) => ({
+  const laneRows = import_react72.default.useMemo(() => lanes.lanes.map((lane) => ({
     id: lane.id,
     label: lane.label,
     title: lane.agents ? "".concat(lane.label, " \xB7 ").concat(lane.agents.slice(0, 5).map(nameOf).join(", ")).concat(lane.agents.length > 5 ? "\u2026" : "") : lane.label,
@@ -76848,7 +76937,7 @@ function TodayDrawer({
 }
 
 // src/panels/OperatorPanel.tsx
-var import_react72 = __toESM(require("react"));
+var import_react73 = __toESM(require("react"));
 var import_jsx_runtime99 = require("react/jsx-runtime");
 function OperatorPanel({ buttonId, buttons }) {
   const button = (buttons || []).find((candidate) => candidate.id === buttonId);
@@ -76870,8 +76959,8 @@ function OperatorPanel({ buttonId, buttons }) {
   return /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(OperatorHostPage, { buttonId, title, path: path2 }, path2);
 }
 function OperatorHostPage({ buttonId, title, path: path2 }) {
-  const [generation, setGeneration] = import_react72.default.useState(0);
-  const [loaded2, setLoaded] = import_react72.default.useState(null);
+  const [generation, setGeneration] = import_react73.default.useState(0);
+  const [loaded2, setLoaded] = import_react73.default.useState(null);
   const loading = generation !== loaded2;
   return /* @__PURE__ */ (0, import_jsx_runtime99.jsxs)(PanelShell, { className: "console-operator-panel", testId: "operator-panel:".concat(buttonId), children: [
     /* @__PURE__ */ (0, import_jsx_runtime99.jsx)(
@@ -76925,7 +77014,7 @@ function OperatorHostPage({ buttonId, title, path: path2 }) {
 }
 
 // src/panels/GatingInboxPanel.tsx
-var import_react74 = __toESM(require("react"));
+var import_react75 = __toESM(require("react"));
 
 // src/panels/gating-model.ts
 var RISK_TIERS = ["r0", "r1", "r2", "r3"];
@@ -77057,7 +77146,7 @@ function byDeadline(requests) {
 }
 
 // src/panels/DecisionCard.tsx
-var import_react73 = __toESM(require("react"));
+var import_react74 = __toESM(require("react"));
 
 // src/panels/decision-cards.ts
 function recordOf9(value) {
@@ -77247,8 +77336,8 @@ function DecisionCard({ card, now: now3, own: own9 }) {
   const presentations = card.presentations ?? [];
   const identityChange = isIdentityChangeDecision(card.kind);
   const withdrawable = open && identityChange && own9?.decisionIds.has(card.decisionId) === true;
-  const [busy, setBusy] = import_react73.default.useState(false);
-  const [refusal, setRefusal] = import_react73.default.useState(null);
+  const [busy, setBusy] = import_react74.default.useState(false);
+  const [refusal, setRefusal] = import_react74.default.useState(null);
   const withdraw = async () => {
     if (!own9) return;
     setBusy(true);
@@ -77529,9 +77618,9 @@ var DECISION_MARK = {
   timeout: { shape: "hollow", tone: "neutral", word: "Timed out", plural: "timed out" }
 };
 function useWidth(fallback) {
-  const [width, setWidth] = import_react74.default.useState(fallback);
-  const observer = import_react74.default.useRef(null);
-  const ref = import_react74.default.useCallback((element2) => {
+  const [width, setWidth] = import_react75.default.useState(fallback);
+  const observer = import_react75.default.useRef(null);
+  const ref = import_react75.default.useCallback((element2) => {
     observer.current?.disconnect();
     observer.current = null;
     if (!element2 || typeof ResizeObserver === "undefined") return;
@@ -77543,7 +77632,7 @@ function useWidth(fallback) {
     observer.current.observe(element2);
     measure();
   }, []);
-  import_react74.default.useEffect(() => () => observer.current?.disconnect(), []);
+  import_react75.default.useEffect(() => () => observer.current?.disconnect(), []);
   return [ref, width];
 }
 function DecisionsStrip({
@@ -77656,51 +77745,51 @@ function GatingInboxPanel({
   ownDecisions,
   signedIn = false
 }) {
-  const [tab2, setTab] = import_react74.default.useState("pending");
+  const [tab2, setTab] = import_react75.default.useState("pending");
   const viewer = useApprovalViewer();
-  const tabIds = import_react74.default.useId();
-  const [selectedId, setSelectedId] = import_react74.default.useState(null);
-  const [expandedId, setExpandedId] = import_react74.default.useState(null);
+  const tabIds = import_react75.default.useId();
+  const [selectedId, setSelectedId] = import_react75.default.useState(null);
+  const [expandedId, setExpandedId] = import_react75.default.useState(null);
   const [density, setDensity] = usePanelDensity("gating");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("gating");
-  const listRef = import_react74.default.useRef(null);
-  const pendingRequests = import_react74.default.useMemo(() => resource?.requests.filter(
+  const listRef = import_react75.default.useRef(null);
+  const pendingRequests = import_react75.default.useMemo(() => resource?.requests.filter(
     (request) => request.status === "pending" && resource.decisions[request.pendingId]?.phase !== "settled"
   ), [resource]);
   const pendingKnown = !resource || resource.status === "ready";
   const approvalsUnsupported = resource?.status === "unsupported";
   const pendingCount = pendingRequests ? pendingRequests.length : pending.length;
   const selectedRequestAvailable = resource?.requests.some((request) => request.pendingId === selectedPendingId) === true;
-  import_react74.default.useEffect(() => {
+  import_react75.default.useEffect(() => {
     if (selectedPendingId) {
       setSelectedId(selectedPendingId);
       setTab("pending");
     }
   }, [selectedPendingId]);
-  import_react74.default.useEffect(() => {
+  import_react75.default.useEffect(() => {
     if (showPending) setTab("pending");
   }, [showPending]);
-  import_react74.default.useEffect(() => {
+  import_react75.default.useEffect(() => {
     if (tab2 !== "pending" || !selectedPendingId || !selectedRequestAvailable) return;
     const selected = Array.from(listRef.current?.querySelectorAll("[data-approval-id]") || []).find((element2) => element2.dataset.approvalId === selectedPendingId);
     selected?.scrollIntoView?.({ block: "nearest" });
     selected?.focus({ preventScroll: true });
   }, [selectedPendingId, selectedRequestAvailable, tab2]);
-  const auditEntries = import_react74.default.useMemo(() => auditRows(audit), [audit]);
+  const auditEntries = import_react75.default.useMemo(() => auditRows(audit), [audit]);
   const automaticallyAllowed = auditEntries.filter((entry) => entry.record.automaticAllowance);
   const automaticCount = automaticallyAllowed.length;
   const auditCapped = auditLimit !== void 0 && audit.length >= auditLimit;
-  const titleMemory = import_react74.default.useRef(/* @__PURE__ */ new Map());
-  const titles = import_react74.default.useMemo(() => {
+  const titleMemory = import_react75.default.useRef(/* @__PURE__ */ new Map());
+  const titles = import_react75.default.useMemo(() => {
     const read = actionTitles(auditEntries, resource?.requests ?? []);
     for (const [action, title] of read) titleMemory.current.set(action, title);
     return new Map(titleMemory.current);
   }, [auditEntries, resource?.requests]);
-  const decisions = import_react74.default.useMemo(() => decisionEvents(auditEntries, titles), [auditEntries, titles]);
+  const decisions = import_react75.default.useMemo(() => decisionEvents(auditEntries, titles), [auditEntries, titles]);
   const openQuestions = countedQuestionSets(questions?.snapshot.status, questions?.snapshot.sets.length ?? 0);
   const openAlerts = countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0);
   const waiting = pendingCount + openQuestions + openAlerts;
-  const { oldest, next } = import_react74.default.useMemo(() => inboxTiming(
+  const { oldest, next } = import_react75.default.useMemo(() => inboxTiming(
     pendingRequests ?? [],
     openQuestions && questions ? questions.snapshot.sets : [],
     openAlerts && alerts ? alerts.snapshot.alerts : []
@@ -77708,7 +77797,7 @@ function GatingInboxPanel({
   const now3 = useApprovalClock([next?.deadlineAtMs]);
   const nextWords = next ? deadlineWords(next.deadlineAtMs, now3) : null;
   const decidedToday = decidedSince(decisions, startOfDay(now3));
-  const mix = import_react74.default.useMemo(() => riskMix(auditEntries), [auditEntries]);
+  const mix = import_react75.default.useMemo(() => riskMix(auditEntries), [auditEntries]);
   const highRisk = pendingRequests?.filter((request) => request.riskTier === "r3" || request.riskTier === "r4").length ?? 0;
   const toggle = (key) => setExpandedId((current) => current === key ? null : key);
   const replyItems = tab2 === "pending" ? consoleAttention?.items ?? [] : [];
@@ -77736,10 +77825,10 @@ function GatingInboxPanel({
       hostFailedSources.length ? /* @__PURE__ */ (0, import_jsx_runtime101.jsx)(Notice, { tone: "warn", role: "status", className: "gating-inbox__host-note", children: "Could not read: ".concat(hostFailedSources.join(", ")) }) : null
     ] }) : null
   ] }) : null;
-  const [questionListShows, setQuestionListShows] = import_react74.default.useState(false);
+  const [questionListShows, setQuestionListShows] = import_react75.default.useState(false);
   const questionsShown = questions !== void 0 && questionListShows;
   const questionList = questions !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime101.jsx)(QuestionSetList, { view: questions, readOnly, className: "gating-inbox__cards gating-inbox__questions", testId: "question-set-list", onContent: setQuestionListShows }) : null;
-  const [alertListShows, setAlertListShows] = import_react74.default.useState(false);
+  const [alertListShows, setAlertListShows] = import_react75.default.useState(false);
   const alertsShown = alerts !== void 0 && alertListShows;
   const alertList = alerts !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime101.jsx)(AlertList, { view: alerts, readOnly, className: "gating-inbox__cards gating-inbox__questions gating-inbox__alerts", testId: "alert-list", onContent: setAlertListShows }) : null;
   const listsShown = questionsShown || alertsShown;
@@ -77974,15 +78063,15 @@ function GatingInboxPanel({
 }
 
 // src/panels/AccessPanel.tsx
-var import_react76 = __toESM(require("react"));
+var import_react77 = __toESM(require("react"));
 
 // src/panels/ConfirmAction.tsx
-var import_react75 = __toESM(require("react"));
+var import_react76 = __toESM(require("react"));
 var import_jsx_runtime102 = require("react/jsx-runtime");
 function ConfirmAction({ title, description, testId, onConfirm, onCancel }) {
-  const titleId = import_react75.default.useId();
-  const descriptionId = import_react75.default.useId();
-  const cancel = import_react75.default.useRef(null);
+  const titleId = import_react76.default.useId();
+  const descriptionId = import_react76.default.useId();
+  const cancel = import_react76.default.useRef(null);
   const ref = useModalDialog(cancel);
   return /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)(
     "dialog",
@@ -78509,7 +78598,7 @@ function TextField({
   inputRef,
   wide
 }) {
-  const id = import_react76.default.useId();
+  const id = import_react77.default.useId();
   const hintId = "".concat(id, "-hint");
   return /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: cx("cc-field", "access-panel__field", wide && "access-panel__field--wide"), children: [
     /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("label", { htmlFor: id, className: "cc-field__label", children: label2 }),
@@ -78675,12 +78764,12 @@ function AccessMatrix({
   selected,
   onCheck
 }) {
-  const families = import_react76.default.useMemo(() => familiesFor(catalog), [catalog]);
-  const rules = import_react76.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
-  const rows2 = import_react76.default.useMemo(() => matrixRows(config2), [config2]);
-  const [focus, setFocus] = import_react76.default.useState([0, 0]);
-  const tableRef = import_react76.default.useRef(null);
-  const noteId = import_react76.default.useId();
+  const families = import_react77.default.useMemo(() => familiesFor(catalog), [catalog]);
+  const rules = import_react77.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
+  const rows2 = import_react77.default.useMemo(() => matrixRows(config2), [config2]);
+  const [focus, setFocus] = import_react77.default.useState([0, 0]);
+  const tableRef = import_react77.default.useRef(null);
+  const noteId = import_react77.default.useId();
   const groups = config2.groups ?? {};
   const move = (row, column) => {
     const next = [Math.min(rows2.length - 1, Math.max(0, row)), Math.min(families.length - 1, Math.max(0, column))];
@@ -78762,15 +78851,15 @@ function AccessCheckDrawer({
   onPreview,
   onClose
 }) {
-  const rules = import_react76.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
+  const rules = import_react77.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
   const verdict = cellVerdict(rules, row, family);
   const as = checkSubject(row, config2);
   const firstNamedAgent = verdict.actions.find((action) => action.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
-  const [identity, setIdentity] = import_react76.default.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
-  const [answers, setAnswers] = import_react76.default.useState(null);
-  const [checking, setChecking] = import_react76.default.useState(false);
-  const version2 = import_react76.default.useRef(0);
-  const run = import_react76.default.useCallback(async () => {
+  const [identity, setIdentity] = import_react77.default.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
+  const [answers, setAnswers] = import_react77.default.useState(null);
+  const [checking, setChecking] = import_react77.default.useState(false);
+  const version2 = import_react77.default.useRef(0);
+  const run = import_react77.default.useCallback(async () => {
     if (!as || !current) return;
     const mine = ++version2.current;
     setChecking(true);
@@ -78789,7 +78878,7 @@ function AccessCheckDrawer({
     setAnswers(results);
     setChecking(false);
   }, [as?.subject, current, family.actions, identity, onPreview]);
-  import_react76.default.useEffect(() => {
+  import_react77.default.useEffect(() => {
     void run();
     return () => {
       version2.current += 1;
@@ -78895,40 +78984,40 @@ function AccessPanel({
   onDeleteGroup,
   onPreview
 }) {
-  const [tab2, setTab] = import_react76.default.useState("overview");
-  const tabIds = import_react76.default.useId();
-  const [ruleDraft, setRuleDraft] = import_react76.default.useState(null);
-  const [editingRuleId, setEditingRuleId] = import_react76.default.useState(null);
-  const [adminsDraft, setAdminsDraft] = import_react76.default.useState(null);
-  const [groupNameDraft, setGroupNameDraft] = import_react76.default.useState("");
-  const [groupMembersDraft, setGroupMembersDraft] = import_react76.default.useState("");
-  const [editingGroup, setEditingGroup] = import_react76.default.useState(null);
-  const [previewSubject, setPreviewSubject] = import_react76.default.useState("");
-  const [previewAction, setPreviewAction] = import_react76.default.useState("agent.view");
-  const [previewIdentity, setPreviewIdentity] = import_react76.default.useState("");
-  const [previewFeedback, setPreviewFeedback] = import_react76.default.useState(null);
-  const [check2, setCheck] = import_react76.default.useState(null);
+  const [tab2, setTab] = import_react77.default.useState("overview");
+  const tabIds = import_react77.default.useId();
+  const [ruleDraft, setRuleDraft] = import_react77.default.useState(null);
+  const [editingRuleId, setEditingRuleId] = import_react77.default.useState(null);
+  const [adminsDraft, setAdminsDraft] = import_react77.default.useState(null);
+  const [groupNameDraft, setGroupNameDraft] = import_react77.default.useState("");
+  const [groupMembersDraft, setGroupMembersDraft] = import_react77.default.useState("");
+  const [editingGroup, setEditingGroup] = import_react77.default.useState(null);
+  const [previewSubject, setPreviewSubject] = import_react77.default.useState("");
+  const [previewAction, setPreviewAction] = import_react77.default.useState("agent.view");
+  const [previewIdentity, setPreviewIdentity] = import_react77.default.useState("");
+  const [previewFeedback, setPreviewFeedback] = import_react77.default.useState(null);
+  const [check2, setCheck] = import_react77.default.useState(null);
   const [density, setDensity] = usePanelDensity("access");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("access");
-  const previewSubjectInput = import_react76.default.useRef(null);
-  const inspectFocusPending = import_react76.default.useRef(false);
-  const actionsLabelId = import_react76.default.useId();
+  const previewSubjectInput = import_react77.default.useRef(null);
+  const inspectFocusPending = import_react77.default.useRef(false);
+  const actionsLabelId = import_react77.default.useId();
   const actions = status?.actions ?? [];
-  const [saving, setSaving] = import_react76.default.useState(false);
-  const [confirmation, setConfirmation] = import_react76.default.useState(null);
-  const [saveFailure, setSaveFailure] = import_react76.default.useState(null);
-  const [adminsBase, setAdminsBase] = import_react76.default.useState(null);
-  const [ruleBase, setRuleBase] = import_react76.default.useState(null);
-  const [groupBase, setGroupBase] = import_react76.default.useState(null);
-  const [previewPending, setPreviewPending] = import_react76.default.useState(false);
-  const previewVersion = import_react76.default.useRef(0);
+  const [saving, setSaving] = import_react77.default.useState(false);
+  const [confirmation, setConfirmation] = import_react77.default.useState(null);
+  const [saveFailure, setSaveFailure] = import_react77.default.useState(null);
+  const [adminsBase, setAdminsBase] = import_react77.default.useState(null);
+  const [ruleBase, setRuleBase] = import_react77.default.useState(null);
+  const [groupBase, setGroupBase] = import_react77.default.useState(null);
+  const [previewPending, setPreviewPending] = import_react77.default.useState(false);
+  const previewVersion = import_react77.default.useRef(0);
   const mayView = status?.available === true && status.can_administer === true;
   const current = mayView && !loading && !error48 && Boolean(config2);
   const actionCatalogKey = JSON.stringify(actions);
   const scope = JSON.stringify([status?.subject, status?.available, status?.can_administer]);
-  const mutationScope = import_react76.default.useRef(scope);
+  const mutationScope = import_react77.default.useRef(scope);
   mutationScope.current = scope;
-  const [editScope, setEditScope] = import_react76.default.useState(scope);
+  const [editScope, setEditScope] = import_react77.default.useState(scope);
   if (editScope !== scope) {
     setEditScope(scope);
     setRuleDraft(null);
@@ -78943,8 +79032,8 @@ function AccessPanel({
     setGroupBase(null);
     setCheck(null);
   }
-  const [loadedAt, setLoadedAt] = import_react76.default.useState(null);
-  import_react76.default.useEffect(() => {
+  const [loadedAt, setLoadedAt] = import_react77.default.useState(null);
+  import_react77.default.useEffect(() => {
     if (!loading && !error48 && config2 && status) setLoadedAt(Date.now());
   }, [loading, error48, config2, status]);
   const previewScope = JSON.stringify([
@@ -78963,20 +79052,20 @@ function AccessPanel({
   const currentPreview = current && previewFeedback?.scope === previewScope ? previewFeedback : null;
   const previewResult = currentPreview?.result;
   const previewError = currentPreview?.error;
-  const latestPreviewScope = import_react76.default.useRef(previewScope);
+  const latestPreviewScope = import_react77.default.useRef(previewScope);
   latestPreviewScope.current = previewScope;
-  import_react76.default.useEffect(() => {
+  import_react77.default.useEffect(() => {
     previewVersion.current += 1;
     setPreviewFeedback(null);
     setPreviewPending(false);
   }, [previewScope]);
-  import_react76.default.useEffect(() => {
+  import_react77.default.useEffect(() => {
     setPreviewAction((value) => actions.includes(value) ? value : actions[0] ?? "");
   }, [actionCatalogKey]);
-  import_react76.default.useEffect(() => () => {
+  import_react77.default.useEffect(() => () => {
     previewVersion.current += 1;
   }, []);
-  import_react76.default.useEffect(() => {
+  import_react77.default.useEffect(() => {
     if (tab2 === "preview" && inspectFocusPending.current) {
       previewSubjectInput.current?.focus();
       inspectFocusPending.current = false;
@@ -79474,7 +79563,7 @@ function AccessPanel({
           }
         ) : null,
         groups.map(
-          ([name2, group]) => editingGroup === name2 ? groupFormShown ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(import_react76.default.Fragment, { children: groupForm }, name2) : null : /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("section", { className: "access-group", "data-testid": "access-group:".concat(name2), children: [
+          ([name2, group]) => editingGroup === name2 ? groupFormShown ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(import_react77.default.Fragment, { children: groupForm }, name2) : null : /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("section", { className: "access-group", "data-testid": "access-group:".concat(name2), children: [
             /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: "access-panel__group-head", children: [
               /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: "access-panel__group-text", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("h3", { className: "access-panel__group-name", title: name2, children: name2 }),
@@ -79550,7 +79639,7 @@ function AccessPanel({
         ruleDraft || rules.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: "access-panel__rules", children: [
           ruleEditedInPlace ? null : ruleEditor,
           rules.map(
-            (rule) => ruleEditedInPlace && rule.id === editingRuleId ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(import_react76.default.Fragment, { children: ruleEditor }, rule.id) : /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
+            (rule) => ruleEditedInPlace && rule.id === editingRuleId ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(import_react77.default.Fragment, { children: ruleEditor }, rule.id) : /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
               RuleCard,
               {
                 rule,
@@ -81354,18 +81443,18 @@ function refineRecords(records, refinement) {
 }
 
 // src/panels/memory/panel.tsx
-var import_react89 = __toESM(require("react"));
+var import_react90 = __toESM(require("react"));
 
 // src/panels/memory/biography.tsx
-var import_react79 = __toESM(require("react"));
+var import_react80 = __toESM(require("react"));
 
 // src/panels/memory/parts.tsx
-var import_react77 = __toESM(require("react"));
+var import_react78 = __toESM(require("react"));
 var import_jsx_runtime104 = require("react/jsx-runtime");
 function useMeasuredWidth(fallback) {
-  const [width, setWidth] = import_react77.default.useState(fallback);
-  const observer = import_react77.default.useRef(null);
-  const ref = import_react77.default.useCallback((element2) => {
+  const [width, setWidth] = import_react78.default.useState(fallback);
+  const observer = import_react78.default.useRef(null);
+  const ref = import_react78.default.useCallback((element2) => {
     observer.current?.disconnect();
     observer.current = null;
     if (!element2) return;
@@ -81378,7 +81467,7 @@ function useMeasuredWidth(fallback) {
     observer.current = new ResizeObserver(() => measure());
     observer.current.observe(element2);
   }, []);
-  import_react77.default.useEffect(() => () => observer.current?.disconnect(), []);
+  import_react78.default.useEffect(() => () => observer.current?.disconnect(), []);
   return [ref, width];
 }
 function FluidSparkline({
@@ -81392,13 +81481,13 @@ function FluidSparkline({
 }
 function useNameOf() {
   const directory = useAgentDirectory();
-  return import_react77.default.useCallback((key) => agentDisplayName(key, directory), [directory]);
+  return import_react78.default.useCallback((key) => agentDisplayName(key, directory), [directory]);
 }
 function MetaLine({ parts }) {
   const shown = parts.filter(
     (part2) => part2 !== null && part2 !== void 0 && part2 !== false && part2 !== ""
   );
-  return /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(import_jsx_runtime104.Fragment, { children: shown.map((part2, index3) => /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(import_react77.default.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(import_jsx_runtime104.Fragment, { children: shown.map((part2, index3) => /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(import_react78.default.Fragment, { children: [
     index3 > 0 ? " \xB7 " : null,
     part2
   ] }, index3)) });
@@ -81554,7 +81643,7 @@ function MemoryRecordRow({
 }
 
 // src/panels/memory/versions.tsx
-var import_react78 = __toESM(require("react"));
+var import_react79 = __toESM(require("react"));
 var import_jsx_runtime105 = require("react/jsx-runtime");
 var SOURCE_LABEL_MAX = 22;
 function shortTitle(title) {
@@ -81641,14 +81730,14 @@ function VersionsGraph({
   onOpen,
   testId
 }) {
-  const realms = import_react78.default.useMemo(
+  const realms = import_react79.default.useMemo(
     () => new Map(model.nodes.map((node2) => [node2.id, node2.data?.realm ?? ""])),
     [model.nodes]
   );
   const open = (id) => {
     if (id && id !== openId && realms.has(id)) onOpen(realms.get(id) ?? "", id);
   };
-  const selection = import_react78.default.useMemo(() => [openId], [openId]);
+  const selection = import_react79.default.useMemo(() => [openId], [openId]);
   const summary = joinMeta(
     plural(model.versions, "version"),
     model.sources > 0 ? "".concat(plural(model.sources, "record"), " merged in") : null
@@ -81688,10 +81777,10 @@ function QuarantineDecisionBlock({
   onDecide
 }) {
   const nameOf = useNameOf();
-  const rationaleId = import_react79.default.useId();
-  const [rationale, setRationale] = import_react79.default.useState("");
-  const [pending, setPending] = import_react79.default.useState(null);
-  const [failure2, setFailure] = import_react79.default.useState(null);
+  const rationaleId = import_react80.default.useId();
+  const [rationale, setRationale] = import_react80.default.useState("");
+  const [pending, setPending] = import_react80.default.useState(null);
+  const [failure2, setFailure] = import_react80.default.useState(null);
   const rationaleProblem = quarantineRationaleProblem(rationale);
   const blocked = pending !== null || rationaleProblem !== null;
   const notice = rationaleProblem ? { text: rationaleProblem, ids: [] } : failure2;
@@ -81756,9 +81845,9 @@ function RecordRemovalBlock({
   action,
   onConfirm
 }) {
-  const [confirming, setConfirming] = import_react79.default.useState(false);
-  const [pending, setPending] = import_react79.default.useState(false);
-  const [failure2, setFailure] = import_react79.default.useState(null);
+  const [confirming, setConfirming] = import_react80.default.useState(false);
+  const [pending, setPending] = import_react80.default.useState(false);
+  const [failure2, setFailure] = import_react80.default.useState(null);
   async function run() {
     setPending(true);
     setFailure(null);
@@ -81845,18 +81934,18 @@ function Biography({
   const lane = lineageLane(chain, record15.id);
   const touchingRuns = dreamRunsTouching(dreams, record15.id);
   const verdicts = auditVerdicts.filter((verdict) => verdict.record_id === record15.id);
-  const [evidenceState, setEvidenceState] = import_react79.default.useState(null);
-  const evidenceSeqRef = import_react79.default.useRef(0);
+  const [evidenceState, setEvidenceState] = import_react80.default.useState(null);
+  const evidenceSeqRef = import_react80.default.useRef(0);
   const recordIdentity = record15.scope.scope === "identity" ? record15.scope.identity : author?.author === "agent" ? author.identity : void 0;
   const conversationWith = recordIdentity ? nameOf(recordIdentity) || recordIdentity : void 0;
   const supersededBy = record15.status?.status === "superseded" ? record15.status.by : void 0;
   const authorRun = author && (author.author === "steward" || author.author === "distiller") ? author.run_id : void 0;
   const scopeKey = scopeKeyOf(record15.scope);
-  const versions = import_react79.default.useMemo(
+  const versions = import_react80.default.useMemo(
     () => versionsModel(lane.map((entry) => entry.record), record15.id, record15.derived_from ?? [], recordTitles, now3),
     [lane, record15.id, record15.derived_from, recordTitles, now3]
   );
-  const useBins = import_react79.default.useMemo(
+  const useBins = import_react80.default.useMemo(
     () => binCounts2(injections.map((injection) => injection.at_ms), now3, USE_DAYS, DAY_MS4),
     [injections, now3]
   );
@@ -82179,7 +82268,7 @@ function Biography({
 }
 
 // src/panels/memory/dreams.tsx
-var import_react80 = __toESM(require("react"));
+var import_react81 = __toESM(require("react"));
 var import_jsx_runtime107 = require("react/jsx-runtime");
 var WEEK2 = 7;
 var DAY_LABEL_PX = 44;
@@ -82223,9 +82312,9 @@ function DreamsTimeline({
   onOpenRun
 }) {
   const nameOf = useNameOf();
-  const timeline = import_react80.default.useMemo(() => dreamTimeline(sheets, runs, now3, WEEK2), [sheets, runs, now3]);
+  const timeline = import_react81.default.useMemo(() => dreamTimeline(sheets, runs, now3, WEEK2), [sheets, runs, now3]);
   const [axisRef, axisWidth] = useMeasuredWidth(640);
-  const ticks = import_react80.default.useMemo(() => dayTicks(timeline.start, timeline.end, axisWidth), [timeline.start, timeline.end, axisWidth]);
+  const ticks = import_react81.default.useMemo(() => dayTicks(timeline.start, timeline.end, axisWidth), [timeline.start, timeline.end, axisWidth]);
   const count3 = timeline.rows.reduce((sum, row) => sum + row.bars.length, 0);
   return /* @__PURE__ */ (0, import_jsx_runtime107.jsxs)("section", { className: "memory-block memory-dreams-timeline", "data-testid": "memory-dreams-timeline", "aria-labelledby": "memory-dreams-week-head", children: [
     /* @__PURE__ */ (0, import_jsx_runtime107.jsx)(
@@ -82289,7 +82378,7 @@ function DreamsTimeline({
 }
 function PhaseStrip({ phases }) {
   if (phases.length === 0) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "memory-phase-strip", "aria-label": "Phases: ".concat(phases.map(([name2]) => humanizeEnum(name2).toLowerCase()).join(", ")), role: "img", children: phases.map(([name2], index3) => /* @__PURE__ */ (0, import_jsx_runtime107.jsxs)(import_react80.default.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "memory-phase-strip", "aria-label": "Phases: ".concat(phases.map(([name2]) => humanizeEnum(name2).toLowerCase()).join(", ")), role: "img", children: phases.map(([name2], index3) => /* @__PURE__ */ (0, import_jsx_runtime107.jsxs)(import_react81.default.Fragment, { children: [
     index3 > 0 ? /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "memory-phase-strip__line" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "memory-phase-strip__dot", title: humanizeEnum(name2) })
   ] }, "".concat(name2, ":").concat(index3))) });
@@ -82432,8 +82521,8 @@ function DreamsTab({
   now: now3,
   onSelectRecord
 }) {
-  const [expandedRuns, setExpandedRuns] = import_react80.default.useState({});
-  const rootRef = import_react80.default.useRef(null);
+  const [expandedRuns, setExpandedRuns] = import_react81.default.useState({});
+  const rootRef = import_react81.default.useRef(null);
   const openRun = (bar) => {
     if (bar.sheet) setExpandedRuns((current) => ({ ...current, [bar.runId]: true }));
     const target = rootRef.current?.querySelector(
@@ -82496,7 +82585,7 @@ function DreamsTab({
 }
 
 // src/panels/memory/glance.tsx
-var import_react81 = __toESM(require("react"));
+var import_react82 = __toESM(require("react"));
 var import_jsx_runtime108 = require("react/jsx-runtime");
 function memorySummaryFacts(inputs) {
   if (!inputs.loaded) return [{ key: "loading", text: "Loading records", announce: false }];
@@ -82533,8 +82622,8 @@ function MemoryGlance({
   onOpenChecks
 }) {
   const { totals, now: now3 } = inputs;
-  const perDay = import_react81.default.useMemo(() => recordsPerDay(inputs.readRecords, now3), [inputs.readRecords, now3]);
-  const writtenThisWeek = import_react81.default.useMemo(
+  const perDay = import_react82.default.useMemo(() => recordsPerDay(inputs.readRecords, now3), [inputs.readRecords, now3]);
+  const writtenThisWeek = import_react82.default.useMemo(
     () => countSince(
       inputs.readRecords.map(recordWrittenAt).filter((at) => at !== null),
       now3,
@@ -82542,7 +82631,7 @@ function MemoryGlance({
     ),
     [inputs.readRecords, now3]
   );
-  const perHour = import_react81.default.useMemo(() => injectionsPerHour(inputs.injections, now3), [inputs.injections, now3]);
+  const perHour = import_react82.default.useMemo(() => injectionsPerHour(inputs.injections, now3), [inputs.injections, now3]);
   const givenToday = perHour.reduce((sum, count3) => sum + count3, 0);
   const givenAgents = new Set(
     inputs.injections.filter((entry) => entry.at_ms >= now3 - 24 * HOUR_MS).map((entry) => entry.identity)
@@ -82628,7 +82717,7 @@ function MemoryGlance({
 }
 
 // src/panels/memory/holdings.tsx
-var import_react82 = __toESM(require("react"));
+var import_react83 = __toESM(require("react"));
 var import_jsx_runtime109 = require("react/jsx-runtime");
 var MUTED_TILES = /* @__PURE__ */ new Set(["echo-safety", "taint-wall"]);
 function CheckCell({
@@ -82914,10 +83003,10 @@ function Landscape({
   onOpenScope,
   onOpenRecord
 }) {
-  const window2 = import_react82.default.useMemo(() => landscapeWindow(now3), [now3]);
+  const window2 = import_react83.default.useMemo(() => landscapeWindow(now3), [now3]);
   const [trackRef, trackWidth] = useMeasuredWidth(480);
-  const lanes = import_react82.default.useMemo(() => landscapeLanes(records, window2), [records, window2]);
-  const weeks = import_react82.default.useMemo(() => axisWeeks(window2), [window2]);
+  const lanes = import_react83.default.useMemo(() => landscapeLanes(records, window2), [records, window2]);
+  const weeks = import_react83.default.useMemo(() => axisWeeks(window2), [window2]);
   const totalBytes = rows2.reduce((sum, row) => sum + row.bytes, 0);
   const maxBytes = Math.max(1, ...rows2.map((row) => row.bytes));
   const maxRecords = Math.max(1, ...rows2.map((row) => row.active + row.quarantined + row.superseded + row.tombstoned));
@@ -83073,7 +83162,7 @@ function HoldingsLoading() {
 }
 
 // src/panels/memory/knowledge.tsx
-var import_react83 = __toESM(require("react"));
+var import_react84 = __toESM(require("react"));
 var import_jsx_runtime110 = require("react/jsx-runtime");
 var WEEK_DAYS = 7;
 var SEGMENT_STEP = { identity: "own", mob: "team", operator: "operator", realm: "shared" };
@@ -83166,7 +83255,7 @@ function KnowledgeTab({
   const total = segments.reduce((sum, segment) => sum + segment.count, 0);
   const weekStart = now3 - WEEK_DAYS * DAY_MS4;
   const [axisRef, axisWidth] = useMeasuredWidth(420);
-  const givenAgents = import_react83.default.useMemo(() => {
+  const givenAgents = import_react84.default.useMemo(() => {
     const recent = /* @__PURE__ */ new Set();
     for (const { entry } of annotatedInjections) if (entry.at_ms >= weekStart) recent.add(entry.identity);
     const rest = Array.from(recent).filter((identity) => identity !== selectedIdentity).sort((a2, b2) => a2.localeCompare(b2));
@@ -83298,10 +83387,10 @@ function KnowledgeTab({
 }
 
 // src/panels/memory/pipeline.tsx
-var import_react85 = __toESM(require("react"));
+var import_react86 = __toESM(require("react"));
 
 // src/panels/memory/live-strip.tsx
-var import_react84 = __toESM(require("react"));
+var import_react85 = __toESM(require("react"));
 var import_jsx_runtime111 = require("react/jsx-runtime");
 function MemoryLiveStrip({
   frames,
@@ -83309,9 +83398,9 @@ function MemoryLiveStrip({
   onPivot
 }) {
   const directory = useAgentDirectory();
-  const deduped = import_react84.default.useMemo(() => dedupeFramesById(frames), [frames]);
-  const [frozen2, setFrozen] = import_react84.default.useState(null);
-  const listRef = import_react84.default.useRef(null);
+  const deduped = import_react85.default.useMemo(() => dedupeFramesById(frames), [frames]);
+  const [frozen2, setFrozen] = import_react85.default.useState(null);
+  const listRef = import_react85.default.useRef(null);
   const shown = frozen2 ?? deduped;
   const behind = frozen2 ? countFramesBehind(deduped, frozen2) : 0;
   function handleScroll() {
@@ -83405,7 +83494,7 @@ function PipelineFlow({
 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("figure", { className: "memory-flow", "data-testid": "memory-pipeline-flow", "aria-label": "How memory moves", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("ol", { className: "memory-flow__stages", "data-testid": "memory-pipeline-stages", "aria-label": "Pipeline stages", children: lanes.map((lane) => /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("li", { className: "memory-flow__lane", "data-lane": lane.key, children: [
     /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-flow__lane-label", children: lane.label }),
-    /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("ol", { className: "memory-flow__lane-stages", children: lane.stages.map((stage, index3) => /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)(import_react85.default.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("ol", { className: "memory-flow__lane-stages", children: lane.stages.map((stage, index3) => /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)(import_react86.default.Fragment, { children: [
       index3 > 0 ? lane.split && index3 === 2 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("li", { className: "memory-flow__or", "aria-hidden": "true", children: "or" }) : /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("li", { className: "memory-flow__link", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(Arrow, {}) }) : null,
       /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(Stage, { stage })
     ] }, stage.key)) })
@@ -83596,10 +83685,10 @@ function PipelineTab({
 }
 
 // src/panels/memory/records.tsx
-var import_react88 = __toESM(require("react"));
+var import_react89 = __toESM(require("react"));
 
 // src/panels/memory/records-clusters.tsx
-var import_react86 = __toESM(require("react"));
+var import_react87 = __toESM(require("react"));
 var import_jsx_runtime113 = require("react/jsx-runtime");
 var TRUST_WORDS2 = ["untrusted", "observed", "verified", "application", "operator"];
 function TrustSpread({ cluster }) {
@@ -83613,7 +83702,7 @@ function RecordsClusters({
   onPick,
   onOpenRecord
 }) {
-  const clusters = import_react86.default.useMemo(() => kindClusters(records), [records]);
+  const clusters = import_react87.default.useMemo(() => kindClusters(records), [records]);
   const total = Math.max(1, records.length);
   return /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("div", { className: "memory-clusters", "data-testid": "memory-records-clusters", children: clusters.map((cluster) => /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(
     "section",
@@ -83656,7 +83745,7 @@ function RecordsClusters({
 }
 
 // src/panels/memory/records-timeline.tsx
-var import_react87 = __toESM(require("react"));
+var import_react88 = __toESM(require("react"));
 var import_jsx_runtime114 = require("react/jsx-runtime");
 var SPINE_X = 30;
 function RecordsTimeline({
@@ -83667,11 +83756,11 @@ function RecordsTimeline({
   onSelectRecord
 }) {
   const nameOf = useNameOf();
-  const groups = import_react87.default.useMemo(() => recordsByDay(records, now3), [records, now3]);
-  const links = import_react87.default.useMemo(() => supersedeLinks(records), [records]);
-  const rootRef = import_react87.default.useRef(null);
-  const [arcs, setArcs] = import_react87.default.useState([]);
-  import_react87.default.useLayoutEffect(() => {
+  const groups = import_react88.default.useMemo(() => recordsByDay(records, now3), [records, now3]);
+  const links = import_react88.default.useMemo(() => supersedeLinks(records), [records]);
+  const rootRef = import_react88.default.useRef(null);
+  const [arcs, setArcs] = import_react88.default.useState([]);
+  import_react88.default.useLayoutEffect(() => {
     const root4 = rootRef.current;
     if (!root4 || links.length === 0) {
       setArcs([]);
@@ -83807,27 +83896,27 @@ function RecordsTab(props) {
   const nameOf = useNameOf();
   const multiRealm = realms.length > 1;
   const filtered = hasActiveFilter(filter);
-  const [filtersOpen, setFiltersOpen] = import_react88.default.useState(false);
-  const filtersId = import_react88.default.useId();
+  const [filtersOpen, setFiltersOpen] = import_react89.default.useState(false);
+  const filtersId = import_react89.default.useId();
   const activeFilters = [filter.key, filter.scope, filter.status, filter.realm, sortMode === "utility"].filter(Boolean).length;
   const refined = hasRefinement(refinement);
-  const [shown, setShown] = import_react88.default.useState(REFINED_PAGE);
-  import_react88.default.useEffect(() => setShown(REFINED_PAGE), [refinement, filter, sortMode]);
-  const corpus = import_react88.default.useMemo(
+  const [shown, setShown] = import_react89.default.useState(REFINED_PAGE);
+  import_react89.default.useEffect(() => setShown(REFINED_PAGE), [refinement, filter, sortMode]);
+  const corpus = import_react89.default.useMemo(
     () => filtered ? listView.records : mergeReadRecords(listView.records, readRecords),
     [filtered, listView.records, readRecords]
   );
-  const refinedRecords = import_react88.default.useMemo(() => {
+  const refinedRecords = import_react89.default.useMemo(() => {
     const matches = refineRecords(corpus, refinement);
     return sortMode === "utility" ? sortRecordsByUtility(matches) : [...matches].sort((a2, b2) => (recordChangedAt(b2) ?? 0) - (recordChangedAt(a2) ?? 0));
   }, [corpus, refinement, sortMode]);
-  const kindCounts = import_react88.default.useMemo(() => {
+  const kindCounts = import_react89.default.useMemo(() => {
     const base = refineRecords(corpus, { ...refinement, kinds: [] });
     const counts = /* @__PURE__ */ new Map();
     for (const record15 of base) counts.set(record15.kind, (counts.get(record15.kind) ?? 0) + 1);
     return counts;
   }, [corpus, refinement]);
-  const trustCounts = import_react88.default.useMemo(() => {
+  const trustCounts = import_react89.default.useMemo(() => {
     const base = refineRecords(corpus, { ...refinement, trust: [] });
     const counts = /* @__PURE__ */ new Map();
     for (const record15 of base) counts.set(trustLevel(record15.trust), (counts.get(trustLevel(record15.trust)) ?? 0) + 1);
@@ -84183,11 +84272,11 @@ function MemoryPanel({
   const deniedKinds = { operatorScopeDenied, mobScopeDenied };
   const proposals = visibleForScopeKinds(allProposals, deniedKinds);
   const pendingPromotions = visibleForScopeKinds(allPendingPromotions, deniedKinds);
-  const [tab2, setTab] = import_react89.default.useState("holdings");
-  const tabIds = import_react89.default.useId();
+  const [tab2, setTab] = import_react90.default.useState("holdings");
+  const tabIds = import_react90.default.useId();
   const [density, setDensity] = usePanelDensity("memory");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("memory");
-  const [decisionNotice, setDecisionNotice] = import_react89.default.useState(null);
+  const [decisionNotice, setDecisionNotice] = import_react90.default.useState(null);
   const decideQuarantine = onDecideQuarantine ? async (record15, verdict, rationale) => {
     if (!detail) return;
     const realm = detail.realm;
@@ -84207,17 +84296,17 @@ function MemoryPanel({
     await onPurgeRecord(realm, record15);
     onSelectRecord(realm, record15.id);
   } : void 0;
-  const [filter, setFilter] = import_react89.default.useState({});
-  const [sortMode, setSortMode] = import_react89.default.useState("recency");
-  const [recordsView, setRecordsView] = import_react89.default.useState("list");
-  const [refinement, setRefinement] = import_react89.default.useState(NO_REFINEMENT);
-  const [paged, setPaged] = import_react89.default.useState(null);
-  const [pageLoading, setPageLoading] = import_react89.default.useState(false);
-  const queryRecordsRef = import_react89.default.useRef(onQueryRecords);
+  const [filter, setFilter] = import_react90.default.useState({});
+  const [sortMode, setSortMode] = import_react90.default.useState("recency");
+  const [recordsView, setRecordsView] = import_react90.default.useState("list");
+  const [refinement, setRefinement] = import_react90.default.useState(NO_REFINEMENT);
+  const [paged, setPaged] = import_react90.default.useState(null);
+  const [pageLoading, setPageLoading] = import_react90.default.useState(false);
+  const queryRecordsRef = import_react90.default.useRef(onQueryRecords);
   queryRecordsRef.current = onQueryRecords;
   const searchDirectory = useAgentDirectory();
-  const searchCandidatesRef = import_react89.default.useRef([]);
-  searchCandidatesRef.current = import_react89.default.useMemo(() => {
+  const searchCandidatesRef = import_react90.default.useRef([]);
+  searchCandidatesRef.current = import_react90.default.useMemo(() => {
     const keys2 = /* @__PURE__ */ new Set();
     const teams = /* @__PURE__ */ new Set();
     for (const record15 of records) {
@@ -84233,7 +84322,7 @@ function MemoryPanel({
       ...Array.from(teams, (key) => ({ key, name: teamName(key) }))
     ];
   }, [records, overview, searchDirectory]);
-  const pagerRef = import_react89.default.useRef(null);
+  const pagerRef = import_react90.default.useRef(null);
   if (!pagerRef.current) {
     pagerRef.current = createMemoryRecordsPager({
       query: (params) => queryRecordsRef.current ? queryRecordsRef.current(params) : Promise.resolve(null),
@@ -84243,11 +84332,11 @@ function MemoryPanel({
     });
   }
   const pager = pagerRef.current;
-  const [lattice, setLattice] = import_react89.default.useState(null);
-  const [latticeRunning, setLatticeRunning] = import_react89.default.useState(false);
-  const [knowledgeIdentity, setKnowledgeIdentity] = import_react89.default.useState("");
-  const latticeRanForRef = import_react89.default.useRef(null);
-  import_react89.default.useEffect(() => {
+  const [lattice, setLattice] = import_react90.default.useState(null);
+  const [latticeRunning, setLatticeRunning] = import_react90.default.useState(false);
+  const [knowledgeIdentity, setKnowledgeIdentity] = import_react90.default.useState("");
+  const latticeRanForRef = import_react90.default.useRef(null);
+  import_react90.default.useEffect(() => {
     if (tab2 !== "holdings" || !onQueryRecords || recordsDenied || !loaded2 || unavailable) return;
     const fingerprint = latticeFingerprint(records, realms, nextCursor);
     if (latticeRanForRef.current === fingerprint) return;
@@ -84274,12 +84363,12 @@ function MemoryPanel({
       }
     };
   }, [tab2, records, recordsDenied, realms, nextCursor, loaded2, unavailable]);
-  const updatedAt = import_react89.default.useMemo(() => loaded2 ? Date.now() : null, [records, loaded2]);
-  const overviewScopes = import_react89.default.useMemo(
+  const updatedAt = import_react90.default.useMemo(() => loaded2 ? Date.now() : null, [records, loaded2]);
+  const overviewScopes = import_react90.default.useMemo(
     () => overview ? sortOverviewScopes(visibleOverviewScopes(overview.scopes || [], { operatorScopeDenied, mobScopeDenied })) : null,
     [overview, operatorScopeDenied, mobScopeDenied]
   );
-  const tiles = import_react89.default.useMemo(
+  const tiles = import_react90.default.useMemo(
     () => computeVerdictTiles({
       records,
       recordsDenied,
@@ -84294,11 +84383,11 @@ function MemoryPanel({
     }),
     [records, recordsDenied, dreams, dreamsDenied, dreamsWithheld, lattice, latticeRunning, overview, overviewScopes, overviewDenied, nameOf]
   );
-  const readRecords = import_react89.default.useMemo(
+  const readRecords = import_react90.default.useMemo(
     () => mergeReadRecords(records, paged?.records, lattice?.records, quarantineRecords),
     [records, paged, lattice, quarantineRecords]
   );
-  const recordTitles = import_react89.default.useMemo(() => {
+  const recordTitles = import_react90.default.useMemo(() => {
     const titles = /* @__PURE__ */ new Map();
     const add2 = (list5) => {
       for (const entry of list5 ?? []) {
@@ -84309,14 +84398,14 @@ function MemoryPanel({
     if (detail) add2([detail.record, ...detail.chain]);
     return titles;
   }, [readRecords, detail]);
-  const annotatedInjections = import_react89.default.useMemo(() => annotateInjectionDups(injections), [injections]);
-  const dreamSheets = import_react89.default.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
-  const sheetPartitions = import_react89.default.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
-  const dedupedVerdicts = import_react89.default.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
-  const identities = import_react89.default.useMemo(() => identityOptions(records), [records]);
+  const annotatedInjections = import_react90.default.useMemo(() => annotateInjectionDups(injections), [injections]);
+  const dreamSheets = import_react90.default.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
+  const sheetPartitions = import_react90.default.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
+  const dedupedVerdicts = import_react90.default.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
+  const identities = import_react90.default.useMemo(() => identityOptions(records), [records]);
   const selectedIdentity = identities.includes(knowledgeIdentity) ? knowledgeIdentity : identities[0] || "";
-  const memoryFrames = import_react89.default.useMemo(() => liveFrames.filter((frame2) => frame2.event.startsWith("memory.")), [liveFrames]);
-  const totals = import_react89.default.useMemo(
+  const memoryFrames = import_react90.default.useMemo(() => liveFrames.filter((frame2) => frame2.event.startsWith("memory.")), [liveFrames]);
+  const totals = import_react90.default.useMemo(
     () => overviewScopes ? storeTotals(overviewScopes) : loadedTotals(records),
     [overviewScopes, records]
   );
@@ -84619,10 +84708,10 @@ function MemoryPanel({
 }
 
 // src/panels/RosterPanel.tsx
-var import_react95 = __toESM(require("react"));
+var import_react96 = __toESM(require("react"));
 
 // src/panels/roster-window.tsx
-var import_react90 = __toESM(require("react"));
+var import_react91 = __toESM(require("react"));
 var import_jsx_runtime117 = require("react/jsx-runtime");
 function rosterBands(rows2, buckets, columns, cards) {
   if (!cards) return rows2.map((row, start3) => ({ key: row.agent.member_id, start: start3, members: [row] }));
@@ -84675,15 +84764,15 @@ function RosterWindow({
   selected,
   drawer
 }) {
-  const scroll = import_react90.default.useRef(null);
-  const api = import_react90.default.useRef(null);
-  const requested = import_react90.default.useRef(null);
-  const focused = import_react90.default.useRef(null);
-  const atEnd = import_react90.default.useRef(false);
-  const anchor = import_react90.default.useRef(null);
-  const [across, setAcross] = import_react90.default.useState(1);
+  const scroll = import_react91.default.useRef(null);
+  const api = import_react91.default.useRef(null);
+  const requested = import_react91.default.useRef(null);
+  const focused = import_react91.default.useRef(null);
+  const atEnd = import_react91.default.useRef(false);
+  const anchor = import_react91.default.useRef(null);
+  const [across, setAcross] = import_react91.default.useState(1);
   const columns = cards ? across : 1;
-  import_react90.default.useLayoutEffect(() => {
+  import_react91.default.useLayoutEffect(() => {
     const node2 = scroll.current;
     if (!node2 || !cards || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => {
@@ -84693,10 +84782,10 @@ function RosterWindow({
     observer.observe(node2);
     return () => observer.disconnect();
   }, [cards]);
-  const bands = import_react90.default.useMemo(() => rosterBands(rows2, buckets, columns, cards), [rows2, buckets, columns, cards]);
-  const positions = import_react90.default.useMemo(() => bands.flatMap((band, row) => band.members.map((member, column) => ({ id: member.agent.member_id, row, column }))), [bands]);
-  const previous3 = import_react90.default.useRef({ filterKey, columns, cards, selected, drawer });
-  import_react90.default.useLayoutEffect(() => {
+  const bands = import_react91.default.useMemo(() => rosterBands(rows2, buckets, columns, cards), [rows2, buckets, columns, cards]);
+  const positions = import_react91.default.useMemo(() => bands.flatMap((band, row) => band.members.map((member, column) => ({ id: member.agent.member_id, row, column }))), [bands]);
+  const previous3 = import_react91.default.useRef({ filterKey, columns, cards, selected, drawer });
+  import_react91.default.useLayoutEffect(() => {
     const old = previous3.current;
     previous3.current = { filterKey, columns, cards, selected, drawer };
     const list5 = scroll.current;
@@ -85004,11 +85093,11 @@ function healthReason(health, input) {
 }
 
 // src/lib/use-element-width.ts
-var import_react91 = __toESM(require("react"));
+var import_react92 = __toESM(require("react"));
 function useMeasuredWidth2() {
-  const [element2, setElement] = import_react91.default.useState(null);
-  const [width, setWidth] = import_react91.default.useState(0);
-  import_react91.default.useLayoutEffect(() => {
+  const [element2, setElement] = import_react92.default.useState(null);
+  const [width, setWidth] = import_react92.default.useState(0);
+  import_react92.default.useLayoutEffect(() => {
     if (!element2) return void 0;
     const read = () => {
       const next = Math.round(element2.getBoundingClientRect().width);
@@ -85024,7 +85113,7 @@ function useMeasuredWidth2() {
 }
 
 // src/panels/LifecycleConfirm.tsx
-var import_react92 = __toESM(require("react"));
+var import_react93 = __toESM(require("react"));
 var import_jsx_runtime118 = require("react/jsx-runtime");
 function lifecycleConfirmWords(action, name2) {
   if (action === "retire") {
@@ -85040,14 +85129,14 @@ function lifecycleConfirmWords(action, name2) {
 }
 var FOCUSABLE2 = "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 function useConfirmDialog(onCancel, locked = false) {
-  const rootRef = import_react92.default.useRef(null);
-  const cancelRef = import_react92.default.useRef(null);
-  const opener = import_react92.default.useRef(null);
-  const cancelRefLatest = import_react92.default.useRef(onCancel);
+  const rootRef = import_react93.default.useRef(null);
+  const cancelRef = import_react93.default.useRef(null);
+  const opener = import_react93.default.useRef(null);
+  const cancelRefLatest = import_react93.default.useRef(onCancel);
   cancelRefLatest.current = onCancel;
-  const lockedLatest = import_react92.default.useRef(locked);
+  const lockedLatest = import_react93.default.useRef(locked);
   lockedLatest.current = locked;
-  import_react92.default.useLayoutEffect(() => {
+  import_react93.default.useLayoutEffect(() => {
     const doc = rootRef.current?.ownerDocument;
     const active = doc?.activeElement;
     opener.current = active && active !== doc?.body && !rootRef.current?.contains(active) ? active : null;
@@ -85057,7 +85146,7 @@ function useConfirmDialog(onCancel, locked = false) {
       if (back?.isConnected) back.focus({ preventScroll: true });
     };
   }, []);
-  import_react92.default.useEffect(() => {
+  import_react93.default.useEffect(() => {
     const doc = rootRef.current?.ownerDocument;
     if (!doc) return void 0;
     const onPointerDown = (event) => {
@@ -85107,8 +85196,8 @@ function LifecycleConfirm({
 }) {
   const words3 = lifecycleConfirmWords(action, name2);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onCancel);
-  const questionId = import_react92.default.useId();
-  const consequenceId = import_react92.default.useId();
+  const questionId = import_react93.default.useId();
+  const consequenceId = import_react93.default.useId();
   return /* @__PURE__ */ (0, import_jsx_runtime118.jsxs)(
     "div",
     {
@@ -87132,10 +87221,10 @@ function agentChangeConfirmWords(change, name2, state = {}) {
 }
 
 // src/panels/IdentityChangePanels.tsx
-var import_react94 = __toESM(require("react"));
+var import_react95 = __toESM(require("react"));
 
 // src/panels/AgentToolsField.tsx
-var import_react93 = __toESM(require("react"));
+var import_react94 = __toESM(require("react"));
 var import_jsx_runtime119 = require("react/jsx-runtime");
 var TONE = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 var WORDS = {
@@ -87181,17 +87270,17 @@ function AgentToolsField({
   const recordProfile = subject.kind === "agent" ? subject.record.profile : void 0;
   const visit2 = subject.visit;
   const key = subject.kind === "agent" ? "agent\n".concat(name2, "\n").concat(digest, "\n").concat(profile, "\n").concat(visit2) : "profile\n".concat(profile, "\n").concat(visit2);
-  const none = import_react93.default.useMemo(() => noStoredToolOverrides(), []);
+  const none = import_react94.default.useMemo(() => noStoredToolOverrides(), []);
   const stored = subject.kind === "agent" ? subject.record.toolOverrides : none;
-  const asked = import_react93.default.useMemo(() => name2 ? profile ? { name: name2, profile } : { name: name2 } : profile ? { profile } : null, [name2, profile]);
-  const [kept, setKept] = import_react93.default.useState(null);
+  const asked = import_react94.default.useMemo(() => name2 ? profile ? { name: name2, profile } : { name: name2 } : profile ? { profile } : null, [name2, profile]);
+  const [kept, setKept] = import_react94.default.useState(null);
   const read = kept && kept.key === key ? kept.read : null;
-  const load = import_react93.default.useRef(loadTools);
+  const load = import_react94.default.useRef(loadTools);
   load.current = loadTools;
-  const tell = import_react93.default.useRef(onSection);
+  const tell = import_react94.default.useRef(onSection);
   tell.current = onSection;
-  const turn = import_react93.default.useRef(0);
-  const ask = import_react93.default.useCallback(() => {
+  const turn = import_react94.default.useRef(0);
+  const ask = import_react94.default.useCallback(() => {
     if (!asked) return;
     const mine = turn.current += 1;
     setKept({ key, read: { kind: "reading" } });
@@ -87206,12 +87295,12 @@ function AgentToolsField({
     void load.current(asked).then(answer, () => answer({ kind: "unreadable" }));
   }, [asked, profile, key, stored, digest, recordProfile]);
   const opened = read !== null;
-  import_react93.default.useImperativeHandle(handle2, () => ({ readAgain: () => {
+  import_react94.default.useImperativeHandle(handle2, () => ({ readAgain: () => {
     if (opened) ask();
   } }), [opened, ask]);
   const result = read?.kind === "answer" ? read.result : null;
   const section = read?.kind === "answer" ? read.section : null;
-  const groupName = import_react93.default.useId();
+  const groupName = import_react94.default.useId();
   const rowsShown = Boolean(section && read?.kind === "answer");
   const errorAtRow = Boolean(error48 && section && rowsShown && (error48.family ? section.tools.units.some((unit) => unit.id === error48.family) : error48.tool ? section.tools.units.some((unit) => unit.entries.some((entry) => entry.name === error48.tool)) : false));
   const held = section ? draft ?? toolDraftOf(section) : null;
@@ -87414,9 +87503,9 @@ function RefusalDetails({ detail }) {
   return /* @__PURE__ */ (0, import_jsx_runtime120.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime120.jsx)("span", { className: "identity-refusal__gateway", children: detail }) });
 }
 function useFieldErrorFocus(errors, toolsError) {
-  const ref = import_react94.default.useRef(null);
+  const ref = import_react95.default.useRef(null);
   const problem = toolsError ?? Object.values(errors).find(Boolean);
-  import_react94.default.useLayoutEffect(() => {
+  import_react95.default.useLayoutEffect(() => {
     const form = ref.current;
     if (!form || !problem) return;
     const { activeElement, body } = form.ownerDocument;
@@ -87439,7 +87528,7 @@ function Field({
   required: required2,
   children
 }) {
-  const inputId = import_react94.default.useId();
+  const inputId = import_react95.default.useId();
   const errorId = inputId + "-error";
   const hintId = inputId + "-hint";
   const describedBy = [error48 && errorId, hint && hintId].filter(Boolean).join(" ") || void 0;
@@ -87473,7 +87562,7 @@ function ProfilePicker({
   invalid: invalid2,
   verdicts = true
 }) {
-  const name2 = import_react94.default.useId();
+  const name2 = import_react95.default.useId();
   const listed2 = directory.profiles.some((entry) => entry.profile === value) || !value ? directory.profiles : [{ profile: value, verdict: "", lines: [] }, ...directory.profiles];
   return /* @__PURE__ */ (0, import_jsx_runtime120.jsxs)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": "Profile", "aria-required": verdicts || void 0, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, "data-testid": "identity-field:profile", children: [
     listed2.map((entry) => {
@@ -87507,7 +87596,7 @@ function SettingPicker({
   describedBy,
   invalid: invalid2
 }) {
-  const name2 = import_react94.default.useId();
+  const name2 = import_react95.default.useId();
   return /* @__PURE__ */ (0, import_jsx_runtime120.jsx)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": label2, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, children: choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime120.jsxs)("label", { className: "identity-form__option", children: [
     /* @__PURE__ */ (0, import_jsx_runtime120.jsx)(
       "input",
@@ -87674,12 +87763,12 @@ function IdentityResultNotice({
   );
 }
 function useChangeSender(api, change, name2) {
-  const slot = import_react94.default.useRef(null);
-  const first = import_react94.default.useRef(null);
-  const [busy, setBusy] = import_react94.default.useState(false);
-  const [result, setResult] = import_react94.default.useState(null);
-  const alive = import_react94.default.useRef(true);
-  import_react94.default.useEffect(() => {
+  const slot = import_react95.default.useRef(null);
+  const first = import_react95.default.useRef(null);
+  const [busy, setBusy] = import_react95.default.useState(false);
+  const [result, setResult] = import_react95.default.useState(null);
+  const alive = import_react95.default.useRef(true);
+  import_react95.default.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
@@ -87716,8 +87805,8 @@ function useChangeSender(api, change, name2) {
   const requestId = slot.current?.requestId;
   const listed2 = api.pending.some((entry) => entry.requestId === requestId);
   const endedAs = api.ended.find((entry) => entry.requestId === requestId)?.refusal;
-  const wasListed = import_react94.default.useRef(false);
-  import_react94.default.useEffect(() => {
+  const wasListed = import_react95.default.useRef(false);
+  import_react95.default.useEffect(() => {
     if (!waiting) {
       wasListed.current = false;
     } else if (listed2) {
@@ -87730,7 +87819,7 @@ function useChangeSender(api, change, name2) {
   return { busy, result, setResult, send, withdraw };
 }
 function GroupField({ value, onChange, error: error48, hostGroup }) {
-  const listId = import_react94.default.useId();
+  const listId = import_react95.default.useId();
   return /* @__PURE__ */ (0, import_jsx_runtime120.jsx)(
     Field,
     {
@@ -87770,11 +87859,11 @@ function keepsForm(result) {
   return result === null || result.kind === "refused" || result.kind === "failed" || result.kind === "note";
 }
 function useDirectory(api, about) {
-  const [directory, setDirectory] = import_react94.default.useState(null);
-  const [error48, setError] = import_react94.default.useState(null);
-  const load = import_react94.default.useRef(api.loadDirectory);
+  const [directory, setDirectory] = import_react95.default.useState(null);
+  const [error48, setError] = import_react95.default.useState(null);
+  const load = import_react95.default.useRef(api.loadDirectory);
   load.current = api.loadDirectory;
-  import_react94.default.useEffect(() => {
+  import_react95.default.useEffect(() => {
     let active = true;
     (about ? load.current(about) : load.current()).then(
       (value) => {
@@ -87791,19 +87880,19 @@ function useDirectory(api, about) {
   return { directory, error: error48 };
 }
 function NewAgentForm({ api, onClose }) {
-  const [draft, setDraft] = import_react94.default.useState(EMPTY_NEW_AGENT_DRAFT);
-  const [errors, setErrors] = import_react94.default.useState({});
-  const [toolsDraft, setToolsDraft] = import_react94.default.useState(null);
-  const toolsSectionNow = import_react94.default.useRef(null);
-  const setToolsSection = import_react94.default.useCallback((section) => {
+  const [draft, setDraft] = import_react95.default.useState(EMPTY_NEW_AGENT_DRAFT);
+  const [errors, setErrors] = import_react95.default.useState({});
+  const [toolsDraft, setToolsDraft] = import_react95.default.useState(null);
+  const toolsSectionNow = import_react95.default.useRef(null);
+  const setToolsSection = import_react95.default.useCallback((section) => {
     toolsSectionNow.current = section;
   }, []);
-  const [toolsError, setToolsError] = import_react94.default.useState(null);
-  const toolsField = import_react94.default.useRef(null);
-  const [toolsDropped, setToolsDropped] = import_react94.default.useState(false);
-  const [toolsVisit, setToolsVisit] = import_react94.default.useState(0);
-  const [toolsSaid, setToolsSaid] = import_react94.default.useState({ stored: null, reading: false, refusedAs: null });
-  const loadRecord = import_react94.default.useRef(api.loadRecord);
+  const [toolsError, setToolsError] = import_react95.default.useState(null);
+  const toolsField = import_react95.default.useRef(null);
+  const [toolsDropped, setToolsDropped] = import_react95.default.useState(false);
+  const [toolsVisit, setToolsVisit] = import_react95.default.useState(0);
+  const [toolsSaid, setToolsSaid] = import_react95.default.useState({ stored: null, reading: false, refusedAs: null });
+  const loadRecord = import_react95.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const { directory, error: directoryError } = useDirectory(api);
   const shownName = draft.displayName.trim() || draft.name.trim();
@@ -88016,14 +88105,14 @@ function NewAgentForm({ api, onClose }) {
   );
 }
 function useProfilePlan(api, record15, profile, toolChoices) {
-  const [answer, setAnswer] = import_react94.default.useState(null);
-  const plan = import_react94.default.useRef(api.plan);
+  const [answer, setAnswer] = import_react95.default.useState(null);
+  const plan = import_react95.default.useRef(api.plan);
   plan.current = api.plan;
   const name2 = record15?.name ?? "";
   const digest = record15?.specDigest ?? "";
   const chosen = toolChoices ? JSON.stringify(toolChoices) : "";
   const key = record15 && profile && profile !== record15.profile ? "".concat(name2, "\n").concat(digest, "\n").concat(profile, "\n").concat(chosen) : "";
-  import_react94.default.useEffect(() => {
+  import_react95.default.useEffect(() => {
     if (!key) return void 0;
     let active = true;
     const set3 = chosen ? { profile, tool_overrides: JSON.parse(chosen) } : { profile };
@@ -88042,27 +88131,27 @@ function EditAgentForm({
   displayName,
   onClose
 }) {
-  const [record15, setRecord] = import_react94.default.useState(null);
-  const [draft, setDraft] = import_react94.default.useState(null);
-  const [loadError, setLoadError] = import_react94.default.useState(null);
-  const [errors, setErrors] = import_react94.default.useState({});
-  const [toolsDraft, setToolsDraft] = import_react94.default.useState(null);
-  const toolsSectionNow = import_react94.default.useRef(null);
-  const [toolsAccess, setToolsAccess] = import_react94.default.useState(void 0);
-  const setToolsSection = import_react94.default.useCallback((section) => {
+  const [record15, setRecord] = import_react95.default.useState(null);
+  const [draft, setDraft] = import_react95.default.useState(null);
+  const [loadError, setLoadError] = import_react95.default.useState(null);
+  const [errors, setErrors] = import_react95.default.useState({});
+  const [toolsDraft, setToolsDraft] = import_react95.default.useState(null);
+  const toolsSectionNow = import_react95.default.useRef(null);
+  const [toolsAccess, setToolsAccess] = import_react95.default.useState(void 0);
+  const setToolsSection = import_react95.default.useCallback((section) => {
     toolsSectionNow.current = section;
     setToolsAccess(section?.tools.accessConfigured);
   }, []);
-  const [toolsError, setToolsError] = import_react94.default.useState(null);
-  const toolsField = import_react94.default.useRef(null);
-  const [toolsDropped, setToolsDropped] = import_react94.default.useState(false);
-  const [toolsVisit, setToolsVisit] = import_react94.default.useState(0);
-  const [toolsSaid, setToolsSaid] = import_react94.default.useState({ saved: null, reading: false, refusedAs: null });
+  const [toolsError, setToolsError] = import_react95.default.useState(null);
+  const toolsField = import_react95.default.useRef(null);
+  const [toolsDropped, setToolsDropped] = import_react95.default.useState(false);
+  const [toolsVisit, setToolsVisit] = import_react95.default.useState(0);
+  const [toolsSaid, setToolsSaid] = import_react95.default.useState({ saved: null, reading: false, refusedAs: null });
   const { directory, error: directoryError } = useDirectory(api, name2);
   const sender2 = useChangeSender(api, "update", displayName);
-  const loadRecord = import_react94.default.useRef(api.loadRecord);
+  const loadRecord = import_react95.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
-  const read = import_react94.default.useCallback(() => {
+  const read = import_react95.default.useCallback(() => {
     let active = true;
     setLoadError(null);
     loadRecord.current(name2).then(
@@ -88083,7 +88172,7 @@ function EditAgentForm({
       active = false;
     };
   }, [name2, setToolsSection]);
-  import_react94.default.useEffect(() => read(), [read]);
+  import_react95.default.useEffect(() => read(), [read]);
   const set3 = (key, field, value) => {
     setDraft((current) => current ? { ...current, [key]: value } : current);
     setErrors((current) => current[field] ? { ...current, [field]: void 0 } : current);
@@ -88208,7 +88297,7 @@ function EditAgentForm({
   const planOwnWords = planRefusal && plannedTools && !planToolsTarget ? toolsRefusalWords(planRefusal, { onlyTools: false, reset: plannedReset, access: toolsAccess }) : null;
   const planSaid = planRefusal && !planToolsTarget ? saidOf(planRefusal) : void 0;
   const planToolsWords = planCarriedWords ?? planOwnWords;
-  import_react94.default.useEffect(() => {
+  import_react95.default.useEffect(() => {
     if (planRefusal && toolsReadOutdatedBy(planRefusal)) toolsField.current?.readAgain();
   }, [planRefusal]);
   const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
@@ -88411,18 +88500,18 @@ function AgentChangeConfirm({
 }) {
   const words3 = agentChangeConfirmWords(change, displayName, { waiting, archived });
   const sender2 = useChangeSender(api, change, displayName);
-  const request = import_react94.default.useRef(null);
-  const [reading, setReading] = import_react94.default.useState(false);
-  const [schedules, setSchedules] = import_react94.default.useState(null);
-  const [asked, setAsked] = import_react94.default.useState(0);
-  const opening = import_react94.default.useRef(null);
-  const loadRecord = import_react94.default.useRef(api.loadRecord);
+  const request = import_react95.default.useRef(null);
+  const [reading, setReading] = import_react95.default.useState(false);
+  const [schedules, setSchedules] = import_react95.default.useState(null);
+  const [asked, setAsked] = import_react95.default.useState(0);
+  const opening = import_react95.default.useRef(null);
+  const loadRecord = import_react95.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
-  const plan = import_react94.default.useRef(api.plan);
+  const plan = import_react95.default.useRef(api.plan);
   plan.current = api.plan;
-  const questionId = import_react94.default.useId();
-  const consequenceId = import_react94.default.useId();
-  import_react94.default.useEffect(() => {
+  const questionId = import_react95.default.useId();
+  const consequenceId = import_react95.default.useId();
+  import_react95.default.useEffect(() => {
     setSchedules(null);
     opening.current = null;
     if (waiting) return void 0;
@@ -88477,7 +88566,7 @@ function AgentChangeConfirm({
   const busy = reading || sender2.busy;
   const open = keepsForm(sender2.result);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onClose, busy);
-  import_react94.default.useEffect(() => {
+  import_react95.default.useEffect(() => {
     if (!open) cancelRef.current?.focus({ preventScroll: true });
   }, [open, cancelRef]);
   return /* @__PURE__ */ (0, import_jsx_runtime120.jsxs)(
@@ -88575,13 +88664,13 @@ function ArchivedAgents({
   api,
   onOpen
 }) {
-  const [open, setOpen] = import_react94.default.useState(false);
-  const [agents, setAgents] = import_react94.default.useState(null);
-  const [error48, setError] = import_react94.default.useState(null);
-  const load = import_react94.default.useRef(api.loadOffRoster);
+  const [open, setOpen] = import_react95.default.useState(false);
+  const [agents, setAgents] = import_react95.default.useState(null);
+  const [error48, setError] = import_react95.default.useState(null);
+  const load = import_react95.default.useRef(api.loadOffRoster);
   load.current = api.loadOffRoster;
-  const listId = import_react94.default.useId();
-  import_react94.default.useEffect(() => {
+  const listId = import_react95.default.useId();
+  import_react95.default.useEffect(() => {
     if (!open) return void 0;
     let active = true;
     load.current().then(
@@ -88662,8 +88751,8 @@ var CHANGE_WORDS = {
   remove: "Remove"
 };
 function PendingIdentityRequests({ api }) {
-  const [busy, setBusy] = import_react94.default.useState("");
-  const [error48, setError] = import_react94.default.useState(null);
+  const [busy, setBusy] = import_react95.default.useState("");
+  const [error48, setError] = import_react95.default.useState(null);
   if (api.pending.length === 0 && !error48) return null;
   const withdraw = async (requestId) => {
     setBusy(requestId);
@@ -88711,10 +88800,10 @@ function AgentRecordFacts({
   name: name2,
   refreshToken
 }) {
-  const [record15, setRecord] = import_react94.default.useState(null);
-  const loadRef = import_react94.default.useRef(load);
+  const [record15, setRecord] = import_react95.default.useState(null);
+  const loadRef = import_react95.default.useRef(load);
   loadRef.current = load;
-  import_react94.default.useEffect(() => {
+  import_react95.default.useEffect(() => {
     let active = true;
     loadRef.current(name2).then((value) => {
       if (active) setRecord(value);
@@ -88908,8 +88997,8 @@ function RosterPanel({
   agentListConfig,
   identityChanges
 }) {
-  const [creating, setCreating] = import_react95.default.useState(false);
-  const [agentChange, setAgentChange] = import_react95.default.useState(null);
+  const [creating, setCreating] = import_react96.default.useState(false);
+  const [agentChange, setAgentChange] = import_react96.default.useState(null);
   const ledger = useActivityLedger({ tickMs: 3e4 });
   const nowMs = now3 ? now3() : ledger.nowMs;
   const navigation = useConsoleNavigation();
@@ -88918,17 +89007,17 @@ function RosterPanel({
   const [viewChoice, setViewChoice] = usePanelPreference("meta-console-roster-view", "auto", ROSTER_VIEW_CHOICES);
   const [measureRef, width] = useMeasuredWidth2();
   const view = viewChoice === "auto" ? width >= ROSTER_CARDS_MIN_WIDTH ? "cards" : "list" : viewChoice;
-  const [query, setQuery] = import_react95.default.useState("");
-  const [filter, setFilter] = import_react95.default.useState("all");
-  const [stateFilter, setStateFilter] = import_react95.default.useState(null);
-  const [sel, setSel] = import_react95.default.useState(defaultOpenMemberId || selectedMemberId || "");
-  const [detailOpen, setDetailOpen] = import_react95.default.useState(Boolean(defaultOpenMemberId));
-  import_react95.default.useEffect(() => {
+  const [query, setQuery] = import_react96.default.useState("");
+  const [filter, setFilter] = import_react96.default.useState("all");
+  const [stateFilter, setStateFilter] = import_react96.default.useState(null);
+  const [sel, setSel] = import_react96.default.useState(defaultOpenMemberId || selectedMemberId || "");
+  const [detailOpen, setDetailOpen] = import_react96.default.useState(Boolean(defaultOpenMemberId));
+  import_react96.default.useEffect(() => {
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
   const sectionRule = agentSectionRuleFor(agentListConfig);
-  const findPeer = import_react95.default.useMemo(() => peerDirectory(agents), [agents]);
-  const entries = import_react95.default.useMemo(() => {
+  const findPeer = import_react96.default.useMemo(() => peerDirectory(agents), [agents]);
+  const entries = import_react96.default.useMemo(() => {
     const byReference = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
@@ -88943,12 +89032,12 @@ function RosterPanel({
     };
     return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, lineage));
   }, [agents, ledger.version, nowMs, lineage, sectionRule]);
-  const buckets = import_react95.default.useMemo(() => {
+  const buckets = import_react96.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
     return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
   }, [entries, sectionRule]);
-  const rows2 = import_react95.default.useMemo(() => {
+  const rows2 = import_react96.default.useMemo(() => {
     const words3 = query.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter((entry) => {
       if (filter !== "all" && entry.bucket !== filter) return false;
@@ -88975,12 +89064,12 @@ function RosterPanel({
   const workingLongLived = working.filter((entry) => !entry.helper).length;
   const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
-  const teamTurnsToday = import_react95.default.useMemo(
+  const teamTurnsToday = import_react96.default.useMemo(
     () => ledger.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger.version, Math.floor(nowMs / 6e4)]
   );
-  const teamTurns = import_react95.default.useMemo(
+  const teamTurns = import_react96.default.useMemo(
     () => ledger.series(null, "turnsStarted", { bins: 24, binMs: HOUR_MS2, endMs: teamEnd }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger.version, teamEnd]
@@ -89008,7 +89097,7 @@ function RosterPanel({
     ...buckets.map(({ bucket, count: count3 }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count: count3, testId: "roster-group:".concat(bucket.toLowerCase()) }))
   ];
   const groupPicker = filters.length > 8 || filters.some((option) => String(option.label).length > 24) || width > 0 && width < 660 && filters.length > 4;
-  const groupChoices = import_react95.default.useCallback(() => buckets.map(({ bucket, count: count3 }) => ({
+  const groupChoices = import_react96.default.useCallback(() => buckets.map(({ bucket, count: count3 }) => ({
     key: bucket,
     label: bucket,
     count: count3
@@ -89460,7 +89549,7 @@ function RosterDrawer({
   const ledger = useActivityLedger();
   const { agent, activity: activity2 } = entry;
   const identity = agent.identity || agent.member_id;
-  const [confirming, setConfirming] = import_react95.default.useState(null);
+  const [confirming, setConfirming] = import_react96.default.useState(null);
   const change = lastChange(agent);
   const inFlight = agent.progress?.in_flight_work ?? 0;
   const showRespawn = actionVisibility?.respawn !== false && agent.affordances?.can_respawn && restartOffered(agent);
@@ -89468,7 +89557,7 @@ function RosterDrawer({
   const showRetire = actionVisibility?.retire !== false && agent.affordances?.can_retire;
   const sideChatOf = agent.side_chat_of || agent.labels?.side_chat_of;
   const spawnedBy = entry.spawnedBy;
-  const heatRows = import_react95.default.useMemo(
+  const heatRows = import_react96.default.useMemo(
     () => HEAT_ROWS.map((row) => ({
       key: row.key,
       label: row.label,
@@ -89477,7 +89566,7 @@ function RosterDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger.version, entry.key, activity2.endMs]
   );
-  const heatColumns = import_react95.default.useMemo(
+  const heatColumns = import_react96.default.useMemo(
     () => Array.from({ length: 24 }, (_2, index3) => hourLabel(activity2.endMs - (24 - index3) * HOUR_MS2)),
     [activity2.endMs]
   );
@@ -89643,7 +89732,7 @@ function RosterDrawer({
 }
 
 // src/lib/use-identity-changes.ts
-var import_react96 = __toESM(require("react"));
+var import_react97 = __toESM(require("react"));
 var CHANGE_COMMANDS = {
   create: "createAgent",
   update: "updateAgent",
@@ -89662,18 +89751,18 @@ function useIdentityChanges({
   run,
   onChanged
 }) {
-  const [pending, setPending] = import_react96.default.useState([]);
-  const [ended, setEnded] = import_react96.default.useState([]);
-  const [revision, setRevision] = import_react96.default.useState(0);
-  const runRef = import_react96.default.useRef(run);
+  const [pending, setPending] = import_react97.default.useState([]);
+  const [ended, setEnded] = import_react97.default.useState([]);
+  const [revision, setRevision] = import_react97.default.useState(0);
+  const runRef = import_react97.default.useRef(run);
   runRef.current = run;
-  const changedRef = import_react96.default.useRef(onChanged);
+  const changedRef = import_react97.default.useRef(onChanged);
   changedRef.current = onChanged;
-  const pendingRef = import_react96.default.useRef(pending);
+  const pendingRef = import_react97.default.useRef(pending);
   pendingRef.current = pending;
-  const aboutRef = import_react96.default.useRef(/* @__PURE__ */ new Map());
-  const sentRef = import_react96.default.useRef(/* @__PURE__ */ new Set());
-  const api = import_react96.default.useMemo(() => {
+  const aboutRef = import_react97.default.useRef(/* @__PURE__ */ new Map());
+  const sentRef = import_react97.default.useRef(/* @__PURE__ */ new Set());
+  const api = import_react97.default.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
       changedRef.current();
@@ -89818,14 +89907,14 @@ function useIdentityChanges({
     };
   }, []);
   const { available, canCreate, canChange, canRemove } = flags;
-  return import_react96.default.useMemo(
+  return import_react97.default.useMemo(
     () => available || readable ? { ...api, loadTools: toolsReadable ? api.loadTools : null, flags: { available, canCreate, canChange, canRemove }, pending, ended, revision } : null,
     [api, available, readable, toolsReadable, canCreate, canChange, canRemove, pending, ended, revision]
   );
 }
 
 // src/panels/AgentDetailsPanel.tsx
-var import_react97 = __toESM(require("react"));
+var import_react98 = __toESM(require("react"));
 
 // src/lib/member-inbox.ts
 function memberInboxOffered(methods) {
@@ -90078,8 +90167,8 @@ function AgentDetailsPanel({
   const ledger = useActivityLedger({ tickMs: 3e4 });
   const nowMs = now3 ? now3() : ledger.nowMs;
   const [showIds, setShowIds] = useShowTechnicalIds("agent-details");
-  const [confirming, setConfirming] = import_react97.default.useState(null);
-  const [changing, setChangingState] = import_react97.default.useState(null);
+  const [confirming, setConfirming] = import_react98.default.useState(null);
+  const [changing, setChangingState] = import_react98.default.useState(null);
   const view = inspect;
   const name2 = agent ? agentDisplayTitle({ ...agent, label: agent.label || view?.display_name || "" }) : (view?.display_name && view.display_name !== identity ? view.display_name : "") || agentDisplayName(identity, directory) || identity;
   const role = view?.role || agent?.role;
@@ -90104,7 +90193,7 @@ function AgentDetailsPanel({
   const status = stateLabel !== null ? agentStatusChip(stateLabel, health, working) : null;
   const nowLine2 = agent ? agentNowLine({ ...agent, progress, response_phase: statusFields2.response_phase }, activity2, nowMs) : working ? { text: "Working", live: true } : { text: fullHealth.word, live: false };
   const repair = view?.session_repair;
-  const peers = import_react97.default.useMemo(() => {
+  const peers = import_react98.default.useMemo(() => {
     const keys2 = /* @__PURE__ */ new Set();
     for (const peer of view?.topology_peers || []) if (peer) keys2.add(peer);
     for (const peer of agent?.wired_to || []) {
@@ -90153,7 +90242,7 @@ function AgentDetailsPanel({
     ] }), words: "last active", announce: false } : null
   ];
   const turnsToday = activity2.today.turnsStarted;
-  const runs = import_react97.default.useMemo(
+  const runs = import_react98.default.useMemo(
     () => ledger.runSpans(activity2.key, { sinceMs: nowMs - DAY_MS5, untilMs: nowMs }).slice(-6).reverse(),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger.version, activity2.key, Math.floor(nowMs / 3e4)]
@@ -90444,10 +90533,10 @@ function AgentInboxSection({
   refreshToken
 }) {
   const { showTechnicalIds: showIds } = usePanelOptions();
-  const [state, setState] = import_react97.default.useState({ status: "loading" });
-  const loadRef = import_react97.default.useRef(load);
+  const [state, setState] = import_react98.default.useState({ status: "loading" });
+  const loadRef = import_react98.default.useRef(load);
   loadRef.current = load;
-  import_react97.default.useEffect(() => {
+  import_react98.default.useEffect(() => {
     let active = true;
     loadRef.current(identity).then(
       (inbox2) => {
@@ -90579,11 +90668,11 @@ function EgoGraph({
   onOpenPeer
 }) {
   const directory = useAgentDirectory();
-  const peers = import_react97.default.useMemo(
+  const peers = import_react98.default.useMemo(
     () => parent && !wiredPeers.includes(parent) ? [...wiredPeers, parent] : wiredPeers,
     [wiredPeers, parent]
   );
-  const { nodes, edges } = import_react97.default.useMemo(() => {
+  const { nodes, edges } = import_react98.default.useMemo(() => {
     const centre = {
       id: identity,
       kind: "agent",
@@ -90640,7 +90729,7 @@ function EgoGraph({
 }
 
 // src/panels/HealthPanel.tsx
-var import_react98 = __toESM(require("react"));
+var import_react99 = __toESM(require("react"));
 var import_jsx_runtime123 = require("react/jsx-runtime");
 var KIND_ORDER = {
   broken: 0,
@@ -90713,15 +90802,15 @@ function HealthPanel({
   const nowMs = now3 ? now3() : ledger.nowMs;
   const [density, setDensity] = usePanelDensity("health");
   const [showIds, setShowIds] = useShowTechnicalIds("health");
-  const [filter, setFilter] = import_react98.default.useState(null);
-  const [showAllHealthy, setShowAllHealthy] = import_react98.default.useState(false);
+  const [filter, setFilter] = import_react99.default.useState(null);
+  const [showAllHealthy, setShowAllHealthy] = import_react99.default.useState(false);
   const titleOf = (row) => {
     const known = directory.lookup(row.identity)?.label;
     if (known) return known;
     const displayName = (row.display_name || "").trim();
     return displayName && displayName !== row.identity ? displayName : identityDisplayTitle(row.identity, directory.nestedMobIds, { role: row.role });
   };
-  const entries = import_react98.default.useMemo(() => {
+  const entries = import_react99.default.useMemo(() => {
     const byKey = /* @__PURE__ */ new Map();
     for (const agent of agents || []) {
       for (const key of [agent.identity, agent.member_id, agent.agent_id]) if (key) byKey.set(key, agent);
@@ -90785,7 +90874,7 @@ function HealthPanel({
   const [heatRef, heatWidth] = useMeasuredWidth2();
   const heatCell = heatWidth > 0 ? Math.max(8, Math.min(16, Math.floor((heatWidth - HEAT_LABEL_WIDTH) / 24) - 3)) : 10;
   const endMs = hourCeiling(nowMs);
-  const heat = import_react98.default.useMemo(() => {
+  const heat = import_react99.default.useMemo(() => {
     const ranked = entries.filter((entry) => entry.health.kind !== "retired").map((entry) => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) })).sort((left, right) => right.total - left.total || left.entry.name.localeCompare(right.entry.name));
     return {
       rows: ranked.slice(0, HEAT_ROWS_SHOWN).map(({ entry }) => ({ key: entry.identity, label: entry.name, values: entry.activity.hourly })),
@@ -90793,7 +90882,7 @@ function HealthPanel({
       busiest: ranked[0]
     };
   }, [entries]);
-  const heatColumns = import_react98.default.useMemo(
+  const heatColumns = import_react99.default.useMemo(
     () => Array.from({ length: 24 }, (_2, index3) => hourLabel(endMs - (24 - index3) * HOUR_MS2)),
     [endMs]
   );
@@ -90941,7 +91030,7 @@ function HealthPanel({
 }
 
 // src/panels/SchedulesSection.tsx
-var import_react99 = __toESM(require("react"));
+var import_react100 = __toESM(require("react"));
 
 // src/lib/schedule-runs.ts
 var MINUTE7 = 6e4;
@@ -91519,9 +91608,9 @@ function ScheduleTakeoverNotice({
   );
 }
 function useMeasuredWidth3(fallback) {
-  const [node2, setNode] = import_react99.default.useState(null);
-  const [width, setWidth] = import_react99.default.useState(fallback);
-  import_react99.default.useEffect(() => {
+  const [node2, setNode] = import_react100.default.useState(null);
+  const [width, setWidth] = import_react100.default.useState(fallback);
+  import_react100.default.useEffect(() => {
     if (!node2) return void 0;
     const measure = () => {
       const next = Math.round(node2.getBoundingClientRect().width);
@@ -91564,32 +91653,32 @@ function SchedulesSection({
   teamUnavailable = false,
   teamNotLoaded = false
 }) {
-  const [schedules, setSchedules] = import_react99.default.useState([]);
-  const [status, setStatus] = import_react99.default.useState("loading");
-  const [loadError, setLoadError] = import_react99.default.useState(null);
-  const [notLoaded, setNotLoaded] = import_react99.default.useState(false);
-  const [actionError, setActionError] = import_react99.default.useState(null);
-  const [busy, setBusy] = import_react99.default.useState(null);
+  const [schedules, setSchedules] = import_react100.default.useState([]);
+  const [status, setStatus] = import_react100.default.useState("loading");
+  const [loadError, setLoadError] = import_react100.default.useState(null);
+  const [notLoaded, setNotLoaded] = import_react100.default.useState(false);
+  const [actionError, setActionError] = import_react100.default.useState(null);
+  const [busy, setBusy] = import_react100.default.useState(null);
   const directory = useAgentDirectory();
   const senderLabel = (sender2) => directory.lookup(sender2)?.label;
-  const [confirmingDelete, setConfirmingDelete] = import_react99.default.useState(null);
-  const [form, setForm] = import_react99.default.useState(null);
-  const [takeover, setTakeover] = import_react99.default.useState(null);
+  const [confirmingDelete, setConfirmingDelete] = import_react100.default.useState(null);
+  const [form, setForm] = import_react100.default.useState(null);
+  const [takeover, setTakeover] = import_react100.default.useState(null);
   const [stripRef, stripWidth] = useMeasuredWidth3(480);
-  const runRef = import_react99.default.useRef(run);
+  const runRef = import_react100.default.useRef(run);
   runRef.current = run;
-  const nowRef = import_react99.default.useRef(now3);
+  const nowRef = import_react100.default.useRef(now3);
   nowRef.current = now3;
-  const alive = import_react99.default.useRef(true);
-  const loadSeq = import_react99.default.useRef(0);
-  const lastLoadAt = import_react99.default.useRef(null);
-  import_react99.default.useEffect(() => {
+  const alive = import_react100.default.useRef(true);
+  const loadSeq = import_react100.default.useRef(0);
+  const lastLoadAt = import_react100.default.useRef(null);
+  import_react100.default.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
     };
   }, []);
-  const load = import_react99.default.useCallback(async (by) => {
+  const load = import_react100.default.useCallback(async (by) => {
     const seq = ++loadSeq.current;
     lastLoadAt.current = nowRef.current().getTime();
     try {
@@ -91614,20 +91703,20 @@ function SchedulesSection({
       setLoadError(scheduleErrorMessage(error48, CONSOLE_SCHEDULE_COMMANDS.list));
     }
   }, []);
-  import_react99.default.useEffect(() => {
+  import_react100.default.useEffect(() => {
     void load(AUTOMATIC);
   }, [identity, load]);
-  import_react99.default.useEffect(() => {
+  import_react100.default.useEffect(() => {
     const last = lastLoadAt.current;
     if (last !== null && nowRef.current().getTime() - last < AUTO_REFRESH_INTERVAL_MS) return;
     void load(AUTOMATIC);
   }, [refreshToken, load]);
-  const notLoadedRef = import_react99.default.useRef(notLoaded);
+  const notLoadedRef = import_react100.default.useRef(notLoaded);
   notLoadedRef.current = notLoaded;
-  import_react99.default.useEffect(() => {
+  import_react100.default.useEffect(() => {
     if (!teamNotLoaded && notLoadedRef.current) void load(AUTOMATIC);
   }, [teamNotLoaded, load]);
-  import_react99.default.useEffect(() => {
+  import_react100.default.useEffect(() => {
     if (!editing.canChange) {
       setForm(null);
       setConfirmingDelete(null);
@@ -91636,12 +91725,12 @@ function SchedulesSection({
   }, [editing.canChange]);
   const nowMs = now3().getTime();
   const nowMinute = Math.floor(nowMs / 6e4) * 6e4;
-  const plans = import_react99.default.useMemo(
+  const plans = import_react100.default.useMemo(
     () => schedules.map((schedule) => planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS)),
     [schedules, nowMinute]
   );
   const next = nextPlannedRun(plans);
-  const stripItems2 = import_react99.default.useMemo(() => scheduleStripItems(plans), [plans]);
+  const stripItems2 = import_react100.default.useMemo(() => scheduleStripItems(plans), [plans]);
   async function write(command, params, key) {
     setBusy(key);
     setActionError(null);
@@ -91946,10 +92035,10 @@ function SchedulesSection({
 }
 
 // src/panels/SchedulesPanel.tsx
-var import_react101 = __toESM(require("react"));
+var import_react102 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/charts/agenda.tsx
-var import_react100 = require("react");
+var import_react101 = require("react");
 var import_jsx_runtime125 = require("react/jsx-runtime");
 var MINUTE8 = 6e4;
 var HOUR7 = 60 * MINUTE8;
@@ -91973,9 +92062,9 @@ function stackRuns(items, rowHeight) {
   });
 }
 function useLaneWidth(fallback) {
-  const ref = (0, import_react100.useRef)(null);
-  const [width, setWidth] = (0, import_react100.useState)(fallback);
-  (0, import_react100.useEffect)(() => {
+  const ref = (0, import_react101.useRef)(null);
+  const [width, setWidth] = (0, import_react101.useState)(fallback);
+  (0, import_react101.useEffect)(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const measure = () => {
@@ -92020,9 +92109,9 @@ function Agenda({
 }) {
   const [laneRef, laneWidth] = useLaneWidth(640);
   const width = Math.max(120, laneWidth);
-  const scale = (0, import_react100.useMemo)(() => createTimeScale({ start: start2, end, range: [EDGE_PX, width - EDGE_PX] }), [start2, end, width]);
-  const ticks = (0, import_react100.useMemo)(() => axisTicks(start2, end), [start2, end]);
-  const lanes = (0, import_react100.useMemo)(
+  const scale = (0, import_react101.useMemo)(() => createTimeScale({ start: start2, end, range: [EDGE_PX, width - EDGE_PX] }), [start2, end, width]);
+  const ticks = (0, import_react101.useMemo)(() => axisTicks(start2, end), [start2, end]);
+  const lanes = (0, import_react101.useMemo)(
     () => rows2.map((row) => {
       const items = [
         ...row.runs.filter((run) => run.t >= start2 && run.t <= end).map((run) => ({ kind: "run", key: "".concat(row.key, ":").concat(run.id), t: run.t, x: scale.x(run.t), dy: 0, run })),
@@ -92036,10 +92125,10 @@ function Agenda({
     [rows2, scale, start2, end, rowHeight]
   );
   const firstKey = lanes.find((lane) => lane.items.length)?.items[0]?.key ?? null;
-  const [focusKey, setFocusKey] = (0, import_react100.useState)(null);
-  const [active, setActive] = (0, import_react100.useState)(null);
+  const [focusKey, setFocusKey] = (0, import_react101.useState)(null);
+  const [active, setActive] = (0, import_react101.useState)(null);
   const tabKey = focusKey && lanes.some((lane) => lane.items.some((item) => item.key === focusKey)) ? focusKey : firstKey;
-  const rootRef = (0, import_react100.useRef)(null);
+  const rootRef = (0, import_react101.useRef)(null);
   const cy = rowHeight / 2;
   const locate = (key) => {
     if (!key) return null;
@@ -92329,37 +92418,37 @@ function SchedulesPanel({
   const [range, setRange] = usePanelPreference("meta-console-schedules-range", "day", RANGES);
   const [density, setDensity] = usePanelDensity("schedules");
   const [showIds, setShowIds] = useShowTechnicalIds("schedules");
-  const [entries, setEntries] = import_react101.default.useState({});
-  const [inFlight, setInFlight] = import_react101.default.useState(0);
-  const [drawer, setDrawer] = import_react101.default.useState(null);
-  const [busy, setBusy] = import_react101.default.useState(null);
-  const [actionError, setActionError] = import_react101.default.useState(null);
-  const [takeover, setTakeover] = import_react101.default.useState(null);
-  const [confirmingDelete, setConfirmingDelete] = import_react101.default.useState(null);
-  const [phaseFilter, setPhaseFilter] = import_react101.default.useState("all");
-  const [drawerFocus, setDrawerFocus] = import_react101.default.useState(true);
+  const [entries, setEntries] = import_react102.default.useState({});
+  const [inFlight, setInFlight] = import_react102.default.useState(0);
+  const [drawer, setDrawer] = import_react102.default.useState(null);
+  const [busy, setBusy] = import_react102.default.useState(null);
+  const [actionError, setActionError] = import_react102.default.useState(null);
+  const [takeover, setTakeover] = import_react102.default.useState(null);
+  const [confirmingDelete, setConfirmingDelete] = import_react102.default.useState(null);
+  const [phaseFilter, setPhaseFilter] = import_react102.default.useState("all");
+  const [drawerFocus, setDrawerFocus] = import_react102.default.useState(true);
   const [weekRef, weekWidth] = useMeasuredWidth3(640);
-  const runRef = import_react101.default.useRef(run);
+  const runRef = import_react102.default.useRef(run);
   runRef.current = run;
-  const nowRef = import_react101.default.useRef(now3);
+  const nowRef = import_react102.default.useRef(now3);
   nowRef.current = now3;
-  const entriesRef = import_react101.default.useRef(entries);
+  const entriesRef = import_react102.default.useRef(entries);
   entriesRef.current = entries;
-  const loading = import_react101.default.useRef(/* @__PURE__ */ new Set());
-  const alive = import_react101.default.useRef(true);
-  import_react101.default.useEffect(() => {
+  const loading = import_react102.default.useRef(/* @__PURE__ */ new Set());
+  const alive = import_react102.default.useRef(true);
+  import_react102.default.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
     };
   }, []);
-  const visible = import_react101.default.useMemo(
+  const visible = import_react102.default.useMemo(
     () => agents.filter((agent) => !isAgentRetired(agent) && Boolean(agent.identity || agent.member_id)),
     [agents]
   );
-  const identities = import_react101.default.useMemo(() => visible.map((agent) => agent.identity || agent.member_id), [visible]);
+  const identities = import_react102.default.useMemo(() => visible.map((agent) => agent.identity || agent.member_id), [visible]);
   const identitiesKey = identities.join("\n");
-  const agentOf = import_react101.default.useCallback(
+  const agentOf = import_react102.default.useCallback(
     (identity) => visible.find((agent) => (agent.identity || agent.member_id) === identity),
     [visible]
   );
@@ -92369,7 +92458,7 @@ function SchedulesPanel({
   };
   const editingOf = (identity) => consoleScheduleEditing({ offer, readOnly, accessEnforcing, agent: agentOf(identity) });
   const clock3 = () => nowRef.current ? nowRef.current().getTime() : Date.now();
-  const load = import_react101.default.useCallback(async (targets, force) => {
+  const load = import_react102.default.useCallback(async (targets, force) => {
     const started = clock3();
     const due = targets.filter((identity) => {
       if (loading.current.has(identity)) return false;
@@ -92409,7 +92498,7 @@ function SchedulesPanel({
     };
     await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, due.length) }, worker));
   }, []);
-  import_react101.default.useEffect(() => {
+  import_react102.default.useEffect(() => {
     if (!offer.list) return;
     void load(identities, false);
   }, [offer.list, identitiesKey, refreshToken, load]);
@@ -92418,13 +92507,13 @@ function SchedulesPanel({
     void load(identities, true);
   };
   const shown = identities.filter((identity) => entries[identity]);
-  const schedules = import_react101.default.useMemo(
+  const schedules = import_react102.default.useMemo(
     () => identities.flatMap((identity) => entries[identity]?.schedules ?? []),
     // identitiesKey stands for identities.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [entries, identitiesKey]
   );
-  const plans = import_react101.default.useMemo(
+  const plans = import_react102.default.useMemo(
     () => schedules.map((schedule) => planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS)),
     [schedules, nowMinute]
   );
@@ -92546,9 +92635,9 @@ function SchedulesPanel({
       }
     });
   }
-  const openedOnLoad = import_react101.default.useRef(false);
+  const openedOnLoad = import_react102.default.useRef(false);
   const listsRead = offer.list && identities.length > 0 && shown.length === identities.length && inFlight === 0;
-  import_react101.default.useEffect(() => {
+  import_react102.default.useEffect(() => {
     if (!openNewOnLoad || openedOnLoad.current || !listsRead) return;
     openedOnLoad.current = true;
     openNew(typeof openNewOnLoad === "string" ? openNewOnLoad : void 0, false);
@@ -93058,7 +93147,7 @@ function SchedulesPanel({
 }
 
 // src/panels/WorkOrdersPanel.tsx
-var import_react102 = __toESM(require("react"));
+var import_react103 = __toESM(require("react"));
 
 // src/lib/work-orders.ts
 function rawOf3(value) {
@@ -93995,32 +94084,32 @@ function WorkOrdersPanel({
   teamNote,
   now: now3
 }) {
-  const [loads, setLoads] = import_react102.default.useState({});
-  const [inFlight, setInFlight] = import_react102.default.useState(0);
-  const [readAtMs, setReadAtMs] = import_react102.default.useState(void 0);
-  const [more, setMore] = import_react102.default.useState("idle");
-  const [filter, setFilter] = import_react102.default.useState(NO_WORK_ORDER_FILTER);
-  const [selected, setSelected] = import_react102.default.useState(null);
-  const [said, setSaid] = import_react102.default.useState({});
-  const [busy, setBusy] = import_react102.default.useState(null);
-  const [opened, setOpened] = import_react102.default.useState(null);
-  const [note, setNote] = import_react102.default.useState("");
-  const [close, setClose] = import_react102.default.useState({ outcome: "completed", evidence: "" });
+  const [loads, setLoads] = import_react103.default.useState({});
+  const [inFlight, setInFlight] = import_react103.default.useState(0);
+  const [readAtMs, setReadAtMs] = import_react103.default.useState(void 0);
+  const [more, setMore] = import_react103.default.useState("idle");
+  const [filter, setFilter] = import_react103.default.useState(NO_WORK_ORDER_FILTER);
+  const [selected, setSelected] = import_react103.default.useState(null);
+  const [said, setSaid] = import_react103.default.useState({});
+  const [busy, setBusy] = import_react103.default.useState(null);
+  const [opened, setOpened] = import_react103.default.useState(null);
+  const [note, setNote] = import_react103.default.useState("");
+  const [close, setClose] = import_react103.default.useState({ outcome: "completed", evidence: "" });
   const [density, setDensity] = usePanelDensity("work-orders");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("work-orders");
   const operator = api.door?.operator === true;
   const lists = operator ? OPERATOR_LISTS : OWN_LISTS;
-  const asked = import_react102.default.useRef(lists);
+  const asked = import_react103.default.useRef(lists);
   asked.current = lists;
-  const read = import_react102.default.useRef(api.read);
+  const read = import_react103.default.useRef(api.read);
   read.current = api.read;
-  const clock3 = import_react102.default.useRef(now3 ?? Date.now);
+  const clock3 = import_react103.default.useRef(now3 ?? Date.now);
   clock3.current = now3 ?? Date.now;
-  const titles = import_react102.default.useRef(readTitles);
+  const titles = import_react103.default.useRef(readTitles);
   titles.current = readTitles;
-  const ownIds = import_react102.default.useRef(/* @__PURE__ */ new Set());
-  const turn = import_react102.default.useRef(0);
-  const reload = import_react102.default.useCallback(() => {
+  const ownIds = import_react103.default.useRef(/* @__PURE__ */ new Set());
+  const turn = import_react103.default.useRef(0);
+  const reload = import_react103.default.useCallback(() => {
     const mine = turn.current += 1;
     const reading = asked.current;
     setInFlight(reading.length);
@@ -94046,7 +94135,7 @@ function WorkOrdersPanel({
       );
     }
   }, []);
-  import_react102.default.useEffect(() => {
+  import_react103.default.useEffect(() => {
     reload();
   }, [reload, operator]);
   const pageOf = (key) => {
@@ -94055,7 +94144,7 @@ function WorkOrdersPanel({
   };
   ownIds.current = new Set(lists.flatMap(({ key }) => key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own9) => own9.order.id)));
   const noOperator = !operator || loads.all?.kind === "refused" && workOrdersAccessDeniedBy(loads.all.refusal);
-  import_react102.default.useEffect(() => {
+  import_react103.default.useEffect(() => {
     if (!noOperator) return;
     readTitles.dropOperator();
     setSelected((id) => id !== null && !ownIds.current.has(id) ? null : id);
@@ -94091,7 +94180,7 @@ function WorkOrdersPanel({
       );
     }
   };
-  const keys2 = import_react102.default.useRef(actKeys);
+  const keys2 = import_react103.default.useRef(actKeys);
   keys2.current = actKeys;
   const keyOf2 = (act2) => (content3) => {
     const carried = JSON.stringify(content3);
@@ -94190,21 +94279,21 @@ function WorkOrdersPanel({
   const notShownWords = workOrdersNotShownWords(notShown);
   const open = selected ? orders.find((listed2) => listed2.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
-  import_react102.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
+  import_react103.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
   const titleOf = (itemId2) => itemTitle(itemId2) ?? readTitles.titleOf(itemId2) ?? void 0;
   const openSubject = open?.order.subject;
   const openItem = openSubject?.kind === "item" ? openSubject.itemId : void 0;
   const untitled = workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle);
   const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
-  const toRead = import_react102.default.useRef(wanted);
+  const toRead = import_react103.default.useRef(wanted);
   toRead.current = wanted;
-  const readItem = import_react102.default.useRef(api.readItem);
+  const readItem = import_react103.default.useRef(api.readItem);
   readItem.current = api.readItem;
   const wantedKey = JSON.stringify(wanted);
-  const holdsEvery = import_react102.default.useRef(everyOrderListed);
+  const holdsEvery = import_react103.default.useRef(everyOrderListed);
   holdsEvery.current = everyOrderListed;
   const clearings = readTitles.clearings();
-  import_react102.default.useEffect(() => {
+  import_react103.default.useEffect(() => {
     const read2 = readItem.current;
     if (!read2 || refreshing || toRead.current.length === 0) return;
     if (holdsEvery.current) readTitles.markOperator();
@@ -94542,7 +94631,7 @@ function WorkOrdersPanel({
 }
 
 // src/lib/work-orders-door.ts
-var import_react103 = require("react");
+var import_react104 = require("react");
 var WORK_ORDERS_FEATURE = "work_orders.v1";
 var WORK_ORDERS_ALL_FEATURE = "work_orders.all.v1";
 var LIST_METHODS = [CONSOLE_RPC_METHODS2.workOrderList, CONSOLE_RPC_METHODS2.workOrderPending];
@@ -94651,10 +94740,10 @@ function workOrderRunTelling(run, told) {
   );
 }
 function WorkOrdersTeamMount(props) {
-  const foundAsleep = (0, import_react103.useRef)(props.asleep);
+  const foundAsleep = (0, import_react104.useRef)(props.asleep);
   if (!props.asleep) foundAsleep.current = false;
   const { onNotTheChoice } = props;
-  (0, import_react103.useEffect)(() => {
+  (0, import_react104.useEffect)(() => {
     if (foundAsleep.current) onNotTheChoice();
   }, []);
   return foundAsleep.current ? props.fallback ?? null : props.children;
@@ -94744,7 +94833,7 @@ function topologyLineage(result) {
 }
 
 // src/panels/WorkGraphPanel.tsx
-var import_react106 = __toESM(require("react"));
+var import_react107 = __toESM(require("react"));
 
 // src/lib/workgraph-filter.ts
 var WORKGRAPH_OPEN_CHIPS = ["in_progress", "blocked", "ready"];
@@ -94955,31 +95044,31 @@ function workGraphOutlineRows(model, view) {
 }
 
 // src/lib/navigation-focus.ts
-var import_react104 = __toESM(require("react"));
-var NavigationFocusContext = import_react104.default.createContext(null);
+var import_react105 = __toESM(require("react"));
+var NavigationFocusContext = import_react105.default.createContext(null);
 function useNavigationFocusSource() {
-  const [request, setRequest] = import_react104.default.useState(null);
-  const serial = import_react104.default.useRef(0);
-  const focus = import_react104.default.useCallback((kind, id) => {
+  const [request, setRequest] = import_react105.default.useState(null);
+  const serial = import_react105.default.useRef(0);
+  const focus = import_react105.default.useCallback((kind, id) => {
     serial.current += 1;
     setRequest({ kind, id, serial: serial.current });
   }, []);
-  const done = import_react104.default.useCallback((handled) => {
+  const done = import_react105.default.useCallback((handled) => {
     setRequest((current) => current && current.serial === handled ? null : current);
   }, []);
-  const value = import_react104.default.useMemo(() => ({ request, done }), [request, done]);
+  const value = import_react105.default.useMemo(() => ({ request, done }), [request, done]);
   return { value, focus };
 }
 function NavigationFocusProvider({ value, children }) {
-  return import_react104.default.createElement(NavigationFocusContext.Provider, { value }, children);
+  return import_react105.default.createElement(NavigationFocusContext.Provider, { value }, children);
 }
 function useNavigationFocus(kind, onFocus) {
-  const context = import_react104.default.useContext(NavigationFocusContext);
-  const onFocusRef = import_react104.default.useRef(onFocus);
+  const context = import_react105.default.useContext(NavigationFocusContext);
+  const onFocusRef = import_react105.default.useRef(onFocus);
   onFocusRef.current = onFocus;
   const request = context?.request ?? null;
   const done = context?.done;
-  import_react104.default.useEffect(() => {
+  import_react105.default.useEffect(() => {
     if (!request || request.kind !== kind || !done) return;
     onFocusRef.current(request.id);
     done(request.serial);
@@ -94987,7 +95076,7 @@ function useNavigationFocus(kind, onFocus) {
 }
 
 // src/panels/WorkGraphGraphView.tsx
-var import_react105 = __toESM(require("react"));
+var import_react106 = __toESM(require("react"));
 var import_jsx_runtime128 = require("react/jsx-runtime");
 function WorkGraphPerson({
   person,
@@ -95053,10 +95142,10 @@ function WorkGraphAttentionRow({
 }) {
   const directory = useAgentDirectory();
   const now3 = useNow();
-  const inputId = import_react105.default.useId();
-  const reassignButton = import_react105.default.useRef(null);
-  const [reassignOpen, setReassignOpen] = import_react105.default.useState(false);
-  const [reassignIdentity, setReassignIdentity] = import_react105.default.useState("");
+  const inputId = import_react106.default.useId();
+  const reassignButton = import_react106.default.useRef(null);
+  const [reassignOpen, setReassignOpen] = import_react106.default.useState(false);
+  const [reassignIdentity, setReassignIdentity] = import_react106.default.useState("");
   const bindingId = binding.binding_id || "";
   const revision = binding.machine_state?.revision;
   const statusLabel2 = workGraphBindingStatusLabel(binding);
@@ -95249,7 +95338,7 @@ function ItemDetails({ itemId: itemId2, item, bindings }) {
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { className: "workgraph-graph__metadata", summary: "Item details", items: technical });
 }
 function ItemActivity({ events, activity: activity2, itemId: itemId2, titleOf }) {
-  const [all2, setAll] = import_react105.default.useState(false);
+  const [all2, setAll] = import_react106.default.useState(false);
   const own9 = events.filter((event) => workGraphEventItemId(event) === itemId2);
   if (activity2 && activity2.readAt === null && activity2.state !== "read") {
     return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity2.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
@@ -95401,7 +95490,7 @@ function WorkGraphItemDrawer({
   onFocus
 }) {
   const directory = useAgentDirectory();
-  const doneBy = import_react105.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
+  const doneBy = import_react106.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
     WorkItemDrawer,
     {
@@ -95428,8 +95517,8 @@ function WorkGraphZoomBar({
   notDrawn,
   crossFrameHidden
 }) {
-  const [scale, setScale] = import_react105.default.useState(() => graphRef.current?.viewport().scale ?? 1);
-  import_react105.default.useEffect(() => listen(setScale), [listen]);
+  const [scale, setScale] = import_react106.default.useState(() => graphRef.current?.viewport().scale ?? 1);
+  import_react106.default.useEffect(() => listen(setScale), [listen]);
   const percent = "".concat(Math.round(scale * 100), "%");
   return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "workgraph-graph__bar", children: [
     /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "workgraph-graph__zoom", role: "toolbar", "aria-label": "Zoom", children: [
@@ -95561,14 +95650,14 @@ function WorkGraphGraphView({
 }) {
   const directory = useAgentDirectory();
   const now3 = useNow();
-  const builtModel = import_react105.default.useMemo(
+  const builtModel = import_react106.default.useMemo(
     () => givenModel ? null : buildWorkGraphModel({ items, edges, attention: attention2, readyItemIds }),
     [givenModel, items, edges, attention2, readyItemIds]
   );
   const model = givenModel ?? builtModel;
-  const doneBy = import_react105.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
+  const doneBy = import_react106.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
   const minute = Math.floor(now3 / 6e4);
-  const graph = import_react105.default.useMemo(
+  const graph = import_react106.default.useMemo(
     () => buildWorkGraphGraph(model, {
       selectedId: selectedId ?? null,
       showDone,
@@ -95585,20 +95674,20 @@ function WorkGraphGraphView({
     }),
     [model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks]
   );
-  const graphRef = import_react105.default.useRef(null);
-  const canvasRef = import_react105.default.useRef(null);
-  const scaleListener = import_react105.default.useRef(null);
-  const scaleFrame = import_react105.default.useRef(0);
-  const latestScale = import_react105.default.useRef(null);
-  const [farOut, setFarOut] = import_react105.default.useState(false);
-  const listenToScale = import_react105.default.useCallback((onScale) => {
+  const graphRef = import_react106.default.useRef(null);
+  const canvasRef = import_react106.default.useRef(null);
+  const scaleListener = import_react106.default.useRef(null);
+  const scaleFrame = import_react106.default.useRef(0);
+  const latestScale = import_react106.default.useRef(null);
+  const [farOut, setFarOut] = import_react106.default.useState(false);
+  const listenToScale = import_react106.default.useCallback((onScale) => {
     scaleListener.current = onScale;
     if (latestScale.current !== null) onScale(latestScale.current);
     return () => {
       if (scaleListener.current === onScale) scaleListener.current = null;
     };
   }, []);
-  const onViewportChange = import_react105.default.useCallback((viewport) => {
+  const onViewportChange = import_react106.default.useCallback((viewport) => {
     latestScale.current = viewport.scale;
     if (scaleFrame.current) return;
     const deliver = () => {
@@ -95614,14 +95703,14 @@ function WorkGraphGraphView({
       queueMicrotask(deliver);
     }
   }, []);
-  import_react105.default.useEffect(() => () => {
+  import_react106.default.useEffect(() => () => {
     if (scaleFrame.current && typeof cancelAnimationFrame === "function") cancelAnimationFrame(scaleFrame.current);
   }, []);
-  const selection = import_react105.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
-  const pendingReveal = import_react105.default.useRef(null);
+  const selection = import_react106.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
+  const pendingReveal = import_react106.default.useRef(null);
   const focusKey = graph.focus?.id ?? null;
-  const shownFocus = import_react105.default.useRef(null);
-  import_react105.default.useEffect(() => {
+  const shownFocus = import_react106.default.useRef(null);
+  import_react106.default.useEffect(() => {
     if (shownFocus.current === focusKey) return void 0;
     const from = shownFocus.current;
     const leaving = focusKey === null;
@@ -95650,20 +95739,20 @@ function WorkGraphGraphView({
     });
     return () => cancelAnimationFrame(frame2);
   }, [focusKey, selectedId]);
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     if (revealRequest) pendingReveal.current = revealRequest.id;
   }, [revealRequest]);
-  const followed = import_react105.default.useRef(null);
+  const followed = import_react106.default.useRef(null);
   const follow = (itemId2) => {
     followed.current = itemId2;
     onSelect?.(itemId2);
   };
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     if (!followed.current) return;
     if (followed.current === selectedId) pendingReveal.current = selectedId;
     followed.current = null;
   }, [selectedId]);
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node2) => node2.id === id)) return void 0;
     const drawn = () => Array.from(canvasRef.current?.querySelectorAll('[data-testid="workgraph-graph-node"]') ?? []).some((element2) => element2.getAttribute("data-item-id") === id);
@@ -96127,7 +96216,7 @@ function ActivityStrip({
   const directory = useAgentDirectory();
   const now3 = useNow();
   const minute = Math.floor(now3 / 6e4);
-  const days = import_react106.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
+  const days = import_react107.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
   const latest = events.slice(0, 2);
   const offer = activityOffer(activity2, onRead);
   if (offer) {
@@ -96176,8 +96265,8 @@ function ActivityStrip({
   ] });
 }
 function useMeasuredWidth4(ref) {
-  const [width, setWidth] = import_react106.default.useState(null);
-  import_react106.default.useLayoutEffect(() => {
+  const [width, setWidth] = import_react107.default.useState(null);
+  import_react107.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const apply = (next) => setWidth((current) => {
@@ -96223,7 +96312,7 @@ function WorkGraphPanel({
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
   const finishedHeld = data.finishedHeld !== false;
-  const model = import_react106.default.useMemo(
+  const model = import_react107.default.useMemo(
     () => buildWorkGraphModel({
       items: data.items,
       edges: data.edges,
@@ -96235,28 +96324,28 @@ function WorkGraphPanel({
     }),
     [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
   );
-  const blockers = import_react106.default.useMemo(
+  const blockers = import_react107.default.useMemo(
     () => workGraphBlockersOf(data.items, data.edges),
     [data.items, data.edges]
   );
-  const measureRef = import_react106.default.useRef(null);
+  const measureRef = import_react107.default.useRef(null);
   const width = useMeasuredWidth4(measureRef);
-  const [filter, setFilterState] = import_react106.default.useState(workGraphFilterMemory);
+  const [filter, setFilterState] = import_react107.default.useState(workGraphFilterMemory);
   const setFilter = (next) => {
     workGraphFilterMemory = next;
     setFilterState(next);
   };
-  const [viewChoice, setViewChoice] = import_react106.default.useState(workGraphViewModeMemory);
-  const [selectedId, setSelectedId] = import_react106.default.useState(null);
+  const [viewChoice, setViewChoice] = import_react107.default.useState(workGraphViewModeMemory);
+  const [selectedId, setSelectedId] = import_react107.default.useState(null);
   const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
   const keptId = viewChoice === "tree" ? null : selected;
   const unheld = finishedHeld ? void 0 : data.finishedCounts ?? null;
-  const shownView = import_react106.default.useMemo(
+  const shownView = import_react107.default.useMemo(
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld]
   );
-  const outline = import_react106.default.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
-  const rows2 = import_react106.default.useMemo(
+  const outline = import_react107.default.useMemo(() => workGraphOutlineRows(model, shownView), [model, shownView]);
+  const rows2 = import_react107.default.useMemo(
     () => outline.map((row) => ({ item: model.items.get(row.id).item, itemId: row.id, depth: row.depth })),
     [outline, model]
   );
@@ -96265,27 +96354,27 @@ function WorkGraphPanel({
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
   };
-  const [criticalChoice, setCriticalChoice] = import_react106.default.useState(workGraphCriticalPathMemory);
+  const [criticalChoice, setCriticalChoice] = import_react107.default.useState(workGraphCriticalPathMemory);
   const chainLength = model.criticalPath.itemIds.length;
   const highlightCriticalPath = criticalChoice ?? chainLength >= 2;
   const setHighlightCriticalPath = (on) => {
     workGraphCriticalPathMemory = on;
     setCriticalChoice(on);
   };
-  const [hiddenRelations, setHiddenRelationsState] = import_react106.default.useState(workGraphHiddenRelationsMemory);
+  const [hiddenRelations, setHiddenRelationsState] = import_react107.default.useState(workGraphHiddenRelationsMemory);
   const showRelation = (relation, shown) => {
     const next = shown ? hiddenRelations.filter((value) => value !== relation) : [...hiddenRelations.filter((value) => value !== relation), relation];
     workGraphHiddenRelationsMemory = next;
     setHiddenRelationsState(next);
   };
-  const [allLinks, setAllLinksState] = import_react106.default.useState(workGraphAllLinksMemory);
+  const [allLinks, setAllLinksState] = import_react107.default.useState(workGraphAllLinksMemory);
   const setAllLinks = (on) => {
     workGraphAllLinksMemory = on;
     setAllLinksState(on);
   };
-  const [activityOpen, setActivityOpen] = import_react106.default.useState(false);
-  const [allRows, setAllRows] = import_react106.default.useState(false);
-  const [focusChoice, setFocusChoice] = import_react106.default.useState(null);
+  const [activityOpen, setActivityOpen] = import_react107.default.useState(false);
+  const [allRows, setAllRows] = import_react107.default.useState(false);
+  const [focusChoice, setFocusChoice] = import_react107.default.useState(null);
   const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId2) => {
     setSelectedId(itemId2);
@@ -96295,7 +96384,7 @@ function WorkGraphPanel({
     if (itemId2 !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
     setFocusChoice(itemId2);
   };
-  const [revealRequest, setRevealRequest] = import_react106.default.useState(null);
+  const [revealRequest, setRevealRequest] = import_react107.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
     setFocusChoice(null);
@@ -96303,51 +96392,51 @@ function WorkGraphPanel({
     setRevealRequest({ id: itemId2 });
   };
   useNavigationFocus("work-item", focusWorkItem);
-  const pane = import_react106.default.useId();
-  const toldKeep = import_react106.default.useRef(void 0);
-  import_react106.default.useEffect(() => {
+  const pane = import_react107.default.useId();
+  const toldKeep = import_react107.default.useRef(void 0);
+  import_react107.default.useEffect(() => {
     if (toldKeep.current === selectedId) return;
     toldKeep.current = selectedId;
     onKeepItem?.(selectedId, pane);
   }, [selectedId, onKeepItem, pane]);
   const loadedOnce = Boolean(data.capturedAt);
-  const openedHeld = import_react106.default.useMemo(
+  const openedHeld = import_react107.default.useMemo(
     () => filter.openedGoals.filter((id) => model.items.has(id)),
     [filter.openedGoals, model]
   );
-  import_react106.default.useEffect(() => {
+  import_react107.default.useEffect(() => {
     if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
     setFilter({ ...filter, openedGoals: openedHeld });
   }, [loadedOnce, openedHeld, filter]);
   const wantFinished = filter.showFinished || openedHeld.length > 0;
-  const toldWantFinished = import_react106.default.useRef(null);
-  import_react106.default.useEffect(() => {
+  const toldWantFinished = import_react107.default.useRef(null);
+  import_react107.default.useEffect(() => {
     if (toldWantFinished.current === wantFinished) return;
     toldWantFinished.current = wantFinished;
     onWantFinished?.(wantFinished, pane);
   }, [wantFinished, onWantFinished, pane]);
-  const hostCalls = import_react106.default.useRef({ onWantFinished, onKeepItem });
+  const hostCalls = import_react107.default.useRef({ onWantFinished, onKeepItem });
   hostCalls.current = { onWantFinished, onKeepItem };
-  import_react106.default.useEffect(() => () => {
+  import_react107.default.useEffect(() => () => {
     hostCalls.current.onWantFinished?.(false, pane);
     hostCalls.current.onKeepItem?.(null, pane);
   }, [pane]);
   const unreadable = data.unreadableItemIds;
-  import_react106.default.useEffect(() => {
+  import_react107.default.useEffect(() => {
     if (selectedId && unreadable?.includes(selectedId)) setSelectedId(null);
   }, [selectedId, unreadable]);
   const activity2 = data.activity ?? HOST_READ_ACTIVITY;
   const readActivity = data.activity && onReadActivity ? onReadActivity : void 0;
-  import_react106.default.useEffect(() => {
+  import_react107.default.useEffect(() => {
     if (!selected || !readActivity || activity2.state === "reading") return;
     if (activity2.readAt !== null && Date.now() - activity2.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
     readActivity();
   }, [selected]);
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
-  const openedGoals = import_react106.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const openedGoals = import_react107.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
   const narrowed = workGraphFilterNarrows(filter);
-  const unfoldedGoals = import_react106.default.useMemo(
+  const unfoldedGoals = import_react107.default.useMemo(
     () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
     [narrowed, model, openedGoals]
   );
@@ -97041,7 +97130,7 @@ function WorkGraphPanel({
 }
 
 // src/panels/RoutingPanel.tsx
-var import_react107 = __toESM(require("react"));
+var import_react108 = __toESM(require("react"));
 
 // src/panels/routing-model.ts
 var FOLD_ROUTES_OVER = 5;
@@ -97345,7 +97434,7 @@ function RecipientName({ view, link: link3, prefix }) {
 }
 function useRecipientName() {
   const directory = useAgentDirectory();
-  return import_react107.default.useCallback(
+  return import_react108.default.useCallback(
     (view) => view.recipientKind === "agent" ? agentDisplayName(view.route.recipient, directory) || view.route.recipient : view.route.recipient,
     [directory]
   );
@@ -97686,26 +97775,26 @@ function RoutingPanel({
   const directory = useAgentDirectory();
   const [density, setDensity] = usePanelDensity("routing");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("routing");
-  const [query, setQuery] = import_react107.default.useState("");
-  const [failingOnly, setFailingOnly] = import_react107.default.useState(false);
-  const [selectedKey, setSelectedKey] = import_react107.default.useState(null);
-  const [expanded, setExpanded] = import_react107.default.useState(() => /* @__PURE__ */ new Set());
-  const flowRef = import_react107.default.useRef(null);
-  const model = import_react107.default.useMemo(
+  const [query, setQuery] = import_react108.default.useState("");
+  const [failingOnly, setFailingOnly] = import_react108.default.useState(false);
+  const [selectedKey, setSelectedKey] = import_react108.default.useState(null);
+  const [expanded, setExpanded] = import_react108.default.useState(() => /* @__PURE__ */ new Set());
+  const flowRef = import_react108.default.useRef(null);
+  const model = import_react108.default.useMemo(
     () => buildRoutingModel(data, { isAgent: (key) => Boolean(directory.lookup(key)), summaries: deliverySummaries2 }),
     [data, directory, deliverySummaries2]
   );
-  const nameOf = import_react107.default.useCallback(
+  const nameOf = import_react108.default.useCallback(
     (view) => view.recipientKind === "agent" ? agentDisplayName(view.route.recipient, directory) || view.route.recipient : view.route.recipient,
     [directory]
   );
   const needle = query.trim().toLowerCase();
-  const matches = import_react107.default.useCallback((view) => {
+  const matches = import_react108.default.useCallback((view) => {
     if (failingOnly && view.failed === 0) return false;
     if (!needle) return true;
     return [view.key, view.route.recipient, nameOf(view), view.channelLabel, view.route.sink, view.route.target_module].some((value) => value.toLowerCase().includes(needle));
   }, [failingOnly, needle, nameOf]);
-  const groups = import_react107.default.useMemo(
+  const groups = import_react108.default.useMemo(
     () => model.groups.map((group) => ({ ...group, routes: group.routes.filter(matches) })).filter((group) => group.routes.length > 0),
     [model.groups, matches]
   );
@@ -97713,7 +97802,7 @@ function RoutingPanel({
   const filtering = Boolean(needle) || failingOnly;
   const failingRoutes = model.routes.filter((view) => view.failed > 0).length;
   const active = selectedKey ? model.routes.find((view) => view.key === selectedKey) ?? null : null;
-  const select = import_react107.default.useCallback((key) => {
+  const select = import_react108.default.useCallback((key) => {
     setSelectedKey(key);
     if (!key) return;
     const group = model.groups.find((candidate) => candidate.routes.some((view) => view.key === key));
@@ -97727,7 +97816,7 @@ function RoutingPanel({
   });
   const hasData = model.routes.length > 0 || model.deliveries.length > 0;
   const newest = model.deliveries[0];
-  const liveChannels = import_react107.default.useMemo(() => {
+  const liveChannels = import_react108.default.useMemo(() => {
     const live = /* @__PURE__ */ new Set();
     if (!newest || newest.clock !== "epoch") return live;
     const now3 = Date.now();
@@ -97909,17 +97998,17 @@ function RoutingPanel({
 }
 
 // src/panels/LogsPanel.tsx
-var import_react109 = __toESM(require("react"));
+var import_react110 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/charts/severity-strip.tsx
-var import_react108 = require("react");
+var import_react109 = require("react");
 var import_jsx_runtime131 = require("react/jsx-runtime");
 var DRAG_PX = 4;
 var AXIS_H2 = 13;
 function useElementWidth2(fallback) {
-  const ref = (0, import_react108.useRef)(null);
-  const [width, setWidth] = (0, import_react108.useState)(fallback);
-  (0, import_react108.useEffect)(() => {
+  const ref = (0, import_react109.useRef)(null);
+  const [width, setWidth] = (0, import_react109.useState)(fallback);
+  (0, import_react109.useEffect)(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const read = () => {
@@ -97977,16 +98066,16 @@ function SeverityStrip({
   testId
 }) {
   const [rootRef, width] = useElementWidth2(defaultWidth);
-  const svgRef = (0, import_react108.useRef)(null);
-  const [active, setActive] = (0, import_react108.useState)(null);
-  const [focus, setFocus] = (0, import_react108.useState)(Math.max(0, bins.length - 1));
-  const [anchor, setAnchor] = (0, import_react108.useState)(null);
-  const [drag, setDrag] = (0, import_react108.useState)(null);
+  const svgRef = (0, import_react109.useRef)(null);
+  const [active, setActive] = (0, import_react109.useState)(null);
+  const [focus, setFocus] = (0, import_react109.useState)(Math.max(0, bins.length - 1));
+  const [anchor, setAnchor] = (0, import_react109.useState)(null);
+  const [drag, setDrag] = (0, import_react109.useState)(null);
   const tid = (part2, id) => testIdPrefix ? "".concat(testIdPrefix, "-").concat(part2).concat(id === void 0 ? "" : ":".concat(id)) : void 0;
   const plotH = height - AXIS_H2;
   const scale = createTimeScale({ start: start2, end, range: [0, width] });
   const slot = bins.length ? width / bins.length : width;
-  const max = (0, import_react108.useMemo)(() => bins.reduce((most, bin) => Math.max(most, bin.info + bin.warn + bin.crit), 0), [bins]);
+  const max = (0, import_react109.useMemo)(() => bins.reduce((most, bin) => Math.max(most, bin.info + bin.warn + bin.crit), 0), [bins]);
   const marker = now3 !== void 0 ? nowMarker(scale, now3) : null;
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(width / 110)) }).filter((tick) => tick.x > 16 && tick.x < width - (marker ? 34 : 16));
   const toX = (clientX) => {
@@ -98344,7 +98433,7 @@ function LogsPanel({ historyFrames: source, ...props }) {
   const historyFrames = typeof source === "function" ? source(internal === "on") : source;
   return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LogEvents, { ...props, historyFrames, source, internal, setInternal });
 }
-var LogEvents = import_react109.default.memo(function LogEvents2({
+var LogEvents = import_react110.default.memo(function LogEvents2({
   frames,
   historyFrames,
   source,
@@ -98360,42 +98449,42 @@ var LogEvents = import_react109.default.memo(function LogEvents2({
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference("meta-console-logs-group", "off", ["on", "off"]);
-  const [query, setQuery] = import_react109.default.useState("");
-  const [level, setLevel] = import_react109.default.useState("all");
-  const [agent, setAgent] = import_react109.default.useState("");
-  const [range, setRange] = import_react109.default.useState(null);
-  const [expanded, setExpanded] = import_react109.default.useState(() => /* @__PURE__ */ new Set());
-  const [openGroups, setOpenGroups] = import_react109.default.useState(() => /* @__PURE__ */ new Set());
-  const [target, setTarget] = import_react109.default.useState(null);
-  const [paused, setPaused] = import_react109.default.useState(null);
+  const [query, setQuery] = import_react110.default.useState("");
+  const [level, setLevel] = import_react110.default.useState("all");
+  const [agent, setAgent] = import_react110.default.useState("");
+  const [range, setRange] = import_react110.default.useState(null);
+  const [expanded, setExpanded] = import_react110.default.useState(() => /* @__PURE__ */ new Set());
+  const [openGroups, setOpenGroups] = import_react110.default.useState(() => /* @__PURE__ */ new Set());
+  const [target, setTarget] = import_react110.default.useState(null);
+  const [paused, setPaused] = import_react110.default.useState(null);
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs, paused ? void 0 : agent);
-  const apiRef = import_react109.default.useRef(null);
-  const scrolled = import_react109.default.useRef(false);
-  const streamRef = import_react109.default.useRef(null);
-  const nameOf = import_react109.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
+  const apiRef = import_react110.default.useRef(null);
+  const scrolled = import_react110.default.useRef(false);
+  const streamRef = import_react110.default.useRef(null);
+  const nameOf = import_react110.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
   const liveFrames = paused?.frames ?? frames;
   const liveHistory = paused ? paused.history : historyFrames;
-  const merged = import_react109.default.useMemo(
+  const merged = import_react110.default.useMemo(
     () => mergeFrameSources(liveFrames, liveHistory).filter(isLogFrameVisible),
     [liveFrames, liveHistory]
   );
-  const entries = import_react109.default.useMemo(
+  const entries = import_react110.default.useMemo(
     () => buildActivityEntries(merged, { directory: agentDirectory, includeInternal: internal === "on" }),
     [merged, agentDirectory, internal]
   );
-  const newWhilePaused = import_react109.default.useMemo(() => {
+  const newWhilePaused = import_react110.default.useMemo(() => {
     if (!paused) return 0;
     const newest = entries[0]?.atMs ?? 0;
     const current = mergeFrameSources(frames, historyFrames).filter((frame2) => isLogFrameVisible(frame2) && (frame2.timestampMs ?? 0) > newest);
     return buildActivityEntries(current, { directory: agentDirectory, includeInternal: internal === "on" }).length;
   }, [paused, entries, frames, historyFrames, agentDirectory, internal]);
-  const loaded2 = import_react109.default.useMemo(() => {
+  const loaded2 = import_react110.default.useMemo(() => {
     if (!entries.length) return null;
     const oldest = entries[entries.length - 1].atMs;
     const newest = Math.max(entries[0].atMs, paused ? entries[0].atMs : Date.now());
     return { start: oldest, end: Math.max(newest, oldest + 6e4) };
   }, [entries, paused]);
-  const agentOptions = import_react109.default.useMemo(() => {
+  const agentOptions = import_react110.default.useMemo(() => {
     const seen = /* @__PURE__ */ new Map();
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
@@ -98405,27 +98494,27 @@ var LogEvents = import_react109.default.memo(function LogEvents2({
     }
     return [...seen.entries()].sort(([a2], [b2]) => nameOf(a2).localeCompare(nameOf(b2)));
   }, [entries, nameOf]);
-  const activityKeys = import_react109.default.useMemo(() => agentOptions.map(([key]) => key), [agentOptions]);
-  const activityCounts = import_react109.default.useMemo(() => new Map(agentOptions), [agentOptions]);
+  const activityKeys = import_react110.default.useMemo(() => agentOptions.map(([key]) => key), [agentOptions]);
+  const activityCounts = import_react110.default.useMemo(() => new Map(agentOptions), [agentOptions]);
   const needle = query.trim().toLowerCase();
-  const search2 = import_react109.default.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
-  const scoped = import_react109.default.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
+  const search2 = import_react110.default.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
+  const scoped = import_react110.default.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
     if (agent && entry.frame.identity !== agent && entry.actor !== agent) return false;
     return !needle || search2(entry, needle);
   }), [entries, agent, needle, search2]);
-  const inRange = import_react109.default.useMemo(
+  const inRange = import_react110.default.useMemo(
     () => range ? scoped.filter((entry) => entry.atMs >= range.start && entry.atMs <= range.end) : scoped,
     [scoped, range]
   );
-  const counts = import_react109.default.useMemo(() => levelCounts(inRange), [inRange]);
-  const rows2 = import_react109.default.useMemo(
+  const counts = import_react110.default.useMemo(() => levelCounts(inRange), [inRange]);
+  const rows2 = import_react110.default.useMemo(
     () => level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level),
     [inRange, level]
   );
-  const totals = import_react109.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
-  const stripCounts = import_react109.default.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
-  const bins = import_react109.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
-  const items = import_react109.default.useMemo(() => {
+  const totals = import_react110.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
+  const stripCounts = import_react110.default.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
+  const bins = import_react110.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
+  const items = import_react110.default.useMemo(() => {
     if (grouped !== "on") return rows2.map((entry) => ({ kind: "row", key: entry.rowKey, entry }));
     const list5 = [];
     for (const group of groupByInteraction(rows2)) {
@@ -98441,13 +98530,13 @@ var LogEvents = import_react109.default.memo(function LogEvents2({
     return list5;
   }, [rows2, grouped, openGroups]);
   const rowHeight = ROW_HEIGHT[density];
-  const estimate2 = import_react109.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
-  import_react109.default.useLayoutEffect(() => {
+  const estimate2 = import_react110.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
+  import_react110.default.useLayoutEffect(() => {
     if (!scrolled.current || !streamRef.current) return;
     streamRef.current.scrollTop = 0;
     scrolled.current = false;
   }, [needle, agent, level, range, grouped, internal]);
-  import_react109.default.useEffect(() => {
+  import_react110.default.useEffect(() => {
     if (!target) return void 0;
     const timer3 = setTimeout(() => setTarget(null), 1600);
     return () => clearTimeout(timer3);
@@ -98781,7 +98870,7 @@ var LogEvents = import_react109.default.memo(function LogEvents2({
 });
 
 // src/panels/Topbar.tsx
-var import_react110 = __toESM(require("react"));
+var import_react111 = __toESM(require("react"));
 var import_jsx_runtime133 = require("react/jsx-runtime");
 function postSignOut(href) {
   const form = document.createElement("form");
@@ -98820,9 +98909,9 @@ function teamStateWords(status) {
   }
 }
 function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
-  const [open, setOpen] = import_react110.default.useState(false);
-  const triggerRef = import_react110.default.useRef(null);
-  const id = "".concat(import_react110.default.useId(), "-team");
+  const [open, setOpen] = import_react111.default.useState(false);
+  const triggerRef = import_react111.default.useRef(null);
+  const id = "".concat(import_react111.default.useId(), "-team");
   const state = teamStateWords(mobStatus);
   const label2 = [mobName, state, environment].filter(Boolean).join(" \xB7 ");
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
@@ -98882,9 +98971,9 @@ function DisplayOptions({
   onChoose,
   onReset
 }) {
-  const [open, setOpen] = import_react110.default.useState(false);
-  const triggerRef = import_react110.default.useRef(null);
-  const popoverId = "".concat(import_react110.default.useId(), "-display");
+  const [open, setOpen] = import_react111.default.useState(false);
+  const triggerRef = import_react111.default.useRef(null);
+  const popoverId = "".concat(import_react111.default.useId(), "-display");
   const controls = [
     {
       label: "Theme",
@@ -98968,12 +99057,12 @@ function DisplayOptions({
   ] });
 }
 function IdentityChip({ identity }) {
-  const [open, setOpen] = import_react110.default.useState(false);
-  const triggerRef = import_react110.default.useRef(null);
-  const popoverId = "".concat(import_react110.default.useId(), "-identity");
+  const [open, setOpen] = import_react111.default.useState(false);
+  const triggerRef = import_react111.default.useRef(null);
+  const popoverId = "".concat(import_react111.default.useId(), "-identity");
   const signOut = identity.signOut;
-  const [leaving, setLeaving] = import_react110.default.useState(false);
-  const warningId = import_react110.default.useId();
+  const [leaving, setLeaving] = import_react111.default.useState(false);
+  const warningId = import_react111.default.useId();
   function signOutThen(event, leave) {
     if (leaving) {
       event.preventDefault();
@@ -99124,7 +99213,7 @@ function Topbar({
 }
 
 // src/panels/Tweaks.tsx
-var import_react111 = __toESM(require("react"));
+var import_react112 = __toESM(require("react"));
 var DISPLAY_STORAGE_KEYS = {
   theme: "meta-console-theme",
   variant: "meta-console-variant",
@@ -99177,13 +99266,13 @@ function resolveDisplaySettings(chosen, configured = {}) {
   };
 }
 function useConsoleDisplay(configured = {}, scope) {
-  const [state, setState] = import_react111.default.useState(() => ({ scope, chosen: readDisplayChoices(displayStorage(), scope) }));
+  const [state, setState] = import_react112.default.useState(() => ({ scope, chosen: readDisplayChoices(displayStorage(), scope) }));
   let chosen = state.chosen;
   if (state.scope !== scope) {
     chosen = readDisplayChoices(displayStorage(), scope);
     setState({ scope, chosen });
   }
-  import_react111.default.useEffect(() => {
+  import_react112.default.useEffect(() => {
     if (typeof window === "undefined") return void 0;
     const names = Object.values(DISPLAY_STORAGE_KEYS);
     const onStorage = (event) => {
@@ -99194,7 +99283,7 @@ function useConsoleDisplay(configured = {}, scope) {
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [scope]);
-  const choose = import_react111.default.useCallback((key, value) => {
+  const choose = import_react112.default.useCallback((key, value) => {
     if (normalizeDisplayValue(key, value) === null) return;
     setState((current) => ({ ...current, chosen: { ...current.chosen, [key]: value } }));
     try {
@@ -99203,7 +99292,7 @@ function useConsoleDisplay(configured = {}, scope) {
     } catch {
     }
   }, [scope]);
-  const reset = import_react111.default.useCallback(() => {
+  const reset = import_react112.default.useCallback(() => {
     setState((current) => ({ ...current, chosen: {} }));
     const storage2 = displayStorage();
     for (const key of DISPLAY_KEYS) {
@@ -99218,7 +99307,7 @@ function useConsoleDisplay(configured = {}, scope) {
   const configuredVariant = configured.variant;
   const configuredDensity = configured.density;
   const configuredMotion = configured.motion;
-  const settings = import_react111.default.useMemo(
+  const settings = import_react112.default.useMemo(
     () => resolveDisplaySettings(chosen, {
       theme: configuredTheme,
       variant: configuredVariant,
@@ -99231,7 +99320,7 @@ function useConsoleDisplay(configured = {}, scope) {
 }
 
 // src/panels/Sidebar.tsx
-var import_react112 = __toESM(require("react"));
+var import_react113 = __toESM(require("react"));
 
 // src/lib/agent-hosts.ts
 function hints(agent) {
@@ -100530,9 +100619,9 @@ function pendingOrderFocusMatchesElement(pending, element2) {
   return true;
 }
 function useMeasuredHeight(collapsed) {
-  const ref = import_react112.default.useRef(null);
-  const [height, setHeight] = import_react112.default.useState(0);
-  import_react112.default.useLayoutEffect(() => {
+  const ref = import_react113.default.useRef(null);
+  const [height, setHeight] = import_react113.default.useState(0);
+  import_react113.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const update = () => setHeight(element2.clientHeight);
@@ -100775,7 +100864,7 @@ function moveWorkbenchFocus(event) {
   event.preventDefault();
   items[next]?.focus();
 }
-var Sidebar = import_react112.default.memo(function Sidebar2({
+var Sidebar = import_react113.default.memo(function Sidebar2({
   agents,
   selectedMemberId,
   recentActivity,
@@ -100817,38 +100906,38 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
   navAttention
 }) {
   countRender("Sidebar");
-  const [q2, setQ] = import_react112.default.useState("");
-  const [activityFilter, setActivityFilter] = import_react112.default.useState("all");
-  const [viewMenuOpen, setViewMenuOpen] = import_react112.default.useState(false);
-  const viewTriggerRef = import_react112.default.useRef(null);
-  const searchRef = import_react112.default.useRef(null);
-  const viewMenuId = "".concat(import_react112.default.useId(), "-roster-view");
-  const [draggingOrder, setDraggingOrder] = import_react112.default.useState(null);
-  const [dragOverOrder, setDragOverOrder] = import_react112.default.useState(null);
-  const [dragPreview, setDragPreview] = import_react112.default.useState(null);
-  const [orderAnnouncement, setOrderAnnouncement] = import_react112.default.useState("");
-  const pendingOrderFocusRef = import_react112.default.useRef(null);
-  const draggingOrderRef = import_react112.default.useRef(null);
-  const pointerDragRef = import_react112.default.useRef(null);
-  const suppressOrderClickRef = import_react112.default.useRef(false);
-  const virtualRowsRef = import_react112.default.useRef([]);
-  import_react112.default.useEffect(() => {
+  const [q2, setQ] = import_react113.default.useState("");
+  const [activityFilter, setActivityFilter] = import_react113.default.useState("all");
+  const [viewMenuOpen, setViewMenuOpen] = import_react113.default.useState(false);
+  const viewTriggerRef = import_react113.default.useRef(null);
+  const searchRef = import_react113.default.useRef(null);
+  const viewMenuId = "".concat(import_react113.default.useId(), "-roster-view");
+  const [draggingOrder, setDraggingOrder] = import_react113.default.useState(null);
+  const [dragOverOrder, setDragOverOrder] = import_react113.default.useState(null);
+  const [dragPreview, setDragPreview] = import_react113.default.useState(null);
+  const [orderAnnouncement, setOrderAnnouncement] = import_react113.default.useState("");
+  const pendingOrderFocusRef = import_react113.default.useRef(null);
+  const draggingOrderRef = import_react113.default.useRef(null);
+  const pointerDragRef = import_react113.default.useRef(null);
+  const suppressOrderClickRef = import_react113.default.useRef(false);
+  const virtualRowsRef = import_react113.default.useRef([]);
+  import_react113.default.useEffect(() => {
     draggingOrderRef.current = draggingOrder;
   }, [draggingOrder]);
-  const navKinds = import_react112.default.useMemo(() => workbenchNavKinds(visibleControls), [visibleControls]);
+  const navKinds = import_react113.default.useMemo(() => workbenchNavKinds(visibleControls), [visibleControls]);
   const preferenceNamespace = preferenceScope ?? storageNamespace;
-  const viewStorageKey = import_react112.default.useMemo(
+  const viewStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_VIEW_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const agentOrderStorageKey = import_react112.default.useMemo(
+  const agentOrderStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_AGENT_ORDER_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const ownMobOrdinals = import_react112.default.useRef(null);
+  const ownMobOrdinals = import_react113.default.useRef(null);
   if (!ownMobOrdinals.current) ownMobOrdinals.current = /* @__PURE__ */ new Map();
   const ordinals = mobOrdinals ?? ownMobOrdinals.current;
-  const mobTree = import_react112.default.useMemo(
+  const mobTree = import_react113.default.useMemo(
     () => consoleMobTree(mobs, primaryMobId, {
       creatorName: mobCreatorNamer(agents, nestedMobIdsOfMembers(agents)),
       ordinals
@@ -100857,33 +100946,33 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
   );
   const multipleMobs = mobTree.length > 1;
   const mobListLoaded = mobsLoaded ?? (mobs !== void 0 || agents.length > 0);
-  const startedWithMobs = import_react112.default.useRef(null);
+  const startedWithMobs = import_react113.default.useRef(null);
   if (startedWithMobs.current === null && mobListLoaded) startedWithMobs.current = multipleMobs;
-  const [pickedMobGrouping, setPickedMobGrouping] = import_react112.default.useState(false);
+  const [pickedMobGrouping, setPickedMobGrouping] = import_react113.default.useState(false);
   const defaultGroupBy = startedWithMobs.current ? "mob" : DEFAULT_CONSOLE_SIDEBAR_VIEW.groupBy;
-  const defaultView = import_react112.default.useMemo(
+  const defaultView = import_react113.default.useMemo(
     () => ({ ...DEFAULT_CONSOLE_SIDEBAR_VIEW, groupBy: defaultGroupBy }),
     [defaultGroupBy]
   );
-  const [storedView, setStoredView] = import_react112.default.useState(
+  const [storedView, setStoredView] = import_react113.default.useState(
     () => readConsoleSidebarView(localSidebarStorage(), viewStorageKey)
   );
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setStoredView(readConsoleSidebarView(localSidebarStorage(), viewStorageKey));
   }, [viewStorageKey]);
   const chosenView = storedView ?? defaultView;
   const byMob = chosenView.groupBy === "mob" && mobTree.length > 0 && (startedWithMobs.current === true || pickedMobGrouping);
-  const view = import_react112.default.useMemo(
+  const view = import_react113.default.useMemo(
     () => chosenView.groupBy === "mob" && !byMob ? { ...chosenView, groupBy: "category" } : chosenView,
     [byMob, chosenView]
   );
-  const [agentOrder, setAgentOrder] = import_react112.default.useState(
+  const [agentOrder, setAgentOrder] = import_react113.default.useState(
     () => readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []
   );
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setAgentOrder(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []);
   }, [agentOrderStorageKey]);
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (typeof window === "undefined") return void 0;
     const onStorage = (event) => {
       if (event.key === agentOrderStorageKey) {
@@ -100895,7 +100984,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [agentOrderStorageKey, viewStorageKey]);
-  const updateView = import_react112.default.useCallback((patch2) => {
+  const updateView = import_react113.default.useCallback((patch2) => {
     setStoredView((current) => {
       const next = { ...current ?? defaultView, ...patch2 };
       writeConsoleSidebarView(localSidebarStorage(), viewStorageKey, next);
@@ -100903,32 +100992,32 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     });
   }, [defaultView, viewStorageKey]);
   const storedMobGroupingGone = mobListLoaded && storedView?.groupBy === "mob" && startedWithMobs.current === false && !pickedMobGrouping;
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (storedMobGroupingGone) updateView({ groupBy: "category" });
   }, [storedMobGroupingGone, updateView]);
-  const chosenMobIds = import_react112.default.useMemo(() => {
+  const chosenMobIds = import_react113.default.useMemo(() => {
     if (!multipleMobs) return null;
     const ids = mobAndNestedIds(mobTree, selectedMobId);
     return ids.size > 0 ? ids : null;
   }, [mobTree, multipleMobs, selectedMobId]);
   const chosenMob = chosenMobIds ? mobTree.find((mob) => mob.mobId === selectedMobId) ?? null : null;
-  const chosenMobTree = import_react112.default.useMemo(
+  const chosenMobTree = import_react113.default.useMemo(
     () => chosenMobIds ? mobTree.filter((mob) => chosenMobIds.has(mob.mobId)) : mobTree,
     [chosenMobIds, mobTree]
   );
   const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null);
   const viewIsDefault = viewSummary.length === 0;
-  const resetView = import_react112.default.useCallback(() => {
+  const resetView = import_react113.default.useCallback(() => {
     setActivityFilter("all");
     updateView({ sortBy: defaultView.sortBy, groupBy: view.groupBy === "none" ? defaultView.groupBy : view.groupBy });
     if (selectedMobId) onSelectMob?.(null);
   }, [defaultView, onSelectMob, selectedMobId, updateView, view.groupBy]);
   const ledger = useActivityLedger({ tickMs: 6e4, paused: collapsed });
-  const frameTimes = import_react112.default.useMemo(
+  const frameTimes = import_react113.default.useMemo(
     () => collapsed ? EMPTY_ACTIVITY : newestFrameTimes(recentActivity),
     [collapsed, recentActivity]
   );
-  const liveActivity = import_react112.default.useMemo(() => {
+  const liveActivity = import_react113.default.useMemo(() => {
     if (collapsed) return EMPTY_ACTIVITY;
     const byMember = /* @__PURE__ */ new Map();
     for (const agent of agents) {
@@ -100937,106 +101026,106 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     }
     return byMember;
   }, [agents, collapsed, frameTimes]);
-  const heldActivityRef = import_react112.default.useRef(liveActivity);
+  const heldActivityRef = import_react113.default.useRef(liveActivity);
   if (!draggingOrder) heldActivityRef.current = liveActivity;
   const sortActivity = view.sortBy !== "activity" ? EMPTY_ACTIVITY : draggingOrder ? heldActivityRef.current : liveActivity;
-  const sortContext = import_react112.default.useMemo(() => ({
+  const sortContext = import_react113.default.useMemo(() => ({
     sortBy: view.sortBy,
     rank: new Map(agentOrder.map((key, index3) => [key, index3])),
     lastActivity: (agent) => sortActivity.get(agent.member_id)
   }), [agentOrder, sortActivity, view.sortBy]);
   const flat = view.groupBy === "none";
   const searchActive = Boolean(q2) || activityFilter !== "all";
-  const listedMobIds = import_react112.default.useMemo(() => new Set(mobTree.map((mob) => mob.mobId)), [mobTree]);
-  const mobShown = import_react112.default.useMemo(
+  const listedMobIds = import_react113.default.useMemo(() => new Set(mobTree.map((mob) => mob.mobId)), [mobTree]);
+  const mobShown = import_react113.default.useMemo(
     () => chosenMobIds ? agents.filter((agent) => chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")) : agents,
     [agents, chosenMobIds, listedMobIds, primaryMobId]
   );
   const filterLedger = activityFilter === "all" ? null : ledger;
-  const shown = import_react112.default.useMemo(
+  const shown = import_react113.default.useMemo(
     () => activityFilter === "all" ? mobShown : mobShown.filter((agent) => sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
     [mobShown, activityFilter, filterLedger]
   );
-  const searchWords = import_react112.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
-  const filtered = import_react112.default.useMemo(() => {
+  const searchWords = import_react113.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
+  const filtered = import_react113.default.useMemo(() => {
     if (!searchWords.length) return shown;
     return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
   }, [shown, searchWords]);
-  const matchesInOtherMobs = import_react112.default.useMemo(() => {
+  const matchesInOtherMobs = import_react113.default.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
     return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter) && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
   }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
   const mastCount = !searchActive && !chosenMobIds ? agentCountText(agents.length) : "".concat(filtered.length.toLocaleString(), " of ").concat(agentCountText(agents.length));
-  const sectionOrderStorageKey = import_react112.default.useMemo(
+  const sectionOrderStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const subgroupOrderStorageKey = import_react112.default.useMemo(
+  const subgroupOrderStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_SUBGROUP_ORDER_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const [sectionOrder, setSectionOrder] = import_react112.default.useState(() => {
+  const [sectionOrder, setSectionOrder] = import_react113.default.useState(() => {
     return readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || [];
   });
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setSectionOrder(readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || []);
   }, [sectionOrderStorageKey]);
-  const [subgroupOrder, setSubgroupOrder] = import_react112.default.useState(() => {
+  const [subgroupOrder, setSubgroupOrder] = import_react113.default.useState(() => {
     return readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || [];
   });
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
   }, [subgroupOrderStorageKey]);
-  const classified = import_react112.default.useMemo(() => classifySidebarAgents(filtered, grouping), [filtered, grouping]);
-  const categoryGrouped = import_react112.default.useMemo(
+  const classified = import_react113.default.useMemo(() => classifySidebarAgents(filtered, grouping), [filtered, grouping]);
+  const categoryGrouped = import_react113.default.useMemo(
     () => (flat || byMob) && view.sortBy !== "manual" ? null : orderSidebarGroups(classified, sortContext),
     [byMob, classified, flat, sortContext, view.sortBy]
   );
-  const categorySequence = import_react112.default.useMemo(
+  const categorySequence = import_react113.default.useMemo(
     () => categoryGrouped && view.sortBy === "manual" ? sidebarCategorySequence(categoryGrouped, grouping, sectionOrder, subgroupOrder) : [],
     [categoryGrouped, grouping, sectionOrder, subgroupOrder, view.sortBy]
   );
-  const grouped = import_react112.default.useMemo(() => {
+  const grouped = import_react113.default.useMemo(() => {
     if (byMob) {
       const defaultRank = new Map(categorySequence.map((row, index3) => [row.agent.member_id, index3]));
       return groupSidebarAgentsByMob(classified, chosenMobTree, primaryMobId, sortContext, defaultRank);
     }
     return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence, sortContext);
   }, [byMob, categoryGrouped, categorySequence, chosenMobTree, classified, flat, primaryMobId, sortContext]);
-  const familyPinIdsByMemberId = import_react112.default.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
-  const sectionNames = import_react112.default.useMemo(
+  const familyPinIdsByMemberId = import_react113.default.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
+  const sectionNames = import_react113.default.useMemo(
     () => byMob ? chosenMobTree.map((mob) => sidebarMobBucket(mob.mobId)) : flat ? grouped.has(FLAT_SECTION_NAME) ? [FLAT_SECTION_NAME] : [] : orderedSectionNames(grouped, grouping),
     [byMob, chosenMobTree, flat, grouped, grouping]
   );
-  const defaultCollapsedKey = import_react112.default.useMemo(
+  const defaultCollapsedKey = import_react113.default.useMemo(
     () => JSON.stringify((grouping?.sections || []).map((section) => [section.name, section.collapsed === true])),
     [grouping?.sections]
   );
-  const sectionCollapseStorageKey = import_react112.default.useMemo(
+  const sectionCollapseStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SECTION_COLLAPSE_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const subgroupCollapseStorageKey = import_react112.default.useMemo(
+  const subgroupCollapseStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SUBGROUP_COLLAPSE_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const [collapsedSections, setCollapsedSections] = import_react112.default.useState(() => {
+  const [collapsedSections, setCollapsedSections] = import_react113.default.useState(() => {
     return collapsedSectionsForStorage(grouping, sectionCollapseStorageKey);
   });
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setCollapsedSections(collapsedSectionsForStorage(grouping, sectionCollapseStorageKey));
   }, [defaultCollapsedKey, grouping, sectionCollapseStorageKey]);
-  const [collapsedSubgroups, setCollapsedSubgroups] = import_react112.default.useState(() => {
+  const [collapsedSubgroups, setCollapsedSubgroups] = import_react113.default.useState(() => {
     return collapsedSubgroupsForStorage(subgroupCollapseStorageKey);
   });
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setCollapsedSubgroups(collapsedSubgroupsForStorage(subgroupCollapseStorageKey));
   }, [subgroupCollapseStorageKey]);
-  const customSidebarButtons = import_react112.default.useMemo(
+  const customSidebarButtons = import_react113.default.useMemo(
     () => (customButtons || []).filter((button) => button.id && button.label && (button.control || button.href || button.panel)),
     [customButtons]
   );
-  const completeSectionDrop = import_react112.default.useCallback((target, where, draggedId = draggingOrderRef.current?.id, inputSource = "pointer") => {
+  const completeSectionDrop = import_react113.default.useCallback((target, where, draggedId = draggingOrderRef.current?.id, inputSource = "pointer") => {
     if (!draggedId || draggedId === target) return;
     if (inputSource === "keyboard") {
       pendingOrderFocusRef.current = { kind: "section", id: draggedId };
@@ -101049,12 +101138,12 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     });
     setOrderAnnouncement("Moved section ".concat(draggedId, " ").concat(where, " ").concat(target, "."));
   }, [sectionNames, sectionOrderStorageKey]);
-  const subgroupIdsForBucket = import_react112.default.useCallback((bucket) => {
+  const subgroupIdsForBucket = import_react113.default.useCallback((bucket) => {
     const list5 = grouped.get(bucket) || [];
     const ids = list5.map((row) => row.subgroup).filter((value) => Boolean(value)).map((subgroup) => sidebarSubgroupStorageId(bucket, subgroup));
     return Array.from(new Set(ids));
   }, [grouped]);
-  const completeSubgroupDrop = import_react112.default.useCallback((target, bucket, where, draggedId = draggingOrderRef.current?.id, draggedBucket = draggingOrderRef.current?.bucket, inputSource = "pointer") => {
+  const completeSubgroupDrop = import_react113.default.useCallback((target, bucket, where, draggedId = draggingOrderRef.current?.id, draggedBucket = draggingOrderRef.current?.bucket, inputSource = "pointer") => {
     if (!draggedId || draggedBucket !== bucket || draggedId === target) return;
     if (inputSource === "keyboard") {
       pendingOrderFocusRef.current = { kind: "subgroup", id: draggedId, bucket };
@@ -101072,12 +101161,12 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     });
     setOrderAnnouncement("Moved subgroup ".concat(sidebarSubgroupStorageLabel(draggedId), " ").concat(where, " ").concat(sidebarSubgroupStorageLabel(target), "."));
   }, [subgroupIdsForBucket, subgroupOrderStorageKey]);
-  const presentAgentKeys = import_react112.default.useMemo(
+  const presentAgentKeys = import_react113.default.useMemo(
     () => categorySequence.map((row) => sidebarAgentOrderKey(row.agent)),
     [categorySequence]
   );
   const agentReorderBlocked = view.sortBy !== "manual" ? "Choose Manual under Sort by in the roster view options to reorder agents." : searchActive ? "Clear the search and the activity filter to reorder agents." : chosenMobIds ? "Show all mobs to reorder agents." : null;
-  const completeAgentDrop = import_react112.default.useCallback((target, where, draggedId, container, inputSource) => {
+  const completeAgentDrop = import_react113.default.useCallback((target, where, draggedId, container, inputSource) => {
     if (!draggedId || draggedId === target) return;
     const siblings = virtualRowsRef.current.filter(
       (row) => row.kind === "agent" && row.container === container
@@ -101104,7 +101193,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     };
     setOrderAnnouncement("Moved ".concat(labelOf2(draggedId), " ").concat(where === "before" ? "above" : "below", " ").concat(labelOf2(target), "."));
   }, [agentOrder, agentOrderStorageKey, agents, presentAgentKeys]);
-  const handleSectionOrderKeyDown = import_react112.default.useCallback((event, bucket) => {
+  const handleSectionOrderKeyDown = import_react113.default.useCallback((event, bucket) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     const ordered = applyConsoleSidebarOrder(sectionNames, sectionOrder);
     const index3 = ordered.indexOf(bucket);
@@ -101113,7 +101202,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     event.preventDefault();
     completeSectionDrop(target, event.key === "ArrowUp" ? "before" : "after", bucket, "keyboard");
   }, [completeSectionDrop, sectionNames, sectionOrder]);
-  const handleSubgroupOrderKeyDown = import_react112.default.useCallback((event, storageKey, bucket) => {
+  const handleSubgroupOrderKeyDown = import_react113.default.useCallback((event, storageKey, bucket) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     const ordered = applyConsoleSidebarOrder(subgroupIdsForBucket(bucket), subgroupOrder);
     const index3 = ordered.indexOf(storageKey);
@@ -101122,7 +101211,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     event.preventDefault();
     completeSubgroupDrop(target, bucket, event.key === "ArrowUp" ? "before" : "after", storageKey, bucket, "keyboard");
   }, [completeSubgroupDrop, subgroupIdsForBucket, subgroupOrder]);
-  const handleAgentOrderKeyDown = import_react112.default.useCallback((event, row) => {
+  const handleAgentOrderKeyDown = import_react113.default.useCallback((event, row) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
     event.preventDefault();
     if (agentReorderBlocked) {
@@ -101141,7 +101230,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     completeAgentDrop(target, up ? "before" : "after", key, row.container, "keyboard");
     return true;
   }, [agentReorderBlocked, completeAgentDrop]);
-  const beginPointerOrderDrag = import_react112.default.useCallback((event, item) => {
+  const beginPointerOrderDrag = import_react113.default.useCallback((event, item) => {
     if (event.button !== 0) return;
     event.preventDefault();
     pointerDragRef.current = {
@@ -101157,7 +101246,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     setDraggingOrder(item);
     draggingOrderRef.current = item;
   }, []);
-  const updatePointerOrderTarget = import_react112.default.useCallback((clientX, clientY) => {
+  const updatePointerOrderTarget = import_react113.default.useCallback((clientX, clientY) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     const hit = document.elementFromPoint(clientX, clientY);
@@ -101183,7 +101272,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     }
     setDragOverOrder({ kind, id, where, indicatorId });
   }, []);
-  const movePointerOrderDrag = import_react112.default.useCallback((event) => {
+  const movePointerOrderDrag = import_react113.default.useCallback((event) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     drag.lastX = event.clientX;
@@ -101198,7 +101287,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     });
     updatePointerOrderTarget(event.clientX, event.clientY);
   }, [updatePointerOrderTarget]);
-  const finishPointerOrderDrag = import_react112.default.useCallback((drop) => {
+  const finishPointerOrderDrag = import_react113.default.useCallback((drop) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     pointerDragRef.current = null;
@@ -101222,7 +101311,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     setDragOverOrder(null);
     setDragPreview(null);
   }, [completeAgentDrop, completeSectionDrop, completeSubgroupDrop]);
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (!draggingOrder) return void 0;
     const onMove = (event) => movePointerOrderDrag(event);
     const onDrop = () => finishPointerOrderDrag(true);
@@ -101236,7 +101325,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
       window.removeEventListener("pointercancel", onCancel);
     };
   }, [draggingOrder, finishPointerOrderDrag, movePointerOrderDrag]);
-  const sidebarNavigationModel = import_react112.default.useMemo(() => {
+  const sidebarNavigationModel = import_react113.default.useMemo(() => {
     if (byMob) {
       return sidebarNavigationModelFromRows(buildMobSidebarVirtualRows({
         tree: chosenMobTree,
@@ -101261,30 +101350,30 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
       order: sortContext
     });
   }, [byMob, chosenMobTree, sectionNames, grouped, grouping, collapsedSections, collapsedSubgroups, pinnedAgentIds, sectionOrder, subgroupOrder, searchActive, flat, sortContext]);
-  const virtualRows = import_react112.default.useMemo(
+  const virtualRows = import_react113.default.useMemo(
     () => sidebarNavigationRows(sidebarNavigationModel),
     [sidebarNavigationModel]
   );
   virtualRowsRef.current = virtualRows;
-  const agentSiblingCounts = import_react112.default.useMemo(() => {
+  const agentSiblingCounts = import_react113.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const row of virtualRows) {
       if (row.kind === "agent") counts.set(row.container, (counts.get(row.container) || 0) + 1);
     }
     return counts;
   }, [virtualRows]);
-  const mobIndentByBucket = import_react112.default.useMemo(() => {
+  const mobIndentByBucket = import_react113.default.useMemo(() => {
     const indents = /* @__PURE__ */ new Map();
     for (const row of virtualRows) {
       if (row.kind === "section" && row.mob) indents.set(row.bucket, mobIndentPx(row.mob.depth));
     }
     return indents;
   }, [virtualRows]);
-  const virtualOffsets = import_react112.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
+  const virtualOffsets = import_react113.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
   const [listRef, listHeight] = useMeasuredHeight(collapsed);
-  const [scrollTop, setScrollTop] = import_react112.default.useState(0);
-  const wasCollapsed = import_react112.default.useRef(collapsed);
-  import_react112.default.useLayoutEffect(() => {
+  const [scrollTop, setScrollTop] = import_react113.default.useState(0);
+  const wasCollapsed = import_react113.default.useRef(collapsed);
+  import_react113.default.useLayoutEffect(() => {
     if (collapsed) setViewMenuOpen(false);
     else if (wasCollapsed.current && listRef.current) {
       listRef.current.scrollTop = scrollTop;
@@ -101293,11 +101382,11 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     wasCollapsed.current = collapsed;
   }, [collapsed, listRef, scrollTop]);
   const pickedGroupBy = storedView?.groupBy ?? null;
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [q2, activityFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (!draggingOrder || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return void 0;
     let frame2 = 0;
     const step = () => {
@@ -101328,18 +101417,18 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     frame2 = window.requestAnimationFrame(step);
     return () => window.cancelAnimationFrame(frame2);
   }, [draggingOrder, listRef, updatePointerOrderTarget]);
-  const visibleRange = import_react112.default.useMemo(() => sidebarVisibleRange({
+  const visibleRange = import_react113.default.useMemo(() => sidebarVisibleRange({
     rowCount: virtualRows.length,
     offsets: virtualOffsets.offsets,
     total: virtualOffsets.total,
     scrollTop,
     listHeight
   }), [listHeight, scrollTop, virtualOffsets, virtualRows.length]);
-  const visibleRows = import_react112.default.useMemo(
+  const visibleRows = import_react113.default.useMemo(
     () => virtualRows.slice(visibleRange.start, visibleRange.end),
     [virtualRows, visibleRange]
   );
-  import_react112.default.useLayoutEffect(() => {
+  import_react113.default.useLayoutEffect(() => {
     const pending = pendingOrderFocusRef.current;
     const list5 = listRef.current;
     if (!pending || !list5) return;
@@ -101371,17 +101460,17 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
       window.setTimeout(restoreFocus, 0);
     }
   }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
-  const dragPreviewRows = import_react112.default.useMemo(
+  const dragPreviewRows = import_react113.default.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
     [virtualRows, draggingOrder]
   );
-  const selectUnlessDropped = import_react112.default.useCallback((agent) => {
+  const selectUnlessDropped = import_react113.default.useCallback((agent) => {
     if (suppressOrderClickRef.current) return;
     setViewMenuOpen(false);
     onSelect(agent);
   }, [onSelect]);
-  const pendingRow = import_react112.default.useRef(null);
-  const focusRow = import_react112.default.useCallback((index3) => {
+  const pendingRow = import_react113.default.useRef(null);
+  const focusRow = import_react113.default.useCallback((index3) => {
     const list5 = listRef.current;
     const target = list5?.querySelector(
       '[data-roster-index="'.concat(index3, '"] :is(button[aria-expanded], .agent)')
@@ -101389,7 +101478,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     target?.focus();
     return !!target;
   }, [listRef]);
-  import_react112.default.useLayoutEffect(() => {
+  import_react113.default.useLayoutEffect(() => {
     if (pendingRow.current === null) return;
     focusRow(pendingRow.current);
     pendingRow.current = null;
@@ -101434,7 +101523,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     list5.scrollTop = virtualOffsets.offsets[index3] ?? 0;
     setScrollTop(list5.scrollTop);
   }
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (collapsed || inactive || typeof window === "undefined") return void 0;
     const onKeyDown = (event) => {
       if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing) return;
@@ -101448,18 +101537,18 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [collapsed, inactive]);
-  const workbenchStorageKey = import_react112.default.useMemo(
+  const workbenchStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_WORKBENCH_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const [workbenchCollapsed, setWorkbenchCollapsed] = import_react112.default.useState(
+  const [workbenchCollapsed, setWorkbenchCollapsed] = import_react113.default.useState(
     () => readSidebarFlag(localSidebarStorage(), workbenchStorageKey)
   );
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
-  const workbenchList = import_react112.default.useRef(null);
-  import_react112.default.useLayoutEffect(() => {
+  const workbenchList = import_react113.default.useRef(null);
+  import_react113.default.useLayoutEffect(() => {
     const list5 = workbenchList.current;
     const active = list5?.querySelector('[aria-current="true"]');
     if (!list5 || !active) return;
@@ -101477,7 +101566,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     observer.observe(list5);
     return () => observer.disconnect();
   }, [activeControl, activeCustomPanelId, activeOperatorPanelId, collapsed, workbenchCollapsed, navKinds, customPanels.length, customSidebarButtons.length]);
-  const toggleWorkbench = import_react112.default.useCallback(() => {
+  const toggleWorkbench = import_react113.default.useCallback(() => {
     setWorkbenchCollapsed((current) => {
       const next = !current;
       writeSidebarFlag(localSidebarStorage(), workbenchStorageKey, next);
@@ -101485,17 +101574,17 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     });
   }, [workbenchStorageKey]);
   const logsShown = Boolean(openControls?.includes("logs"));
-  const logsSeenStorageKey = import_react112.default.useMemo(
+  const logsSeenStorageKey = import_react113.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_LOGS_SEEN_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const [logsSeenAtMs, setLogsSeenAtMs] = import_react112.default.useState(
+  const [logsSeenAtMs, setLogsSeenAtMs] = import_react113.default.useState(
     () => readSidebarTime(localSidebarStorage(), logsSeenStorageKey)
   );
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     setLogsSeenAtMs(readSidebarTime(localSidebarStorage(), logsSeenStorageKey));
   }, [logsSeenStorageKey]);
-  import_react112.default.useEffect(() => {
+  import_react113.default.useEffect(() => {
     if (!logsShown || typeof window === "undefined") return void 0;
     const visit2 = () => {
       const now3 = Date.now();
@@ -101509,14 +101598,14 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
       visit2();
     };
   }, [logsShown, logsSeenStorageKey]);
-  const logsErrors = import_react112.default.useMemo(
+  const logsErrors = import_react113.default.useMemo(
     () => collapsed || logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs),
     [collapsed, logsSeenAtMs, logsShown, recentActivity]
   );
-  const healthAttention = import_react112.default.useMemo(() => healthNavAttention(agents), [agents]);
+  const healthAttention = import_react113.default.useMemo(() => healthNavAttention(agents), [agents]);
   const approvalViewer = useApprovalViewer();
   const pendingApprovals = pendingApprovalCount(approvals, approvalViewer);
-  const attentionByKind = import_react112.default.useMemo(() => {
+  const attentionByKind = import_react113.default.useMemo(() => {
     const out = { ...navAttention };
     const questionSets = countedQuestionSets(questionSetStatus, questionSetCount);
     if (pendingApprovals > 0 || questionSets > 0 || alertCount > 0) {
@@ -101540,7 +101629,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     }
     return out;
   }, [alertCount, healthAttention, logsErrors, navAttention, pendingApprovals, questionSetCount, questionSetStatus]);
-  const workbenchAttention = import_react112.default.useMemo(() => {
+  const workbenchAttention = import_react113.default.useMemo(() => {
     let count3 = 0;
     let tone = "warn";
     for (const kind of navKinds) {
@@ -101551,8 +101640,8 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
     }
     return count3 > 0 ? { count: count3, tone } : null;
   }, [attentionByKind, navKinds]);
-  const navDescriptionId = import_react112.default.useId();
-  const viewControls = import_react112.default.useMemo(() => [
+  const navDescriptionId = import_react113.default.useId();
+  const viewControls = import_react113.default.useMemo(() => [
     {
       label: "Show",
       ariaLabel: "Agent activity",
@@ -101594,12 +101683,12 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
       hint: view.sortBy === "manual" ? "Manual order: drag agents to reorder" : "Switch to Manual to drag agents"
     }
   ], [activityFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
-  const [mobCopy, setMobCopy] = import_react112.default.useState(null);
-  const mobCopyTimerRef = import_react112.default.useRef(null);
-  import_react112.default.useEffect(() => () => {
+  const [mobCopy, setMobCopy] = import_react113.default.useState(null);
+  const mobCopyTimerRef = import_react113.default.useRef(null);
+  import_react113.default.useEffect(() => () => {
     if (mobCopyTimerRef.current !== null) window.clearTimeout(mobCopyTimerRef.current);
   }, []);
-  const copyMobId = import_react112.default.useCallback((mobId) => {
+  const copyMobId = import_react113.default.useCallback((mobId) => {
     void copyTextToClipboard(mobId).then((copied) => {
       setMobCopy({ mobId, copied });
       if (mobCopyTimerRef.current !== null) window.clearTimeout(mobCopyTimerRef.current);
@@ -101795,7 +101884,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
               const attention2 = attentionByKind[kind];
               const descriptionId = "".concat(navDescriptionId, "-").concat(kind);
               const active = activeControl === kind;
-              return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_react112.default.Fragment, { children: [
+              return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_react113.default.Fragment, { children: [
                 /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
                   "button",
                   {
@@ -102217,7 +102306,7 @@ var Sidebar = import_react112.default.memo(function Sidebar2({
 });
 
 // src/panels/SignalsRail.tsx
-var import_react113 = __toESM(require("react"));
+var import_react114 = __toESM(require("react"));
 
 // src/panels/activity/signals-model.ts
 var DEFAULT_FILTER_PRESETS = [
@@ -102761,8 +102850,8 @@ function openLabel(target) {
 }
 function SignalPulse({ groups, list: list5 }) {
   const ledger = useActivityLedger({ tickMs: 6e4 });
-  const [away, setAway] = import_react113.default.useState(false);
-  import_react113.default.useEffect(() => {
+  const [away, setAway] = import_react114.default.useState(false);
+  import_react114.default.useEffect(() => {
     const node2 = list5.current;
     if (!node2) return;
     const onScroll = () => setAway(node2.scrollTop > 80);
@@ -102777,7 +102866,7 @@ function SignalPulse({ groups, list: list5 }) {
   }
   const nowMs = ledger.nowMs;
   const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1e3).length;
-  const pulse = import_react113.default.useMemo(
+  const pulse = import_react114.default.useMemo(
     () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: 6e4, endMs: nowMs }),
     // The ledger's version moves with every change it counts.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -102808,7 +102897,7 @@ function SignalPulse({ groups, list: list5 }) {
     ) })
   ] });
 }
-var SignalsRail = import_react113.default.memo(function SignalsRail2({
+var SignalsRail = import_react114.default.memo(function SignalsRail2({
   frames,
   collapsed,
   onExpand,
@@ -102828,30 +102917,30 @@ var SignalsRail = import_react113.default.memo(function SignalsRail2({
 }) {
   countRender("SignalsRail");
   const navigation = useConsoleNavigation();
-  const list5 = import_react113.default.useRef(null);
-  const presets = import_react113.default.useMemo(() => {
+  const list5 = import_react114.default.useRef(null);
+  const presets = import_react114.default.useMemo(() => {
     const configured = (filterPresets || []).filter((preset) => preset.id && preset.label);
     return configured.length > 0 ? configured : DEFAULT_FILTER_PRESETS;
   }, [filterPresets]);
-  const [filter, setFilter] = import_react113.default.useState(activePresetId || presets[0]?.id || "all");
-  const [expandedGroups, setExpandedGroups] = import_react113.default.useState(() => /* @__PURE__ */ new Set());
-  const detailIdPrefix = import_react113.default.useId();
-  import_react113.default.useEffect(() => {
+  const [filter, setFilter] = import_react114.default.useState(activePresetId || presets[0]?.id || "all");
+  const [expandedGroups, setExpandedGroups] = import_react114.default.useState(() => /* @__PURE__ */ new Set());
+  const detailIdPrefix = import_react114.default.useId();
+  import_react114.default.useEffect(() => {
     if (activePresetId && presets.some((preset) => preset.id === activePresetId)) {
       setFilter(activePresetId);
     }
   }, [activePresetId, presets]);
-  const groups = import_react113.default.useMemo(
+  const groups = import_react114.default.useMemo(
     () => collapsed ? [] : buildSignalGroups(frames, agentDirectory, { approvals }),
     [collapsed, frames, agentDirectory, approvals]
   );
-  const nameOf = import_react113.default.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
+  const nameOf = import_react114.default.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
   const activePreset = presets.find((preset) => preset.id === filter) || presets[0] || DEFAULT_FILTER_PRESETS[0];
-  const counts = import_react113.default.useMemo(() => new Map(presets.map((preset) => [
+  const counts = import_react114.default.useMemo(() => new Map(presets.map((preset) => [
     preset.id,
     groups.filter((group) => groupMatchesPreset(group, preset, watchedIdentities)).length
   ])), [groups, presets, watchedIdentities]);
-  const shown = import_react113.default.useMemo(
+  const shown = import_react114.default.useMemo(
     () => groups.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities)),
     [groups, activePreset, watchedIdentities]
   );
@@ -102860,7 +102949,7 @@ var SignalsRail = import_react113.default.memo(function SignalsRail2({
     setFilter(id);
     onPresetChange?.(id);
   };
-  import_react113.default.useLayoutEffect(() => {
+  import_react114.default.useLayoutEffect(() => {
     if (list5.current) list5.current.scrollTop = 0;
   }, [activePreset.id]);
   const openMemory = onOpenMemory ?? onSelect;
@@ -103085,10 +103174,10 @@ var SignalsRail = import_react113.default.memo(function SignalsRail2({
 });
 
 // src/panels/ChatPane.tsx
-var import_react117 = __toESM(require("react"));
+var import_react118 = __toESM(require("react"));
 
 // src/panels/VoiceBar.tsx
-var import_react114 = __toESM(require("react"));
+var import_react115 = __toESM(require("react"));
 
 // src/lib/voice-context.ts
 var failureMessages = {
@@ -103213,10 +103302,10 @@ function AudioWaveform({
   sampleWaveform,
   active
 }) {
-  const canvasRef = import_react114.default.useRef(null);
+  const canvasRef = import_react115.default.useRef(null);
   const tokens = useVizTokens(canvasRef);
   const reduced = useReducedMotion(canvasRef);
-  import_react114.default.useEffect(() => {
+  import_react115.default.useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const context = canvas.getContext("2d");
@@ -103295,7 +103384,7 @@ function AudioWaveform({
   }, [active, sampleWaveform, source, reduced, tokens]);
   return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("canvas", { className: "voice-waveform voice-waveform--".concat(source), ref: canvasRef, "aria-hidden": "true" });
 }
-var VoiceBar = import_react114.default.memo(function VoiceBar2({
+var VoiceBar = import_react115.default.memo(function VoiceBar2({
   state,
   sampleWaveform,
   onClose,
@@ -103509,7 +103598,7 @@ function composerFits(contentHeight, lineHeight) {
 }
 
 // src/panels/transcript-window.ts
-var React72 = __toESM(require("react"));
+var React73 = __toESM(require("react"));
 var TURN_WINDOW_OVERSCAN = 1.5;
 var TURN_WINDOW_MARGIN = 0.5;
 var TURN_FIND_BAND = 20;
@@ -103590,13 +103679,13 @@ function turnSlots(turns, mounted, measurements, gap, parked = []) {
 }
 var NO_ACTIONABLE_TURNS = /* @__PURE__ */ new Set();
 function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIONABLE_TURNS) {
-  const measurements = React72.useRef(/* @__PURE__ */ new Map());
-  const geometry = React72.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
-  const turnsRef = React72.useRef(turns);
+  const measurements = React73.useRef(/* @__PURE__ */ new Map());
+  const geometry = React73.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
+  const turnsRef = React73.useRef(turns);
   turnsRef.current = turns;
-  const keys2 = React72.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
-  const indexes = React72.useRef(/* @__PURE__ */ new Map());
-  const indexById = React72.useMemo(() => {
+  const keys2 = React73.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
+  const indexes = React73.useRef(/* @__PURE__ */ new Map());
+  const indexById = React73.useMemo(() => {
     const current = indexes.current;
     if (!enabled) return current;
     if (current.size === turns.length && turns.every((turn, index3) => current.get(turn.id) === index3)) return current;
@@ -103605,7 +103694,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     return next;
   }, [enabled, turns]);
   indexes.current = indexById;
-  React72.useLayoutEffect(() => {
+  React73.useLayoutEffect(() => {
     if (!enabled) {
       measurements.current.clear();
       return;
@@ -103614,15 +103703,15 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       if (!indexById.has(id)) measurements.current.delete(id);
     }
   }, [enabled, indexById]);
-  const keysRef = React72.useRef(keys2);
+  const keysRef = React73.useRef(keys2);
   keysRef.current = keys2;
-  const pins = React72.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
-  const actionableRef = React72.useRef(actionable);
+  const pins = React73.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
+  const actionableRef = React73.useRef(actionable);
   actionableRef.current = actionable;
-  const [plan, setPlan] = React72.useState(null);
-  const planRef = React72.useRef(plan);
+  const [plan, setPlan] = React73.useState(null);
+  const planRef = React73.useRef(plan);
   planRef.current = plan;
-  const replan = React72.useCallback(() => {
+  const replan = React73.useCallback(() => {
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
@@ -103648,7 +103737,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
     setPlan(next);
   }, [bodyRef, enabled]);
-  React72.useLayoutEffect(() => {
+  React73.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
     const indexOf = /* @__PURE__ */ new Map();
@@ -103755,7 +103844,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       body.removeEventListener("focusout", onFocus);
     };
   }, [bodyRef, enabled, replan]);
-  React72.useLayoutEffect(() => {
+  React73.useLayoutEffect(() => {
     if (!enabled) return;
     const body = bodyRef.current;
     if (body) {
@@ -103769,20 +103858,20 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     }
   }, [turns, keys2, enabled, bodyRef, indexById]);
   const actionableKey = [...actionable].sort().join("\n");
-  const actionableKeyRef = React72.useRef(actionableKey);
-  React72.useEffect(() => {
+  const actionableKeyRef = React73.useRef(actionableKey);
+  React73.useEffect(() => {
     if (actionableKeyRef.current === actionableKey) return;
     actionableKeyRef.current = actionableKey;
     replan();
   }, [actionableKey, replan]);
-  const mount = React72.useCallback((index3) => {
+  const mount = React73.useCallback((index3) => {
     if (index3 < 0 || index3 >= turnsRef.current.length) return false;
     pins.current.jump = /* @__PURE__ */ new Set([index3]);
     replan();
     return true;
   }, [replan]);
-  const pendingFocus = React72.useRef(null);
-  const focusTurn = React72.useCallback((id) => {
+  const pendingFocus = React73.useRef(null);
+  const focusTurn = React73.useCallback((id) => {
     pendingFocus.current = id;
     const index3 = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index3 >= 0) {
@@ -103795,8 +103884,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       element2.focus();
     }
   }, [bodyRef, enabled, mount]);
-  const committed = React72.useRef(null);
-  const slots = React72.useMemo(() => {
+  const committed = React73.useRef(null);
+  const slots = React73.useMemo(() => {
     if (!enabled || !plan) return turns.map((_2, index3) => ({ kind: "turn", index: index3 }));
     const previous3 = committed.current;
     const tail = turns.length - 1;
@@ -103811,10 +103900,10 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const parked = plan.parked.filter((index3) => index3 < turns.length && !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
-  React72.useLayoutEffect(() => {
+  React73.useLayoutEffect(() => {
     committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length ? { plan, positions: indexById, keys: keys2, width: geometry.current.width, gap: geometry.current.gap, slots } : null;
   }, [enabled, plan, slots, indexById, keys2]);
-  React72.useLayoutEffect(() => {
+  React73.useLayoutEffect(() => {
     const id = pendingFocus.current;
     if (!id) return;
     const element2 = bodyRef.current?.querySelector(':scope > [data-conversation-turn-id="'.concat(CSS.escape(id), '"]:not([hidden])'));
@@ -103822,11 +103911,11 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     pendingFocus.current = null;
     element2.focus();
   });
-  return React72.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
+  return React73.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
 }
 
 // src/panels/chat-header.tsx
-var import_react115 = __toESM(require("react"));
+var import_react116 = __toESM(require("react"));
 var import_jsx_runtime137 = require("react/jsx-runtime");
 var PEER_TOOL_VERBS = {
   send_message: "Messaging",
@@ -103884,8 +103973,8 @@ function chatRoleGroupWords(agent, agentLabel) {
   return [roleWords2, groupWords].filter(Boolean).join(" \xB7 ");
 }
 function useElapsedClock(sinceMs) {
-  const [now3, setNow] = import_react115.default.useState(() => Date.now());
-  import_react115.default.useEffect(() => {
+  const [now3, setNow] = import_react116.default.useState(() => Date.now());
+  import_react116.default.useEffect(() => {
     if (sinceMs === void 0) return void 0;
     let timer3;
     const schedule = () => {
@@ -103941,9 +104030,9 @@ function ConfirmStrip({
   onConfirm,
   onCancel
 }) {
-  const confirmRef = import_react115.default.useRef(null);
-  const questionId = import_react115.default.useId();
-  import_react115.default.useEffect(() => {
+  const confirmRef = import_react116.default.useRef(null);
+  const questionId = import_react116.default.useId();
+  import_react116.default.useEffect(() => {
     confirmRef.current?.focus();
   }, [action]);
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
@@ -103991,7 +104080,7 @@ function ConfirmStrip({
     }
   );
 }
-var ChatHeader = import_react115.default.memo(function ChatHeader2({
+var ChatHeader = import_react116.default.memo(function ChatHeader2({
   identity,
   agentLabel,
   agent,
@@ -104030,16 +104119,16 @@ var ChatHeader = import_react115.default.memo(function ChatHeader2({
   const statusIsActivity = activity2 && activity2.text === status?.word;
   const roleGroup = chatRoleGroupWords(agent, agentLabel);
   const lastActiveMs = agent?.last_activity_ms ?? live.lastActivityMs;
-  const [confirm, setConfirm] = import_react115.default.useState(null);
+  const [confirm, setConfirm] = import_react116.default.useState(null);
   const confirmAction = confirm === "respawn" ? onRespawn : confirm === "retire" ? onRetire : void 0;
-  import_react115.default.useEffect(() => {
+  import_react116.default.useEffect(() => {
     if (confirm && !confirmAction) setConfirm(null);
   }, [confirm, confirmAction]);
-  import_react115.default.useEffect(() => {
+  import_react116.default.useEffect(() => {
     setConfirm(null);
   }, [identity]);
-  const frameRef = import_react115.default.useRef(null);
-  const closeConfirm = import_react115.default.useCallback(() => {
+  const frameRef = import_react116.default.useRef(null);
+  const closeConfirm = import_react116.default.useCallback(() => {
     setConfirm(null);
     frameRef.current?.querySelector(".conv__menu")?.focus();
   }, []);
@@ -104124,23 +104213,23 @@ var ChatHeader = import_react115.default.memo(function ChatHeader2({
 });
 
 // src/panels/EarlierHistoryDialog.tsx
-var import_react116 = __toESM(require("react"));
+var import_react117 = __toESM(require("react"));
 var import_jsx_runtime138 = require("react/jsx-runtime");
 function EarlierHistoryDialog({ source, agentLabel, onClose, children }) {
-  const title = import_react116.default.useId();
-  const close = import_react116.default.useRef(null);
+  const title = import_react117.default.useId();
+  const close = import_react117.default.useRef(null);
   const dialog = useModalDialog(close);
-  const body = import_react116.default.useRef(null);
-  const load = import_react116.default.useRef(source.load);
+  const body = import_react117.default.useRef(null);
+  const load = import_react117.default.useRef(source.load);
   load.current = source.load;
-  const [trail2, setTrail] = import_react116.default.useState([source.before]);
-  const [attempt, setAttempt] = import_react116.default.useState(0);
-  const [page, setPage] = import_react116.default.useState(null);
-  const [failed, setFailed] = import_react116.default.useState(false);
+  const [trail2, setTrail] = import_react117.default.useState([source.before]);
+  const [attempt, setAttempt] = import_react117.default.useState(0);
+  const [page, setPage] = import_react117.default.useState(null);
+  const [failed, setFailed] = import_react117.default.useState(false);
   const before = trail2[trail2.length - 1];
   const loading = !page && !failed;
-  const fromOlder = import_react116.default.useRef(false);
-  import_react116.default.useEffect(() => {
+  const fromOlder = import_react117.default.useRef(false);
+  import_react117.default.useEffect(() => {
     let current = true;
     void load.current(before).then(
       (result) => {
@@ -104154,7 +104243,7 @@ function EarlierHistoryDialog({ source, agentLabel, onClose, children }) {
       current = false;
     };
   }, [before, attempt]);
-  import_react116.default.useLayoutEffect(() => {
+  import_react117.default.useLayoutEffect(() => {
     if (!page || !body.current) return;
     body.current.scrollTop = fromOlder.current ? 0 : body.current.scrollHeight;
   }, [page]);
@@ -104358,7 +104447,7 @@ function chatTurnPreview(turn) {
   }
   return { title, body };
 }
-var TurnMarker = import_react117.default.memo(function TurnMarker2({
+var TurnMarker = import_react118.default.memo(function TurnMarker2({
   turn,
   identity,
   index: index3,
@@ -104470,14 +104559,14 @@ function TranscriptFindBar({
   onJump,
   onClose
 }) {
-  const [query, setQuery] = import_react117.default.useState("");
-  const deferredQuery = import_react117.default.useDeferredValue(query);
-  const matches = import_react117.default.useMemo(() => transcriptFindMatches(messages, deferredQuery), [messages, deferredQuery]);
-  const [chosen, setChosen] = import_react117.default.useState(null);
+  const [query, setQuery] = import_react118.default.useState("");
+  const deferredQuery = import_react118.default.useDeferredValue(query);
+  const matches = import_react118.default.useMemo(() => transcriptFindMatches(messages, deferredQuery), [messages, deferredQuery]);
+  const [chosen, setChosen] = import_react118.default.useState(null);
   const chosenAt = chosen ? matches.indexOf(chosen) : -1;
   const current = chosenAt < 0 ? matches.length - 1 : chosenAt;
   const target = matches[current] ?? null;
-  import_react117.default.useEffect(() => {
+  import_react118.default.useEffect(() => {
     if (!target) return;
     onJump(target);
     let frames = 0;
@@ -104888,9 +104977,9 @@ function CopyInlineButton({
   label: label2,
   className = ""
 }) {
-  const [outcome, setOutcome] = import_react117.default.useState("idle");
-  const resetTimer = import_react117.default.useRef(null);
-  import_react117.default.useEffect(
+  const [outcome, setOutcome] = import_react118.default.useState("idle");
+  const resetTimer = import_react118.default.useRef(null);
+  import_react118.default.useEffect(
     () => () => {
       if (resetTimer.current) clearTimeout(resetTimer.current);
     },
@@ -104993,7 +105082,7 @@ function MessageHeader({ message: m3, copyLabel }) {
     copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
   ] });
 }
-var MessageRow = import_react117.default.memo(function MessageRow2({
+var MessageRow = import_react118.default.memo(function MessageRow2({
   message: m3,
   suppressWorked,
   workGraphActions,
@@ -105002,7 +105091,7 @@ var MessageRow = import_react117.default.memo(function MessageRow2({
   countRender("MessageRow");
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
 }, messageRowPropsEqual);
-var ChatTeamNotLoadedContext = import_react117.default.createContext(null);
+var ChatTeamNotLoadedContext = import_react118.default.createContext(null);
 function McpAppNotLoaded({ team, toolCallId, fallback }) {
   const name2 = team.name || "This agent's team";
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
@@ -105026,10 +105115,10 @@ function imagesLimitedReason(agentLabel, launchTeamName) {
   return "Images cannot be attached for ".concat(agentLabel, " yet. For now they work with agents of ").concat(where, " only.");
 }
 var IMAGES_NOT_OFFERED_FACT = "images not available for this team yet";
-var ChatAppsUnavailableContext = import_react117.default.createContext(null);
+var ChatAppsUnavailableContext = import_react118.default.createContext(null);
 function McpAppRow({ message: m3 }) {
-  const teamNotLoaded = import_react117.default.useContext(ChatTeamNotLoadedContext);
-  const appsUnavailable = import_react117.default.useContext(ChatAppsUnavailableContext);
+  const teamNotLoaded = import_react118.default.useContext(ChatTeamNotLoadedContext);
+  const appsUnavailable = import_react118.default.useContext(ChatAppsUnavailableContext);
   const entry = m3.mcpAppEntry;
   if (!entry?.mcpApp) return null;
   const fallback = m3.text ?? "Tool result";
@@ -105067,7 +105156,7 @@ function MessageRowBody({
     ] })
   ] });
 }
-var TranscriptTurn = import_react117.default.memo(function TranscriptTurn2({
+var TranscriptTurn = import_react118.default.memo(function TranscriptTurn2({
   turn,
   turnIndex,
   identity,
@@ -105085,8 +105174,8 @@ var TranscriptTurn = import_react117.default.memo(function TranscriptTurn2({
   parkedHeight
 }) {
   countRender("TranscriptTurn");
-  const turnRef = import_react117.default.useRef(null);
-  import_react117.default.useLayoutEffect(() => {
+  const turnRef = import_react118.default.useRef(null);
+  import_react118.default.useLayoutEffect(() => {
     const element2 = turnRef.current;
     if (!element2) return;
     if (parkedHeight === void 0) {
@@ -105132,11 +105221,11 @@ var TranscriptTurn = import_react117.default.memo(function TranscriptTurn2({
       tabIndex: -1,
       children: [
         groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
-          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_react117.default.Fragment, { children: [
+          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_react118.default.Fragment, { children: [
             daySeparator(m3),
             /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
-          return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(import_react117.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
+          return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(import_react118.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
         }),
         /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
       ]
@@ -105151,7 +105240,7 @@ function precedingDays(turns) {
     return before;
   });
 }
-var EarlierMessages = import_react117.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
+var EarlierMessages = import_react118.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
   const { turns } = extendChatMessages(null, entries, { resolvePeerLabel });
   const days = precedingDays(turns);
   const now3 = /* @__PURE__ */ new Date();
@@ -105172,7 +105261,7 @@ var EarlierMessages = import_react117.default.memo(function EarlierMessages2({ e
     turn.id
   )) });
 });
-var TranscriptView = import_react117.default.memo(function TranscriptView2({
+var TranscriptView = import_react118.default.memo(function TranscriptView2({
   identity,
   agentLabel,
   canSend,
@@ -105202,9 +105291,9 @@ var TranscriptView = import_react117.default.memo(function TranscriptView2({
   onTranscriptKeyDown
 }) {
   countRender("TranscriptView");
-  const approvalIdsRef = import_react117.default.useRef(/* @__PURE__ */ new Map());
+  const approvalIdsRef = import_react118.default.useRef(/* @__PURE__ */ new Map());
   const hasRequests = Boolean(approvalSnapshot?.requests.length);
-  const approvalInteractions = import_react117.default.useMemo(() => {
+  const approvalInteractions = import_react118.default.useMemo(() => {
     if (!hasRequests) return [];
     const next = approvalInteractionIdsByTurn(windowedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])));
     const interned = /* @__PURE__ */ new Map();
@@ -105220,13 +105309,13 @@ var TranscriptView = import_react117.default.memo(function TranscriptView2({
   }, [hasRequests, windowedTurns]);
   const closed = useQuestionSetsView()?.snapshot?.closed;
   const receiptTurns = closed?.some((entry) => entry.set.origin.identity === identity) ? turns : NO_TURNS;
-  const turnStartsMs = import_react117.default.useMemo(() => receiptTurns.map((turn) => {
+  const turnStartsMs = import_react118.default.useMemo(() => receiptTurns.map((turn) => {
     const at = Date.parse(turn.messages[0]?.createdAt ?? "");
     return Number.isFinite(at) ? at : null;
   }), [receiptTurns]);
   const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
   const todayKey = transcriptDayKey((/* @__PURE__ */ new Date()).toISOString());
-  const dayLabelNow = import_react117.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
+  const dayLabelNow = import_react118.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
@@ -105376,7 +105465,7 @@ var TranscriptView = import_react117.default.memo(function TranscriptView2({
     }
   );
 });
-var ComposerTextarea = import_react117.default.memo(function ComposerTextarea2({
+var ComposerTextarea = import_react118.default.memo(function ComposerTextarea2({
   identity,
   agentLabel,
   agentRole,
@@ -105400,17 +105489,17 @@ var ComposerTextarea = import_react117.default.memo(function ComposerTextarea2({
   onSubmit
 }) {
   countRender("ComposerTextarea");
-  const [value, setValue] = import_react117.default.useState(initialValue);
-  const [appliedExternal, setAppliedExternal] = import_react117.default.useState(null);
+  const [value, setValue] = import_react118.default.useState(initialValue);
+  const [appliedExternal, setAppliedExternal] = import_react118.default.useState(null);
   if (externalValue && appliedExternal !== externalValue.at) {
     setAppliedExternal(externalValue.at);
     setValue(externalValue.value);
   }
-  const textareaRef = import_react117.default.useRef(null);
+  const textareaRef = import_react118.default.useRef(null);
   const sendDisabled = readOnly || sendWithheld || !value.trim() && stagedCount === 0 || stagedCount > 0 && (!canAttachImages || sending);
-  const inputRef = import_react117.default.useRef(null);
-  const measureRef = import_react117.default.useRef(null);
-  import_react117.default.useLayoutEffect(() => {
+  const inputRef = import_react118.default.useRef(null);
+  const measureRef = import_react118.default.useRef(null);
+  import_react118.default.useLayoutEffect(() => {
     const input = inputRef.current;
     const measure = measureRef.current;
     if (!input || !measure || typeof ResizeObserver === "undefined") return void 0;
@@ -105531,7 +105620,7 @@ var ComposerTextarea = import_react117.default.memo(function ComposerTextarea2({
 });
 function SideChatSourceName({ id, label: label2 }) {
   const navigation = useConsoleNavigation();
-  const directory = import_react117.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
+  const directory = import_react118.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
   if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(import_jsx_runtime139.Fragment, { children: label2 });
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
 }
@@ -105610,19 +105699,19 @@ function ChatPane({
   peerLabels = null
 }) {
   countRender("ChatPane");
-  const [quoteError, setQuoteError] = import_react117.default.useState(null);
-  const quoteErrorRef = import_react117.default.useRef(quoteError);
+  const [quoteError, setQuoteError] = import_react118.default.useState(null);
+  const quoteErrorRef = import_react118.default.useRef(quoteError);
   quoteErrorRef.current = quoteError;
-  import_react117.default.useEffect(() => {
+  import_react118.default.useEffect(() => {
     setQuoteError(null);
   }, [submittedRowId, identity, conversationId, viewportKey?.authority, viewportKey?.pane]);
-  const liveDraftRef = import_react117.default.useRef(draft);
-  const liveDraftRevisionRef = import_react117.default.useRef(0);
-  const lastPublishedDraftRef = import_react117.default.useRef(draft);
-  const publishDraftTimerRef = import_react117.default.useRef(null);
-  const onDraftChangeRef = import_react117.default.useRef(onDraftChange);
+  const liveDraftRef = import_react118.default.useRef(draft);
+  const liveDraftRevisionRef = import_react118.default.useRef(0);
+  const lastPublishedDraftRef = import_react118.default.useRef(draft);
+  const publishDraftTimerRef = import_react118.default.useRef(null);
+  const onDraftChangeRef = import_react118.default.useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
-  const publishDraft = import_react117.default.useCallback(() => {
+  const publishDraft = import_react118.default.useCallback(() => {
     if (publishDraftTimerRef.current !== null) {
       window.clearTimeout(publishDraftTimerRef.current);
       publishDraftTimerRef.current = null;
@@ -105632,8 +105721,8 @@ function ChatPane({
     lastPublishedDraftRef.current = value;
     onDraftChangeRef.current(value);
   }, []);
-  const [liveDraftTick, setLiveDraftTick] = import_react117.default.useState(0);
-  const onLiveChange = import_react117.default.useCallback(
+  const [liveDraftTick, setLiveDraftTick] = import_react118.default.useState(0);
+  const onLiveChange = import_react118.default.useCallback(
     (value) => {
       if (quoteErrorRef.current !== null) setQuoteError(null);
       liveDraftRef.current = value;
@@ -105646,16 +105735,16 @@ function ChatPane({
     },
     [publishDraft]
   );
-  const externalSeqRef = import_react117.default.useRef(0);
-  const [externalValue, setExternalValue] = import_react117.default.useState(null);
-  import_react117.default.useEffect(() => {
+  const externalSeqRef = import_react118.default.useRef(0);
+  const [externalValue, setExternalValue] = import_react118.default.useState(null);
+  import_react118.default.useEffect(() => {
     if (draft === lastPublishedDraftRef.current) return;
     lastPublishedDraftRef.current = draft;
     liveDraftRef.current = draft;
     externalSeqRef.current += 1;
     setExternalValue({ value: draft, at: externalSeqRef.current });
   }, [draft]);
-  const setDraft = import_react117.default.useCallback(
+  const setDraft = import_react118.default.useCallback(
     (value) => {
       liveDraftRef.current = value;
       externalSeqRef.current += 1;
@@ -105664,48 +105753,48 @@ function ChatPane({
     },
     [publishDraft]
   );
-  import_react117.default.useEffect(() => () => publishDraft(), [publishDraft]);
-  const bodyRef = import_react117.default.useRef(null);
-  const activeTurnFrameRef = import_react117.default.useRef(0);
-  const [visibleTurnIndexes, setVisibleTurnIndexes] = import_react117.default.useState([]);
-  const visibleLiveSpeech = import_react117.default.useMemo(
+  import_react118.default.useEffect(() => () => publishDraft(), [publishDraft]);
+  const bodyRef = import_react118.default.useRef(null);
+  const activeTurnFrameRef = import_react118.default.useRef(0);
+  const [visibleTurnIndexes, setVisibleTurnIndexes] = import_react118.default.useState([]);
+  const visibleLiveSpeech = import_react118.default.useMemo(
     () => uncommittedLiveSpeech(entries, liveSpeech, activeVoiceScope),
     [entries, liveSpeech, activeVoiceScope]
   );
-  const onApprovalDecisionRef = import_react117.default.useRef(onApprovalDecision);
+  const onApprovalDecisionRef = import_react118.default.useRef(onApprovalDecision);
   onApprovalDecisionRef.current = onApprovalDecision;
-  const stableApprovalDecision = import_react117.default.useCallback(
+  const stableApprovalDecision = import_react118.default.useCallback(
     (pendingId, action) => onApprovalDecisionRef.current?.(pendingId, action),
     []
   );
-  const presentationLabels = import_react117.default.useMemo(
+  const presentationLabels = import_react118.default.useMemo(
     () => displayLabels ?? { peers: peerLabels ?? void 0 },
     [displayLabels, peerLabels]
   );
-  const resolvePeerLabel = import_react117.default.useMemo(
+  const resolvePeerLabel = import_react118.default.useMemo(
     () => peerLabels ? (alias) => peerLabels.get(alias) ?? null : null,
     [peerLabels]
   );
-  const chatMessagesRef = import_react117.default.useRef(null);
-  const { messages, turns } = import_react117.default.useMemo(() => {
+  const chatMessagesRef = import_react118.default.useRef(null);
+  const { messages, turns } = import_react118.default.useMemo(() => {
     const next = extendChatMessages(chatMessagesRef.current, entries, { resolvePeerLabel });
     chatMessagesRef.current = next;
     return next;
   }, [entries, resolvePeerLabel]);
-  const [revealedFrom, setRevealedFrom] = import_react117.default.useState(null);
+  const [revealedFrom, setRevealedFrom] = import_react118.default.useState(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity ? revealedFrom : null;
   const windowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
     (id) => turns.findIndex((turn) => turn.id === id)
   );
-  const revealedTurns = import_react117.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
-  const previousDays = import_react117.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
-  const turnRenderKey = import_react117.default.useCallback(
+  const revealedTurns = import_react118.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
+  const previousDays = import_react118.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
+  const turnRenderKey = import_react118.default.useCallback(
     (turn, index3) => measurementKey(turn, previousDays[index3]),
     [previousDays]
   );
-  const actionableTurnIds = import_react117.default.useMemo(() => {
+  const actionableTurnIds = import_react118.default.useMemo(() => {
     if (!approvalSnapshot?.requests.length) return NO_TURN_IDS;
     const indexes = pendingApprovalTurns(
       revealedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])),
@@ -105714,7 +105803,7 @@ function ChatPane({
     return indexes.length > 0 ? new Set(indexes.map((index3) => revealedTurns[index3].id)) : NO_TURN_IDS;
   }, [approvalSnapshot, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
-  const revealScrollAnchorRef = import_react117.default.useRef(() => false);
+  const revealScrollAnchorRef = import_react118.default.useRef(() => false);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef,
     viewportKey,
@@ -105727,7 +105816,7 @@ function ChatPane({
     },
     revealAnchor: (rowId) => revealScrollAnchorRef.current(rowId)
   });
-  const revealTurnsFrom = import_react117.default.useCallback(
+  const revealTurnsFrom = import_react118.default.useCallback(
     (firstIndex) => {
       const target = Math.max(0, firstIndex);
       scroll.captureBeforePrepend();
@@ -105736,10 +105825,10 @@ function ChatPane({
     },
     [identity, turns, scroll.captureBeforePrepend]
   );
-  const revealEarlier = import_react117.default.useCallback(() => {
+  const revealEarlier = import_react118.default.useCallback(() => {
     revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, windowStart]);
-  const lastAgentMessageId = import_react117.default.useMemo(() => {
+  const lastAgentMessageId = import_react118.default.useMemo(() => {
     for (let i2 = messages.length - 1; i2 >= 0; i2 -= 1) {
       if (messages[i2].kind === "agent" && messages[i2].source?.kind === "assistant") return messages[i2].id;
     }
@@ -105754,7 +105843,7 @@ function ChatPane({
     setRevealedFrom({ identity, turnId, mountedTurns: turns.length - index3 });
     return true;
   };
-  const updateActiveTurn = import_react117.default.useCallback(() => {
+  const updateActiveTurn = import_react118.default.useCallback(() => {
     activeTurnFrameRef.current = 0;
     const body = bodyRef.current;
     if (!body || turns.length <= 1) {
@@ -105810,16 +105899,16 @@ function ChatPane({
       return nextIndexes;
     });
   }, [turns.length]);
-  const scheduleActiveTurnUpdate = import_react117.default.useCallback(() => {
+  const scheduleActiveTurnUpdate = import_react118.default.useCallback(() => {
     if (activeTurnFrameRef.current) {
       return;
     }
     activeTurnFrameRef.current = window.requestAnimationFrame(updateActiveTurn);
   }, [updateActiveTurn]);
-  import_react117.default.useEffect(() => {
+  import_react118.default.useEffect(() => {
     scheduleActiveTurnUpdate();
   }, [scheduleActiveTurnUpdate, identity, lastMessage, phase2, turnWindow.slots]);
-  import_react117.default.useEffect(() => {
+  import_react118.default.useEffect(() => {
     updateActiveTurn();
     window.addEventListener("resize", scheduleActiveTurnUpdate);
     return () => {
@@ -105835,29 +105924,29 @@ function ChatPane({
     const rowId = message?.scrollRowId ?? message?.id;
     if (rowId) scroll.jumpToRow(rowId);
   }
-  const onLoadOlderRef = import_react117.default.useRef(onLoadOlder);
+  const onLoadOlderRef = import_react118.default.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
-  const requestOlderHistory = import_react117.default.useCallback((by) => {
+  const requestOlderHistory = import_react118.default.useCallback((by) => {
     scroll.captureBeforePrepend();
     onLoadOlderRef.current?.(by);
   }, [scroll.captureBeforePrepend]);
-  const manuallyLoadHistory = import_react117.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
-  const [browsingHistory, setBrowsingHistory] = import_react117.default.useState(false);
-  const browseEarlier = import_react117.default.useCallback(() => setBrowsingHistory(true), []);
-  import_react117.default.useEffect(() => {
+  const manuallyLoadHistory = import_react118.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
+  const [browsingHistory, setBrowsingHistory] = import_react118.default.useState(false);
+  const browseEarlier = import_react118.default.useCallback(() => setBrowsingHistory(true), []);
+  import_react118.default.useEffect(() => {
     setBrowsingHistory(false);
   }, [identity, conversationId, viewportKey?.authority]);
-  const hasOlderHistoryRef = import_react117.default.useRef(hasOlderHistory);
+  const hasOlderHistoryRef = import_react118.default.useRef(hasOlderHistory);
   hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory && !olderHistoryFailed;
-  const loadingOlderHistoryRef = import_react117.default.useRef(loadingOlderHistory);
+  const loadingOlderHistoryRef = import_react118.default.useRef(loadingOlderHistory);
   loadingOlderHistoryRef.current = loadingOlderHistory;
-  const windowStartRef = import_react117.default.useRef(windowStart);
+  const windowStartRef = import_react118.default.useRef(windowStart);
   windowStartRef.current = windowStart;
-  const revealEarlierRef = import_react117.default.useRef(revealEarlier);
+  const revealEarlierRef = import_react118.default.useRef(revealEarlier);
   revealEarlierRef.current = revealEarlier;
-  const [findOpen, setFindOpen] = import_react117.default.useState(false);
-  const beforeFind = import_react117.default.useRef(null);
-  const openFind = import_react117.default.useCallback(() => {
+  const [findOpen, setFindOpen] = import_react118.default.useState(false);
+  const beforeFind = import_react118.default.useRef(null);
+  const openFind = import_react118.default.useCallback(() => {
     const body = bodyRef.current;
     const input = body?.parentElement?.querySelector(".conv__find input");
     if (input) {
@@ -105869,15 +105958,15 @@ function ChatPane({
     beforeFind.current = focused instanceof HTMLElement && body?.parentElement?.contains(focused) ? focused : null;
     setFindOpen(true);
   }, []);
-  const closeFind = import_react117.default.useCallback(() => {
+  const closeFind = import_react118.default.useCallback(() => {
     setFindOpen(false);
     const previous3 = beforeFind.current;
     (previous3?.isConnected ? previous3 : bodyRef.current)?.focus({ preventScroll: true });
     beforeFind.current = null;
   }, []);
-  const copySource = import_react117.default.useRef(messages);
+  const copySource = import_react118.default.useRef(messages);
   copySource.current = messages;
-  const transcriptTools = import_react117.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "conv__tools", children: [
+  const transcriptTools = import_react118.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "conv__tools", children: [
     /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
       IconButton,
       {
@@ -105898,11 +105987,11 @@ function ChatPane({
     )
   ] }), [identity, openFind]);
   const jumpToFound = scroll.jumpToRow;
-  const turnsRefForKeys = import_react117.default.useRef(turns);
+  const turnsRefForKeys = import_react118.default.useRef(turns);
   turnsRefForKeys.current = turns;
-  const turnWindowRef = import_react117.default.useRef(turnWindow);
+  const turnWindowRef = import_react118.default.useRef(turnWindow);
   turnWindowRef.current = turnWindow;
-  const onTranscriptKeyDown = import_react117.default.useCallback((event) => {
+  const onTranscriptKeyDown = import_react118.default.useCallback((event) => {
     const target = event.target;
     if (!target.matches?.("[data-conversation-turn-id]") || event.altKey || event.metaKey || event.shiftKey) return;
     if (event.ctrlKey && event.key === "End") {
@@ -105919,7 +106008,7 @@ function ChatPane({
     if (next < windowStartRef.current) revealEarlierRef.current();
     turnWindowRef.current.focusTurn(all2[next].id);
   }, []);
-  const onBodyScroll = import_react117.default.useCallback(
+  const onBodyScroll = import_react118.default.useCallback(
     (event) => {
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
@@ -105937,7 +106026,7 @@ function ChatPane({
     [requestOlderHistory, scheduleActiveTurnUpdate]
   );
   const state = (agent?.state || "").trim().toLowerCase();
-  const runningTool = import_react117.default.useMemo(
+  const runningTool = import_react118.default.useMemo(
     () => phase2 === "tool-executing" ? runningToolOf(entries) : null,
     [phase2, entries]
   );
@@ -105945,15 +106034,15 @@ function ChatPane({
   const imagesNotOffered = !readOnly && modelSeesImages && Boolean(imagesUnavailableReason);
   const sendWithheld = accessEnforcing && agent?.affordances?.can_send_message === false;
   const canAttachImages = !readOnly && !sendWithheld && modelSeesImages && !imagesUnavailableReason;
-  const fileInputRef = import_react117.default.useRef(null);
-  const uploading = import_react117.default.useRef(false);
-  const [dragActive, setDragActive] = import_react117.default.useState(false);
-  const [attachmentError, setAttachmentError] = import_react117.default.useState(null);
-  const resolvedDraftBlobRefs = import_react117.default.useRef("");
-  const railRef = import_react117.default.useRef(null);
-  const [railHeight, setRailHeight] = import_react117.default.useState(null);
-  const [touchRail, setTouchRail] = import_react117.default.useState(false);
-  import_react117.default.useEffect(() => {
+  const fileInputRef = import_react118.default.useRef(null);
+  const uploading = import_react118.default.useRef(false);
+  const [dragActive, setDragActive] = import_react118.default.useState(false);
+  const [attachmentError, setAttachmentError] = import_react118.default.useState(null);
+  const resolvedDraftBlobRefs = import_react118.default.useRef("");
+  const railRef = import_react118.default.useRef(null);
+  const [railHeight, setRailHeight] = import_react118.default.useState(null);
+  const [touchRail, setTouchRail] = import_react118.default.useState(false);
+  import_react118.default.useEffect(() => {
     const nav = railRef.current;
     const body = bodyRef.current;
     const pane = body?.parentElement;
@@ -105985,8 +106074,8 @@ function ChatPane({
       coarse?.removeEventListener?.("change", updatePointer);
     };
   }, [turns.length > 1, scroll.awayFromEnd]);
-  const [transcriptOverflows, setTranscriptOverflows] = import_react117.default.useState(null);
-  import_react117.default.useEffect(() => {
+  const [transcriptOverflows, setTranscriptOverflows] = import_react118.default.useState(null);
+  import_react118.default.useEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
     const measure = () => setTranscriptOverflows(body.scrollHeight > body.clientHeight + 1);
@@ -106116,7 +106205,7 @@ function ChatPane({
       return current.filter((item) => item.id !== id);
     });
   }
-  import_react117.default.useEffect(() => {
+  import_react118.default.useEffect(() => {
     if (!canAttachImages) return;
     const refs = consoleBlobReferencesFromText(liveDraftRef.current);
     if (refs.length === 0) {
@@ -106152,9 +106241,9 @@ function ChatPane({
       window.clearTimeout(timer3);
     };
   }, [canAttachImages, liveDraftTick, publishDraft, setDraft]);
-  const submitComposerRef = import_react117.default.useRef(async () => {
+  const submitComposerRef = import_react118.default.useRef(async () => {
   });
-  const submitComposer = import_react117.default.useCallback(() => submitComposerRef.current(), []);
+  const submitComposer = import_react118.default.useCallback(() => submitComposerRef.current(), []);
   submitComposerRef.current = async function submitComposerNow() {
     if (staged.length && (sending || uploading.current)) return;
     if (staged.length > 0 && !canAttachImages) {
@@ -106463,7 +106552,7 @@ function ChatPane({
 }
 
 // src/panels/MetaDock.tsx
-var import_react118 = __toESM(require("react"));
+var import_react119 = __toESM(require("react"));
 var import_jsx_runtime140 = require("react/jsx-runtime");
 function shortcutHint(label2, key, shift = false) {
   const apple = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform);
@@ -106485,8 +106574,8 @@ function WorkspaceTabs({
   onCreateTab
 }) {
   const strip = useTabStrip(activeId, tabs.length, true);
-  const restoreFocus = import_react118.default.useRef(false);
-  import_react118.default.useLayoutEffect(() => {
+  const restoreFocus = import_react119.default.useRef(false);
+  import_react119.default.useLayoutEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
     strip.ref.current?.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
@@ -106575,11 +106664,11 @@ function WorkspaceTabs({
   ] });
 }
 function useCompactSplit(dock, layout) {
-  const [compact3, setCompact] = import_react118.default.useState(false);
+  const [compact3, setCompact] = import_react119.default.useState(false);
   const size = layout?.kind === "split" ? minimumSize(layout) : null;
   const minWidth = size?.width ?? 0;
   const minHeight = size?.height ?? 0;
-  import_react118.default.useLayoutEffect(() => {
+  import_react119.default.useLayoutEffect(() => {
     const host = dock.current;
     if (!host || !minWidth || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => {
@@ -106625,15 +106714,15 @@ function MetaDock({
   onResizeSplit,
   onOpenTargetInPanel
 }) {
-  const workspaceId = import_react118.default.useId();
-  const dockRef = import_react118.default.useRef(null);
+  const workspaceId = import_react119.default.useId();
+  const dockRef = import_react119.default.useRef(null);
   const tabs = viewState.tabs;
   const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
   const focusedId = viewState.focusedPanelId;
   const compact3 = useCompactSplit(dockRef, activeTab?.layout);
-  const keyHandler = import_react118.default.useRef(() => {
+  const keyHandler = import_react119.default.useRef(() => {
   });
-  import_react118.default.useLayoutEffect(() => {
+  import_react119.default.useLayoutEffect(() => {
     keyHandler.current = (event) => {
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented || event.isComposing || event.repeat) return;
       const root4 = dockRef.current;
@@ -106670,7 +106759,7 @@ function MetaDock({
       }
     };
   });
-  import_react118.default.useEffect(() => {
+  import_react119.default.useEffect(() => {
     const listener = (event) => keyHandler.current(event);
     window.addEventListener("keydown", listener);
     return () => window.removeEventListener("keydown", listener);
@@ -106786,11 +106875,11 @@ function PaneView({
   onClosePanel,
   onOpenTargetInPanel
 }) {
-  const [menu, setMenu] = import_react118.default.useState(null);
+  const [menu, setMenu] = import_react119.default.useState(null);
   const menuOpen = menu !== null;
-  const browseAgents = import_react118.default.useCallback(() => setMenu("agents"), []);
-  const titleRef = import_react118.default.useRef(null);
-  const menuId = "".concat(import_react118.default.useId(), "-pane-menu");
+  const browseAgents = import_react119.default.useCallback(() => setMenu("agents"), []);
+  const titleRef = import_react119.default.useRef(null);
+  const menuId = "".concat(import_react119.default.useId(), "-pane-menu");
   const panel = viewState.panels.find((p2) => p2.id === panelId);
   if (!panel) return null;
   const isFocused = viewState.focusedPanelId === panelId;
@@ -106950,22 +107039,22 @@ function PaneMenuBody({
   onClose,
   onPick
 }) {
-  const [query, setQuery] = import_react118.default.useState("");
-  const [activeKey, setActiveKey] = import_react118.default.useState(null);
-  const pointer = import_react118.default.useRef(false);
-  const [scrollTop, setScrollTop] = import_react118.default.useState(0);
-  const [listHeight, setListHeight] = import_react118.default.useState(0);
-  const listRef = import_react118.default.useRef(null);
+  const [query, setQuery] = import_react119.default.useState("");
+  const [activeKey, setActiveKey] = import_react119.default.useState(null);
+  const pointer = import_react119.default.useRef(false);
+  const [scrollTop, setScrollTop] = import_react119.default.useState(0);
+  const [listHeight, setListHeight] = import_react119.default.useState(0);
+  const listRef = import_react119.default.useRef(null);
   const needle = query.trim().toLowerCase();
   const prompt = agentsOnly ? "Find an agent" : "Find a view or an agent";
-  const navKinds = import_react118.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
-  const operatorPanels = import_react118.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
-  const titledAgents = import_react118.default.useMemo(() => agents.map((agent) => {
+  const navKinds = import_react119.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
+  const operatorPanels = import_react119.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
+  const titledAgents = import_react119.default.useMemo(() => agents.map((agent) => {
     const title = agentDisplayTitle(agent);
     const search2 = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
     return { agent, title, search: search2 };
   }), [agents]);
-  const rows2 = import_react118.default.useMemo(() => {
+  const rows2 = import_react119.default.useMemo(() => {
     const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
     const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
     const operators = agentsOnly ? [] : operatorPanels.filter((button) => !needle || button.label.toLowerCase().includes(needle));
@@ -106983,7 +107072,7 @@ function PaneMenuBody({
     }
     return out;
   }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
-  const { options, tops, optionIndexes, byKey, total } = import_react118.default.useMemo(() => {
+  const { options, tops, optionIndexes, byKey, total } = import_react119.default.useMemo(() => {
     const options2 = [];
     const optionIndexes2 = [];
     const byKey2 = /* @__PURE__ */ new Map();
@@ -107003,7 +107092,7 @@ function PaneMenuBody({
   const activeIndex = activeKey ? byKey.get(activeKey) ?? 0 : 0;
   const setActive = (index3) => setActiveKey(options[index3]?.row.key ?? null);
   const activeOption = options[activeIndex];
-  import_react118.default.useLayoutEffect(() => {
+  import_react119.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5) return;
     const measure = () => setListHeight(list5.clientHeight);
@@ -107015,7 +107104,7 @@ function PaneMenuBody({
   }, []);
   const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
   const activeTop = activeOption ? tops[activeOption.index] : void 0;
-  import_react118.default.useLayoutEffect(() => {
+  import_react119.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5 || activeTop === void 0 || pointer.current) return;
     const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
@@ -107180,7 +107269,7 @@ function PaneMenuBody({
 }
 
 // src/panels/PendingStack.tsx
-var import_react119 = __toESM(require("react"));
+var import_react120 = __toESM(require("react"));
 var import_jsx_runtime141 = require("react/jsx-runtime");
 function sameMessage(a2, b2) {
   return a2 === b2 || a2.id === b2.id && a2.scope === b2.scope && a2.destination === b2.destination && a2.idempotencyKey === b2.idempotencyKey && a2.state === b2.state && a2.text === b2.text && a2.envelopeJson === b2.envelopeJson && JSON.stringify(a2.contexts) === JSON.stringify(b2.contexts);
@@ -107304,13 +107393,13 @@ function StackItem({
   onDragEnd
 }) {
   const isHead = position3 === 0;
-  const row = import_react119.default.useRef(null);
-  const taRef = import_react119.default.useRef(null);
-  const editButton = import_react119.default.useRef(null);
-  const wasEditing = import_react119.default.useRef(false);
-  const moveFrom = import_react119.default.useRef(null);
-  const [draft, setDraft] = import_react119.default.useState(item.text);
-  import_react119.default.useLayoutEffect(() => {
+  const row = import_react120.default.useRef(null);
+  const taRef = import_react120.default.useRef(null);
+  const editButton = import_react120.default.useRef(null);
+  const wasEditing = import_react120.default.useRef(false);
+  const moveFrom = import_react120.default.useRef(null);
+  const [draft, setDraft] = import_react120.default.useState(item.text);
+  import_react120.default.useLayoutEffect(() => {
     if (moveFrom.current !== null && moveFrom.current !== position3) {
       moveFrom.current = null;
       row.current?.focus({ preventScroll: true });
@@ -107322,7 +107411,7 @@ function StackItem({
     moveFrom.current = position3;
     onMove(direction);
   };
-  import_react119.default.useLayoutEffect(() => {
+  import_react120.default.useLayoutEffect(() => {
     if (item.editing && taRef.current) {
       taRef.current.focus();
       const len = taRef.current.value.length;
@@ -107335,7 +107424,7 @@ function StackItem({
     }
     wasEditing.current = Boolean(item.editing);
   }, [item.editing]);
-  import_react119.default.useEffect(() => {
+  import_react120.default.useEffect(() => {
     setDraft(item.text);
   }, [item.text, item.editing]);
   const handleEditKey = (e) => {
@@ -107355,7 +107444,7 @@ function StackItem({
   const settledFailure = item.state === "outcome-unknown" || item.state === "definitely-rejected";
   const canResend = item.state === "definitely-rejected" || item.state === "outcome-unknown" && resendUncertain;
   const checking = check2?.phase === "checking";
-  const previewId = import_react119.default.useId();
+  const previewId = import_react120.default.useId();
   const tone = pendingStateTone(item.state);
   const cls = [
     "stk-item",
@@ -107606,25 +107695,25 @@ function PendingStack3({
   onClearAll,
   onToggleExpand
 }) {
-  const [dragId, setDragId] = import_react119.default.useState(null);
-  const [dropTarget, setDropTarget] = import_react119.default.useState({ id: null, where: null });
-  const root4 = import_react119.default.useRef(null);
-  const [compact3, setCompact] = import_react119.default.useState(false);
-  const [collapsedChoice, setCollapsed] = import_react119.default.useState(null);
+  const [dragId, setDragId] = import_react120.default.useState(null);
+  const [dropTarget, setDropTarget] = import_react120.default.useState({ id: null, where: null });
+  const root4 = import_react120.default.useRef(null);
+  const [compact3, setCompact] = import_react120.default.useState(false);
+  const [collapsedChoice, setCollapsed] = import_react120.default.useState(null);
   const collapsed = collapsedChoice ?? compact3;
-  const [review, setReview] = import_react119.default.useState(null);
-  const firstSeenAttempting = import_react119.default.useRef(/* @__PURE__ */ new Map());
-  const [, revealTick] = import_react119.default.useReducer((n2) => n2 + 1, 0);
+  const [review, setReview] = import_react120.default.useState(null);
+  const firstSeenAttempting = import_react120.default.useRef(/* @__PURE__ */ new Map());
+  const [, revealTick] = import_react120.default.useReducer((n2) => n2 + 1, 0);
   const graceDeadlines = acceptanceGraceDeadlines(items, firstSeenAttempting.current, Date.now(), directSendIds);
   const nextReveal = graceDeadlines.size > 0 ? Math.min(...graceDeadlines.values()) : null;
-  import_react119.default.useEffect(() => {
+  import_react120.default.useEffect(() => {
     if (nextReveal === null) return void 0;
     const timer3 = window.setTimeout(revealTick, Math.max(0, nextReveal - Date.now()));
     return () => window.clearTimeout(timer3);
   }, [nextReveal]);
   const visibleItems2 = graceDeadlines.size > 0 ? items.filter((item) => !graceDeadlines.has(item.id)) : items;
   const hasRows = visibleItems2.length > 0;
-  import_react119.default.useLayoutEffect(() => {
+  import_react120.default.useLayoutEffect(() => {
     const stack = root4.current;
     const pane = stack?.closest(".conv");
     if (!stack || !pane || !hasRows) return;
@@ -107646,14 +107735,14 @@ function PendingStack3({
       }
     };
   }, [hasRows]);
-  const lastCount = import_react119.default.useRef(0);
-  import_react119.default.useLayoutEffect(() => {
+  const lastCount = import_react120.default.useRef(0);
+  import_react120.default.useLayoutEffect(() => {
     if (visibleItems2.length > lastCount.current && !root4.current?.contains(document.activeElement)) {
       setCollapsed(null);
     }
     lastCount.current = visibleItems2.length;
   }, [visibleItems2.length]);
-  import_react119.default.useLayoutEffect(() => {
+  import_react120.default.useLayoutEffect(() => {
     if (compact3 && !collapsed) root4.current?.scrollIntoView?.({ block: "nearest" });
   }, [compact3, collapsed]);
   const toggleQueue = () => {
@@ -107661,7 +107750,7 @@ function PendingStack3({
     if (!collapsed) root4.current?.querySelector(".stack__toggle")?.focus({ preventScroll: true });
   };
   const reviewCurrent = review && review.length === visibleItems2.length && review.every((item, index3) => sameMessage(item, visibleItems2[index3]));
-  import_react119.default.useEffect(() => {
+  import_react120.default.useEffect(() => {
     if (review && !reviewCurrent) setReview(null);
   }, [review, reviewCurrent]);
   const notices = delivered ?? [];
@@ -107906,14 +107995,14 @@ function buildConsoleNavigation(host, offered) {
 }
 
 // src/lib/use-question-sets.ts
-var import_react120 = __toESM(require("react"));
+var import_react121 = __toESM(require("react"));
 function useQuestionSets(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react120.default.useRef(input);
+  const calls = import_react121.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react120.default.useRef(null);
-  const [published, setPublished] = import_react120.default.useState();
-  import_react120.default.useEffect(() => {
+  const resourceRef = import_react121.default.useRef(null);
+  const [published, setPublished] = import_react121.default.useState();
+  import_react121.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createQuestionSetResource({
@@ -107934,7 +108023,7 @@ function useQuestionSets(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react120.default.useMemo(() => snapshot ? {
+  return import_react121.default.useMemo(() => snapshot ? {
     snapshot,
     onAnswer: (pendingId, answers) => resourceRef.current?.answer(pendingId, answers),
     onDismiss: (pendingId) => resourceRef.current?.dismiss(pendingId),
@@ -107943,14 +108032,14 @@ function useQuestionSets(input) {
 }
 
 // src/lib/use-alerts.ts
-var import_react121 = __toESM(require("react"));
+var import_react122 = __toESM(require("react"));
 function useAlerts(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react121.default.useRef(input);
+  const calls = import_react122.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react121.default.useRef(null);
-  const [published, setPublished] = import_react121.default.useState();
-  import_react121.default.useEffect(() => {
+  const resourceRef = import_react122.default.useRef(null);
+  const [published, setPublished] = import_react122.default.useState();
+  import_react122.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createAlertResource({
@@ -107971,7 +108060,7 @@ function useAlerts(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react121.default.useMemo(() => snapshot ? {
+  return import_react122.default.useMemo(() => snapshot ? {
     snapshot,
     onAcknowledge: (pendingId) => resourceRef.current?.acknowledge(pendingId),
     onRefresh: () => resourceRef.current?.refresh()
@@ -107981,7 +108070,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "381800c7a862".trim() : "";
+  const named = true ? "a939ed5fb35d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -108277,7 +108366,7 @@ function saveConsoleComposerDraft(storage2, namespace, destination, draft, compo
 }
 
 // src/lib/use-voice-controller.ts
-var import_react122 = __toESM(require("react"));
+var import_react123 = __toESM(require("react"));
 
 // ../sdk/typescript/src/live.ts
 function asRecord2(value, context) {
@@ -109850,14 +109939,14 @@ var idleSnapshot = () => IDLE;
 var idleSubscribe = () => () => {
 };
 function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
-  const [voice, setVoice] = import_react122.default.useState(null);
-  const callerScopeRef = import_react122.default.useRef(callerScope);
+  const [voice, setVoice] = import_react123.default.useState(null);
+  const callerScopeRef = import_react123.default.useRef(callerScope);
   callerScopeRef.current = callerScope;
-  const reportFailureRef = import_react122.default.useRef(reportFailure);
+  const reportFailureRef = import_react123.default.useRef(reportFailure);
   reportFailureRef.current = reportFailure;
-  const memberDoorRef = import_react122.default.useRef(memberDoor2);
+  const memberDoorRef = import_react123.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  import_react122.default.useEffect(() => {
+  import_react123.default.useEffect(() => {
     const owned = createVoiceSession(
       baseUrl,
       void 0,
@@ -109868,7 +109957,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
     setVoice(owned);
     return () => owned.dispose();
   }, [baseUrl]);
-  const state = import_react122.default.useSyncExternalStore(
+  const state = import_react123.default.useSyncExternalStore(
     voice?.subscribe ?? idleSubscribe,
     voice?.getSnapshot ?? idleSnapshot,
     idleSnapshot
@@ -109877,7 +109966,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
 }
 
 // src/lib/use-voice-readiness.ts
-var import_react123 = __toESM(require("react"));
+var import_react124 = __toESM(require("react"));
 var NO_READINESS = {};
 var READINESS_REFRESH_INTERVAL_MS = 15e3;
 var READINESS_RETRY_BASE_MS = 1e3;
@@ -109901,16 +109990,16 @@ function voiceReadinessPending(state) {
   return state === "checking" || state === "retrying";
 }
 function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, memberDoor2) {
-  const memberDoorRef = import_react123.default.useRef(memberDoor2);
+  const memberDoorRef = import_react124.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  const identities = import_react123.default.useMemo(
+  const identities = import_react124.default.useMemo(
     () => enabled ? [...new Set([focusedIdentity, voiceIdentity].filter(
       (identity) => Boolean(identity)
     ))] : [],
     [enabled, focusedIdentity, voiceIdentity]
   );
-  const [state, setState] = import_react123.default.useState({ baseUrl: "", values: NO_READINESS });
-  import_react123.default.useEffect(() => {
+  const [state, setState] = import_react124.default.useState({ baseUrl: "", values: NO_READINESS });
+  import_react124.default.useEffect(() => {
     if (!identities.length) return;
     const abort = new AbortController();
     const timers = /* @__PURE__ */ new Set();
@@ -109944,7 +110033,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
       timers.clear();
     };
   }, [baseUrl, identities]);
-  return import_react123.default.useMemo(() => {
+  return import_react124.default.useMemo(() => {
     if (!identities.length) return NO_READINESS;
     const known = state.baseUrl === baseUrl ? state.values : NO_READINESS;
     const values = {};
@@ -110330,22 +110419,23 @@ function emptyWorkGraphPanelData() {
 }
 var HOME_GATEWAY_NAME = "This gateway";
 function ConsoleApp(props) {
-  const hostKey = import_react124.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
+  const hostKey = import_react125.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ConsoleAppPage, { ...props }, hostKey);
 }
 function ConsoleAppPage(props) {
-  const [listing, setListing] = import_react124.default.useState({ gateways: [], homeName: "" });
-  const [shownId, setShownId] = import_react124.default.useState(null);
+  const [listing, setListing] = import_react125.default.useState({ gateways: [], homeName: "" });
+  const [shownId, setShownId] = import_react125.default.useState(null);
+  const gatewayFocus = import_react125.default.useRef(false);
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
-  const [listOwner] = import_react124.default.useState(() => ({}));
-  const onListed = import_react124.default.useCallback((gateways, homeName) => {
+  const [listOwner] = import_react125.default.useState(() => ({}));
+  const onListed = import_react125.default.useCallback((gateways, homeName) => {
     noteListedGateways(gateways, listOwner);
     setListing((current) => current.homeName === homeName && current.gateways.length === gateways.length && current.gateways.every((gateway, index3) => gateway.id === gateways[index3].id && gateway.name === gateways[index3].name && gateway.baseUrl === gateways[index3].baseUrl) ? current : { gateways, homeName });
   }, [listOwner]);
-  import_react124.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
+  import_react125.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
-  const [pageDisplay, setPageDisplay] = import_react124.default.useState(null);
-  const onDisplay = import_react124.default.useCallback((next) => {
+  const [pageDisplay, setPageDisplay] = import_react125.default.useState(null);
+  const onDisplay = import_react125.default.useCallback((next) => {
     setPageDisplay((current) => current && current.scope === next.scope && current.configured.theme === next.configured.theme && current.configured.variant === next.configured.variant ? current : next);
   }, []);
   const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
@@ -110355,31 +110445,32 @@ function ConsoleAppPage(props) {
       gateways: listing.gateways,
       states: gatewayStates,
       shownId: shown?.id ?? null,
+      focusOnSwitch: gatewayFocus,
       onShow: setShownId
     }
   ) : null;
   const scope = shown ? { baseUrl: shown.baseUrl, markdownUrlPolicy: props.markdownUrlPolicy } : props;
-  const instanceKey = import_react124.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
+  const instanceKey = import_react125.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
 }
 var SIGN_OUT_PURGE_WAIT_MS = 1500;
 function ConsoleAppAuthority(props) {
-  const observedScope = import_react124.default.useRef(null);
-  const [generation, setGeneration] = import_react124.default.useState(0);
-  const [signedOut, setSignedOut] = import_react124.default.useState(null);
-  const signedOutRef = import_react124.default.useRef(signedOut);
+  const observedScope = import_react125.default.useRef(null);
+  const [generation, setGeneration] = import_react125.default.useState(0);
+  const [signedOut, setSignedOut] = import_react125.default.useState(null);
+  const signedOutRef = import_react125.default.useRef(signedOut);
   signedOutRef.current = signedOut;
-  const [reachRefused, setReachRefused] = import_react124.default.useState(false);
-  const listedRef = import_react124.default.useRef(props.gateway.listed);
+  const [reachRefused, setReachRefused] = import_react125.default.useState(false);
+  const listedRef = import_react125.default.useRef(props.gateway.listed);
   listedRef.current = props.gateway.listed;
-  const callerRef = import_react124.default.useRef(void 0);
-  const lastCallerRef = import_react124.default.useRef(void 0);
-  const lifetimeRef = import_react124.default.useRef(null);
-  const storageScopeRef = import_react124.default.useRef(null);
-  const signingOutRef = import_react124.default.useRef(false);
-  const stagedAttachmentsReaderRef = import_react124.default.useRef(null);
-  const carriedAttachmentsRef = import_react124.default.useRef(null);
-  const retireInstance = import_react124.default.useCallback(() => {
+  const callerRef = import_react125.default.useRef(void 0);
+  const lastCallerRef = import_react125.default.useRef(void 0);
+  const lifetimeRef = import_react125.default.useRef(null);
+  const storageScopeRef = import_react125.default.useRef(null);
+  const signingOutRef = import_react125.default.useRef(false);
+  const stagedAttachmentsReaderRef = import_react125.default.useRef(null);
+  const carriedAttachmentsRef = import_react125.default.useRef(null);
+  const retireInstance = import_react125.default.useCallback(() => {
     const lifetime = lifetimeRef.current;
     if (lifetime) {
       lifetime.active = false;
@@ -110387,7 +110478,7 @@ function ConsoleAppAuthority(props) {
     }
     callerRef.current = void 0;
   }, []);
-  const forgetSignedOutUser = import_react124.default.useCallback(() => {
+  const forgetSignedOutUser = import_react125.default.useCallback(() => {
     signingOutRef.current = true;
     carriedAttachmentsRef.current = null;
     retireInstance();
@@ -110400,7 +110491,7 @@ function ConsoleAppAuthority(props) {
     }
     return namespace ? purgeConsoleSendScope(browserLocalStorage(), browserComposerStorage(), namespace) : Promise.resolve();
   }, [retireInstance]);
-  const restart = import_react124.default.useCallback((callerChanged) => {
+  const restart = import_react125.default.useCallback((callerChanged) => {
     retireInstance();
     if (callerChanged) forgetOwnSends();
     observedScope.current = null;
@@ -110409,7 +110500,7 @@ function ConsoleAppAuthority(props) {
     setReachRefused(false);
     setGeneration((current) => current + 1);
   }, [retireInstance]);
-  const observeScope = import_react124.default.useCallback((value) => {
+  const observeScope = import_react125.default.useCallback((value) => {
     const previous3 = observedScope.current;
     observedScope.current = { value };
     if (previous3 && previous3.value !== value) {
@@ -110420,7 +110511,7 @@ function ConsoleAppAuthority(props) {
     }
     return true;
   }, [retireInstance]);
-  const handlers2 = import_react124.default.useMemo(() => ({
+  const handlers2 = import_react125.default.useMemo(() => ({
     observeScope,
     onCaller: (callerScope) => {
       if (callerRef.current !== void 0 && callerRef.current !== callerScope) {
@@ -110470,7 +110561,7 @@ function ConsoleAppAuthority(props) {
       return carried?.namespace === namespace ? carried.files : null;
     }
   }), [forgetSignedOutUser, observeScope, props.baseUrl, restart, retireInstance]);
-  import_react124.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
+  import_react125.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
     if (announcement.caller === null) {
       void forgetSignedOutUser();
       setSignedOut("signed_out");
@@ -110486,7 +110577,7 @@ function ConsoleAppAuthority(props) {
     }
     if (announcement.caller !== callerRef.current) restart(true);
   }), [forgetSignedOutUser, props.baseUrl, restart]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!signedOut && !reachRefused) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") restart(false);
@@ -110496,7 +110587,7 @@ function ConsoleAppAuthority(props) {
   }, [signedOut, reachRefused, restart]);
   const listed2 = props.gateway.listed;
   const forgetListed = props.gateway.onListed;
-  import_react124.default.useLayoutEffect(() => {
+  import_react125.default.useLayoutEffect(() => {
     if (signedOut && !listed2) forgetListed([], "");
   }, [signedOut, listed2, forgetListed]);
   if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
@@ -110510,20 +110601,17 @@ function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }) {
   const display = usePageLook(look);
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("div", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, role: "alert", children })
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("main", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, "aria-live": "assertive", "aria-atomic": "true", children })
   ] });
 }
 function ConsoleReachRefusedState({ gateway, strip, look, onRetry }) {
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-reach-refused", reason: "access_control_off", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " does not answer this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("p", { className: "console-sign-in__text", children: [
-      "Its access control is off, and a gateway answers another gateway's console only while its own access rules decide what each person sees. Nothing of ",
-      gateway.name,
-      " is shown here until its host switches access control on."
-    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__text", children: "Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway." }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("div", { className: "console-sign-in__actions", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" }) })
   ] });
 }
@@ -110531,7 +110619,7 @@ function ConsoleListedGatewayLoading({ strip, look }) {
   const display = usePageLook(look);
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("main", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
       /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", {}),
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", {}),
@@ -110543,21 +110631,17 @@ function ConsoleListedGatewayLoading({ strip, look }) {
 }
 function ConsoleGatewayUnreadState({ gateway, strip, look, detail, onRetry }) {
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-gateway-unread", reason: "unread", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " cannot be read from this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("p", { className: "console-sign-in__text", children: [
-      gateway.name,
-      " gave this page no answer it may read. It may be unreachable, or it may be waiting for you to sign in there: a sign-in in front of a gateway does not always say so to another gateway's console. Open ",
-      gateway.name,
-      ", sign in if it asks, then come back to this tab."
-    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__text", children: "The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here." }),
     detail ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__text console-gateway-state__detail", "data-testid": "console-gateway-unread-detail", children: detail }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "console-sign-in__actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", children: [
-        "Open ",
-        gateway.name
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Open gateway, ".concat(gateway.name, " (new tab)"), children: [
+        "Open gateway ",
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KitGlyph, { name: "open" })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
     ] })
@@ -110567,32 +110651,31 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
   const display = useConsoleDisplay({}, null);
   if (gateway) {
     return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-sign-in", reason, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
       /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("h1", { className: "console-sign-in__title", children: [
         "Sign in at ",
         gateway.name
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("p", { className: "console-sign-in__text", children: [
-        gateway.name,
-        " is another gateway with its own sign-in, and it shows you what its own access rules give you. Sign in there, then come back to this tab."
-      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__text", children: "This gateway manages its own access. Sign in there, then return to this tab." }),
       /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "console-sign-in__actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", children: [
-          "Sign in at ",
-          gateway.name
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Sign in at ".concat(gateway.name, " (new tab)"), children: [
+          "Sign in ",
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KitGlyph, { name: "open" })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
       ] })
     ] });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
-    "div",
+    "main",
     {
       className: "cc-theme-scope console-sign-in",
       "data-cc-theme": display.settings.theme,
       "data-cc-variant": display.settings.variant,
       "data-testid": "console-sign-in",
       "data-reason": reason,
-      role: "alert",
+      "aria-live": "assertive",
+      "aria-atomic": "true",
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("h1", { className: "console-sign-in__title", children: reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended" }),
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "console-sign-in__text", children: reason === "signed_out" ? "Your queued messages and drafts were removed from this browser, and other tabs of this console signed out too. Sign in to use the console again." : "Sign in again to continue. Nothing from the ended sign-in is shown, and messages you queued stay saved in this browser." }),
@@ -110606,14 +110689,14 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
 }
 function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }) {
   countRender("ConsoleApp");
-  const gatewayRef = import_react124.default.useRef(gateway);
+  const gatewayRef = import_react125.default.useRef(gateway);
   gatewayRef.current = gateway;
   const listedGateway = gateway.listed !== null;
   const observeScope = callerHandlers.observeScope;
-  const callerHandlersRef = import_react124.default.useRef(callerHandlers);
+  const callerHandlersRef = import_react125.default.useRef(callerHandlers);
   callerHandlersRef.current = callerHandlers;
-  const lifetimeRef = import_react124.default.useRef({ active: true, generation: 0 });
-  import_react124.default.useLayoutEffect(() => {
+  const lifetimeRef = import_react125.default.useRef({ active: true, generation: 0 });
+  import_react125.default.useLayoutEffect(() => {
     lifetimeRef.current.active = true;
     lifetimeRef.current.generation += 1;
     callerHandlersRef.current.registerLifetime(lifetimeRef.current);
@@ -110622,15 +110705,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       lifetimeRef.current.generation += 1;
     };
   }, []);
-  const consoleFetchTimeoutMsRef = import_react124.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
-  const reportCallerFailure = import_react124.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
+  const consoleFetchTimeoutMsRef = import_react125.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
+  const reportCallerFailure = import_react125.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
     if (!lifetimeRef.current.active || lifetimeRef.current.generation !== generation) return;
     const failure2 = consoleCallerFailure(error49);
     if (failure2 === "sign_in") callerHandlersRef.current.onSignInRequired();
     else if (failure2 === "caller_changed") callerHandlersRef.current.onCallerChanged();
     else if (failure2 === "remote_reach_refused") callerHandlersRef.current.onRemoteReachRefused();
   }, []);
-  const consoleConnection = import_react124.default.useMemo(
+  const consoleConnection = import_react125.default.useMemo(
     () => {
       const source = transport ?? createHttpConsoleTransport2({
         baseUrl,
@@ -110721,29 +110804,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const consoleTransport = consoleConnection.transport;
   const instanceCaller = consoleConnection.caller;
-  const consoleController = import_react124.default.useMemo(
+  const consoleController = import_react125.default.useMemo(
     () => createMetaConsoleController2({ transport: consoleTransport }),
     [consoleTransport]
   );
-  const blobReader = import_react124.default.useMemo(
+  const blobReader = import_react125.default.useMemo(
     () => consoleTransport.readBlob ? (input) => consoleTransport.readBlob(input) : void 0,
     [consoleTransport]
   );
-  const callerForRequest = import_react124.default.useCallback(
+  const callerForRequest = import_react125.default.useCallback(
     () => instanceCaller.forChange().then((callerScope) => callerScope ?? void 0),
     [instanceCaller]
   );
-  const memberDoorForRequest = import_react124.default.useCallback(
+  const memberDoorForRequest = import_react125.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.door(identity) ?? { mobId: null, identity },
     [consoleTransport]
   );
-  const memberHeldBackForRequest = import_react124.default.useCallback(
+  const memberHeldBackForRequest = import_react125.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.heldBack(identity) === true,
     [consoleTransport]
   );
   const { voice, state: voiceState } = useVoiceController(baseUrl, callerForRequest, reportCallerFailure, memberDoorForRequest);
-  const [caller, setCaller] = import_react124.default.useState();
-  const adoptCaller = import_react124.default.useCallback((whoami) => {
+  const [caller, setCaller] = import_react125.default.useState();
+  const adoptCaller = import_react125.default.useCallback((whoami) => {
     setCaller(whoami);
     rememberOwnCallerScope(whoami?.callerScope);
     for (const [key, request] of autoDrainRequestedRef.current) {
@@ -110751,7 +110834,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (whoami?.callerScope) callerHandlersRef.current.onCaller(whoami.callerScope);
   }, []);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     let active = true;
     void instanceCaller.read().then(
       (whoami) => {
@@ -110765,41 +110848,41 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       active = false;
     };
   }, [instanceCaller, adoptCaller]);
-  const sampleVoiceWaveform = import_react124.default.useCallback(
+  const sampleVoiceWaveform = import_react125.default.useCallback(
     (source, samples) => voice?.sampleWaveform(source, samples),
     [voice]
   );
-  const [pendingChecks, setPendingChecks] = import_react124.default.useState({});
-  const [deliveredNotices, setDeliveredNotices] = import_react124.default.useState({});
-  const [experience, setExperience] = import_react124.default.useState(
+  const [pendingChecks, setPendingChecks] = import_react125.default.useState({});
+  const [deliveredNotices, setDeliveredNotices] = import_react125.default.useState({});
+  const [experience, setExperience] = import_react125.default.useState(
     null
   );
   const serverStorageScope = experience?.storage_scope?.trim() ? experience.storage_scope : void 0;
-  const runningBundle = import_react124.default.useMemo(() => runningConsoleBundle(), []);
+  const runningBundle = import_react125.default.useMemo(() => runningConsoleBundle(), []);
   const bundleIsStale = consoleBundleIsStale(runningBundle, servedConsoleBundle(experience));
-  const bundleNotice = import_react124.default.useMemo(() => consoleBundleNotice(), []);
+  const bundleNotice = import_react125.default.useMemo(() => consoleBundleNotice(), []);
   const hostStorageNamespace = storageNamespace?.trim() || null;
   const persistentSendScope = serverStorageScope ? JSON.stringify([hostStorageNamespace ?? baseUrl, serverStorageScope]) : experience && hostStorageNamespace ? hostStorageNamespace : null;
-  const savedPanelRuntimeSelection = import_react124.default.useMemo(
+  const savedPanelRuntimeSelection = import_react125.default.useMemo(
     () => loadPanelRuntimeSelection(browserLocalStorage(), persistentSendScope),
     [persistentSendScope]
   );
-  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react124.default.useState(null);
+  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react125.default.useState(null);
   const explicitPanelRuntime = panelRuntimeSelection?.scope === persistentSendScope ? panelRuntimeSelection.key : savedPanelRuntimeSelection;
   const panelRuntimeKey = selectedPanelRuntime(explicitPanelRuntime, experience?.panel_runtimes);
   const emptyPanelRegistry = experience?.panel_runtimes?.length === 0 && experience.memory?.available === false && experience.workgraph?.available === false;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!panelRuntimeKey) return;
     setPanelRuntimeSelection((current) => current?.scope === persistentSendScope && current.key === panelRuntimeKey ? current : { scope: persistentSendScope, key: panelRuntimeKey });
     savePanelRuntimeSelection(browserLocalStorage(), persistentSendScope, panelRuntimeKey);
   }, [persistentSendScope, panelRuntimeKey]);
-  const panelRuntimeKeyRef = import_react124.default.useRef(panelRuntimeKey);
-  const memoryDetailRequestRef = import_react124.default.useRef(0);
+  const panelRuntimeKeyRef = import_react125.default.useRef(panelRuntimeKey);
+  const memoryDetailRequestRef = import_react125.default.useRef(0);
   panelRuntimeKeyRef.current = panelRuntimeKey;
-  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react124.default.useState("");
-  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react124.default.useState("");
-  const [agents, setAgents] = import_react124.default.useState([]);
-  const peerLabels = import_react124.default.useMemo(() => {
+  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react125.default.useState("");
+  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react125.default.useState("");
+  const [agents, setAgents] = import_react125.default.useState([]);
+  const peerLabels = import_react125.default.useMemo(() => {
     const labels2 = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       const label2 = agentDisplayTitle(agent);
@@ -110811,46 +110894,46 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return labels2;
   }, [agents]);
-  const chatDisplayLabels = import_react124.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
-  const [draftByKey, setDraftByKey] = import_react124.default.useState(
+  const chatDisplayLabels = import_react125.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
+  const [draftByKey, setDraftByKey] = import_react125.default.useState(
     {}
   );
-  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react124.default.useState({});
-  const [sendingPanels, setSendingPanels] = import_react124.default.useState(
+  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react125.default.useState({});
+  const [sendingPanels, setSendingPanels] = import_react125.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const sendingPanelsRef = import_react124.default.useRef(sendingPanels);
+  const sendingPanelsRef = import_react125.default.useRef(sendingPanels);
   sendingPanelsRef.current = sendingPanels;
-  const [pinnedAgentIds, setPinnedAgentIds] = import_react124.default.useState(
+  const [pinnedAgentIds, setPinnedAgentIds] = import_react125.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const [inspectByIdentity, setInspectByIdentity] = import_react124.default.useState({});
-  const [routingData, setRoutingData] = import_react124.default.useState({
+  const [inspectByIdentity, setInspectByIdentity] = import_react125.default.useState({});
+  const [routingData, setRoutingData] = import_react125.default.useState({
     routes: [],
     deliveries: []
   });
-  const [routingRead, setRoutingRead] = import_react124.default.useState(emptyRoutingRead);
-  const [gatingData, setGatingData] = import_react124.default.useState({
+  const [routingRead, setRoutingRead] = import_react125.default.useState(emptyRoutingRead);
+  const [gatingData, setGatingData] = import_react125.default.useState({
     pending: [],
     audit: []
   });
-  const [accessData, setAccessData] = import_react124.default.useState({
+  const [accessData, setAccessData] = import_react125.default.useState({
     scope: "",
     loading: false,
     status: null,
     config: null,
     error: null
   });
-  const [memoryData, setMemoryData] = import_react124.default.useState(emptyMemoryPanelData);
-  const [workGraphData, setWorkGraphData] = import_react124.default.useState(emptyWorkGraphPanelData);
-  const workGraphFinishedWishesRef = import_react124.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphFinishedAskedRef = import_react124.default.useRef(false);
-  const workGraphKeptItemsRef = import_react124.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphHeldIdsRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
-  const workGraphReadMemoryRef = import_react124.default.useRef(null);
-  const workGraphEventMarkRef = import_react124.default.useRef(void 0);
-  const workGraphActivityAskedRef = import_react124.default.useRef(false);
-  import_react124.default.useEffect(() => {
+  const [memoryData, setMemoryData] = import_react125.default.useState(emptyMemoryPanelData);
+  const [workGraphData, setWorkGraphData] = import_react125.default.useState(emptyWorkGraphPanelData);
+  const workGraphFinishedWishesRef = import_react125.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphFinishedAskedRef = import_react125.default.useRef(false);
+  const workGraphKeptItemsRef = import_react125.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphHeldIdsRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
+  const workGraphReadMemoryRef = import_react125.default.useRef(null);
+  const workGraphEventMarkRef = import_react125.default.useRef(void 0);
+  const workGraphActivityAskedRef = import_react125.default.useRef(false);
+  import_react125.default.useEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
@@ -110862,62 +110945,62 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workGraphEventMarkRef.current = void 0;
     workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
-  const [topologyQueryResult, setTopologyQueryResult] = import_react124.default.useState(null);
-  const [topologyCapabilities, setTopologyCapabilities] = import_react124.default.useState(null);
-  const [topologyOperations, setTopologyOperations] = import_react124.default.useState([]);
-  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react124.default.useState(null);
-  const [activeActivityPresetId, setActiveActivityPresetId] = import_react124.default.useState("");
-  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react124.default.useState("");
-  const [loading, setLoading] = import_react124.default.useState(true);
-  const [loadAttempt, retryLoad] = import_react124.default.useReducer((attempt) => attempt + 1, 0);
-  const [loadingHistory, setLoadingHistory] = import_react124.default.useState({});
-  const [error48, setError] = import_react124.default.useState(null);
-  const [actionError, setActionError] = import_react124.default.useState("");
-  const [runStopNotices, setRunStopNotices] = import_react124.default.useState({});
-  const [sideChatsOffered, setSideChatsOffered] = import_react124.default.useState(false);
-  const [sideChatNotices, setSideChatNotices] = import_react124.default.useState({});
-  const [forkingPanels, setForkingPanels] = import_react124.default.useState(() => /* @__PURE__ */ new Set());
-  const [scheduleOffer, setScheduleOffer] = import_react124.default.useState(NO_CONSOLE_SCHEDULES);
-  const [inboxOffered, setInboxOffered] = import_react124.default.useState(false);
-  const [workOrdersOffer, setWorkOrdersOffer] = import_react124.default.useState(NO_CONSOLE_WORK_ORDERS);
-  const [agentRecordOffered, setAgentRecordOffered] = import_react124.default.useState(false);
-  const [agentListOffered, setAgentListOffered] = import_react124.default.useState(false);
-  const [agentToolsOffered, setAgentToolsOffered] = import_react124.default.useState(false);
-  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react124.default.useState({});
-  const [transportState, setTransportState] = import_react124.default.useState({
+  const [topologyQueryResult, setTopologyQueryResult] = import_react125.default.useState(null);
+  const [topologyCapabilities, setTopologyCapabilities] = import_react125.default.useState(null);
+  const [topologyOperations, setTopologyOperations] = import_react125.default.useState([]);
+  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react125.default.useState(null);
+  const [activeActivityPresetId, setActiveActivityPresetId] = import_react125.default.useState("");
+  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react125.default.useState("");
+  const [loading, setLoading] = import_react125.default.useState(true);
+  const [loadAttempt, retryLoad] = import_react125.default.useReducer((attempt) => attempt + 1, 0);
+  const [loadingHistory, setLoadingHistory] = import_react125.default.useState({});
+  const [error48, setError] = import_react125.default.useState(null);
+  const [actionError, setActionError] = import_react125.default.useState("");
+  const [runStopNotices, setRunStopNotices] = import_react125.default.useState({});
+  const [sideChatsOffered, setSideChatsOffered] = import_react125.default.useState(false);
+  const [sideChatNotices, setSideChatNotices] = import_react125.default.useState({});
+  const [forkingPanels, setForkingPanels] = import_react125.default.useState(() => /* @__PURE__ */ new Set());
+  const [scheduleOffer, setScheduleOffer] = import_react125.default.useState(NO_CONSOLE_SCHEDULES);
+  const [inboxOffered, setInboxOffered] = import_react125.default.useState(false);
+  const [workOrdersOffer, setWorkOrdersOffer] = import_react125.default.useState(NO_CONSOLE_WORK_ORDERS);
+  const [agentRecordOffered, setAgentRecordOffered] = import_react125.default.useState(false);
+  const [agentListOffered, setAgentListOffered] = import_react125.default.useState(false);
+  const [agentToolsOffered, setAgentToolsOffered] = import_react125.default.useState(false);
+  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react125.default.useState({});
+  const [transportState, setTransportState] = import_react125.default.useState({
     phase: "connecting",
     stale: true,
     freshness: "unknown"
   });
-  const [transportRetry, setTransportRetry] = import_react124.default.useState(0);
-  const sidebarStorageScope = import_react124.default.useMemo(
+  const [transportRetry, setTransportRetry] = import_react125.default.useState(0);
+  const sidebarStorageScope = import_react125.default.useMemo(
     () => sidebarPreferencesScope(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarStorageNamespace = import_react124.default.useMemo(
+  const sidebarStorageNamespace = import_react125.default.useMemo(
     () => sidebarPreferencesNamespace(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarPinsStorageKey = import_react124.default.useMemo(
+  const sidebarPinsStorageKey = import_react125.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_PINS_STORAGE_PREFIX, sidebarStorageNamespace),
     [sidebarStorageNamespace]
   );
-  const sidebarPreferenceScope = import_react124.default.useMemo(
+  const sidebarPreferenceScope = import_react125.default.useMemo(
     () => encodeURIComponent(persistentSendScope || sidebarStorageScope),
     [persistentSendScope, sidebarStorageScope]
   );
-  const sidebarAgentPinsStorageKey = import_react124.default.useMemo(
+  const sidebarAgentPinsStorageKey = import_react125.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_AGENT_PINS_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
   const consoleMobs = experience?.topology?.live_snapshot?.mobs;
   const primaryMobId = topologyTeamKey(experience);
-  const [capabilitiesKnown, setCapabilitiesKnown] = import_react124.default.useState(() => consoleTransport.mobAddressing?.known === true);
-  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react124.default.useState(() => consoleTransport.mobAddressing?.answered === true);
-  const [wholeRoster, setWholeRoster] = import_react124.default.useState(null);
-  const capabilitiesFailedRef = import_react124.default.useRef(false);
-  const capabilitiesRetriesRef = import_react124.default.useRef(0);
-  import_react124.default.useEffect(() => {
+  const [capabilitiesKnown, setCapabilitiesKnown] = import_react125.default.useState(() => consoleTransport.mobAddressing?.known === true);
+  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react125.default.useState(() => consoleTransport.mobAddressing?.answered === true);
+  const [wholeRoster, setWholeRoster] = import_react125.default.useState(null);
+  const capabilitiesFailedRef = import_react125.default.useRef(false);
+  const capabilitiesRetriesRef = import_react125.default.useRef(0);
+  import_react125.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     setCapabilitiesKnown(addressing?.known === true);
     setCapabilitiesAnswered(addressing?.answered === true);
@@ -110934,34 +111017,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!capabilitiesKnown || !addressing.known) return false;
     return !addressing.enabled || wholeRoster !== null && wholeRoster.transport === consoleTransport && wholeRoster.document === experience;
   })();
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing || !persistentSendScope) return;
     const kept = readSeenMobs(browserLocalStorage(), mobIncarnationsStorageKey(persistentSendScope));
     addressing.rememberBehind(Object.entries(kept).map(([mobId, seen]) => [mobId, seen.door]));
   }, [consoleTransport, persistentSendScope]);
-  const mobOrdinalsRef = import_react124.default.useRef(null);
+  const mobOrdinalsRef = import_react125.default.useRef(null);
   if (!mobOrdinalsRef.current) mobOrdinalsRef.current = /* @__PURE__ */ new Map();
   const mobOrdinals = mobOrdinalsRef.current;
-  const mobTree = import_react124.default.useMemo(
+  const mobTree = import_react125.default.useMemo(
     () => consoleMobTree(consoleMobs, primaryMobId, {
       creatorName: mobCreatorNamer(agents, nestedMobIds(consoleMobs, primaryMobId)),
       ordinals: mobOrdinals
     }),
     [agents, consoleMobs, mobOrdinals, primaryMobId]
   );
-  const mobTreeRef = import_react124.default.useRef(mobTree);
+  const mobTreeRef = import_react125.default.useRef(mobTree);
   mobTreeRef.current = mobTree;
   const launchMobNode = mobTree.find((mob) => mob.mobId === primaryMobId);
   const launchMobName = launchMobNode ? mobFullName(launchMobNode) : null;
-  const mobViewStorageKey = import_react124.default.useMemo(
+  const mobViewStorageKey = import_react125.default.useMemo(
     () => sidebarStorageKey(MOB_VIEW_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
-  const [storedMob, setStoredMob] = import_react124.default.useState(
+  const [storedMob, setStoredMob] = import_react125.default.useState(
     () => ({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) })
   );
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const read = () => setStoredMob({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) });
     read();
     if (typeof window === "undefined") return void 0;
@@ -110971,34 +111054,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [mobViewStorageKey]);
-  const chooseMob = import_react124.default.useCallback((mobId) => {
+  const chooseMob = import_react125.default.useCallback((mobId) => {
     writeConsoleMobView(browserLocalStorage(), mobViewStorageKey, mobId);
     setStoredMob({ key: mobViewStorageKey, mobId });
   }, [mobViewStorageKey]);
   const storedMobChoice = storedMob.key === mobViewStorageKey ? storedMob.mobId : null;
   const mobListLoaded = experience?.topology?.live_snapshot != null && rosterIsWhole;
-  const mobChoice = import_react124.default.useMemo(
+  const mobChoice = import_react125.default.useMemo(
     () => resolveConsoleMobChoice(mobTree, storedMobChoice, mobListLoaded),
     [mobListLoaded, mobTree, storedMobChoice]
   );
   const dropStoredMobChoice = mobChoice.drop;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (dropStoredMobChoice) chooseMob(null);
   }, [chooseMob, dropStoredMobChoice]);
   const chosenMobIds = mobChoice.mobIds;
   const chosenMobId = mobChoice.mobId;
-  const sidebarSectionNamespace = import_react124.default.useMemo(() => {
+  const sidebarSectionNamespace = import_react125.default.useMemo(() => {
     if (!persistentSendScope) return sidebarStorageNamespace;
     const own9 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
     adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own9);
     return own9;
   }, [experience, persistentSendScope, sidebarStorageNamespace]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     pruneStaleSidebarStorage(browserLocalStorage(), sidebarStorageScope, sidebarStorageNamespace);
     if (persistentSendScope) pruneStaleSidebarStorage(browserLocalStorage(), persistentSendScope, sidebarSectionNamespace);
   }, [persistentSendScope, sidebarSectionNamespace, sidebarStorageScope, sidebarStorageNamespace]);
   const browserPreferenceScope = experience ? sidebarPreferenceScope : null;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (browserPreferenceScope && !listedGateway) rememberPreferenceScope(browserLocalStorage(), browserPreferenceScope);
   }, [browserPreferenceScope, listedGateway]);
   const configuredTheme = normalizeConsoleTheme(experience?.console_config?.appearance?.default_theme) ?? void 0;
@@ -111008,13 +111091,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     pageDisplay ? pageDisplay.configured : { theme: configuredTheme, variant: configuredVariant },
     pageDisplay ? pageDisplay.scope : browserPreferenceScope
   );
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!listedGateway) gatewayRef.current.onDisplay({ scope: browserPreferenceScope, configured: { theme: configuredTheme, variant: configuredVariant } });
   }, [listedGateway, browserPreferenceScope, configuredTheme, configuredVariant]);
   const theme = display.settings.theme;
   const variant = display.settings.variant;
   const railVisible = experience?.console_config?.rail?.visible !== false;
-  const workspaceId = import_react124.default.useId();
+  const workspaceId = import_react125.default.useId();
   const layout = useWorkbenchLayout(
     browserPreferenceScope,
     experience?.console_config?.layout?.sidebar_collapsed === true,
@@ -111022,11 +111105,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     railVisible
   );
   const { sidebarCollapsed, railCollapsed } = layout;
-  const defaultPinnedAgentIdsKey = import_react124.default.useMemo(
+  const defaultPinnedAgentIdsKey = import_react125.default.useMemo(
     () => JSON.stringify(experience?.console_config?.agent_list?.default_pinned_agent_ids || []),
     [experience?.console_config?.agent_list?.default_pinned_agent_ids]
   );
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setPinnedAgentIds(readSidebarPins(
       browserLocalStorage(),
       sidebarAgentPinsStorageKey,
@@ -111034,7 +111117,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       experience?.console_config?.agent_list?.default_pinned_agent_ids || []
     ));
   }, [defaultPinnedAgentIdsKey, experience?.console_config?.agent_list, sidebarAgentPinsStorageKey, sidebarPinsStorageKey]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const onStorage = (event) => {
       if (event.key !== sidebarAgentPinsStorageKey) return;
       const stored = readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey);
@@ -111043,9 +111126,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [sidebarAgentPinsStorageKey]);
-  const pinnedAgentIdsRef = import_react124.default.useRef(pinnedAgentIds);
+  const pinnedAgentIdsRef = import_react125.default.useRef(pinnedAgentIds);
   pinnedAgentIdsRef.current = pinnedAgentIds;
-  const togglePinnedAgent = import_react124.default.useCallback((agent, renderedFamilyPinIds) => {
+  const togglePinnedAgent = import_react125.default.useCallback((agent, renderedFamilyPinIds) => {
     const pinId = sidebarAgentPinId2(agent);
     const next = new Set(readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey) ?? pinnedAgentIdsRef.current);
     const familyPinIds = renderedFamilyPinIds && renderedFamilyPinIds.size > 0 ? renderedFamilyPinIds : sidebarPinnedFamilyPinIds(agent, agents);
@@ -111062,12 +111145,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
     setPinnedAgentIds(next);
   }, [agents, sidebarAgentPinsStorageKey]);
-  const [, setRenderTick] = import_react124.default.useState(0);
-  const liveFramesRef = import_react124.default.useRef([]);
-  const [liveFrames, setLiveFrames] = import_react124.default.useState([]);
-  const renderScheduledRef = import_react124.default.useRef(null);
-  const liveFramesDirtyRef = import_react124.default.useRef(false);
-  const flushScheduledRender = import_react124.default.useCallback((transition = false) => {
+  const [, setRenderTick] = import_react125.default.useState(0);
+  const liveFramesRef = import_react125.default.useRef([]);
+  const [liveFrames, setLiveFrames] = import_react125.default.useState([]);
+  const renderScheduledRef = import_react125.default.useRef(null);
+  const liveFramesDirtyRef = import_react125.default.useRef(false);
+  const flushScheduledRender = import_react125.default.useCallback((transition = false) => {
     renderScheduledRef.current = null;
     countRender("LiveRenderFlush");
     const commit = () => {
@@ -111077,10 +111160,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setRenderTick((n2) => n2 + 1);
     };
-    if (transition) import_react124.default.startTransition(commit);
+    if (transition) import_react125.default.startTransition(commit);
     else commit();
   }, []);
-  const onScheduledFrame = import_react124.default.useCallback(() => {
+  const onScheduledFrame = import_react125.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || pending.kind !== "raf") return;
     pending.frames += 1;
@@ -111090,14 +111173,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     flushScheduledRender(pending.textOnly);
   }, [flushScheduledRender]);
-  const cancelScheduledRender = import_react124.default.useCallback(() => {
+  const cancelScheduledRender = import_react125.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || typeof window === "undefined") return;
     if (pending.kind === "raf") window.cancelAnimationFrame(pending.id);
     else window.clearTimeout(pending.id);
     renderScheduledRef.current = null;
   }, []);
-  const forceRender = import_react124.default.useCallback((cause = "frame") => {
+  const forceRender = import_react125.default.useCallback((cause = "frame") => {
     const pending = renderScheduledRef.current;
     if (cause === "now") {
       cancelScheduledRender();
@@ -111125,7 +111208,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       frames: 0
     };
   }, [cancelScheduledRender, flushScheduledRender, onScheduledFrame]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -111139,14 +111222,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       cancelScheduledRender();
     };
   }, [cancelScheduledRender, flushScheduledRender]);
-  const stagedAttachmentsRef = import_react124.default.useRef(stagedAttachmentsByIdentity);
-  import_react124.default.useEffect(() => {
+  const stagedAttachmentsRef = import_react125.default.useRef(stagedAttachmentsByIdentity);
+  import_react125.default.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;
   }, [stagedAttachmentsByIdentity]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     callerHandlersRef.current.registerStagedAttachments(() => stagedAttachmentsRef.current);
   }, []);
-  import_react124.default.useEffect(
+  import_react125.default.useEffect(
     () => () => {
       for (const items of Object.values(stagedAttachmentsRef.current)) {
         items.forEach((item) => URL.revokeObjectURL(item.previewUrl));
@@ -111267,12 +111350,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       launchDoor: true
     })).result;
   }
-  const identityLogRef = import_react124.default.useRef({});
-  const historyForLogs = import_react124.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
-  const timelineFetchInFlightRef = import_react124.default.useRef(
+  const identityLogRef = import_react125.default.useRef({});
+  const historyForLogs = import_react125.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
+  const timelineFetchInFlightRef = import_react125.default.useRef(
     {}
   );
-  const optimisticUserByPanelKeyRef = import_react124.default.useRef({});
+  const optimisticUserByPanelKeyRef = import_react125.default.useRef({});
   function getOrCreateLog(identity) {
     let log = identityLogRef.current[identity];
     if (!log) {
@@ -111672,7 +111755,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     };
   }
-  const loadDayHistoryRef = import_react124.default.useRef(() => Promise.resolve(false));
+  const loadDayHistoryRef = import_react125.default.useRef(() => Promise.resolve(false));
   loadDayHistoryRef.current = async (identity) => {
     const normalized = identity.trim();
     if (!normalized || identityHeldBack(normalized)) return false;
@@ -111680,13 +111763,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (reconcileServerLog(normalized, page.frames, page.available) || metadataChanged) forceRender();
     return true;
   };
-  const loadDayHistory = import_react124.default.useCallback((identity) => loadDayHistoryRef.current(identity), []);
+  const loadDayHistory = import_react125.default.useCallback((identity) => loadDayHistoryRef.current(identity), []);
   function getSortedFrames(identity) {
     const log = identityLogRef.current[identity];
     if (!log) return [];
     return sortedEvents(log);
   }
-  const derivedTranscriptRef = import_react124.default.useRef({});
+  const derivedTranscriptRef = import_react125.default.useRef({});
   function derivedTranscriptFor(identity, panelId, agent) {
     const log = getOrCreateLog(identity);
     const cached2 = derivedTranscriptRef.current[identity];
@@ -111719,7 +111802,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     derivedTranscriptRef.current[identity] = next;
     return next;
   }
-  const panelPhaseRef = import_react124.default.useRef(/* @__PURE__ */ new WeakMap());
+  const panelPhaseRef = import_react125.default.useRef(/* @__PURE__ */ new WeakMap());
   function panelPhaseFor(log, sortedFrames, inputs) {
     if (inputs.hasLocalPhase) return inputs.localPhase ?? null;
     const cached2 = panelPhaseRef.current.get(log);
@@ -111751,11 +111834,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     liveFramesDirtyRef.current = true;
     forceRender(cause);
   }
-  const sendControllerRef = import_react124.default.useRef(consoleController);
+  const sendControllerRef = import_react125.default.useRef(consoleController);
   sendControllerRef.current = consoleController;
-  const transientSendScope = import_react124.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
+  const transientSendScope = import_react125.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
   const sendScope = persistentSendScope || "".concat(transientSendScope, ":").concat(baseUrl);
-  const [composerTabId] = import_react124.default.useState(() => {
+  const [composerTabId] = import_react125.default.useState(() => {
     try {
       return consoleComposerTabId(window.sessionStorage, createIdempotencyKey);
     } catch {
@@ -111763,18 +111846,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const composerIdFor = (panelKey) => JSON.stringify([composerTabId, panelKey]);
-  const sendScopeRef = import_react124.default.useRef(sendScope);
-  const persistentSendScopeRef = import_react124.default.useRef(persistentSendScope);
-  const pendingStackRef = import_react124.default.useRef({});
-  const pendingQuoteEditsRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
-  const autoDrainRequestedRef = import_react124.default.useRef(/* @__PURE__ */ new Map());
-  const sendRetryEpochRef = import_react124.default.useRef(0);
-  const pendingStorageErrorRef = import_react124.default.useRef({});
-  const queueStorageBannerRef = import_react124.default.useRef(null);
-  const [contextDrafts, setContextDrafts] = import_react124.default.useState({});
-  const [submittedFrames, setSubmittedFrames] = import_react124.default.useState({});
-  const loadedComposerDraftsRef = import_react124.default.useRef({});
-  const forgottenPanelKeysRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
+  const sendScopeRef = import_react125.default.useRef(sendScope);
+  const persistentSendScopeRef = import_react125.default.useRef(persistentSendScope);
+  const pendingStackRef = import_react125.default.useRef({});
+  const pendingQuoteEditsRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
+  const autoDrainRequestedRef = import_react125.default.useRef(/* @__PURE__ */ new Map());
+  const sendRetryEpochRef = import_react125.default.useRef(0);
+  const pendingStorageErrorRef = import_react125.default.useRef({});
+  const queueStorageBannerRef = import_react125.default.useRef(null);
+  const [contextDrafts, setContextDrafts] = import_react125.default.useState({});
+  const [submittedFrames, setSubmittedFrames] = import_react125.default.useState({});
+  const loadedComposerDraftsRef = import_react125.default.useRef({});
+  const forgottenPanelKeysRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
   function storedComposerDraft(identity, panelKey) {
     const namespace = persistentSendScopeRef.current;
     const key = "".concat(sendScopeRef.current, ":").concat(composerIdFor(panelKey));
@@ -111820,7 +111903,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     optimisticUserByPanelKeyRef.current = {};
   }
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setDraftByKey({});
     setContextDrafts({});
     setSubmittedFrames({});
@@ -111829,7 +111912,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setDeliveredNotices({});
   }, [sendScope]);
   persistentSendScopeRef.current = persistentSendScope;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     callerHandlersRef.current.onStorageScope(persistentSendScope);
     if (!persistentSendScope) return;
     const carried = callerHandlersRef.current.takeCarriedAttachments(persistentSendScope);
@@ -111845,7 +111928,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     setStagedAttachmentsByIdentity((current) => ({ ...restored, ...current }));
   }, [persistentSendScope]);
-  const hostOnlyQueueNamespaceRef = import_react124.default.useRef(null);
+  const hostOnlyQueueNamespaceRef = import_react125.default.useRef(null);
   hostOnlyQueueNamespaceRef.current = serverStorageScope && hostStorageNamespace ? hostStorageNamespace : null;
   const scopedDraftKey = (panelKey) => "".concat(sendScopeRef.current, ":").concat(panelKey);
   function loadPendingStack(identity) {
@@ -111919,7 +112002,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return false;
     });
   }
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const onStorage = (event) => {
       const namespace = persistentSendScopeRef.current;
       if (!namespace) return;
@@ -111943,7 +112026,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       window.removeEventListener("online", onRetryOpportunity);
     };
   }, []);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       let changed = false;
       for (const [identity, items] of Object.entries(pendingStackRef.current)) {
@@ -111957,31 +112040,31 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, []);
-  const identityBusyRef = import_react124.default.useRef({});
-  const identityLifecycleRef = import_react124.default.useRef({});
+  const identityBusyRef = import_react125.default.useRef({});
+  const identityLifecycleRef = import_react125.default.useRef({});
   const isIdentityBusy = (identity) => identityBusyRef.current[identity] === true;
-  const phaseRef = import_react124.default.useRef({});
-  const phaseValueByKey = import_react124.default.useRef({});
-  const phaseSinceByKey = import_react124.default.useRef({});
-  const phaseTimerByKey = import_react124.default.useRef({});
-  const refreshTimersRef = import_react124.default.useRef({});
-  const experienceTimerRef = import_react124.default.useRef(null);
-  const experienceLoadInFlightRef = import_react124.default.useRef(
+  const phaseRef = import_react125.default.useRef({});
+  const phaseValueByKey = import_react125.default.useRef({});
+  const phaseSinceByKey = import_react125.default.useRef({});
+  const phaseTimerByKey = import_react125.default.useRef({});
+  const refreshTimersRef = import_react125.default.useRef({});
+  const experienceTimerRef = import_react125.default.useRef(null);
+  const experienceLoadInFlightRef = import_react125.default.useRef(
     null
   );
-  const experienceLoadGenerationRef = import_react124.default.useRef(-1);
-  const agentsRef = import_react124.default.useRef([]);
-  const identityAliasesRef = import_react124.default.useRef(/* @__PURE__ */ new Map());
-  import_react124.default.useEffect(() => {
+  const experienceLoadGenerationRef = import_react125.default.useRef(-1);
+  const agentsRef = import_react125.default.useRef([]);
+  const identityAliasesRef = import_react125.default.useRef(/* @__PURE__ */ new Map());
+  import_react125.default.useEffect(() => {
     agentsRef.current = agents;
     identityAliasesRef.current = buildConsoleIdentityAliasMap(agents);
   }, [agents]);
-  const initialTargetOpened = import_react124.default.useRef(false);
-  const dockLayoutHydrated = import_react124.default.useRef(false);
-  const dockLayoutRestored = import_react124.default.useRef(false);
-  const restoredPanelsAwaitingRosterRef = import_react124.default.useRef(/* @__PURE__ */ new Map());
-  const dockLayoutRestoring = import_react124.default.useRef(false);
-  const dockLayoutWritten = import_react124.default.useRef(null);
+  const initialTargetOpened = import_react125.default.useRef(false);
+  const dockLayoutHydrated = import_react125.default.useRef(false);
+  const dockLayoutRestored = import_react125.default.useRef(false);
+  const restoredPanelsAwaitingRosterRef = import_react125.default.useRef(/* @__PURE__ */ new Map());
+  const dockLayoutRestoring = import_react125.default.useRef(false);
+  const dockLayoutWritten = import_react125.default.useRef(null);
   const dock = useConsoleDockController({
     createPanelState: ({ target }) => ({
       id: createConsoleId("panel"),
@@ -111989,11 +112072,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mode: "console"
     })
   });
-  const currentDockLayoutStorageKey = import_react124.default.useMemo(
+  const currentDockLayoutStorageKey = import_react125.default.useMemo(
     () => dockLayoutStorageKey(sendScope),
     [sendScope]
   );
-  import_react124.default.useLayoutEffect(() => {
+  import_react125.default.useLayoutEffect(() => {
     if (!experience || dockLayoutHydrated.current) return;
     dockLayoutHydrated.current = true;
     try {
@@ -112016,7 +112099,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }, [currentDockLayoutStorageKey, experience]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!experience || !dockLayoutHydrated.current) return;
     if (dockLayoutRestoring.current) {
       dockLayoutRestoring.current = false;
@@ -112127,7 +112210,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return false;
     }
   }
-  const dockRef = import_react124.default.useRef(dock);
+  const dockRef = import_react125.default.useRef(dock);
   dockRef.current = dock;
   function updatePhaseForIdentity(identity, frame2) {
     if (frame2.sourceKind === "session_history" || frame2.event === "assistant_history_snapshot" || frame2.event === "frame_updated") {
@@ -112189,7 +112272,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return changed;
   }
-  const settleIdleIdentitiesRef = import_react124.default.useRef(() => {
+  const settleIdleIdentitiesRef = import_react125.default.useRef(() => {
   });
   function settleIdleIdentities(agents2, logVersionsAtRequest) {
     let changed = false;
@@ -112236,7 +112319,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (changed) forceRender();
   }
   settleIdleIdentitiesRef.current = settleIdleIdentities;
-  const loadExperience = import_react124.default.useCallback(() => {
+  const loadExperience = import_react125.default.useCallback(() => {
     if (experienceLoadInFlightRef.current && experienceLoadGenerationRef.current === lifetimeRef.current.generation) {
       return experienceLoadInFlightRef.current;
     }
@@ -112298,7 +112381,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     experienceLoadGenerationRef.current = lifetimeRef.current.generation;
     return request;
   }, [consoleTransport, instanceCaller, adoptCaller]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     let mounted = true;
     setLoading(true);
     setError(null);
@@ -112311,7 +112394,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mounted = false;
     };
   }, [loadExperience, loadAttempt]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!error48) return;
     const retry = () => {
       void loadExperience().catch(() => {
@@ -112320,17 +112403,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
   }, [error48, loadExperience]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       void loadExperience().catch(() => {
       });
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, [loadExperience]);
-  const readListedGatewayAgain = import_react124.default.useCallback(() => {
+  const readListedGatewayAgain = import_react125.default.useCallback(() => {
     void loadExperience().catch((e) => setError({ message: errorMessage(e), status: httpStatusCode(e) }));
   }, [loadExperience]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!listedGateway || !error48) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") readListedGatewayAgain();
@@ -112338,8 +112421,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("focus", retry);
     return () => window.removeEventListener("focus", retry);
   }, [listedGateway, error48, readListedGatewayAgain]);
-  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react124.default.useState(0);
-  import_react124.default.useEffect(() => {
+  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react125.default.useState(0);
+  import_react125.default.useEffect(() => {
     const awaiting = restoredPanelsAwaitingRosterRef.current;
     if (awaiting.size === 0 || !rosterIsWhole) return;
     const addressing = consoleTransport.mobAddressing;
@@ -112366,7 +112449,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return changed ? { ...current, panels } : current;
     });
   }, [agents, consoleTransport, rosterIsWhole]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return void 0;
     let active = true;
@@ -112381,14 +112464,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       stop();
     };
   }, [consoleTransport, loadExperience]);
-  const mobDoorsKey = import_react124.default.useMemo(() => {
+  const mobDoorsKey = import_react125.default.useMemo(() => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!table4) return "";
     return [...table4.doors].filter(([mob, door]) => door !== null || table4.notLoaded.has(mob)).map(([mob, door]) => "".concat(mob, ">").concat(door ?? "").concat(table4.notLoaded.has(mob) ? "!" : "")).join("|");
   }, [consoleTransport, experience, mobAddressingEpoch]);
-  const [wakingMobIds, setWakingMobIds] = import_react124.default.useState(() => /* @__PURE__ */ new Set());
-  const openingMobIdsRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
-  const openMob = import_react124.default.useCallback((mobId) => {
+  const [wakingMobIds, setWakingMobIds] = import_react125.default.useState(() => /* @__PURE__ */ new Set());
+  const openingMobIdsRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
+  const openMob = import_react125.default.useCallback((mobId) => {
     const open = consoleTransport.openMob;
     if (!open || openingMobIdsRef.current.has(mobId)) return;
     const opening = openingMobIdsRef.current;
@@ -112414,8 +112497,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     });
   }, [consoleTransport, loadExperience]);
-  const seenMobsRef = import_react124.default.useRef(null);
-  import_react124.default.useEffect(() => {
+  const seenMobsRef = import_react125.default.useRef(null);
+  import_react125.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     const listed2 = addressing?.enabled ? addressing.listedMobs : null;
     if (!addressing || !listed2) return;
@@ -112470,13 +112553,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return () => window.clearTimeout(timer3);
   }, [consoleTransport, experience, persistentSendScope]);
   const hasMobControlSurface = experience?.runtime_id !== SHARED_CONSOLE_RUNTIME_ID;
-  const frontendReadOnly = import_react124.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
+  const frontendReadOnly = import_react125.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
   const accessEnforcing = experience?.access?.enabled === true;
   const consoleReadOnly = frontendReadOnly || experience?.console_policy?.read_only === true || !accessEnforcing && experience?.runtime_capabilities?.can_send_messages === false;
-  const consoleReadOnlyRef = import_react124.default.useRef(false);
+  const consoleReadOnlyRef = import_react125.default.useRef(false);
   consoleReadOnlyRef.current = consoleReadOnly;
   const canSpawnMembers = experience?.runtime_capabilities?.can_spawn_members === true;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (!canSpawnMembers) setSideChatsOffered(false);
     let active = true;
     void Promise.resolve().then(() => consoleTransport.capabilities()).then((capabilities) => {
@@ -112528,7 +112611,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const refreshPendingIdentityRequests = identityChanges?.refreshPending;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     void refreshPendingIdentityRequests?.();
   }, [experience, refreshPendingIdentityRequests]);
   async function loadAgentRecord(name2) {
@@ -112577,7 +112660,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const pendingIdentityRequests = identityChanges?.pending;
   const withdrawIdentityRequest = identityChanges?.withdraw;
-  const ownIdentityDecisions = import_react124.default.useMemo(() => {
+  const ownIdentityDecisions = import_react125.default.useMemo(() => {
     if (!pendingIdentityRequests?.length || !withdrawIdentityRequest) return void 0;
     const requests = new Map(pendingIdentityRequests.map((entry) => [entry.decisionId, entry.requestId]));
     return {
@@ -112598,25 +112681,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [pendingIdentityRequests, withdrawIdentityRequest]);
   const resendUncertain = experience?.send_dedupe?.durable === true;
-  const resendUncertainRef = import_react124.default.useRef(false);
+  const resendUncertainRef = import_react125.default.useRef(false);
   resendUncertainRef.current = resendUncertain;
-  const [approvalSnapshot, setApprovalSnapshot] = import_react124.default.useState();
-  const [selectedApprovalId, setSelectedApprovalId] = import_react124.default.useState();
-  const [approvalOpens, setApprovalOpens] = import_react124.default.useState(0);
-  const approvalResourceRef = import_react124.default.useRef(null);
+  const [approvalSnapshot, setApprovalSnapshot] = import_react125.default.useState();
+  const [selectedApprovalId, setSelectedApprovalId] = import_react125.default.useState();
+  const [approvalOpens, setApprovalOpens] = import_react125.default.useState(0);
+  const approvalResourceRef = import_react125.default.useRef(null);
   const approvalScope = "".concat(sendScope, ":").concat(experience?.runtime_id || "loading");
   const approvalsDecidable = caller === void 0 ? void 0 : caller?.actorKind === "person";
   const signInToDecide = Boolean(caller) && caller?.actorKind !== "person";
-  const approvalViewer = import_react124.default.useMemo(
+  const approvalViewer = import_react125.default.useMemo(
     () => caller ? { decides: caller.actorKind === "person", approverIds: caller.approverIds } : void 0,
     [caller]
   );
   const workGraphClaimant = caller && caller.actorKind !== "anonymous" ? caller.principal : void 0;
   const workGraphAdmin = caller?.canAdminister === true;
   const workOrdersShown = workOrdersOffer.panel;
-  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react124.default.useState(null);
-  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react124.default.useState(null);
-  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react124.default.useState(null);
+  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react125.default.useState(null);
+  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react125.default.useState(null);
+  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react125.default.useState(null);
   const workOrderTeamList = workOrderTeams({
     runtimes: experience?.panel_runtimes,
     addressing: consoleTransport.mobAddressing?.enabled === true,
@@ -112644,12 +112727,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   };
   const workOrderTeamActHolds = workOrderTeam?.key === workOrderTeamAct;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (workOrderTeamActHolds) return;
     setWorkOrderTeamAct(null);
     setWorkOrderTeamWaking(null);
   }, [workOrderTeamActHolds, workOrderTeamAct]);
-  const workOrderWakeListsAsked = import_react124.default.useRef(null);
+  const workOrderWakeListsAsked = import_react125.default.useRef(null);
   const workOrderWakeAnswered = (waking, answered) => {
     const ended = () => setWorkOrderTeamWaking(null);
     if (!answered) return ended();
@@ -112659,10 +112742,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, () => {
     })).then(ended, ended);
   };
-  const forgetWorkOrderTeamChoice = import_react124.default.useCallback(() => {
+  const forgetWorkOrderTeamChoice = import_react125.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react124.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react125.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
     workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
   }
@@ -112682,14 +112765,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return titles;
   };
-  const signOutOfConsole = import_react124.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
+  const signOutOfConsole = import_react125.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
-  const identityChip = import_react124.default.useMemo(() => caller ? {
+  const identityChip = import_react125.default.useMemo(() => caller ? {
     ...consoleCallerWords(caller),
     ...signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}
   } : void 0, [caller, signOutHref, signOutMethod, signOutOfConsole]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setApprovalSnapshot(void 0);
     setSelectedApprovalId(void 0);
     if (!experience || !hasMobControlSurface || approvalsDecidable === void 0) return;
@@ -112729,7 +112812,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [approvalScope, Boolean(experience), hasMobControlSurface, consoleReadOnly, approvalsDecidable, signInToDecide, consoleController]);
   const listedApprovals = approvalSnapshot?.owner === consoleController && approvalSnapshot.snapshot.scopeKey === approvalScope ? approvalSnapshot.snapshot : void 0;
-  const placeHostListAgent = import_react124.default.useCallback((name2, mobId) => {
+  const placeHostListAgent = import_react125.default.useCallback((name2, mobId) => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return name2;
     if (!capabilitiesAnswered) return hostListAgentWords(name2);
@@ -112739,11 +112822,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const rowKeys2 = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
     return hostListNameAmbiguous(name2, addressing.table, rowKeys2) ? hostListAgentWords(name2) : name2;
   }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
-  const activeApprovals = import_react124.default.useMemo(
+  const activeApprovals = import_react125.default.useMemo(
     () => listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals,
     [listedApprovals, placeHostListAgent]
   );
-  const placedGatingAudit = import_react124.default.useMemo(
+  const placedGatingAudit = import_react125.default.useMemo(
     () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
     [gatingData.audit, placeHostListAgent]
   );
@@ -112766,7 +112849,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const questionSets = import_react124.default.useMemo(
+  const questionSets = import_react125.default.useMemo(
     () => listedQuestionSets ? questionSetsWithPlacedAgents(listedQuestionSets, placeHostListAgent) : listedQuestionSets,
     [listedQuestionSets, placeHostListAgent]
   );
@@ -112789,18 +112872,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const alerts = import_react124.default.useMemo(
+  const alerts = import_react125.default.useMemo(
     () => listedAlerts ? alertsWithPlacedAgents(listedAlerts, placeHostListAgent) : listedAlerts,
     [listedAlerts, placeHostListAgent]
   );
   const hostAttentionKey = JSON.stringify(experience?.console_config?.attention?.sources || []);
-  const hostAttentionSources = import_react124.default.useMemo(
+  const hostAttentionSources = import_react125.default.useMemo(
     () => JSON.parse(hostAttentionKey),
     [hostAttentionKey]
   );
-  const [hostAttentionState, setHostAttentionState] = import_react124.default.useState();
+  const [hostAttentionState, setHostAttentionState] = import_react125.default.useState();
   const hostAttention = hostAttentionState?.scope === approvalScope ? hostAttentionState.snapshot : void 0;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setHostAttentionState(void 0);
     const sources = hostAttentionSources;
     if (!sources.length) return;
@@ -112819,14 +112902,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       clearInterval: (handle2) => window.clearInterval(handle2)
     });
   }, [hostAttentionSources, approvalScope]);
-  const [consoleAttentionState, setConsoleAttentionState] = import_react124.default.useState();
+  const [consoleAttentionState, setConsoleAttentionState] = import_react125.default.useState();
   const listedAttention = consoleAttentionState?.scope === approvalScope ? consoleAttentionState.snapshot : void 0;
-  const consoleAttention = import_react124.default.useMemo(
+  const consoleAttention = import_react125.default.useMemo(
     () => listedAttention ? attentionWithPlacedAgents(listedAttention, placeHostListAgent) : listedAttention,
     [listedAttention, placeHostListAgent]
   );
-  const consoleAttentionPollingRef = import_react124.default.useRef(null);
-  import_react124.default.useEffect(() => {
+  const consoleAttentionPollingRef = import_react125.default.useRef(null);
+  import_react125.default.useEffect(() => {
     setConsoleAttentionState(void 0);
     if (!experience) return;
     const scope = approvalScope;
@@ -112883,7 +112966,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     hasVoiceHost && !consoleReadOnly && voice !== null,
     memberDoorForRequest
   );
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const target = voiceState.target;
     if (!experience || !voice || !target || !["requesting", "connecting", "active"].includes(voiceState.phase)) return;
     const voiceAgent = agents.find(
@@ -112894,7 +112977,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       void voice.close();
     }
   }, [agents, consoleReadOnly, experience, hasVoiceHost, voice, voiceReadiness, voiceState.phase, voiceState.target]);
-  const normalizedTopology = import_react124.default.useMemo(
+  const normalizedTopology = import_react125.default.useMemo(
     () => normalizeConsoleTopologyQuery(topologyQueryResult, {
       agents,
       fallbackNodes: experience?.topology?.live_snapshot?.nodes || [],
@@ -112913,7 +112996,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       topologyQueryResult
     ]
   );
-  const visibleControls = import_react124.default.useMemo(() => consoleNavControls({
+  const visibleControls = import_react125.default.useMemo(() => consoleNavControls({
     hasMobControlSurface,
     sidebar: experience?.console_config?.sidebar,
     access: experience?.access,
@@ -112932,7 +113015,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     scheduleOffer.list,
     workOrdersShown
   ]);
-  import_react124.default.useLayoutEffect(() => {
+  import_react125.default.useLayoutEffect(() => {
     if (initialTargetOpened.current || dock.focusedTarget || !experience)
       return;
     if (!dockLayoutHydrated.current) return;
@@ -112967,7 +113050,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (preset) dock.applyPreset(preset);
     dock.openTarget(target, "replace_focused");
   }, [agents, dock, experience, visibleControls]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const target = dock.focusedTarget;
     if (!target || target.kind !== "agent-chat" || agents.length === 0) return;
     const identity = target.identity || target.memberId;
@@ -112986,26 +113069,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       dock.openTarget(buildControlTarget2("roster"), "replace_focused");
     }
   }, [agents, dock.focusedTarget, rosterIsWhole]);
-  const panelRefreshFlight = import_react124.default.useMemo(() => createSingleFlight(), []);
-  const visiblePanelTargets = import_react124.default.useMemo(() => {
+  const panelRefreshFlight = import_react125.default.useMemo(() => createSingleFlight(), []);
+  const visiblePanelTargets = import_react125.default.useMemo(() => {
     const activeTab = dock.viewState.tabs.find((tab2) => tab2.id === dock.viewState.activeTabId);
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
     return dock.viewState.panels.filter((panel) => visible.has(panel.id)).map((panel) => panel.target).filter(Boolean);
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
   const accessScope = JSON.stringify([baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject]);
-  const accessScopeRef = import_react124.default.useRef(accessScope);
+  const accessScopeRef = import_react125.default.useRef(accessScope);
   accessScopeRef.current = accessScope;
-  const accessRefreshVersion = import_react124.default.useRef(0);
-  const accessSettledScope = import_react124.default.useRef(null);
-  const accessRevisionRef = import_react124.default.useRef(void 0);
+  const accessRefreshVersion = import_react125.default.useRef(0);
+  const accessSettledScope = import_react125.default.useRef(null);
+  const accessRevisionRef = import_react125.default.useRef(void 0);
   const visibleAccessData = accessData.scope === accessScope ? accessData : null;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     accessRefreshVersion.current += 1;
     accessSettledScope.current = null;
     accessRevisionRef.current = void 0;
     setAccessData({ scope: accessScope, loading: false, status: null, config: null, error: null });
   }, [accessScope, experience?.access?.can_administer]);
-  const refreshAccessData = import_react124.default.useCallback((mode = "explicit") => {
+  const refreshAccessData = import_react125.default.useCallback((mode = "explicit") => {
     if (accessScope === accessScopeRef.current && (mode === "explicit" || accessSettledScope.current !== accessScope)) {
       if (mode === "explicit") accessRefreshVersion.current += 1;
       setAccessData((current) => ({
@@ -113056,7 +113139,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     });
   }, [panelRefreshFlight, baseUrl, accessScope]);
-  const refreshMemoryData = import_react124.default.useCallback(() => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
+  const refreshMemoryData = import_react125.default.useCallback(() => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     if (memoryNotSetUp(experience?.memory)) {
       if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
@@ -113242,16 +113325,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
-  const workGraphRefreshSequencerRef = import_react124.default.useRef(createWorkGraphRefreshSequencer());
-  const workGraphSignalRefreshRef = import_react124.default.useRef(async () => {
+  const workGraphRefreshSequencerRef = import_react125.default.useRef(createWorkGraphRefreshSequencer());
+  const workGraphSignalRefreshRef = import_react125.default.useRef(async () => {
   });
-  const workGraphRefreshScheduleRef = import_react124.default.useRef(null);
+  const workGraphRefreshScheduleRef = import_react125.default.useRef(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
       refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
   }
-  const readWorkGraphActivityData = import_react124.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
+  const readWorkGraphActivityData = import_react125.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     workGraphActivityAskedRef.current = true;
@@ -113282,7 +113365,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react124.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const refreshWorkGraphData = import_react125.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -113382,7 +113465,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
-  const setWorkGraphWantsFinished = import_react124.default.useCallback((want, pane) => {
+  const setWorkGraphWantsFinished = import_react125.default.useCallback((want, pane) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {
       wishes.delete(pane);
@@ -113392,14 +113475,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!workGraphFinishedAskedRef.current) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphKeptItem = import_react124.default.useCallback((itemId2, pane) => {
+  const setWorkGraphKeptItem = import_react125.default.useCallback((itemId2, pane) => {
     const kept = workGraphKeptItemsRef.current;
     if (itemId2) kept.set(pane, itemId2);
     else kept.delete(pane);
     if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const queryMemoryRecords = import_react124.default.useCallback(
+  const queryMemoryRecords = import_react125.default.useCallback(
     async (params) => {
       try {
         return await executeHeadlessCommand(
@@ -113416,7 +113499,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey]
   );
-  const loadMemoryEvidence = import_react124.default.useCallback(
+  const loadMemoryEvidence = import_react125.default.useCallback(
     async (identity, evidence) => {
       if (!evidence.session_id) return null;
       try {
@@ -113442,7 +113525,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [consoleController, panelRuntimeKey, experience?.panel_runtimes]
   );
-  const loadMemoryRecordDetail = import_react124.default.useCallback(
+  const loadMemoryRecordDetail = import_react125.default.useCallback(
     async (realm, memoryId, preserveDetail = false) => {
       const request = ++memoryDetailRequestRef.current;
       setMemoryData((current) => ({ ...current, detail: preserveDetail ? current.detail : null, detailLoading: true, error: null }));
@@ -113473,7 +113556,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey]
   );
-  const decideMemoryQuarantine = import_react124.default.useCallback(
+  const decideMemoryQuarantine = import_react125.default.useCallback(
     async (realm, record15, verdict, rationale) => {
       const identity = record15.scope.scope === "identity" ? record15.scope.identity : void 0;
       const result = await executeHeadlessCommand(
@@ -113494,7 +113577,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const removeSharedMemoryRecord = import_react124.default.useCallback(
+  const removeSharedMemoryRecord = import_react125.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null || scope.kind === "identity") {
@@ -113513,7 +113596,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const purgeMemoryRecord = import_react124.default.useCallback(
+  const purgeMemoryRecord = import_react125.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null) {
@@ -113532,7 +113615,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const runAccessMutation = import_react124.default.useCallback(
+  const runAccessMutation = import_react125.default.useCallback(
     async (command, params, base) => {
       if (accessData.scope !== accessScope || accessData.loading || accessData.error || accessData.status?.available !== true || accessData.status.can_administer !== true || accessData.status.conditional_mutations !== "checked_v1" || typeof accessData.status.owner_instance !== "string" || !accessData.status.owner_instance || !Number.isSafeInteger(accessData.status.revision) || accessData.status.revision < 0 || typeof base.owner_instance !== "string" || !base.owner_instance || !Number.isSafeInteger(base.revision) || base.revision < 0 || experience?.access?.can_administer !== true || frontendReadOnly || experience?.console_policy?.read_only === true) return false;
       let failure2 = null;
@@ -113554,11 +113637,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
-  const [topologyRelations, setTopologyRelations] = import_react124.default.useState(EMPTY_TOPOLOGY_RELATIONS);
-  const [topologyRefreshing, setTopologyRefreshing] = import_react124.default.useState(false);
+  const [topologyRelations, setTopologyRelations] = import_react125.default.useState(EMPTY_TOPOLOGY_RELATIONS);
+  const [topologyRefreshing, setTopologyRefreshing] = import_react125.default.useState(false);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
-  const topologyBackfilledLedgerRef = import_react124.default.useRef(null);
-  const refreshTopologyData = import_react124.default.useCallback(() => panelRefreshFlight("topology", async () => {
+  const topologyBackfilledLedgerRef = import_react125.default.useRef(null);
+  const refreshTopologyData = import_react125.default.useCallback(() => panelRefreshFlight("topology", async () => {
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -113599,8 +113682,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
-  const [gatingAuditError, setGatingAuditError] = import_react124.default.useState(null);
-  const refreshGatingAudit = import_react124.default.useCallback(() => panelRefreshFlight("gating-audit", async () => {
+  const [gatingAuditError, setGatingAuditError] = import_react125.default.useState(null);
+  const refreshGatingAudit = import_react125.default.useCallback(() => panelRefreshFlight("gating-audit", async () => {
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
       setGatingData({
@@ -113615,7 +113698,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight]);
-  const [decisionRead, setDecisionRead] = import_react124.default.useState({ scope: "", cards: [] });
+  const [decisionRead, setDecisionRead] = import_react125.default.useState({ scope: "", cards: [] });
   async function readDecisionPage(after) {
     const target = controlWorkbenchTarget("gating");
     const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
@@ -113629,7 +113712,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     return { cards: decisionCardsOf(page, renderings), nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = import_react124.default.useCallback(() => panelRefreshFlight("decisions", async () => {
+  const refreshDecisions = import_react125.default.useCallback(() => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
     try {
       const first = await readDecisionPage();
@@ -113642,7 +113725,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight]);
-  const loadMoreDecisions = import_react124.default.useCallback((after) => {
+  const loadMoreDecisions = import_react125.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope ? { ...current, loadingMore: true } : current);
     void (async () => {
@@ -113659,7 +113742,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionCards = decisionRead.scope === accessScope ? decisionRead.cards : [];
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
-  const refreshRoutingData = import_react124.default.useCallback(() => panelRefreshFlight("routing", async () => {
+  const refreshRoutingData = import_react125.default.useCallback(() => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
     const routingTarget = controlWorkbenchTarget("routing");
@@ -113690,11 +113773,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight, accessEnforcing]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react124.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
+  const refreshPanelData = import_react125.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -113720,13 +113803,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     await Promise.all(refreshes);
   }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
-  const refreshPanelDataRef = import_react124.default.useRef(refreshPanelData);
+  const refreshPanelDataRef = import_react125.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
   const canAdministerAccess = experience?.access?.can_administer;
   const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const panelRefreshMadeForRef = import_react124.default.useRef(null);
-  import_react124.default.useEffect(() => {
+  const panelRefreshMadeForRef = import_react125.default.useRef(null);
+  import_react125.default.useEffect(() => {
     const before = panelRefreshMadeForRef.current;
     const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry && before.canAdminister === canAdministerAccess;
     panelRefreshMadeForRef.current = {
@@ -113741,7 +113824,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }).catch(() => {
     });
   }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
-  const scheduleExperienceRefresh = import_react124.default.useCallback(() => {
+  const scheduleExperienceRefresh = import_react125.default.useCallback(() => {
     if (experienceTimerRef.current !== null) return;
     experienceTimerRef.current = window.setTimeout(() => {
       experienceTimerRef.current = null;
@@ -113752,7 +113835,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
-  const handleAccessChangedRef = import_react124.default.useRef(() => {
+  const handleAccessChangedRef = import_react125.default.useRef(() => {
   });
   handleAccessChangedRef.current = (revision) => {
     const known = accessRevisionRef.current;
@@ -113766,7 +113849,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     scheduleExperienceRefresh();
   };
-  const scheduleHistoryRefresh = import_react124.default.useCallback(
+  const scheduleHistoryRefresh = import_react125.default.useCallback(
     (identity) => {
       clearTimeout(refreshTimersRef.current[identity]);
       const log = getOrCreateLog(identity);
@@ -113791,7 +113874,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [baseUrl, forceRender]
   );
-  const workGraphHydrationGateRef = import_react124.default.useRef(createWorkGraphHydrationGate());
+  const workGraphHydrationGateRef = import_react125.default.useRef(createWorkGraphHydrationGate());
   async function hydrateWorkGraphCardsForIdentity(identity) {
     if (consoleTransport.mobAddressing?.heldBack(identity) === true) return;
     const shouldFetch = workGraphHydrationGateRef.current.shouldFetch(identity, {
@@ -113824,7 +113907,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     for (const panel of dock.viewState.panels) {
       const target = panel.target;
       if (!target || target.kind !== "agent-chat") continue;
@@ -113838,8 +113921,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     }
   }, [baseUrl, dock.viewState.panels, forceRender, experience?.workgraph?.available, mobDoorsKey]);
-  const identityRefreshInFlightRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
-  const repairIdentityAfterReplayGap = import_react124.default.useCallback(
+  const identityRefreshInFlightRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
+  const repairIdentityAfterReplayGap = import_react125.default.useCallback(
     async (identity) => {
       const log = getOrCreateLog(identity);
       if (log.hasServerLog === false) return false;
@@ -113883,39 +113966,39 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, forceRender]
   );
-  const repairIdentityAfterReplayGapRef = import_react124.default.useRef(repairIdentityAfterReplayGap);
+  const repairIdentityAfterReplayGapRef = import_react125.default.useRef(repairIdentityAfterReplayGap);
   repairIdentityAfterReplayGapRef.current = repairIdentityAfterReplayGap;
-  const scheduleHistoryRefreshRef = import_react124.default.useRef(scheduleHistoryRefresh);
+  const scheduleHistoryRefreshRef = import_react125.default.useRef(scheduleHistoryRefresh);
   scheduleHistoryRefreshRef.current = scheduleHistoryRefresh;
-  const scheduleExperienceRefreshRef = import_react124.default.useRef(scheduleExperienceRefresh);
+  const scheduleExperienceRefreshRef = import_react125.default.useRef(scheduleExperienceRefresh);
   scheduleExperienceRefreshRef.current = scheduleExperienceRefresh;
-  import_react124.default.useEffect(
+  import_react125.default.useEffect(
     () => consoleTransport.mobAddressing?.onUnlistedMob?.(() => scheduleExperienceRefreshRef.current()),
     [consoleTransport]
   );
-  const refreshMemoryDataRef = import_react124.default.useRef(refreshMemoryData);
+  const refreshMemoryDataRef = import_react125.default.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = import_react124.default.useRef(false);
+  const memoryPanelDockedRef = import_react125.default.useRef(false);
   memoryPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "memory");
-  const dockedChatIdentitiesRef = import_react124.default.useRef([]);
+  const dockedChatIdentitiesRef = import_react125.default.useRef([]);
   dockedChatIdentitiesRef.current = dock.viewState.panels.flatMap((panel) => {
     const target = panel.target;
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
-  const memoryRefreshTimerRef = import_react124.default.useRef(null);
-  const workGraphPanelDockedRef = import_react124.default.useRef(false);
+  const memoryRefreshTimerRef = import_react125.default.useRef(null);
+  const workGraphPanelDockedRef = import_react125.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const timelineScopeRef = import_react124.default.useRef(null);
+  const timelineScopeRef = import_react125.default.useRef(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger(), activity: new LiveActivityHistory() };
   }
   const timelineScope = timelineScopeRef.current;
-  const bufferScopeRef = import_react124.default.useRef(timelineScope);
-  const agentResolver = import_react124.default.useMemo(() => createAgentResolver(agents), [agents]);
-  import_react124.default.useEffect(() => {
+  const bufferScopeRef = import_react125.default.useRef(timelineScope);
+  const agentResolver = import_react125.default.useMemo(() => createAgentResolver(agents), [agents]);
+  import_react125.default.useEffect(() => {
     timelineScope.ledger.setResolver(agentResolver);
   }, [agentResolver, timelineScope]);
-  const ledgerPeersVersion = import_react124.default.useSyncExternalStore(
+  const ledgerPeersVersion = import_react125.default.useSyncExternalStore(
     timelineScope.ledger.subscribe,
     timelineScope.ledger.getPeersVersion,
     timelineScope.ledger.getPeersVersion
@@ -113927,7 +114010,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!addressing.enabled) return false;
     return !rosterIsWhole || [...addressing.table.doors].some(([mob, door]) => door === mob);
   })();
-  const agentDirectory = import_react124.default.useMemo(() => {
+  const agentDirectory = import_react125.default.useMemo(() => {
     const peerIds = timelineScope.ledger.peerIds();
     const directory = createAgentDirectory(agents.map((agent) => {
       const entry = agentDirectoryEntry(agent);
@@ -113936,7 +114019,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     return { ...directory, plainWords: hostListAgentWordsOf, ...namesCanBeOfSeveralTeams ? { opensKnownOnly: true } : {} };
   }, [agents, timelineScope, ledgerPeersVersion, namesCanBeOfSeveralTeams]);
-  const doorDirectories = import_react124.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
+  const doorDirectories = import_react125.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
   const agentDirectoryOfDoor = (doorMobId) => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!doorMobId || !table4) return agentDirectory;
@@ -113947,7 +114030,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return scoped;
   };
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     const scope = timelineScope;
     if (bufferScopeRef.current !== scope) {
       bufferScopeRef.current = scope;
@@ -114034,7 +114117,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       unsubscribe?.();
     };
   }, [consoleController, consoleTransport, sidebarStorageNamespace, transportRetry, mobAddressingEpoch]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     return () => {
       for (const timer3 of Object.values(phaseTimerByKey.current))
         window.clearTimeout(timer3);
@@ -114268,8 +114351,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return true;
   }
   const reducedMotion = typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false : false;
-  const directSendIdsRef = import_react124.default.useRef(/* @__PURE__ */ new Set());
-  const pendingDrainOwnerRef = import_react124.default.useRef(
+  const directSendIdsRef = import_react125.default.useRef(/* @__PURE__ */ new Set());
+  const pendingDrainOwnerRef = import_react125.default.useRef(
     "tab-".concat(Date.now().toString(36), "-").concat(Math.random().toString(36).slice(2, 8))
   );
   function findChatTargetFor(identity) {
@@ -114447,7 +114530,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function onStackToggleExpand(identity, id) {
     setPendingStack(identity, (previous3) => previous3.map((item) => item.id === id ? { ...item, expanded: !item.expanded } : item));
   }
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     for (const identity of Object.keys(pendingStackRef.current)) {
       if (!pendingStackRef.current[identity]?.length || getOrCreateLog(identity).hasServerLog === null) continue;
       maybeDrainHead(identity);
@@ -114704,28 +114787,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const panelState = useConsolePanels(suppliedPanels, experience?.console_config?.panel_modules, baseUrl);
   const customPanels = panelState.panels;
-  const panelDockRef = import_react124.default.useRef(dock.openTarget);
+  const panelDockRef = import_react125.default.useRef(dock.openTarget);
   panelDockRef.current = dock.openTarget;
-  const panelVisibleIdentities = import_react124.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
-  const panelSelectionRef = import_react124.default.useRef(null);
+  const panelVisibleIdentities = import_react125.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
+  const panelSelectionRef = import_react125.default.useRef(null);
   if (dock.focusedTarget?.kind === "agent-chat" && panelVisibleIdentities.includes(dock.focusedTarget.identity)) {
     panelSelectionRef.current = dock.focusedTarget.identity;
   } else if (panelSelectionRef.current && !panelVisibleIdentities.includes(panelSelectionRef.current)) {
     panelSelectionRef.current = null;
   }
   const selectedPanelIdentity = panelSelectionRef.current;
-  const panelSelection = import_react124.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
-  const panelAuthority = import_react124.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
-  const panelLifetime = import_react124.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
-  import_react124.default.useLayoutEffect(() => {
+  const panelSelection = import_react125.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
+  const panelAuthority = import_react125.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
+  const panelLifetime = import_react125.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
+  import_react125.default.useLayoutEffect(() => {
     if (panelLifetime.abort.signal.aborted) panelLifetime.abort = new AbortController();
     return () => panelLifetime.abort.abort();
   }, [panelLifetime]);
-  const panelHostService = import_react124.default.useMemo(() => {
+  const panelHostService = import_react125.default.useMemo(() => {
     const service = panelService ?? createConsolePanelService(baseUrl, memberDoorForRequest);
     return (request, scope, signal) => bindConsolePanelService(service, panelLifetime.abort.signal)(request, scope, signal);
   }, [panelService, baseUrl, panelLifetime]);
-  const openCustomPanel = import_react124.default.useCallback((id, options) => {
+  const openCustomPanel = import_react125.default.useCallback((id, options) => {
     const panel = customPanels.find((panel2) => panel2.id === id);
     if (!panel) return;
     const input = typeof options === "string" ? { intent: options } : options ?? {};
@@ -114737,7 +114820,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       conversation
     }), input.intent);
   }, [customPanels, panelSelection, panelVisibleIdentities, sendScope]);
-  const panelContext = import_react124.default.useMemo(() => ({
+  const panelContext = import_react125.default.useMemo(() => ({
     baseUrl,
     readOnly: consoleReadOnly,
     experience,
@@ -114751,8 +114834,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return panelHostService(request, { authority: panelAuthority, conversation, readOnly: consoleReadOnlyRef.current }, signal);
     }
   }), [baseUrl, consoleReadOnly, experience, openCustomPanel, panelAuthority, panelSelection, panelHostService, panelVisibleIdentities, sendScope]);
-  const panelProvider = import_react124.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
-  const effectiveMcpAppsHost = import_react124.default.useMemo(() => {
+  const panelProvider = import_react125.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
+  const effectiveMcpAppsHost = import_react125.default.useMemo(() => {
     if (mcpAppsHost) return mcpAppsHost;
     const sandboxProxyUrl = experience?.console_config?.mcp_apps_sandbox_url;
     if (!sandboxProxyUrl) return void 0;
@@ -114774,7 +114857,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }, [mcpAppsHost, baseUrl, experience?.console_config?.mcp_apps_sandbox_url, experience?.runtime_id, sendScope, consoleReadOnly, callerForRequest, reportCallerFailure, memberDoorForRequest, memberHeldBackForRequest]);
   const canManageWorkGraph = experience?.workgraph?.can_manage === true && !consoleReadOnly;
-  const runWorkGraphCommand = import_react124.default.useCallback(
+  const runWorkGraphCommand = import_react125.default.useCallback(
     async (command, params, cardIdentity) => {
       if (consoleReadOnlyRef.current) return;
       const echoResultToCard = (result, failureMessage) => {
@@ -114839,7 +114922,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  const holdUnobservedWorkGraphAction = import_react124.default.useCallback(
+  const holdUnobservedWorkGraphAction = import_react125.default.useCallback(
     async (entity, cardIdentity) => {
       setActionError(WORKGRAPH_UNOBSERVED_REVISION_MESSAGE);
       if (cardIdentity) await rereadWorkGraphCard(entity, cardIdentity);
@@ -114851,7 +114934,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshWorkGraphData]
   );
-  const makeWorkGraphOperatorHandlers = import_react124.default.useCallback(
+  const makeWorkGraphOperatorHandlers = import_react125.default.useCallback(
     (cardIdentity) => {
       const dispatch2 = (revision, entity, send) => {
         void (revision === void 0 ? holdUnobservedWorkGraphAction(entity, cardIdentity) : send(revision));
@@ -114936,7 +115019,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [runWorkGraphCommand, holdUnobservedWorkGraphAction, workGraphClaimant, approvalsDecidable]
   );
-  const workGraphCardActions = import_react124.default.useCallback(
+  const workGraphCardActions = import_react125.default.useCallback(
     (cardIdentity) => {
       const onReadItem = ({ itemId: itemId2 }) => {
         if (experience?.workgraph?.available !== true) return;
@@ -114950,7 +115033,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [canManageWorkGraph, makeWorkGraphOperatorHandlers, experience?.workgraph?.available]
   );
-  const workGraphCardActionsByIdentity = import_react124.default.useMemo(
+  const workGraphCardActionsByIdentity = import_react125.default.useMemo(
     () => /* @__PURE__ */ new Map(),
     [workGraphCardActions]
   );
@@ -114960,36 +115043,36 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return workGraphCardActionsByIdentity.get(cardIdentity);
   };
-  const voiceRef = import_react124.default.useRef(voice);
+  const voiceRef = import_react125.default.useRef(voice);
   voiceRef.current = voice;
-  const closeVoice = import_react124.default.useCallback(() => void voiceRef.current?.close(), []);
-  const toggleVoiceMicrophone = import_react124.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
-  const toggleVoiceSpeaker = import_react124.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
-  const openAgentChatRef = import_react124.default.useRef(openAgentChat);
+  const closeVoice = import_react125.default.useCallback(() => void voiceRef.current?.close(), []);
+  const toggleVoiceMicrophone = import_react125.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
+  const toggleVoiceSpeaker = import_react125.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
+  const openAgentChatRef = import_react125.default.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
-  const selectSidebarAgent = import_react124.default.useCallback(
+  const selectSidebarAgent = import_react125.default.useCallback(
     (agent) => openAgentChatRef.current(agent),
     []
   );
-  const openSidebarControl = import_react124.default.useCallback((kind) => {
+  const openSidebarControl = import_react125.default.useCallback((kind) => {
     dockRef.current.openTarget(buildControlTarget2(kind), "replace_focused");
   }, []);
   const sidebarButtons = experience?.console_config?.sidebar?.buttons;
-  const openOperatorPanel = import_react124.default.useCallback((buttonId) => {
+  const openOperatorPanel = import_react125.default.useCallback((buttonId) => {
     const button = (sidebarButtons || []).find((candidate) => candidate.id === buttonId);
     if (!button || !operatorPanelPath(button.panel)) return;
     dockRef.current.openTarget(buildOperatorPanelTarget(button), "replace_focused");
   }, [sidebarButtons]);
-  const loadMemoryRecordDetailRef = import_react124.default.useRef(loadMemoryRecordDetail);
+  const loadMemoryRecordDetailRef = import_react125.default.useRef(loadMemoryRecordDetail);
   loadMemoryRecordDetailRef.current = loadMemoryRecordDetail;
-  const selectRailFrame = import_react124.default.useCallback((frame2) => {
+  const selectRailFrame = import_react125.default.useCallback((frame2) => {
     if (!frame2.event.startsWith("memory.")) return;
     dockRef.current.openTarget(buildControlTarget2("memory"), "replace_focused");
     const pivot = memoryFramePivot(frame2);
     if (pivot) void loadMemoryRecordDetailRef.current(pivot.realm, pivot.recordId);
   }, []);
   const navigationFocus = useNavigationFocusSource();
-  const navigationHostRef = import_react124.default.useRef(null);
+  const navigationHostRef = import_react125.default.useRef(null);
   navigationHostRef.current = {
     dockState: () => dockRef.current.state,
     dispatch: (action) => dockRef.current.dispatch(action),
@@ -115017,26 +115100,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     loadMemoryRecord: (realm, id) => void loadMemoryRecordDetailRef.current(realm, id),
     focus: navigationFocus.focus
   };
-  const consoleNavigation = import_react124.default.useMemo(
+  const consoleNavigation = import_react125.default.useMemo(
     () => buildConsoleNavigation(() => navigationHostRef.current, visibleControls),
     [visibleControls]
   );
-  const watchedIdentities = import_react124.default.useMemo(
+  const watchedIdentities = import_react125.default.useMemo(
     () => new Set(
       agents.filter((agent) => agent.watched).map((agent) => agent.identity || agent.member_id).filter((value) => Boolean(value))
     ),
     [agents]
   );
-  const sidebarAgents = import_react124.default.useMemo(
+  const sidebarAgents = import_react125.default.useMemo(
     () => sidebarAgentsWithLineage(agents, topologyQueryResult),
     [agents, topologyQueryResult]
   );
-  const sidebarOpenControls = import_react124.default.useMemo(
+  const sidebarOpenControls = import_react125.default.useMemo(
     () => visiblePanelTargets.map((target) => normalizeNavKind(target.kind)).filter((kind) => kind !== null),
     [visiblePanelTargets]
   );
   const sidebarActiveControl = normalizeNavKind(dock.focusedTarget?.kind);
-  const sidebarNavAttention = import_react124.default.useMemo(() => {
+  const sidebarNavAttention = import_react125.default.useMemo(() => {
     const attention2 = {};
     if (!workGraphData.unavailable && !workGraphData.denied) {
       const blocked = workGraphData.items.filter((item) => item.status === "blocked").length;
@@ -115053,7 +115136,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return attention2;
   }, [memoryData, workGraphData]);
   const activityFeedPresets = experience?.activity_feed?.filter_presets;
-  const railFilterPresets = import_react124.default.useMemo(
+  const railFilterPresets = import_react125.default.useMemo(
     () => experience?.console_config?.rail?.filter_presets?.length ? experience.console_config.rail.filter_presets : railPresetsFromActivityFeed(activityFeedPresets),
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets]
   );

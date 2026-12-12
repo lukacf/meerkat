@@ -320,16 +320,16 @@ table.cc-visually-hidden caption { white-space: normal; overflow-wrap: anywhere;
 }
 .cc-tabs::-webkit-scrollbar { display: none; }
 /* Let keyboard focus clear the edge fade on scrolling controls. */
-:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll) { scroll-padding-inline: 24px; }
-:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll)[data-fade-start] {
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip) { scroll-padding-inline: 24px; }
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip)[data-fade-start] {
   -webkit-mask-image: linear-gradient(to right, transparent, black 24px);
   mask-image: linear-gradient(to right, transparent, black 24px);
 }
-:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll)[data-fade-end] {
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip)[data-fade-end] {
   -webkit-mask-image: linear-gradient(to left, transparent, black 24px);
   mask-image: linear-gradient(to left, transparent, black 24px);
 }
-:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll)[data-fade-start][data-fade-end] {
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip)[data-fade-start][data-fade-end] {
   -webkit-mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent);
   mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent);
 }
@@ -3139,6 +3139,7 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-search-picker__caption { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cc-search-picker__choices {
   overflow-y: auto;
+  overflow-anchor: none;
   min-height: 44px;
   max-height: min(36dvh, 286px);
   overscroll-behavior: contain;

@@ -141,6 +141,7 @@ import {
 } from "./lib/headless";
 import { announceConsoleCaller, consoleCallerFailure, createConsoleInstanceCaller, subscribeConsoleCaller } from "./lib/console-caller";
 import { useListedGatewayStates } from "./lib/use-listed-gateway-states";
+import { KitGlyph } from "../../packages/console-components/src/panel-kit/glyphs";
 import { GatewayStrip } from "./panels/GatewayStrip";
 import { consolePageOrigin, listedGatewayConsoleUrl, listedGatewaysOf, noteListedGateways, type ListedGateway } from "../../packages/console-core/src/listed-gateways";
 import { adoptSharedSectionPreferences, rememberPreferenceScope } from "./lib/preference-scope";
@@ -1090,6 +1091,7 @@ function ConsoleAppPage(props: ConsoleAppProps): React.JSX.Element {
   // page's alone and is kept for as long as the page stays loaded.
   const [listing, setListing] = React.useState<{ gateways: readonly ListedGateway[]; homeName: string }>({ gateways: [], homeName: "" });
   const [shownId, setShownId] = React.useState<string | null>(null);
+  const gatewayFocus = React.useRef(false);
   // A gateway that left the list is no longer shown: the page is its own gateway's again.
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
   // This console's own note of the origins that take the browser's
@@ -1131,6 +1133,7 @@ function ConsoleAppPage(props: ConsoleAppProps): React.JSX.Element {
       gateways={listing.gateways}
       states={gatewayStates}
       shownId={shown?.id ?? null}
+      focusOnSwitch={gatewayFocus}
       onShow={setShownId}
     />
   ) : null;
@@ -1373,9 +1376,9 @@ function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }: { s
   return (
     <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
       {strip}
-      <div className="console-sign-in" data-testid={testId} data-reason={reason} role="alert">
+      <main className="console-sign-in" data-testid={testId} data-reason={reason} aria-live="assertive" aria-atomic="true">
         {children}
-      </div>
+      </main>
     </div>
   );
 }
@@ -1385,9 +1388,10 @@ function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }: { s
 function ConsoleReachRefusedState({ gateway, strip, look, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; look: ConsolePageDisplay | null; onRetry: () => void }): React.JSX.Element {
   return (
     <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-reach-refused" reason="access_control_off">
+      <p className="console-sign-in__origin">{gateway.baseUrl}</p>
       <h1 className="console-sign-in__title">{gateway.name} does not answer this console</h1>
       <p className="console-sign-in__text">
-        Its access control is off, and a gateway answers another gateway&apos;s console only while its own access rules decide what each person sees. Nothing of {gateway.name} is shown here until its host switches access control on.
+        Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway.
       </p>
       <div className="console-sign-in__actions">
         <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
@@ -1403,12 +1407,12 @@ function ConsoleListedGatewayLoading({ strip, look }: { strip: React.ReactNode; 
   return (
     <div className="cc-theme-scope console-gateway-state" data-cc-theme={display.settings.theme} data-cc-variant={display.settings.variant}>
       {strip}
-      <div className="console-gateway-state__loading" data-testid="console-loading" aria-live="polite" aria-busy="true">
+      <main className="console-gateway-state__loading" data-testid="console-loading" aria-live="polite" aria-busy="true">
         <span className="msg__typing-dots" aria-hidden="true">
           <span /><span /><span />
         </span>
         <span>Loading console…</span>
-      </div>
+      </main>
     </div>
   );
 }
@@ -1421,13 +1425,14 @@ function ConsoleListedGatewayLoading({ strip, look }: { strip: React.ReactNode; 
 function ConsoleGatewayUnreadState({ gateway, strip, look, detail, onRetry }: { gateway: ListedGateway; strip: React.ReactNode; look: ConsolePageDisplay | null; detail: string; onRetry: () => void }): React.JSX.Element {
   return (
     <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-gateway-unread" reason="unread">
+      <p className="console-sign-in__origin">{gateway.baseUrl}</p>
       <h1 className="console-sign-in__title">{gateway.name} cannot be read from this console</h1>
       <p className="console-sign-in__text">
-        {gateway.name} gave this page no answer it may read. It may be unreachable, or it may be waiting for you to sign in there: a sign-in in front of a gateway does not always say so to another gateway&apos;s console. Open {gateway.name}, sign in if it asks, then come back to this tab.
+        The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here.
       </p>
       {detail ? <p className="console-sign-in__text console-gateway-state__detail" data-testid="console-gateway-unread-detail">{detail}</p> : null}
       <div className="console-sign-in__actions">
-        <a className="cc-btn cc-btn--primary" data-testid="console-gateway-open" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer">Open {gateway.name}</a>
+        <a className="cc-btn cc-btn--primary" data-testid="console-gateway-open" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer" aria-label={`Open gateway, ${gateway.name} (new tab)`}>Open gateway <KitGlyph name="open" /></a>
         <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
       </div>
     </ConsoleGatewayStateFrame>
@@ -1446,25 +1451,27 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }: { reason:
   if (gateway) {
     return (
       <ConsoleGatewayStateFrame strip={strip} look={look} testId="console-sign-in" reason={reason}>
+        <p className="console-sign-in__origin">{gateway.baseUrl}</p>
         <h1 className="console-sign-in__title">Sign in at {gateway.name}</h1>
         <p className="console-sign-in__text">
-          {gateway.name} is another gateway with its own sign-in, and it shows you what its own access rules give you. Sign in there, then come back to this tab.
+          This gateway manages its own access. Sign in there, then return to this tab.
         </p>
         <div className="console-sign-in__actions">
-          <a className="cc-btn cc-btn--primary" data-testid="console-gateway-sign-in" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer">Sign in at {gateway.name}</a>
+          <a className="cc-btn cc-btn--primary" data-testid="console-gateway-sign-in" href={listedGatewayConsoleUrl(gateway)} target="_blank" rel="noopener noreferrer" aria-label={`Sign in at ${gateway.name} (new tab)`}>Sign in <KitGlyph name="open" /></a>
           <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
         </div>
       </ConsoleGatewayStateFrame>
     );
   }
   return (
-    <div
+    <main
       className="cc-theme-scope console-sign-in"
       data-cc-theme={display.settings.theme}
       data-cc-variant={display.settings.variant}
       data-testid="console-sign-in"
       data-reason={reason}
-      role="alert"
+      aria-live="assertive"
+      aria-atomic="true"
     >
       <h1 className="console-sign-in__title">{reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended"}</h1>
       <p className="console-sign-in__text">
@@ -1476,7 +1483,7 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }: { reason:
         <button type="button" className="cc-btn cc-btn--primary" onClick={() => window.location.reload()}>Sign in</button>
         <button type="button" className="cc-btn" onClick={onRetry}>Try again</button>
       </div>
-    </div>
+    </main>
   );
 }
 

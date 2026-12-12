@@ -35,8 +35,11 @@ describe("VirtualRows", () => {
     expect(scrollRef.current.scrollTop).toBe(90);
     // Same count and total height, different offsets.
     view.rerender(rows([60, 100, 40]));
-    apiRef.current!.scrollToIndex(1, "center");
+    // Keep the jump centered through remeasurement, until a manual scroll.
     expect(scrollRef.current.scrollTop).toBe(110);
+    fireEvent.scroll(scrollRef.current, { target: { scrollTop: 40 } });
+    view.rerender(rows([80, 80, 40]));
+    expect(scrollRef.current.scrollTop).toBe(40);
     apiRef.current!.scrollToIndex(99);
     expect(scrollRef.current.scrollTop).toBe(260);
   });

@@ -1034,10 +1034,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   is not read), the gateway's
   gating does not see its tool calls, the Console neither shows that it is
   placed nor delivers a person's message to it (the send is refused) nor
-  loads its earlier conversation, a Console with sign-in gives its frames
-  to an administrator only, a placed agent and a local agent that are wired
-  to each other cannot message each other (the wiring succeeds and shows as
-  wired), and it cannot use the announcement tools.
+  loads its earlier conversation, a placed agent and a local agent that are
+  wired to each other cannot message each other (the wiring succeeds and
+  shows as wired), and it cannot use the announcement tools.
+- The Console serves the frames of an agent placed on a member host to the
+  people who may view that agent. No earlier gateway placed an agent (the
+  entry above), so in a released build this concerned a Rust host that placed
+  agents on a member host itself. The Console keeps each frame of an agent
+  with the agent's own attributes (its role, its labels, who spawned it, the
+  person it is private to) and decides by them who is served the frame; a
+  frame kept without them is served to an administrator only on a Console with
+  sign-in, whatever the access configuration says. It found the agent a frame
+  belongs to by the session the frame names, and read each agent's session
+  from the mob roster's member entry alone, which holds none for an agent
+  whose session lives on another host (the guard of the entry above read the
+  same entry). So every frame of a placed agent was kept without the agent's
+  attributes, and on a Console with sign-in only an administrator was served a
+  placed agent's conversation: no other person who may view the agent, also
+  with access control off, and not the person the agent is private to. The
+  Console now reads the session the mob binds an agent to where the agent's
+  roster entry names none, and compares it with the session the frame names,
+  as it compares a local agent's: a placed agent's frames are kept with its
+  attributes, as the controlling host's own roster holds them, and are served
+  to exactly the people who may view that agent. The host's visibility policy,
+  and the rule that a council participant's frames are served on no policy,
+  are asked about a placed agent's frames as about a local agent's. A frame
+  that names another session, such as the session of an earlier agent of the
+  same name, is still never kept as the agent's that holds the name now, and a
+  local agent's session is read from its roster entry as before. A frame of a
+  placed agent that was stored without the agent's attributes (by a Rust host
+  that placed agents itself, or by a build of this release made before this
+  change) stays as it was stored: it is served to an administrator, and on a
+  Console without sign-in to its operator, as before. Held by rows of the
+  Console's own suite and two rows of the Python SDK's member host suite,
+  against a real gateway and a real `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime

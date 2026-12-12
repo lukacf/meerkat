@@ -1015,7 +1015,10 @@ async fn member_provenance_for_identity(
         let Some(record) = identity_record_for_resolved_member(&resolved).await else {
             continue;
         };
-        if record.identity == identity && record.session_id.as_deref() == Some(session_id) {
+        if record.identity != identity {
+            continue;
+        }
+        if let Some(record) = record_of_session_member(&resolved, record, session_id).await {
             return Some(Box::pin(capture_member_provenance(inner, &resolved, &record)).await);
         }
     }
@@ -1025,6 +1028,69 @@ async fn member_provenance_for_identity(
     // A missing live member still needs its durable policy witness. Cache only
     // a verified log prefix, never the absence of the member itself.
     recover_member_provenance(inner, entry, identity, Some(session_id), key).await
+}
+
+/// `record` as the record of the member of the session `session_id`, when
+/// `resolved` is that member ([`record_as_member_of_session`]); `None` when
+/// it is not.
+///
+/// The session MobMachine binds the member to is read only for a member
+/// whose roster row names no session: every other member is told by its row
+/// alone. The read is a projection of the published machine state and never
+/// enters the mob actor's queue.
+async fn record_of_session_member(
+    resolved: &ResolvedConsoleMember,
+    record: ConsoleIdentityRecord,
+    session_id: &str,
+) -> Option<ConsoleIdentityRecord> {
+    let bound_session = match record.session_id {
+        Some(_) => None,
+        None => resolved
+            .handle
+            .resolve_bridge_session_id(&resolved.member.agent_identity)
+            .await
+            .map(|session| session.to_string()),
+    };
+    record_as_member_of_session(record, bound_session.as_deref(), session_id)
+}
+
+/// `record` as the record of the member of the session `session_id`: the
+/// record of a member that runs on that session, handed back naming it;
+/// `None` for a member that runs on another session or on none.
+///
+/// Two facts say which session a member's incarnation runs on. The roster
+/// row names it for a member whose session lives on this host
+/// (`record.session_id`). A member the mob placed on another host has its
+/// session there, so its row names none, and MobMachine alone holds the
+/// session it bound the member to (`bound_session`), the session the
+/// member's events name (the guard of an identity control call reads the
+/// same two facts for the same reason, in `identity_control_target.rs`).
+///
+/// The row is asked first, and alone where it names a session: a release
+/// during a retirement empties MobMachine's binding and leaves the row's,
+/// and a record that names a retiring member's session is still that
+/// member's. The session is compared in both cases: no member is the member
+/// of a session by its name, so a record of an earlier holder of the name,
+/// which names that holder's session, is never this member's.
+///
+/// A witness is kept and found again by the session its record names
+/// ([`retain_member_provenance_with_lineage`], [`recover_member_provenance`]),
+/// so the record handed back names `session_id` also where the row named
+/// none.
+fn record_as_member_of_session(
+    mut record: ConsoleIdentityRecord,
+    bound_session: Option<&str>,
+    session_id: &str,
+) -> Option<ConsoleIdentityRecord> {
+    let runs_on = match record.session_id.as_deref() {
+        Some(row_session) => row_session == session_id,
+        None => bound_session == Some(session_id),
+    };
+    if !runs_on {
+        return None;
+    }
+    record.session_id = Some(session_id.to_string());
+    Some(record)
 }
 
 /// The witness of the member a console send is addressed to, for a send to a

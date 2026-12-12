@@ -222,3 +222,105 @@ fn skills_crate_registers_skills_capability_for_composed_runtime() {
         CapabilityStatus::DisabledByPolicy { .. }
     ));
 }
+
+/// The built-in tool families a skill text can name beside WorkGraph's own.
+const OTHER_TOOL_FAMILIES: [&str; 10] = [
+    "shell",
+    "tasks",
+    "utility",
+    "comms",
+    "skills",
+    "web_search",
+    "brain_swap",
+    "image_generation",
+    "memory",
+    "schedule",
+];
+
+/// The WorkGraph workflow is given to a member that holds a WorkGraph tool,
+/// whatever else it holds, so a tool of another family may be named there
+/// only under a condition. The text is held against every other family's own
+/// name list: a name of one of them, or a pattern over them such as
+/// `task_*`, must stand in a rule that begins with the condition.
+#[tokio::test]
+async fn the_workgraph_workflow_names_another_familys_tools_only_under_a_condition() {
+    let _ = std::any::TypeId::of::<meerkat::WorkGraphService>();
+    let body = EmbeddedSkillSource::new()
+        .load(&builtin_skill_key("workgraph-workflow"))
+        .await
+        .expect("workgraph-workflow should load from the builtin source")
+        .body;
+
+    let other_tools: Vec<&str> = OTHER_TOOL_FAMILIES
+        .iter()
+        .flat_map(|family| {
+            meerkat::tool_family_names(family).expect("every listed name is a built-in tool family")
+        })
+        .collect();
+    let names_another_family = |word: &str| match word.strip_suffix('*') {
+        Some(prefix) => {
+            !prefix.is_empty() && other_tools.iter().any(|tool| tool.starts_with(prefix))
+        }
+        None => other_tools.contains(&word),
+    };
+
+    let mut found = Vec::new();
+    // One rule of the text: a list item, or what stands before the first.
+    for rule in body.split("\n- ") {
+        let named: Vec<&str> = rule
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|&word| names_another_family(word))
+            .collect();
+        if named.is_empty() {
+            continue;
+        }
+        let rule_text = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            rule_text.starts_with("If your tools include"),
+            "workgraph-workflow names {named:?}, tools of another family, in a rule that \
+             states no condition: {rule_text}"
+        );
+        found.extend(named);
+    }
+    assert_eq!(
+        found,
+        ["task_*"],
+        "the other families' tools workgraph-workflow names"
+    );
+}
+
+/// The stock texts that name comms tools tell a session one and the same
+/// thing about a tool its list does not show and a call its policy refuses.
+/// Each owning crate holds its own text to the sentence; this row holds the
+/// texts to each other.
+#[cfg(feature = "comms")]
+#[tokio::test]
+async fn the_texts_that_name_comms_tools_share_one_rule_for_a_missing_tool() {
+    const RULE: &str = "A tool named here that your tool list does not show is not available \
+         to you: do not call it. A call your policy refuses stays refused: do not retry it; \
+         say in your reply what you could not do.";
+    let _ = meerkat::SESSION_VERSION;
+
+    let mob_communication = EmbeddedSkillSource::new()
+        .load(&builtin_skill_key("mob-communication"))
+        .await
+        .expect("mob-communication should load from the builtin source")
+        .body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        mob_communication.matches(RULE).count(),
+        1,
+        "mob-communication states the rule once"
+    );
+    assert_eq!(
+        meerkat::CommsToolSurface::usage_instructions()
+            .matches(RULE)
+            .count(),
+        1,
+        "the comms tool usage text states the rule once"
+    );
+}

@@ -687,4 +687,51 @@ mod workgraph_workflow_skill_tests {
             "skill must say how a blocked item is closed"
         );
     }
+
+    /// The words the skill puts in backticks, in the order it uses them.
+    fn backticked() -> Vec<&'static str> {
+        SKILL_BODY.split('`').skip(1).step_by(2).collect()
+    }
+
+    #[test]
+    fn skill_names_only_workgraph_tools_this_crate_provides() {
+        // The text held against the crate's own name lists: a tool that was
+        // renamed, or a `workgraph_` name no list holds, fails here and not
+        // in a member's turn.
+        let provided: std::collections::BTreeSet<&str> = crate::workgraph_tool_names()
+            .into_iter()
+            .chain(crate::workgraph_hosted_tool_names())
+            .collect();
+        let named: std::collections::BTreeSet<&str> = backticked()
+            .into_iter()
+            .filter(|word| word.starts_with("workgraph_"))
+            .collect();
+        assert!(
+            named.contains("workgraph_claim"),
+            "the skill names WorkGraph tools in backticks: {named:?}"
+        );
+        let unknown: Vec<&str> = named.difference(&provided).copied().collect();
+        assert!(
+            unknown.is_empty(),
+            "the skill names WorkGraph tools this crate does not provide: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn skill_names_the_builtin_task_tools_only_for_a_session_that_has_them() {
+        // A member that holds WorkGraph tools is given this skill whatever
+        // its builtin tools are, and never the task workflow: the one
+        // sentence about the task tools must hold for a member without them.
+        let text = skill_text();
+        assert!(
+            text.contains(
+                "If your tools include the builtin `task_*` tools, use them for private, local, lightweight scratch tracking."
+            ),
+            "skill must name the builtin task tools under a condition"
+        );
+        assert!(
+            !text.contains("Use builtin `task_*` tools"),
+            "skill must not tell every reader to use the builtin task tools"
+        );
+    }
 }

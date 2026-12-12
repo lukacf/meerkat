@@ -1034,7 +1034,7 @@ them.
   tools of other families only for a session that holds them. The skills
   `mob-communication`, `mob-communication-core` and `multi-agent-comms`
   and the usage text, which a system prompt gains wherever the comms tools
-  are composed, each gain the same two sentences: "A tool named here that
+  are composed, each hold the same two sentences: "A tool named here that
   your tool list does not show is not available to you: do not call it. A
   call your policy refuses stays refused: do not retry it; say in your
   reply what you could not do." Each of them names comms tools, and a

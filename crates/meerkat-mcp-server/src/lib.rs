@@ -8424,6 +8424,223 @@ credential_account = "github_copilot"
         assert_eq!(unnamed.auth_binding, None);
     }
 
+    /// A fresh run on a server in the realm `team`, whose only OpenAI binding
+    /// is a GitHub Copilot route while the reserved `global` realm holds no
+    /// route, that names no model, no provider and no auth binding records
+    /// the Copilot route's default, the model a run that names that route
+    /// takes: the run handler resolves the model in the server's realm. The
+    /// realm's own document holds the route, so the handler loads it itself.
+    /// The test model client stands in for the route's client, and the
+    /// route's credential source names a variable no machine sets, so the
+    /// row reaches no provider whatever the process environment holds.
+    #[tokio::test]
+    async fn a_fresh_run_that_names_no_model_records_the_default_of_the_server_realm_route() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let realms = temp.path().join("realms");
+        let team_doc = meerkat_store::realm_paths_in(&realms, "team").config_path;
+        let team_text = r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "MEERKAT_ROW_ABSENT_COPILOT_TOKEN" }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#;
+        std::fs::create_dir_all(team_doc.parent().expect("realm dir")).expect("realm dir");
+        std::fs::write(&team_doc, team_text).expect("realm document");
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "team".into(),
+        };
+        bootstrap.realm.state_root = Some(realms);
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+        // The model client claims the provider of the realm's route: a build
+        // takes no client of another provider for the model it resolves.
+        let state = MeerkatMcpState::new_with_bootstrap_options_and_llm(
+            bootstrap,
+            false,
+            Some(Arc::new(TestClient::for_provider(Provider::OpenAI))),
+            None,
+        )
+        .await
+        .expect("the team realm serves");
+        assert_eq!(state.realm_id.as_str(), "team");
+
+        let input: MeerkatRunInput = serde_json::from_value(json!({
+            "prompt": "Hello"
+        }))
+        .expect("run input");
+        let session_id = session_id_of(
+            Box::pin(handle_meerkat_run(&state, input, None, None))
+                .await
+                .expect("the fresh run completes"),
+        );
+        let saved = load_saved_session(&state, &session_id).await;
+        let recorded = saved
+            .session_metadata()
+            .expect("the session records its settings");
+        assert_eq!(
+            recorded.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            ),
+            "a run that names no model records the default of the route its realm serves"
+        );
+
+        // The model a run that names the realm's route takes, resolved over
+        // the configuration the handler loads.
+        let head = state
+            .config_runtime
+            .get()
+            .await
+            .expect("the realm's own document")
+            .config;
+        let source = Arc::clone(&state.realm_config_source);
+        let config = meerkat_core::EffectiveConfigReader::new(source)
+            .effective_config_over_head(&state.realm_id, head)
+            .await
+            .expect("the realm's chain composes");
+        let named = resolve_mcp_create_session_model_for_state(
+            &state,
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: state.realm_id.clone(),
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+        )
+        .expect("a run that names the route resolves");
+        assert_eq!(recorded.model, named.model);
+    }
+
+    /// No production source of this crate resolves a session's model outside
+    /// the realm the server builds its sessions in. None calls the facade's
+    /// realm-less resolver, which reads the routes of the reserved `global`
+    /// realm. The realm-taking resolver is called in one place only, the
+    /// wrapper `resolve_mcp_create_session_model`. The wrapper is called
+    /// once, by the realm helper `resolve_mcp_create_session_model_for_state`,
+    /// which hands it the server's realm, and the helper is called once, by
+    /// the run handler. Test files (`tests.rs`, `*_tests.rs`) and test
+    /// directories (`tests`, `*_tests`) are not read. Of every other file
+    /// only the production text is counted: the text before its first line
+    /// that starts with `mod ` and ends with `tests {`, where its inline
+    /// test module begins.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_mcp_server_realm() {
+        /// The production text of a source file: the text before its first
+        /// line that starts with `mod ` and ends with `tests {`, or the
+        /// whole text of a file that holds no such line.
+        fn production_text(text: &str) -> &str {
+            let mut read = 0;
+            for line in text.split_inclusive('\n') {
+                let content = line.trim_end();
+                if content.starts_with("mod ") && content.ends_with("tests {") {
+                    return &text[..read];
+                }
+                read += line.len();
+            }
+            text
+        }
+
+        /// The occurrences of each needle in the production text of every
+        /// source file under `directory` that holds one, by file.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String],
+            found: &mut Vec<(String, Vec<usize>)>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let production = production_text(&text);
+                let counts: Vec<usize> = needles
+                    .iter()
+                    .map(|needle| production.matches(needle.as_str()).count())
+                    .collect();
+                if counts.iter().any(|count| *count > 0) {
+                    found.push((path.display().to_string(), counts));
+                }
+            }
+        }
+
+        /// The occurrences of the needle at `needle`, over every file.
+        fn total(found: &[(String, Vec<usize>)], needle: usize) -> usize {
+            found.iter().map(|(_, counts)| counts[needle]).sum()
+        }
+
+        // Each needle is spelled in parts, so that the text of this row
+        // holds no resolver call.
+        let facade = "resolve_create_session_model";
+        let wrapper = "resolve_mcp_create_session_model";
+        let helper = [wrapper, "_for_state"].concat();
+        let server_realm_call = "(config, model, provider, auth_binding, Some(&state.realm_id))";
+        let needles = [
+            [facade, "("].concat(),
+            [facade, "_in_realm", "("].concat(),
+            [wrapper, "("].concat(),
+            ["fn ", wrapper, "("].concat(),
+            [wrapper, server_realm_call].concat(),
+            [helper.as_str(), "("].concat(),
+            ["fn ", helper.as_str(), "("].concat(),
+        ];
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        // A call of a function is an occurrence of its name before `(` that
+        // is not its definition.
+        let counted = [
+            (
+                "calls of the facade's realm-less resolver",
+                total(&found, 0),
+            ),
+            (
+                "calls of the facade's realm-taking resolver",
+                total(&found, 1),
+            ),
+            ("calls of the wrapper", total(&found, 2) - total(&found, 3)),
+            (
+                "calls of the wrapper with the server's realm",
+                total(&found, 4),
+            ),
+            (
+                "calls of the realm helper",
+                total(&found, 5) - total(&found, 6),
+            ),
+        ];
+        let rule = format!(
+            "a session's model is resolved through this crate's realm helper, which hands the \
+             facade the realm the session is built in; a new call site goes through the helper, \
+             and then the expected count in this row moves. Counted in production text: \
+             {counted:?}. Sources that hold a resolver call, as (file, occurrences of each of \
+             {needles:?}): {found:?}"
+        );
+        let calls = counted.map(|(_, count)| count);
+        assert_eq!(calls, [0, 1, 1, 1, 1], "{rule}");
+    }
+
     fn mcp_inherited_gemini_binding() -> (Config, meerkat_core::AuthBindingRef) {
         let mut config = Config::default();
         let mut global = meerkat_core::RealmConfigSection::default();

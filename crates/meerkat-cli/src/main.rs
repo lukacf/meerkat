@@ -30105,6 +30105,256 @@ mod tests {
         assert_eq!(unnamed.auth_binding, None);
     }
 
+    /// The run command resolves a fresh run's model in the realm its session
+    /// is stored and built in. Here the run's realm holds only a GitHub
+    /// Copilot OpenAI route, the reserved `global` realm holds no route, and
+    /// the run names no model, provider or auth binding: the model the run
+    /// command announces before it builds the session is the Copilot
+    /// route's default. The run is refused on its app context, which is not
+    /// JSON, before the command creates a session or builds a provider
+    /// client, so the row needs no credential; the route's token source
+    /// names a variable that no host sets.
+    #[cfg(all(feature = "copilot", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fresh_run_command_resolves_its_model_in_the_run_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut scope = test_scope(temp.path().join("state"), "team");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).expect("the project directory");
+        scope.context_root = Some(project);
+        // The realm's own configuration, where the run command loads it from.
+        let paths =
+            meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str());
+        std::fs::create_dir_all(&paths.root).expect("the realm's directory");
+        std::fs::write(
+            &paths.config_path,
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "MEERKAT_ROW_ABSENT_COPILOT_TOKEN" }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .expect("the realm's configuration");
+
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
+
+        // The command's credential-read bootstrap reads this empty store, not
+        // the host's.
+        let credentials = meerkat_providers::auth_store::ProviderAuthPersistence::new(
+            Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new()),
+            Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+        );
+        let run = Box::pin(handle_run_command(
+            "hello".to_string(),
+            // A fresh run that names no model and no provider.
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            CliOutputFormat::Text,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            // The app context the run is refused on: it is not JSON.
+            Some("not json".to_string()),
+            // No tool family.
+            Some(ToolPreset::None),
+            false,
+            false,
+            CliMcpAuthMode::Stored,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            // No comms.
+            true,
+            None,
+            Vec::new(),
+            StdinMode::Off,
+            LineFormat::Text,
+            // No auth binding.
+            None,
+            None,
+            &scope,
+            None,
+        ));
+        let run = TEST_CREDENTIAL_READ_PERSISTENCE.scope(credentials, run);
+        let refused = tokio::time::timeout(std::time::Duration::from_mins(1), run)
+            .await
+            .expect("the command returns")
+            .expect_err("a run whose app context is not JSON is refused")
+            .to_string();
+        assert!(
+            refused.starts_with("Invalid --app-context JSON"),
+            "the run is refused on its app context: {refused}"
+        );
+
+        let announced = format!(
+            "Using provider: {:?}, model: {}",
+            Provider::Openai,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.ends_with(announced.as_str())),
+            "the run command announces the model of its realm's route, `{announced}`: {captured}"
+        );
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm a fresh run builds in. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_cli_create_session_model`. The wrapper is called in one
+    /// place, `resolve_fresh_run_model`, which hands it the realm of the
+    /// run's storage scope, and that helper is called in one place, by the
+    /// run command. A file's production text is its text outside every
+    /// inline test module, which starts at a column 0 line that opens a
+    /// module below a `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute
+    /// and ends at the next line that is exactly `}`. Test files
+    /// (`tests.rs`, `*_tests.rs`) and test directories (`tests`, `*_tests`)
+    /// are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_run_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('{') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver, of the wrapper and of the helper.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 6],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    occurrences(4) - occurrences(5),
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_cli_create_session", "_model"].concat();
+        let helper = ["resolve_fresh_run", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            format!("{helper}("),
+            format!("fn {helper}("),
+        ];
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 1, 1],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, helper calls] \
+             by file: {found:?}. A fresh run's model is resolved through `{helper}`, which hands \
+             the facade the realm the run's session is built in. A new call site goes through \
+             that helper, and then the expected count in this row moves."
+        );
+    }
+
     /// The routes `rkat auth login copilot --non-interactive --from-env`
     /// writes, exactly as the auth guide documents them.
     #[cfg(feature = "copilot")]

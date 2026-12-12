@@ -205,14 +205,19 @@ credential_account = "github_copilot"
         assert_eq!(resolved.auth_binding, None);
     }
 
-    /// No production source of this crate calls the facade's realm-less
-    /// model resolver, which reads the routes of the reserved `global` realm:
-    /// every session model goes through [`resolve_session_model`] with the
-    /// realm the session builds in. Test files and test directories are not
-    /// read.
+    /// No production source of this crate resolves a session model outside
+    /// the realm the session builds in. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm, and
+    /// the realm-taking resolver is called in one place only,
+    /// [`resolve_session_model`], which hands it the session's realm. Test
+    /// files and test directories are not read.
     #[test]
     fn no_production_source_resolves_a_session_model_outside_its_realm() {
-        fn visit(directory: &std::path::Path, needle: &str, offenders: &mut Vec<String>) {
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 2],
+            found: &mut Vec<(String, usize, usize)>,
+        ) {
             for entry in std::fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path
@@ -222,33 +227,36 @@ credential_account = "github_copilot"
                     .to_owned();
                 if path.is_dir() {
                     if name != "tests" && !name.ends_with("_tests") {
-                        visit(&path, needle, offenders);
+                        visit(&path, needles, found);
                     }
                     continue;
                 }
                 if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
                     continue;
                 }
-                let calls = std::fs::read_to_string(&path)
-                    .unwrap()
-                    .matches(needle)
-                    .count();
-                if calls > 0 {
-                    offenders.push(format!("{}: {calls}", path.display()));
+                let text = std::fs::read_to_string(&path).unwrap();
+                let realm_less = text.matches(needles[0].as_str()).count();
+                let realm_taking = text.matches(needles[1].as_str()).count();
+                if realm_less + realm_taking > 0 {
+                    found.push((path.display().to_string(), realm_less, realm_taking));
                 }
             }
         }
-        // Spelled in two parts so that this file does not hold the call.
-        let needle = ["resolve_create_session_model", "("].concat();
-        let mut offenders = Vec::new();
-        visit(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &needle,
-            &mut offenders,
-        );
-        assert!(
-            offenders.is_empty(),
-            "these sources call the facade's realm-less model resolver: {offenders:?}"
+        // Each call is spelled in parts so that this file holds the
+        // realm-taking call once, in `resolve_session_model`, and the
+        // realm-less call nowhere.
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+        ];
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        assert_eq!(
+            found,
+            vec![(source.join("realm.rs").display().to_string(), 0, 1)],
+            "production sources that call a model resolver, as (file, realm-less calls, \
+             realm-taking calls): only realm.rs may, once, with the session's realm"
         );
     }
 }

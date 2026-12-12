@@ -15518,6 +15518,125 @@ credential_account = "github_copilot"
         assert_eq!(rebuilt, named.model);
     }
 
+    /// No production source of this crate resolves a session model outside
+    /// the realm the host serves. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_rest_create_session_model`. The wrapper is called in two
+    /// places, by the helper of the create path and by the helper of the
+    /// rebuild path, each on one line that ends with the host's realm. A
+    /// file's production text is its text outside every inline test module,
+    /// which starts at a column 0 line that opens a module below a
+    /// `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute and ends at the
+    /// next line that is exactly `}`. Test files (`tests.rs`, `*_tests.rs`)
+    /// and test directories (`tests`, `*_tests`) are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_host_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('{') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver and of the wrapper, and its lines
+        // that call the wrapper and end with the host's realm.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 5],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                let with_the_host_realm = text
+                    .lines()
+                    .filter(|line| line.contains(needles[2].as_str()))
+                    .filter(|line| line.ends_with(needles[4].as_str()))
+                    .count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    with_the_host_realm,
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_rest_create_session", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            ["Some(&state", ".realm))"].concat(),
+        ];
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 2, 2],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, wrapper calls \
+             on a line that ends with the host's realm] by file: {found:?}. A session's model \
+             is resolved through `resolve_rest_create_session_model_for_state` or \
+             `resolve_default_model`, which hand the facade the realm the host builds its \
+             sessions in. A new call site calls one of them. If it needs a wrapper call of its \
+             own, that call passes the host's realm on its line, and then the expected counts \
+             in this row move."
+        );
+    }
+
     /// One `POST` with a JSON body on `app`: the status and the JSON answer.
     async fn rest_post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
         use axum::body::Body;

@@ -4605,6 +4605,24 @@ pub(crate) mod tests {
         );
     }
 
+    /// A read-only member counts as a holder: read-only intent is decided per
+    /// call on each dispatcher's declaration, so a member whose WorkGraph
+    /// switch is on and whose profile is read-only is given the WorkGraph
+    /// texts, although every WorkGraph call that writes is refused. This
+    /// pins what such a member is given; it is a stated limit, not a cure.
+    #[tokio::test]
+    async fn test_a_read_only_member_is_given_the_workgraph_texts() {
+        let mut profile = lead_profile_with(true, false, Vec::new());
+        profile.tools.read_only = true;
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
     /// R7: an inherited tool filter is read too: an inherited allow list
     /// without a WorkGraph name gives the core text; with one WorkGraph name
     /// the full text and the WorkGraph workflow.

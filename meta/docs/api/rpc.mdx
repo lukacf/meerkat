@@ -2465,21 +2465,23 @@ Picks up added, removed, and modified identities and host `TopologyProvider`
 edges. It does not run `reconcile_edges`. Unavailable without an identity-first
 runtime.
 
-The call does not fail on one kind of unwire the mob refuses: that of an
-edge the topology no longer names, both of whose agents the gateway still
-serves, one of them placed on a member host. In this release the mob
-refuses that unwire for a wire between a placed agent and an agent of the
-gateway itself. The call's answer does not list it: the edge stays wired,
-the identities' outcomes stand, and the failed unwire is reported on the
-host's error hook (`reconcile_incomplete`, with the edge and the operation
-`unwire`) and in the gateway's log.
+In the default bootstrap mode (`eager_materialize`) the call does not fail
+on one kind of unwire the mob refuses: that of an edge the topology no
+longer names between an agent placed on a member host and an agent of the
+gateway itself, both still served. The call's answer does not list it: the
+edge stays wired, the identities' outcomes stand, and the failed unwire is
+reported on the host's error hook (`reconcile_incomplete`, with the edge
+and the operation `unwire`) and in the gateway's log.
 [`meta/reconcile_edges`](#meta/reconcile_edges) lists it. A gateway's start
 applies the roster the same way, so it comes up with such an edge still
 wired. Any other unwire the mob refuses still fails the call with an
 internal error (`-32603`), also when the same call meets one of the first
-kind: one between two local agents (a gateway does not start with it
-either), and one of an edge whose agent the roster has stopped listing. An
-unwire that does not answer within its bound fails the call as before.
+kind: one between two local agents or between two placed agents (a gateway
+does not start with either), and one of an edge whose agent the roster has
+stopped listing. An unwire that does not answer within its bound fails the
+call as before. Under `lazy_materialize` and `lazy_with_background_warm`
+the roster's pass logs any failed edge reconcile and goes on, as before,
+and reports nothing on the error hook.
 
 ### `meta/rediscover`
 
@@ -7915,8 +7917,8 @@ can: the "not yet" entries below are limits of this release, not the design.
   mob refuses that unwire,
   [`meta/reconcile_edges`](#meta/reconcile_edges) lists the edge in
   `failures` with `operation` `unwire`, and the roster's reconcile and a
-  gateway's start go on with the edge still wired and report the failed
-  unwire (see [`meta/reconcile_identity`](#meta/reconcile_identity)).
+  gateway's start go on with the edge still wired (what they report of it
+  is under [`meta/reconcile_identity`](#meta/reconcile_identity)).
 - **Not yet: the tools a build callback registers.** The tools a build
   callback registers (`callback/build_agent`, the SDKs' agent customizer)
   are served by the gateway's host process, and no tool of that process

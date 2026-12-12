@@ -620,11 +620,6 @@ pub(crate) struct RefusedPeerUnwire {
 }
 
 impl RefusedPeerUnwire {
-    /// Whether `identity` is an end of the edge.
-    pub(crate) fn touches(&self, identity: &AgentIdentity) -> bool {
-        &self.a == identity || &self.b == identity
-    }
-
     /// The refusal as an edge reconcile reports a failed operation: on its
     /// own edge, with the operation `unwire`. `None` for a pair that is no
     /// reportable edge.

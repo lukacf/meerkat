@@ -15,7 +15,7 @@ use super::bridge::{MemberRuntimeBinding, UnlistedIdentityAnswer};
 use super::contracts::{AgentCustomizer, TopologyProvider};
 use super::runtime::{
     EmbodimentOverrides, HostedIdentities, IdentityRuntime, IdentityRuntimeError,
-    first_refused_unwire_as_error,
+    durable_spec_is_hosted, first_refused_unwire_as_error,
 };
 use super::types::{
     AgentBuildDraft, AgentIdentity, DurableAgentSpec, IdentityRestoreProgress, ManagedPeerEdge,
@@ -524,28 +524,33 @@ pub(crate) async fn restore_roster(
     // refusals are typed outcomes already, but an invalid fleet projection
     // remains a pass failure rather than being attributed to any one
     // identity. One thing is not such a failure: an edge the topology no
-    // longer names that Core will not take away, between two identities the
-    // pass still serves (the roster's, or the ones served from their rows),
-    // one of them placed on a member host. It stays wired, the members'
-    // outcomes stand, and the refusal is reported as an incomplete edge
-    // reconcile is, so a host whose topology dropped such an edge still
+    // longer names that Core will not take away, between an identity placed
+    // on a member host and a local one, both still served by the pass (the
+    // roster's, or the ones served from their rows). It stays wired, the
+    // members' outcomes stand, and the refusal is reported as an incomplete
+    // edge reconcile is, so a host whose topology dropped such an edge still
     // starts. Every other refused unwire stays the pass's error, as it was:
-    // a wire between two local agents still delivers, and the pass does not
-    // go on with a path the topology took away; and an edge with an end the
-    // pass no longer serves belongs to a member it was to take away. The
-    // pass goes on only when every unwire Core refused in it is of the first
-    // kind; a pass that ends reports nothing, and its error is the first
-    // refused unwire that is not.
+    // a wire between two local agents, or between two placed ones, still
+    // delivers, and the pass does not go on with a path the topology took
+    // away; an end bound to an external runtime is no local agent; and an
+    // edge with an end the pass no longer serves belongs to a member it was
+    // to take away. The pass goes on only when every unwire Core refused in
+    // it is of the first kind; a pass that ends reports nothing, and its
+    // error is the first refused unwire that is not.
     runtime.set_desired_peer_edges(managed_edges.clone()).await;
     let refused_unwires = runtime
         .reconcile_managed_peer_edges_listing_refused(&managed_edges)
         .await?;
-    let served = || roster.iter().chain(also_served.iter());
     let (retained, ending): (Vec<_>, Vec<_>) = refused_unwires.into_iter().partition(|refused| {
-        let serves = |identity: &AgentIdentity| served().any(|spec| &spec.identity == identity);
-        serves(&refused.a)
-            && serves(&refused.b)
-            && served().any(|spec| spec.placement.is_some() && refused.touches(&spec.identity))
+        let (Some(a), Some(b)) = (
+            served_row(roster, also_served, &refused.a),
+            served_row(roster, also_served, &refused.b),
+        ) else {
+            return false;
+        };
+        let placed = |spec: &DurableAgentSpec| spec.placement.is_some();
+        let local = |spec: &DurableAgentSpec| !durable_spec_is_hosted(spec);
+        (placed(a) && local(b)) || (local(a) && placed(b))
     });
     first_refused_unwire_as_error(ending)?;
     runtime.report_refused_peer_unwires(&retained);
@@ -556,6 +561,20 @@ pub(crate) async fn restore_roster(
         unlisted: registered.unlisted,
         roster_listings_superseded: BTreeSet::new(),
     })
+}
+
+/// The row a roster pass serves `identity` from: the roster's, or the one of
+/// an identity served from its row. `None` for an identity the pass does not
+/// serve.
+fn served_row<'r>(
+    roster: &'r [DurableAgentSpec],
+    also_served: &'r [DurableAgentSpec],
+    identity: &AgentIdentity,
+) -> Option<&'r DurableAgentSpec> {
+    roster
+        .iter()
+        .chain(also_served.iter())
+        .find(|spec| &spec.identity == identity)
 }
 
 /// Register the roster and topology metadata, and make every identity a

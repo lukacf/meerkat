@@ -135,10 +135,27 @@ describe("Today v2", () => {
     const view = renderToday();
     expect(view.getByTestId("timeline-swimlanes")).toBeTruthy();
     expect(view.getByTestId("timeline-lane:identity:billing")).toBeTruthy();
-    expect(view.getByTestId("timeline-span:run-a").getAttribute("data-state")).toBe("done");
-    expect(view.getByTestId("timeline-span:run-b").getAttribute("data-state")).toBe("failed");
+    expect(view.getByTestId("timeline-span:run:identity:billing:run-a").getAttribute("data-state")).toBe("done");
+    expect(view.getByTestId("timeline-span:run:identity:shipping:run-b").getAttribute("data-state")).toBe("failed");
     // The failure lines up on the problems lane.
     expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
+  });
+
+  it("opens the right agent even when two lanes reuse a run ID, including a one-event turn", () => {
+    const shared = frames.map(item => item.runId === "run-b" ? { ...item, runId: "run-a" } : item);
+    const ledger = createActivityLedger({ notifyMs: 0 });
+    ledger.ingestMany(shared);
+    const view = render(
+      <ActivityLedgerProvider ledger={ledger}>
+        <TimelinePanel frames={[...shared].reverse()} />
+      </ActivityLedgerProvider>,
+    );
+    fireEvent.click(view.getByTestId("timeline-span:run:identity:shipping:run-a"));
+    const drawer = view.getByTestId("timeline-drawer");
+    expect(drawer.textContent).toContain("Shipping");
+    expect(drawer.textContent).toContain("Failed");
+    expect(drawer.textContent).toContain("The provider timed out.");
+    expect(drawer.textContent).not.toContain("Refund");
   });
 
   it("tells the day as rows, a turn as one, and filters to problems", () => {

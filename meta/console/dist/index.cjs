@@ -76233,15 +76233,27 @@ function eventRow(entry) {
   return { kind: "event", key: "event:".concat(entry.key), entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity };
 }
 function turnRow(actor, interactionId, entries) {
+  return entries.length === 1 ? eventRow(entries[0]) : turnDetails(actor, interactionId, entries);
+}
+function turnForSpan(entries, span2) {
+  const members = entries.filter((entry) => {
+    if (entry.actor !== span2.agent || !TURN_FAMILIES.has(entry.family)) return false;
+    if (span2.runId && entry.runId) return span2.runId === entry.runId;
+    return Boolean(span2.interactionId && span2.interactionId === entry.interactionId);
+  });
+  if (!members.length) return void 0;
+  const interactionId = span2.interactionId ?? members.find((entry) => entry.interactionId)?.interactionId;
+  return turnDetails(span2.agent, interactionId, members);
+}
+function turnDetails(actor, interactionId, entries) {
   const ordered = entries.slice().sort((a2, b2) => a2.atMs - b2.atMs);
-  if (ordered.length === 1) return eventRow(ordered[0]);
   const request = ordered.find((entry) => entry.frame.event === "user_input" || entry.frame.event === "interaction_started");
   const outcome = [...ordered].reverse().find((entry) => entry.span?.kind === "run" && entry.span.edge === "end");
   let severity = "info";
   for (const entry of ordered) severity = strongerSeverity(severity, entry.severity);
   return {
     kind: "turn",
-    key: "turn:".concat(actor, ":").concat(interactionId),
+    key: "turn:".concat(actor, ":").concat(interactionId ?? ordered[0].runId),
     actor,
     interactionId,
     entries: ordered,
@@ -76297,9 +76309,6 @@ function startOfLocalHour(atMs) {
   const hour = new Date(atMs);
   hour.setMinutes(0, 0, 0);
   return hour.getTime();
-}
-function buildStory(entries, options = {}) {
-  return groupStory(matchingEntries(entries, options));
 }
 function matchingEntries(entries, options) {
   const filter = options.filter ?? "all";
@@ -76454,8 +76463,8 @@ function clock2(atMs) {
   const date6 = new Date(atMs);
   return "".concat(String(date6.getHours()).padStart(2, "0"), ":").concat(String(date6.getMinutes()).padStart(2, "0"));
 }
-function ticksIn(times, start2, end) {
-  if (!times?.length) return [];
+function ticksIn(times, start2, end, previous3) {
+  if (!times?.length) return previous3?.length === 0 ? previous3 : [];
   let lo = 0;
   let hi = times.length;
   while (lo < hi) {
@@ -76465,12 +76474,38 @@ function ticksIn(times, start2, end) {
   }
   let until = lo;
   while (until < times.length && times[until] <= end) until++;
+  if (previous3 && previous3.length === until - lo) {
+    let i2 = 0;
+    while (i2 < previous3.length && previous3[i2] === times[lo + i2]) i2++;
+    if (i2 === previous3.length) return previous3;
+  }
   return times.slice(lo, until);
 }
-function buildLaneModel(input) {
-  const { window: window2, nameOf } = input;
-  const maxLanes = Math.max(1, input.maxLanes ?? 12);
-  const entries = input.entries.filter((entry) => inWindow(entry.atMs, window2));
+function createLaneProjection() {
+  let previous3;
+  let data;
+  let spans = /* @__PURE__ */ new Map();
+  return (input) => {
+    if (!previous3 || !data || previous3.entries !== input.entries || previous3.runs !== input.runs || previous3.tools !== input.tools || previous3.nameOf !== input.nameOf || previous3.isLive !== input.isLive || previous3.workingAgents !== input.workingAgents || previous3.window.start !== input.window.start || previous3.window.end !== input.window.end || previous3.page === void 0 !== (input.page === void 0) || previous3.pinned?.length !== input.pinned?.length || input.pinned?.some((id, i2) => previous3?.pinned?.[i2] !== id)) {
+      const current = /* @__PURE__ */ new Map();
+      data = laneData(input, spans, current);
+      spans = current;
+      previous3 = input;
+    }
+    return lanePage(data, input);
+  };
+}
+function laneData(input, previous3, current) {
+  const { window: window2 } = input;
+  const names = /* @__PURE__ */ new Map();
+  const nameOf = (agent) => {
+    let name2 = names.get(agent);
+    if (name2 === void 0) {
+      name2 = input.nameOf(agent);
+      names.set(agent, name2);
+    }
+    return name2;
+  };
   const runs = input.runs.filter((run) => {
     const start2 = run.startMs ?? run.endMs ?? 0;
     const end = run.endMs ?? Number.POSITIVE_INFINITY;
@@ -76480,7 +76515,14 @@ function buildLaneModel(input) {
   const bump = (agent, by = 1) => {
     if (agent) activity2.set(agent, (activity2.get(agent) ?? 0) + by);
   };
-  for (const entry of entries) bump(entry.actor);
+  const entries = [];
+  for (const entry of input.entries) {
+    if (!inWindow(entry.atMs, window2)) continue;
+    bump(entry.actor);
+    if (entry.family === "message" || entry.family === "approval" || entry.family === "lifecycle" || isProblem(entry)) {
+      entries.push(entry);
+    }
+  }
   for (const run of runs) bump(run.identity, 2);
   for (const agent of input.workingAgents ?? []) bump(agent, 0);
   const active = activity2.size;
@@ -76490,30 +76532,13 @@ function buildLaneModel(input) {
   if (input.page !== void 0 && pinned.size) {
     ranked.sort((a2, b2) => Number(pinned.has(b2)) - Number(pinned.has(a2)));
   }
-  const pages = ranked.length > maxLanes + 1 ? Math.ceil(ranked.length / maxLanes) : 1;
-  const page = Math.max(0, Math.min(input.page ?? 0, pages - 1));
-  const shown = pages === 1 ? ranked : ranked.slice(page * maxLanes, (page + 1) * maxLanes);
-  if (input.page === void 0) {
-    for (const agent of pinned) if (!shown.includes(agent)) shown.push(agent);
-  }
-  const working = ranked.reduce((count3, agent) => count3 + (input.isLive?.(agent) ? 1 : 0), 0);
-  const shownSet = new Set(shown);
-  const quieter = ranked.filter((agent) => !shownSet.has(agent));
-  const laneOf = (agent) => {
-    if (!agent) return null;
-    if (shownSet.has(agent)) return agent;
-    return activity2.has(agent) ? QUIETER_LANE : null;
-  };
-  const lanes = shown.map((agent) => ({
+  const lanes = ranked.map((agent) => ({
     id: agent,
     agent,
     label: nameOf(agent),
     ...input.isLive?.(agent) ? { live: true } : {}
   }));
-  if (quieter.length) {
-    const label2 = input.page === void 0 ? "+".concat(quieter.length, " quieter ").concat(quieter.length === 1 ? "agent" : "agents") : "+".concat(quieter.length, " ").concat(quieter.length === 1 ? "other" : "others");
-    lanes.push({ id: QUIETER_LANE, agent: null, label: label2, agents: quieter });
-  }
+  const working = lanes.reduce((count3, lane) => count3 + Number(Boolean(lane.live)), 0);
   const toolsByAgent = /* @__PURE__ */ new Map();
   for (const tool of input.tools) {
     const at = tool.startMs ?? tool.endMs;
@@ -76525,17 +76550,25 @@ function buildLaneModel(input) {
   for (const times of toolsByAgent.values()) times.sort((a2, b2) => a2 - b2);
   const spans = [];
   for (const run of runs) {
-    const lane = laneOf(run.identity);
+    const lane = run.identity;
     if (!lane) continue;
     const state = spanState(run);
     const start2 = Math.max(window2.start, run.startMs ?? run.endMs ?? window2.start);
     const end = run.endMs === void 0 ? void 0 : Math.min(window2.end, run.endMs);
     const until = end ?? window2.end;
-    const ticks = ticksIn(toolsByAgent.get(run.identity), start2, until);
+    const old = previous3?.get(run.key);
+    const held = old?.span;
+    const ticks = ticksIn(toolsByAgent.get(run.identity), start2, until, held?.ticks);
     const name2 = nameOf(run.identity);
+    if (old && held && held.agent === run.identity && old.name === name2 && old.rawStart === run.startMs && held.start === start2 && held.end === end && held.state === state && held.ticks === ticks && held.runId === run.runId && held.interactionId === run.interactionId) {
+      spans.push(held);
+      current?.set(run.key, old);
+      continue;
+    }
     const duration3 = end !== void 0 && run.startMs !== void 0 ? " \xB7 ".concat(Math.max(1, Math.round((end - run.startMs) / 1e3)), " s") : "";
-    spans.push({
-      id: run.runId || run.key,
+    const span2 = {
+      // A run ID alone can be reused by two different agents.
+      id: run.key,
       lane,
       agent: run.identity,
       start: start2,
@@ -76545,16 +76578,18 @@ function buildLaneModel(input) {
       ...run.runId ? { runId: run.runId } : {},
       ...run.interactionId ? { interactionId: run.interactionId } : {},
       label: "".concat(name2, "'s turn, ").concat(clock2(start2)).concat(end !== void 0 ? "-".concat(clock2(end)) : "").concat(duration3, ", ").concat(SPAN_WORDS[state]).concat(ticks.length ? ", ".concat(countWords(ticks.length, "tool call")) : "")
-    });
+    };
+    spans.push(span2);
+    current?.set(run.key, { name: name2, rawStart: run.startMs, span: span2 });
   }
   const links = [];
   const marks = [];
   const problems = [];
   for (const entry of entries) {
     if (entry.family === "message" && entry.actor && entry.target && !entry.refused) {
-      const from = laneOf(entry.actor);
-      const to = laneOf(entry.target);
-      if (from && to && entry.actor !== entry.target) {
+      const from = entry.actor;
+      const to = entry.target;
+      if (activity2.has(from) && activity2.has(to) && from !== to) {
         links.push({
           id: "link:".concat(entry.key),
           from,
@@ -76565,7 +76600,7 @@ function buildLaneModel(input) {
         });
       }
     }
-    const lane = laneOf(entry.actor);
+    const lane = entry.actor;
     if (lane && entry.family === "approval") {
       marks.push({ id: "mark:".concat(entry.key), lane, at: entry.atMs, shape: "hollow-diamond", tone: entry.tone === "crit" ? "crit" : entry.tone, label: "".concat(entry.title, ", ").concat(clock2(entry.atMs)), entryKey: entry.key });
     } else if (lane && entry.family === "lifecycle") {
@@ -76583,7 +76618,35 @@ function buildLaneModel(input) {
       });
     }
   }
-  return { lanes, spans, links, marks, problems, quieter, ranked, active, working, page, pages };
+  return { lanes, spans, links, marks, problems, ranked, active, working };
+}
+function lanePage(data, input) {
+  const { ranked } = data;
+  const maxLanes = Math.max(1, input.maxLanes ?? 12);
+  const pages = ranked.length > maxLanes + 1 ? Math.ceil(ranked.length / maxLanes) : 1;
+  if (pages === 1) return { ...data, page: 0, pages, quieter: [] };
+  const page = Math.max(0, Math.min(input.page ?? 0, pages - 1));
+  const lanes = data.lanes.slice(page * maxLanes, (page + 1) * maxLanes);
+  const shown = new Set(lanes.map((lane) => lane.id));
+  if (input.page === void 0) {
+    for (const agent of input.pinned ?? []) {
+      if (shown.has(agent)) continue;
+      const lane = data.lanes.find((candidate) => candidate.id === agent);
+      if (lane) {
+        shown.add(agent);
+        lanes.push(lane);
+      }
+    }
+  }
+  const quieter = ranked.filter((agent) => !shown.has(agent));
+  if (!quieter.length) return { ...data, lanes, page, pages, quieter };
+  const label2 = input.page === void 0 ? "+".concat(quieter.length, " quieter ").concat(quieter.length === 1 ? "agent" : "agents") : "+".concat(quieter.length, " ").concat(quieter.length === 1 ? "other" : "others");
+  lanes.push({ id: QUIETER_LANE, agent: null, label: label2, agents: quieter });
+  const laneOf = (agent) => shown.has(agent) ? agent : QUIETER_LANE;
+  const spans = data.spans.map((span2) => shown.has(span2.lane) ? span2 : { ...span2, lane: QUIETER_LANE });
+  const marks = data.marks.map((mark2) => shown.has(mark2.lane) ? mark2 : { ...mark2, lane: QUIETER_LANE });
+  const links = data.links.map((link3) => ({ ...link3, from: laneOf(link3.from), to: laneOf(link3.to) }));
+  return { ...data, lanes, spans, links, marks, quieter, page, pages };
 }
 
 // src/panels/activity/agent-picker.tsx
@@ -77107,7 +77170,7 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     const openRun = ledger.hasOpenRun(identity);
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
-  const [lanePage, setLanePage] = import_react73.default.useState(0);
+  const [lanePage2, setLanePage] = import_react73.default.useState(0);
   const [bodyHeight, setBodyHeight] = import_react73.default.useState(0);
   const [chartOpen, setChartOpen] = import_react73.default.useState(true);
   const chartId = import_react73.default.useId();
@@ -77137,8 +77200,9 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     const id = agent.identity || agent.member_id;
     return id && isAgentWorking(agent) ? [id] : [];
   }), [agents]);
+  const projectLanes = import_react73.default.useMemo(createLaneProjection, []);
   const lanes = import_react73.default.useMemo(
-    () => buildLaneModel({
+    () => projectLanes({
       entries,
       runs,
       tools,
@@ -77148,9 +77212,9 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
       workingAgents,
       pinned: located ? [located] : void 0,
       maxLanes: laneLimit,
-      page: lanePage
+      page: lanePage2
     }),
-    [entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage]
+    [projectLanes, entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage2]
   );
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
@@ -77268,13 +77332,10 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
       }
       return void 0;
     }
-    if (selection.kind === "span") {
-      const turn = buildStory(entries.filter((entry2) => entry2.actor === selection.agent && (!selection.interactionId || entry2.interactionId === selection.interactionId)), { nameOf }).flatMap((hour) => hour.rows).flatMap((row) => row.kind === "fold" ? row.rows : [row]).find((row) => row.kind === "turn" && (!selection.interactionId || row.interactionId === selection.interactionId));
-      return turn;
-    }
+    if (selection.kind === "span") return turnForSpan(entries, selection);
     const entry = allEntries.find((item) => item.key === selection.key);
     return entry ? { kind: "event", key: "event:".concat(entry.key), entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : void 0;
-  }, [selection, story, entries, allEntries, nameOf]);
+  }, [selection, story, entries, allEntries]);
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span2) => span2.id === selection.id) : void 0;
   const selectedLaneId = (() => {
     if (!selection) return null;
@@ -77715,8 +77776,8 @@ function TodayDrawer({
     const turn = row?.kind === "turn" ? row : void 0;
     const outcome = turn ? turnOutcomeWords(turn) : null;
     const status = span2 ? spanStateWords(span2.state) : turn?.outcome ? turn.outcome.severity === "crit" ? { word: "Failed", tone: "crit" } : { word: outcome?.text === "replied" ? "Finished" : outcome?.text ?? "Finished", tone: outcome?.tone ?? "ok" } : live ? { word: "Working", tone: "live" } : { word: "No reply yet", tone: "neutral" };
-    const start2 = turn?.startMs ?? span2?.start ?? 0;
-    const end = turn?.outcome?.atMs ?? span2?.end;
+    const start2 = span2?.start ?? turn?.startMs ?? 0;
+    const end = span2?.end ?? turn?.outcome?.atMs;
     const name2 = actor ? nameOf(actor) : "System";
     return /* @__PURE__ */ (0, import_jsx_runtime100.jsxs)(
       DetailDrawer,
@@ -112411,7 +112472,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b9e87a973248".trim() : "";
+  const named = true ? "28913dc136ae".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -2175,7 +2175,7 @@ async function runLargeColonyProof() {
     await id("timeline-lane:operator-519").filter({ hasText: "Transfer worker 519" }).waitFor();
     const number = id("timeline-lane:operator-519").locator(".cc-numbered-name > :last-child");
     assert.ok(await number.evaluate(span => span.getBoundingClientRect().right <= span.closest(".cc-lanes__label").getBoundingClientRect().right));
-    await id("timeline-span:run-518").waitFor();
+    await id("timeline-span:run:operator-519:run-518").waitFor();
     await history.filter({ hasText: "49/520" }).waitFor();
     const volume = page.locator(".cc-lanes__volume").first();
     await volume.hover();

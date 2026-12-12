@@ -10,6 +10,7 @@ import {
   STORY_FILTERS,
   buildStory,
   createActivityWindow,
+  createLaneProjection,
   createStoryProjection,
   entryPassesFilter,
   filterCounts,
@@ -18,6 +19,7 @@ import {
   todayBins,
   todayWindow,
   turnFacts,
+  turnForSpan,
   turnOutcomeWords,
   type StoryFold,
   type StoryTurn,
@@ -244,5 +246,54 @@ describe("Today's live story", () => {
       }
     }
     expect(first).toEqual(original);
+  });
+});
+
+describe("paging Today's lanes", () => {
+  it("keeps all folded work, reuses labels on page changes, and refreshes late ticks and revised runs", () => {
+    const project = createLaneProjection();
+    const frames = Array.from({ length: 10 }, (_, index) => turn("agent-" + index, "shared", 50, 20)).flat();
+    const ledger = createActivityLedger({ now: () => NOW, notifyMs: 0 });
+    ledger.ingestMany(frames);
+    let lookups = 0;
+    const input = {
+      entries: buildActivityEntries(frames), runs: ledger.runSpans(null), tools: ledger.toolSpans(null),
+      nameOf: (key: string) => { lookups++; return nameOf(key); }, maxLanes: 3, page: 0,
+      window: todayWindow("1h", NOW), pinned: ["agent-8"],
+    };
+    const first = project(input);
+    expect(new Set(first.spans.map(span => span.id)).size).toBe(10);
+    expect(first.spans.filter(span => span.lane === QUIETER_LANE)).toHaveLength(7);
+    expect(first.lanes[0].agent).toBe("agent-8");
+    const initialLookups = lookups;
+    const next = project({ ...input, page: 1, pinned: ["agent-8"] });
+    expect(lookups).toBe(initialLookups);
+    expect(next).toEqual(buildLaneModel({ ...input, page: 1 }));
+    const revised = {
+      ...input,
+      runs: input.runs.map(run => run.identity === "agent-8" ? { ...run, outcome: "failed" as const } : run),
+      tools: [{ identity: "agent-8", key: "t", startMs: NOW - 25 * 60_000 }],
+    };
+    const after = project(revised);
+    expect(after).toEqual(buildLaneModel(revised));
+    const pinned = after.spans.find(span => span.agent === "agent-8");
+    expect(pinned?.ticks).toHaveLength(1);
+    expect(pinned?.state).toBe("failed");
+    expect(first.spans.find(span => span.agent === "agent-8")?.ticks).toEqual([]);
+    const shrunk = { ...revised, nameOf: (id: string) => "Renamed " + id, window: todayWindow("1h", NOW - 30 * 60_000) };
+    expect(project(shrunk)).toEqual(buildLaneModel(shrunk));
+  });
+
+  it("matches an incomplete run by ID without attaching a different turn's request", () => {
+    const entries = buildActivityEntries([
+      ...turn("orders", "later", 15, 5),
+      frame("orders", "interaction_complete", 18, { result: "First result" }, { runId: "earlier" }),
+    ]);
+    const result = turnForSpan(entries, { agent: "orders", runId: "earlier" });
+    expect(result?.entries).toHaveLength(1);
+    expect(result?.outcome?.snippet).toBe("First result");
+    expect(result?.request).toBeUndefined();
+    expect(turnForSpan(entries, { agent: "orders", runId: "unknown" })).toBeUndefined();
+    expect(turnForSpan(entries, { agent: "orders" })).toBeUndefined();
   });
 });

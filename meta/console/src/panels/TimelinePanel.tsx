@@ -47,8 +47,7 @@ import {
 } from "./activity/activity-model";
 import {
   STORY_FILTERS,
-  buildLaneModel,
-  buildStory,
+  createLaneProjection,
   createActivityWindow,
   createStoryProjection,
   filterCounts,
@@ -57,6 +56,7 @@ import {
   todayBins,
   todayWindow,
   turnFacts,
+  turnForSpan,
   turnOutcomeWords,
   type StoryFilter,
   type StoryFold,
@@ -283,10 +283,11 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     const id = agent.identity || agent.member_id;
     return id && isAgentWorking(agent) ? [id] : [];
   }), [agents]);
+  const projectLanes = React.useMemo(createLaneProjection, []);
   const lanes = React.useMemo(
-    () => buildLaneModel({ entries, runs, tools, window: range, nameOf, isLive, workingAgents,
+    () => projectLanes({ entries, runs, tools, window: range, nameOf, isLive, workingAgents,
       pinned: located ? [located] : undefined, maxLanes: laneLimit, page: lanePage }),
-    [entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
+    [projectLanes, entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
   );
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
@@ -420,16 +421,10 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       }
       return undefined;
     }
-    if (selection.kind === "span") {
-      const turn = buildStory(entries.filter((entry) => entry.actor === selection.agent && (!selection.interactionId || entry.interactionId === selection.interactionId)), { nameOf })
-        .flatMap((hour) => hour.rows)
-        .flatMap((row) => (row.kind === "fold" ? row.rows : [row]))
-        .find((row) => row.kind === "turn" && (!selection.interactionId || row.interactionId === selection.interactionId));
-      return turn;
-    }
+    if (selection.kind === "span") return turnForSpan(entries, selection);
     const entry = allEntries.find(item => item.key === selection.key);
     return entry ? { kind: "event", key: `event:${entry.key}`, entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : undefined;
-  }, [selection, story, entries, allEntries, nameOf]);
+  }, [selection, story, entries, allEntries]);
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span) => span.id === selection.id) : undefined;
   // The lane mark of what the drawer shows: a span, or an event's mark.
   const selectedLaneId = (() => {
@@ -914,8 +909,8 @@ function TodayDrawer({
     const status = span ? spanStateWords(span.state) : turn?.outcome
       ? turn.outcome.severity === "crit" ? { word: "Failed", tone: "crit" as Tone } : { word: outcome?.text === "replied" ? "Finished" : outcome?.text ?? "Finished", tone: (outcome?.tone ?? "ok") as Tone }
       : live ? { word: "Working", tone: "live" as Tone } : { word: "No reply yet", tone: "neutral" as Tone };
-    const start = turn?.startMs ?? span?.start ?? 0;
-    const end = turn?.outcome?.atMs ?? span?.end;
+    const start = span?.start ?? turn?.startMs ?? 0;
+    const end = span?.end ?? turn?.outcome?.atMs;
     const name = actor ? nameOf(actor) : "System";
     return (
       <DetailDrawer

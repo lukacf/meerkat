@@ -57485,6 +57485,10 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
     }),
     [fitBounds, size.width, size.height, fitTop, fitPad, fitBottom]
   );
+  const { onFitScale } = props;
+  import_react54.default.useLayoutEffect(() => {
+    if (size.width > 0 && size.height > 0 && size.measured) onFitScale?.(whole.scale);
+  }, [onFitScale, whole.scale, size.width, size.height, size.measured]);
   const fitMinScale = limits.minScale;
   const fitAll = import_react54.default.useCallback(() => {
     if (size.width <= 0) return;
@@ -57832,9 +57836,15 @@ var GraphView = import_react54.default.forwardRef(function GraphView2(props, ref
       }
     }
     if (!Number.isFinite(x0) || size.width <= 0) return;
-    const target = fitViewport({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height, { minScale: ZOOM.min, maxScale: 1.6 }, { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad });
+    const target = fitViewport(
+      { x: x0, y: y0, w: x1 - x0, h: y1 - y0 },
+      size.width,
+      size.height,
+      { minScale: cards ? CARD_MIN_SCALE : ZOOM.min, maxScale: 1.6 },
+      { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad }
+    );
     setViewport(target, true);
-  }, [setViewport, size.width, size.height, fitBottom]);
+  }, [setViewport, size.width, size.height, fitBottom, cards]);
   import_react54.default.useImperativeHandle(ref, () => ({
     fit: doFit,
     fitAll,
@@ -97256,8 +97266,24 @@ function WorkGraphOverview({
     setPages((current) => ({ ...current, items: 0 }));
     setOpen(row.key);
   };
-  const groups = (list5, range) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "work-map__grid", children: list5.slice(range.start, range.end).map((row) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(GroupCard, { group: row, onOpen: () => enter(row) }, row.key)) });
-  const lanes = !map4.links.length && !map4.goals.length && by === "status";
+  const groups = (list5, range) => {
+    const preview2 = !map4.links.length && (list5.length <= 4 || !map4.goals.length && list5 === map4.status);
+    return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: preview2 ? "work-map__grid work-map__lanes" : "work-map__grid", children: list5.slice(range.start, range.end).map((row) => {
+      const header = /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(GroupCard, { group: row, onOpen: () => enter(row) }, row.key);
+      if (!preview2) return header;
+      const entries = row.type === "status" ? row.items : orderedGroupItems(row).filter((item) => !item.isGoal);
+      return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "work-map__lane", children: [
+        header,
+        entries.slice(0, 5).map(card),
+        entries.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length, " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
+          "Show all ",
+          row.items.length,
+          " ",
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "arrow-right" })
+        ] }) : null
+      ] }, row.key);
+    }) });
+  };
   return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
       "div",
@@ -97320,16 +97346,7 @@ function WorkGraphOverview({
               /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(SegmentedControl, { options: GROUP_OPTIONS, value: by, onChange: setBy, ariaLabel: "Group work by" }),
               other.controls
             ] }),
-            lanes ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "work-map__grid work-map__lanes", children: map4.status.map((row) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "work-map__lane", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(GroupCard, { group: row, onOpen: () => enter(row) }),
-              row.items.slice(0, 5).map(card),
-              row.items.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length, " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
-                "Show all ",
-                row.items.length,
-                " ",
-                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "arrow-right" })
-              ] }) : null
-            ] }, row.key)) }) : groups(map4[by], other)
+            groups(map4[by], other)
           ] }) : null
         ] })
       }
@@ -97845,11 +97862,14 @@ var NO_EVENTS = [];
 var NO_HANDLERS = {};
 var NO_RELATIONS = [];
 var WORKGRAPH_OVERVIEW_SCALE = 0.6;
+var READABLE_FIT_SCALE = 0.8;
+var SMALL_GRAPH = 8;
 function WorkGraphZoomBar({
   graphRef,
   listen,
   notDrawn,
   onOverview,
+  onFit,
   inFocus,
   onShowOutline,
   crossFrameHidden
@@ -97897,11 +97917,11 @@ function WorkGraphZoomBar({
         IconButton,
         {
           label: "Fit the whole picture",
-          title: onOverview ? "Fit as an overview" : "Show the whole picture",
+          title: onOverview ? "Fit the graph or show its overview" : "Fit the graph",
           glyph: "fit",
           size: "sm",
           "data-testid": "workgraph-graph-fit",
-          onClick: onOverview ?? (() => graphRef.current?.fitAll())
+          onClick: onFit
         }
       )
     ] }),
@@ -98024,18 +98044,29 @@ function WorkGraphGraphView({
   const model = givenModel ?? builtModel;
   const doneBy = import_react111.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
   const minute = Math.floor(now3 / 6e4);
-  const [cards, setCards] = import_react111.default.useState(Boolean(selectedId || focusId));
+  const [cards, setCards] = import_react111.default.useState(selectedId || focusId ? true : null);
   const returnTarget = import_react111.default.useRef(null);
-  const canGroup = visible && visible.size > WORKGRAPH_OVERVIEW_THRESHOLD;
-  const keepOverview = canGroup && !cards && !revealRequest;
+  const canGroup = visible && visible.size > SMALL_GRAPH;
+  const key = filterKey ?? "";
+  const measured2 = import_react111.default.useRef(null);
+  const [tooLarge, setTooLarge] = import_react111.default.useState(null);
+  const fitScale = import_react111.default.useRef(1);
+  const onFitScale = import_react111.default.useCallback((scale) => {
+    fitScale.current = scale;
+    if (!canGroup || cards !== null || focusId || measured2.current === key) return;
+    measured2.current = key;
+    setTooLarge(!selectedId && scale < READABLE_FIT_SCALE ? key : null);
+  }, [canGroup, cards, focusId, key, selectedId]);
+  const autoGroup = visible && (visible.size > WORKGRAPH_OVERVIEW_THRESHOLD || tooLarge === key);
+  const keepOverview = canGroup && !revealRequest && (cards === null ? autoGroup : !cards);
   const overview = keepOverview && !focusId;
   const [detailCards, setDetailCards] = import_react111.default.useState(false);
   const [detailReveal, setDetailReveal] = import_react111.default.useState(null);
   const detailTarget = import_react111.default.useRef(null);
   const dependencies = import_react111.default.useMemo(() => {
-    if (!focusId || model.items.size <= 8) return null;
+    if (!focusId || model.items.size <= 4) return null;
     const scope = workGraphDependencies(model, focusId);
-    if (!scope || scope.items.length <= 8) return null;
+    if (!scope || scope.items.length <= 4) return null;
     const links = scope.links.filter((link3) => !hiddenRelations.includes(link3.relation));
     if (!links.some((link3) => link3.from === focusId || link3.to === focusId)) return null;
     return { ...scope, links };
@@ -98110,7 +98141,17 @@ function WorkGraphGraphView({
     if (scaleFrame.current && typeof cancelAnimationFrame === "function") cancelAnimationFrame(scaleFrame.current);
   }, []);
   const selection = import_react111.default.useMemo(() => selectedId ? [selectedId] : [], [selectedId]);
-  const pendingReveal = import_react111.default.useRef(null);
+  const pendingReveal = import_react111.default.useRef(selectedId ?? null);
+  const canReturn = dependencies || canGroup && !focusId && !revealRequest;
+  const fitCards = (target) => {
+    const view = graphRef.current;
+    if (!view) return;
+    if (!visible || fitScale.current >= READABLE_FIT_SCALE) view.fitAll();
+    else {
+      view.fit();
+      if (target) view.reveal(target);
+    }
+  };
   const focusKey = graph.focus?.id ?? null;
   const previousFilter = import_react111.default.useRef(filterKey);
   import_react111.default.useLayoutEffect(() => {
@@ -98142,7 +98183,7 @@ function WorkGraphGraphView({
       return void 0;
     }
     const show = () => {
-      graphRef.current?.fitAll();
+      fitCards(focusKey);
       if (focusLost()) graphRef.current?.focusNode(focusKey);
     };
     show();
@@ -98326,6 +98367,7 @@ function WorkGraphGraphView({
           wheelZoom: "scroll",
           hiddenRelations,
           onViewportChange,
+          onFitScale,
           renderer: "svg",
           labels: "all",
           ariaLabel,
@@ -98358,7 +98400,11 @@ function WorkGraphGraphView({
           listen: listenToScale,
           notDrawn: graph.notDrawn,
           inFocus: !!dependencies,
-          onOverview: dependencies || canGroup && !focusId && !revealRequest ? () => switchView(false) : void 0,
+          onOverview: canReturn ? () => switchView(false) : void 0,
+          onFit: () => {
+            if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
+            else fitCards(focusKey ?? selectedId ?? null);
+          },
           onShowOutline,
           crossFrameHidden: graph.crossFrameHidden
         }
@@ -111038,7 +111084,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "d03b89e449fc".trim() : "";
+  const named = true ? "df407919799a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

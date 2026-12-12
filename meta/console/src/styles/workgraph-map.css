@@ -59,6 +59,10 @@
 }
 .work-map__lanes { align-items: start; }
 .work-map__lane { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.work-map__lane:only-child {
+  grid-template-columns: repeat(auto-fit, minmax(min(286px, 100%), 1fr));
+}
+.work-map__lane:only-child > :is(.work-map__group, .cc-btn) { grid-column: 1 / -1; }
 .work-map__lane .work-map__group {
   padding-block: 6px;
   background: var(--_cc-surface-soft);

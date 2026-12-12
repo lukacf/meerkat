@@ -167,16 +167,31 @@ export function WorkGraphOverview({
     setPages(current => ({ ...current, items: 0 }));
     setOpen(row.key);
   };
-  const groups = (list: WorkGroup[], range: { start: number; end: number }) => (
-    <div className="work-map__grid">
-      {list.slice(range.start, range.end).map(row => (
-        <GroupCard key={row.key} group={row} onOpen={() => enter(row)} />
-      ))}
-    </div>
-  );
-  // If nothing has been linked or grouped into goals yet, give each status
-  // a lane with real, actionable work straight away.
-  const lanes = !map.links.length && !map.goals.length && by === "status";
+  const groups = (list: WorkGroup[], range: { start: number; end: number }) => {
+    // When just one or two groups fill the entire map, put actionable work
+    // under their headers. Keep previews bounded even for a single huge goal.
+    const preview = !map.links.length && (list.length <= 4 || (!map.goals.length && list === map.status));
+    return (
+      <div className={preview ? "work-map__grid work-map__lanes" : "work-map__grid"}>
+        {list.slice(range.start, range.end).map(row => {
+          const header = <GroupCard key={row.key} group={row} onOpen={() => enter(row)} />;
+          if (!preview) return header;
+          const entries = row.type === "status" ? row.items : orderedGroupItems(row).filter(item => !item.isGoal);
+          return (
+            <div key={row.key} className="work-map__lane">
+              {header}
+              {entries.slice(0, 5).map(card)}
+              {entries.length > 5 ? (
+                <Button size="sm" variant="ghost" aria-label={`Show all ${row.items.length} · ${row.name}`} onClick={() => enter(row)}>
+                  Show all {row.items.length} <KitGlyph name="arrow-right" />
+                </Button>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -223,21 +238,7 @@ export function WorkGraphOverview({
                   <SegmentedControl options={GROUP_OPTIONS} value={by} onChange={setBy} ariaLabel="Group work by" />
                   {other.controls}
                 </div>
-                {lanes ? (
-                  <div className="work-map__grid work-map__lanes">
-                    {map.status.map(row => (
-                      <div key={row.key} className="work-map__lane">
-                        <GroupCard group={row} onOpen={() => enter(row)} />
-                        {row.items.slice(0, 5).map(card)}
-                        {row.items.length > 5 ? (
-                          <Button size="sm" variant="ghost" aria-label={`Show all ${row.items.length} · ${row.name}`} onClick={() => enter(row)}>
-                            Show all {row.items.length} <KitGlyph name="arrow-right" />
-                          </Button>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                ) : groups(map[by], other)}
+                {groups(map[by], other)}
               </section>
             ) : null}
           </>

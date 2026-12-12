@@ -531,8 +531,14 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     await frames();
     expect(graphIds(view)).toEqual(["build", "sign", "tag", "triage"]);
     const fromGraph = fit(view);
-    // The whole picture: under the scale at which the ordinary fit stops.
-    expect(scale(fromGraph)).toBeLessThan(0.85);
+    // The selected step is readable even when the four cards would not fit.
+    expect(scale(fromGraph)).toBe(0.85);
+    const x = Number(/translate\(([-.0-9]+)/.exec(
+      view.container.querySelector('[data-item-id="sign"][data-testid="workgraph-graph-node"]')!.getAttribute("transform")!,
+    )?.[1]);
+    const center = x * scale(fromGraph) + Number(/translate\(([-.0-9]+)/.exec(fromGraph)?.[1]);
+    expect(center).toBeGreaterThan(0);
+    expect(center).toBeLessThan(700);
     fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
 
@@ -779,15 +785,15 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
   it("brings the linked item's card into view when a link in the drawer is followed, and leaves the zoom alone", async () => {
     const { view, picture, onCanvas, settled, title } = graphOfPairs();
     // The item is opened in the Outline, where a row can be asked for by its
-    // id; the Graph then shows the picture with the item's drawer open. The
-    // person scrolls the picture to the middle of the items under no goal:
-    // the item this one blocks is not on the canvas.
+    // id. The Graph starts at that card, beside its drawer. Scroll back
+    // to the start until the item this one blocks is off the canvas.
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
     fireEvent.click(view.getByTestId("workgraph-panel-item:first13"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
     await settled();
     expect(title()).toBe("Prepare lot 13");
-    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: 350, clientX: 300, clientY: 200 });
+    expect(onCanvas("first13")).toBe(true);
+    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: -1200, clientX: 300, clientY: 200 });
     await settled();
     expect(onCanvas("then13")).toBe(false);
     const zoom = picture()[2];

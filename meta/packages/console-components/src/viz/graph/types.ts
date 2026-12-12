@@ -353,6 +353,8 @@ export interface GraphViewProps {
   /** Fixed height; else the view fills its container. */
   height?: number | string;
   onViewportChange?: (viewport: VizViewport) => void;
+  /** Scale needed to show the full layout, independent of the current pan or zoom. */
+  onFitScale?: (scale: number) => void;
   /** Called once, after the first frame is painted, with the milliseconds since mount. */
   onFirstRender?: (ms: number) => void;
 }

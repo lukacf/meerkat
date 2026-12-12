@@ -143,6 +143,44 @@ describe("WorkGraphGraphView movement", () => {
     expect(scaleOf(transformOf(view)) > scaleOf(scrolled)).toBe(true);
   });
 
+  it("measures medium graphs and only groups the one that cannot fit legibly", () => {
+    sizeTheCanvas(1024, 540);
+    const tasks = Array.from({ length: 14 }, (_, i) => item("task-" + i, i));
+    const visible = new Set(tasks.map(task => task.id!));
+    const props = { items: tasks, visible, attention: [] };
+    const chain = tasks.slice(1).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const view = render(<WorkGraphGraphView {...props} filterKey="loose" edges={[]} />);
+    expect(nodeIds(view.container)).toHaveLength(tasks.length);
+    fireEvent.click(view.getByTestId("workgraph-graph-fit"));
+    expect(scaleOf(transformOf(view))).toBeGreaterThanOrEqual(0.8);
+
+    // Updating the data keeps our current view. An explicit fit accounts
+    // for the new shape, even though the number of items stayed the same.
+    view.rerender(<WorkGraphGraphView {...props} filterKey="loose" edges={chain} />);
+    expect(nodeIds(view.container)).toHaveLength(tasks.length);
+    fireEvent.click(view.getByTestId("workgraph-graph-fit"));
+    expect(view.getByTestId("workgraph-overview")).toBeTruthy();
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    expect(scaleOf(transformOf(view))).toBeGreaterThanOrEqual(0.85);
+    view.unmount();
+
+    const opened = render(<WorkGraphGraphView {...props} edges={chain} />);
+    expect(opened.getByTestId("workgraph-overview")).toBeTruthy();
+    expect(opened.queryByTestId("workgraph-graph")).toBeNull();
+  });
+
+  it("puts real work under a lone goal and keeps its open cards at reading size", () => {
+    sizeTheCanvas(560, 260);
+    const many = [item("goal", 0), ...Array.from({ length: 25 }, (_, i) => item("task-" + i, i + 1))];
+    const visible = new Set(many.map(task => task.id!));
+    const under = many.slice(1).map(task => parent(task.id!, "goal"));
+    const view = render(<WorkGraphGraphView items={many} visible={visible} edges={under} attention={[]} />);
+    expect(view.getByTestId("workgraph-overview").querySelectorAll(".work-map__item")).toHaveLength(5);
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.keyDown(node(view.container, "goal"), { key: "Enter" });
+    expect(scaleOf(transformOf(view))).toBeGreaterThanOrEqual(0.85);
+  });
+
   it("fits the whole picture, however tall, when Fit is pressed", () => {
     sizeTheCanvas(900, 520);
     const many = [item("goal", 0), ...Array.from({ length: 60 }, (_, index) => item(`i${index}`, index + 1))];

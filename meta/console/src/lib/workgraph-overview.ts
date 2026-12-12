@@ -4,7 +4,7 @@ import { workGraphHolderOf } from "./workgraph-filter";
 import { workGraphStatusWord } from "./workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "./workgraph-layout";
 
-// Below this size the individual cards are usually the most useful view.
+// Above this size, skip the initial canvas layout entirely.
 export const WORKGRAPH_OVERVIEW_THRESHOLD = 32;
 
 export type WorkGroupBy = "holder" | "status";

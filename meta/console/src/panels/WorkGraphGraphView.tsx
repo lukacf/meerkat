@@ -885,6 +885,8 @@ const NO_HANDLERS: WorkGraphActionHandlers = {};
 const NO_RELATIONS: readonly VizRelation[] = [];
 /// Below this zoom the Graph is an overview: edge words show on hover only.
 const WORKGRAPH_OVERVIEW_SCALE = 0.6;
+const READABLE_FIT_SCALE = 0.8;
+const SMALL_GRAPH = 8;
 
 /// The graph's zoom controls, in a bar of their own under the canvas: no
 /// control sits on the picture. The level follows the view as it moves
@@ -894,6 +896,7 @@ function WorkGraphZoomBar({
   listen,
   notDrawn,
   onOverview,
+  onFit,
   inFocus,
   onShowOutline,
   crossFrameHidden,
@@ -902,6 +905,7 @@ function WorkGraphZoomBar({
   listen: (onScale: (scale: number) => void) => () => void;
   notDrawn: number;
   onOverview?: () => void;
+  onFit: () => void;
   inFocus?: boolean;
   onShowOutline?: () => void;
   crossFrameHidden: number;
@@ -940,11 +944,11 @@ function WorkGraphZoomBar({
         />
         <IconButton
           label="Fit the whole picture"
-          title={onOverview ? "Fit as an overview" : "Show the whole picture"}
+          title={onOverview ? "Fit the graph or show its overview" : "Fit the graph"}
           glyph="fit"
           size="sm"
           data-testid="workgraph-graph-fit"
-          onClick={onOverview ?? (() => graphRef.current?.fitAll())}
+          onClick={onFit}
         />
       </div>
       {onOverview ? (
@@ -1072,10 +1076,24 @@ export function WorkGraphGraphView({
   const minute = Math.floor(now / 60_000);
   // A selection from the outline or a navigation link asks to see that
   // particular item. Start with its card, even on a large graph.
-  const [cards, setCards] = React.useState(Boolean(selectedId || focusId));
+  const [cards, setCards] = React.useState<boolean | null>(selectedId || focusId ? true : null);
   const returnTarget = React.useRef<HTMLButtonElement | null>(null);
-  const canGroup = visible && visible.size > WORKGRAPH_OVERVIEW_THRESHOLD;
-  const keepOverview = canGroup && !cards && !revealRequest;
+  const canGroup = visible && visible.size > SMALL_GRAPH;
+  // A short chain can be much wider than hundreds of independent tasks.
+  // Check the actual layout once per filter, before paint. After that
+  // preserve a person's choice even as the drawer or a refresh changes it.
+  const key = filterKey ?? "";
+  const measured = React.useRef<string | null>(null);
+  const [tooLarge, setTooLarge] = React.useState<string | null>(null);
+  const fitScale = React.useRef(1);
+  const onFitScale = React.useCallback((scale: number) => {
+    fitScale.current = scale;
+    if (!canGroup || cards !== null || focusId || measured.current === key) return;
+    measured.current = key;
+    setTooLarge(!selectedId && scale < READABLE_FIT_SCALE ? key : null);
+  }, [canGroup, cards, focusId, key, selectedId]);
+  const autoGroup = visible && (visible.size > WORKGRAPH_OVERVIEW_THRESHOLD || tooLarge === key);
+  const keepOverview = canGroup && !revealRequest && (cards === null ? autoGroup : !cards);
   const overview = keepOverview && !focusId;
   // Fitting a long path or a wide fan down to 25% still loses most
   // nodes. Trace the full reachable set before the canvas cap applies.
@@ -1083,9 +1101,9 @@ export function WorkGraphGraphView({
   const [detailReveal, setDetailReveal] = React.useState<{ id: string } | null>(null);
   const detailTarget = React.useRef<HTMLButtonElement | null>(null);
   const dependencies = React.useMemo(() => {
-    if (!focusId || model.items.size <= 8) return null;
+    if (!focusId || model.items.size <= 4) return null;
     const scope = workGraphDependencies(model, focusId);
-    if (!scope || scope.items.length <= 8) return null;
+    if (!scope || scope.items.length <= 4) return null;
     const links = scope.links.filter(link => !hiddenRelations.includes(link.relation));
     if (!links.some(link => link.from === focusId || link.to === focusId)) return null;
     return { ...scope, links };
@@ -1168,7 +1186,17 @@ export function WorkGraphGraphView({
   // A link from elsewhere asked for an item: once its card is drawn, pan it
   // into view, and again over the next frames while the drawer docks and
   // narrows the canvas.
-  const pendingReveal = React.useRef<string | null>(null);
+  const pendingReveal = React.useRef<string | null>(selectedId ?? null);
+  const canReturn = dependencies || (canGroup && !focusId && !revealRequest);
+  const fitCards = (target: string | null) => {
+    const view = graphRef.current;
+    if (!view) return;
+    if (!visible || fitScale.current >= READABLE_FIT_SCALE) view.fitAll();
+    else {
+      view.fit();
+      if (target) view.reveal(target);
+    }
+  };
   // The focus on one item and the whole ledger are two pictures: entering
   // or leaving the focus shows the new one, wherever the person had moved
   // the old one. Small dependency views fit again over the next frames
@@ -1223,7 +1251,7 @@ export function WorkGraphGraphView({
     // A view that was just built draws its cards a frame later: the frames
     // below fit and hand the focus over again.
     const show = () => {
-      graphRef.current?.fitAll();
+      fitCards(focusKey);
       if (focusLost()) graphRef.current?.focusNode(focusKey);
     };
     show();
@@ -1437,6 +1465,7 @@ export function WorkGraphGraphView({
             wheelZoom="scroll"
             hiddenRelations={hiddenRelations}
             onViewportChange={onViewportChange}
+            onFitScale={onFitScale}
             renderer="svg"
             labels="all"
             ariaLabel={ariaLabel}
@@ -1467,7 +1496,11 @@ export function WorkGraphGraphView({
           listen={listenToScale}
           notDrawn={graph.notDrawn}
           inFocus={!!dependencies}
-          onOverview={dependencies || (canGroup && !focusId && !revealRequest) ? () => switchView(false) : undefined}
+          onOverview={canReturn ? () => switchView(false) : undefined}
+          onFit={() => {
+            if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
+            else fitCards(focusKey ?? selectedId ?? null);
+          }}
           onShowOutline={onShowOutline}
           crossFrameHidden={graph.crossFrameHidden}
         />

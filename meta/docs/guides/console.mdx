@@ -1973,7 +1973,9 @@ at the top of that item. Press **Escape** to return to its row in the
 outline. Under **Item details**, **Copy all** includes the IDs on every
 page.
 
-**Graph.** When more than 32 items are in view, Graph opens on an overview.
+**Graph.** With more than 32 items, Graph opens on an overview. With
+9–32 items, it checks whether the cards fit legibly in the pane and
+opens the overview if they would be too small.
 **Linked work** shows both ends of a link, including links across goals.
 On a busy graph, **Trace** centers an item and shows its immediate
 neighbors. Use **Find item** to center any linked item by title, holder
@@ -1993,7 +1995,8 @@ Press **Escape** or select **Overview** to return to the group.
 
 **Card view** shows individual items on a canvas. Small graphs open here
 directly, as do links to specific items. Choose **Overview** or **Fit**
-on a large graph to return to the groups.
+on a large graph to return to the groups. When only a few groups have
+work and there are no links, previews show up to five items per group.
 
 Each goal in card view is a frame holding its items. Items that depend on one
 another read left to right along their `blocks` links; items with no
@@ -2005,7 +2008,7 @@ to another item opens that item and brings its card into view, at the same
 zoom. **Show its
 dependencies** in the drawer (from either view) redraws the picture as that
 one item with everything that blocks it and everything it blocks, across
-goals. Above eight items this opens in **Trace** so you can follow the
+goals. Above four items this opens in **Trace** so you can follow the
 full chain, including items beyond the 300-card canvas limit. **Card view**
 switches to the canvas. **Fit** brings you back to the trace.
 On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
@@ -2017,8 +2020,10 @@ refresh; where its drawer is open the item stays, and the picture with it.
 The keyboard focus follows each way: to the item's card, or to the drawer
 where one opens with the picture. A click on a card, or Enter on it, opens
 that item's drawer again. The wheel scrolls the picture, Ctrl
-or Cmd with the wheel zooms, and dragging the background pans. On small
-graphs Fit zooms out as far as a quarter of full size. When zoomed far out, cards show one title line. Zoom in to
+or Cmd with the wheel zooms, and dragging the background pans.
+**Fit** keeps cards readable. When needed, it returns to **Overview** or
+**Trace**. On a small graph it keeps the selected item in view.
+When zoomed far out, cards show one title line. Zoom in to
 see the holder and other details. After a search, the graph refits to its
 matches. A background refresh preserves the zoom.
 

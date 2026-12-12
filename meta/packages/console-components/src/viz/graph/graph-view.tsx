@@ -615,6 +615,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     }),
     [fitBounds, size.width, size.height, fitTop, fitPad, fitBottom],
   );
+  const { onFitScale } = props;
+  React.useLayoutEffect(() => {
+    if (size.width > 0 && size.height > 0 && size.measured) onFitScale?.(whole.scale);
+  }, [onFitScale, whole.scale, size.width, size.height, size.measured]);
   const fitMinScale = limits.minScale;
   const fitAll = React.useCallback(() => {
     if (size.width <= 0) return;
@@ -1011,9 +1015,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       }
     }
     if (!Number.isFinite(x0) || size.width <= 0) return;
-    const target = fitViewport({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height, { minScale: ZOOM.min, maxScale: 1.6 }, { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad });
+    // A very tall goal opens at its header, with legible cards beneath it.
+    const target = fitViewport(
+      { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height,
+      { minScale: cards ? CARD_MIN_SCALE : ZOOM.min, maxScale: 1.6 },
+      { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad },
+    );
     setViewport(target, true);
-  }, [setViewport, size.width, size.height, fitBottom]);
+  }, [setViewport, size.width, size.height, fitBottom, cards]);
 
   React.useImperativeHandle(ref, () => ({
     fit: doFit,

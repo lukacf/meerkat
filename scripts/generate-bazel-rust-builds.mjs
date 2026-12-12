@@ -1422,7 +1422,12 @@ const rootIncludedFiles = new Set();
 function bazelPackageDirOwning(absolute) {
   let dir = dirname(absolute);
   while (dir.startsWith(root) && dir !== root) {
-    if (existsSync(resolve(dir, "BUILD.bazel")) || existsSync(resolve(dir, "BUILD"))) return dir;
+    // On case-insensitive volumes a Rust module directory named build
+    // also matches BUILD. Only a file can define a Bazel package.
+    if (
+      statSync(resolve(dir, "BUILD.bazel"), { throwIfNoEntry: false })?.isFile() ||
+      statSync(resolve(dir, "BUILD"), { throwIfNoEntry: false })?.isFile()
+    ) return dir;
     dir = dirname(dir);
   }
   return root;

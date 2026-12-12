@@ -506,8 +506,9 @@
 @container work-canvas (max-width: 365px) {
   .work-impact__trace { gap: 4px; padding: 5px 2px; }
   .work-impact__counts { display: grid; grid-template-columns: 1fr .75fr 1.15fr; }
-  .work-impact__counts span { display: flex; flex-direction: column; white-space: normal; }
-  .work-impact__counts span b { order: -1; }
-  .work-impact__counts span:last-child { align-items: flex-end; text-align: right; }
+  .work-impact__counts > span { display: flex; flex-direction: column; white-space: normal; }
+  .work-impact__counts b { order: -1; }
+  .work-impact__counts .work-impact__for { display: none; }
+  .work-impact__counts > span:last-child { align-items: flex-end; text-align: right; }
   .work-impact__tools .work-links__page-label { display: none; }
 }

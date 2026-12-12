@@ -19,6 +19,7 @@ type WorkGraphOverviewProps = {
   hiddenRelations: readonly VizRelation[];
   highlightCriticalPath: boolean;
   onCards: () => void;
+  footer?: React.ReactNode;
   hidden: boolean;
   selectedId?: string;
   onSelect?: (id: string | null) => void;
@@ -105,12 +106,19 @@ function GroupCard({ group, onOpen }: { group: WorkGroup; onOpen: () => void }) 
   );
 }
 
+// The short layout scrolls from the filters through the entire map in
+// one pane. In a taller window only the map itself moves.
+function scrollSurface(root: HTMLElement) {
+  return root.ownerDocument.defaultView?.getComputedStyle(root).overflowY === "visible"
+    ? root.closest<HTMLElement>(".workgraph") ?? root : root;
+}
+
 const GROUP_OPTIONS = [
   { id: "holder", label: "Holder" }, { id: "status", label: "Status" },
 ] as const;
 
 export function WorkGraphOverview({
-  model, visible, context, hiddenRelations, highlightCriticalPath, hidden, onCards, selectedId, onSelect, returnTarget,
+  model, visible, context, hiddenRelations, highlightCriticalPath, hidden, onCards, footer, selectedId, onSelect, returnTarget,
 }: WorkGraphOverviewProps) {
   const directory = useAgentDirectory();
   const map = React.useMemo(() => buildWorkGraphOverview(model, visible, context, hiddenRelations, directory),
@@ -132,15 +140,18 @@ export function WorkGraphOverview({
     const wasOpen = previous.current;
     if (!root || wasOpen === (group?.key ?? null)) return;
     previous.current = group?.key ?? null;
+    const surface = scrollSurface(root);
     if (group) {
-      root.scrollTop = 0;
+      if (root === surface) root.scrollTop = 0;
+      else surface.scrollTop += root.getBoundingClientRect().top - surface.getBoundingClientRect().top;
       back.current?.focus({ preventScroll: true });
     } else {
       setOpen(null);
-      root.scrollTop = position.current;
+      surface.scrollTop = position.current;
       const button = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-group]"))
         .find(node => node.dataset.group === wasOpen);
       (button ?? root).focus({ preventScroll: true });
+      button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }, [group?.key]);
 
@@ -151,8 +162,9 @@ export function WorkGraphOverview({
       const root = scroll.current;
       const section = root?.querySelector<HTMLElement>(`[data-section="${key}"]`);
       if (root && section) {
-        const offset = section.getBoundingClientRect().top - root.getBoundingClientRect().top;
-        if (offset < 0) root.scrollTop += offset - 6;
+        const surface = scrollSurface(root);
+        const offset = section.getBoundingClientRect().top - surface.getBoundingClientRect().top;
+        if (offset < 0) surface.scrollTop += offset - 6;
       }
     }} />;
     return { ...range, controls };
@@ -163,7 +175,7 @@ export function WorkGraphOverview({
 
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row: WorkGroup) => {
-    position.current = scroll.current?.scrollTop ?? 0;
+    position.current = scroll.current ? scrollSurface(scroll.current).scrollTop : 0;
     setPages(current => ({ ...current, items: 0 }));
     setOpen(row.key);
   };
@@ -203,6 +215,12 @@ export function WorkGraphOverview({
             setOpen(null);
           }
         }}>
+        {/* Keep the trace and page state when browsing a group, but drop
+            the link rows and their keyboard targets while it is open. */}
+        {map.links.length ? (
+          <WorkGraphLinks model={model} links={map.links} critical={map.critical}
+            hidden={Boolean(group)} highlightCriticalPath={highlightCriticalPath} card={card} />
+        ) : null}
         {group ? (
           <section data-section="items">
             <div className="work-map__head">
@@ -218,10 +236,6 @@ export function WorkGraphOverview({
           </section>
         ) : (
           <>
-            {map.links.length ? (
-              <WorkGraphLinks model={model} links={map.links} critical={map.critical}
-                highlightCriticalPath={highlightCriticalPath} card={card} />
-            ) : null}
             {map.goals.length ? (
               <section data-section="goals">
                 <div className="work-map__head">
@@ -244,14 +258,17 @@ export function WorkGraphOverview({
           </>
         )}
       </div>
-      <div hidden={hidden} className="workgraph-graph__bar">
-        <span className="work-map__note">
-          {group ? group.name : map.links.length || map.goalCount ? "Overview" : "No visible links"}
-          {" · "}{plural(group ? items.length : map.goalCount + map.otherCount, "item")}
-        </span>
-        <Button size="sm" data-testid="workgraph-show-cards" onClick={onCards}>
-          <KitGlyph name="graph" /> Card view
-        </Button>
+      <div hidden={hidden} className="work-map__footer">
+        <div className="workgraph-graph__bar">
+          <span className="work-map__note">
+            {group ? group.name : map.links.length || map.goalCount ? "Overview" : "No visible links"}
+            {" · "}{plural(group ? items.length : map.goalCount + map.otherCount, "item")}
+          </span>
+          <Button size="sm" data-testid="workgraph-show-cards" onClick={onCards}>
+            <KitGlyph name="graph" /> Card view
+          </Button>
+        </div>
+        {hidden ? null : footer}
       </div>
     </>
   );

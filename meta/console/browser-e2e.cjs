@@ -2012,6 +2012,34 @@ async function runLargeWorkGraphProof() {
     assert.equal(await id("workgraph-overview-link").count(), 6);
     await map.getByRole("button", { name: "Trace", exact: true }).tap();
     assert.equal(await active(), "task-487");
+    // In landscape there is only one scroll surface for filters and work.
+    // Replacing it with a drawer must restore the same on-screen task.
+    await page.setViewportSize({ width: 560, height: 320 });
+    await map.getByRole("button", { name: "Impact", exact: true }).tap();
+    const card = impact.locator(".work-map__item").nth(4);
+    const focusedTop = locator => locator.evaluate(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return document.activeElement === el && el.contains(document.elementFromPoint(x + width / 2, y + height / 2))
+        ? y : null;
+    });
+    await card.focus();
+    const top = await focusedTop(card);
+    assert.notEqual(top, null);
+    await card.press("Enter");
+    await id("workgraph-graph-detail").waitFor();
+    await page.keyboard.press("Escape");
+    await id("workgraph-graph-detail").waitFor({ state: "hidden" });
+    assert.equal(await focusedTop(card), top);
+    const group = map.locator("button[data-group]").last();
+    await group.tap();
+    const back = map.locator(".work-map__back");
+    await back.waitFor();
+    assert.notEqual(await focusedTop(back), null);
+    await page.keyboard.press("Escape");
+    await back.waitFor({ state: "hidden" });
+    assert.equal(await impact.getByLabel("Rank blockers by").inputValue(), "direct");
+    assert.equal(await sources.first().getAttribute("data-source"), "task-7");
+    assert.notEqual(await focusedTop(group), null);
   }, { hasTouch: true });
 }
 

@@ -834,7 +834,7 @@ function activityOffer(activity: WorkGraphActivityState, onRead: (() => void) | 
   }
   return (
     <>
-      <span className="workgraph-strip__none">
+      <span className={cx("workgraph-strip__none", activity.state === "unread" && onRead && "is-prompt")}>
         {activity.state === "failed" ? "Activity could not be read." : "Not read yet."}
       </span>
       {onRead ? (
@@ -921,10 +921,12 @@ function ActivityStrip({
               size="sm"
               variant="ghost"
               data-testid="workgraph-activity-reread"
+              title={activity.state === "reading" ? "Reading activity" : "Read activity again"}
               disabled={activity.state === "reading"}
               onClick={onRead}
             >
-              {activity.state === "reading" ? "Reading…" : "Read again"}
+              <KitGlyph name="refresh" className="workgraph-strip__refresh" />
+              <span>{activity.state === "reading" ? "Reading…" : "Read again"}</span>
             </Button>
           </span>
         ) : null}
@@ -1973,6 +1975,13 @@ export function WorkGraphPanel({
                 ? `${plural(shownView.inScope, "open item")} · reading finished items…`
                 : workGraphScopeText(shownView, filter)}
             </span>
+            {viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length &&
+              shownView.hidden.total > 0 && !shownView.hidden.unknown ? (
+                <span className="workgraph__scope-short" aria-hidden="true">
+                  {shownView.inScope.toLocaleString()} open · {shownView.hidden.total.toLocaleString()} hidden
+                  {shownView.hidden.failed ? ` (${shownView.hidden.failed.toLocaleString()} failed)` : ""}
+                </span>
+              ) : null}
             {shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? (
               <Button
                 size="sm"

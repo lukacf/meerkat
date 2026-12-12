@@ -97474,7 +97474,11 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
               ". "
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "work-impact__counts", children: IMPACT_METRICS.map(({ value, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-ranked": value === order2 || void 0, children: value === "sole" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
-              "Only blocker for ",
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
+                "Only blocker",
+                /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "work-impact__for", children: " for" })
+              ] }),
+              " ",
               /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("b", { children: row.sole.toLocaleString() })
             ] }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
               /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("b", { children: row[value].toLocaleString() }),
@@ -97489,8 +97493,7 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
     ] }, row.item.id))
   ] });
 }
-function LinkList({ model, links, card, critical, highlightCriticalPath }) {
-  const [page, setPage] = import_react110.default.useState(0);
+function LinkList({ model, links, card, critical, highlightCriticalPath, page, setPage }) {
   const range = pageRange(links.length, 6, page);
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
     range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "work-links__list-pages", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LinkPages, { range, label: "links", onChange: setPage }) }) : null,
@@ -97608,6 +97611,7 @@ function WorkGraphLinks(props) {
   const directory = useAgentDirectory();
   const index3 = import_react110.default.useMemo(() => indexWorkGraphLinks(links, model), [links, model]);
   const [mode, setMode] = import_react110.default.useState(null);
+  const [listPage, setListPage] = import_react110.default.useState(0);
   const [impact, setImpact] = import_react110.default.useState({ order: "downstream", page: 0 });
   const restoreImpact = import_react110.default.useRef(null);
   const [trail2, setTrail] = import_react110.default.useState([]);
@@ -97634,7 +97638,7 @@ function WorkGraphLinks(props) {
       setMode("trace");
     }
   }, [props.reveal]);
-  if (!current) return null;
+  if (!current || props.hidden) return null;
   const choose = (id, fromGraph = false) => {
     moveFocus.current = fromGraph && (id !== current.id || !showTrace);
     if (id !== current.id || showImpact) {
@@ -97747,7 +97751,7 @@ function WorkGraphLinks(props) {
           }
         ) : null
       ] })
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LinkList, { ...props })
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LinkList, { ...props, page: listPage, setPage: setListPage })
   ] });
 }
 
@@ -97847,6 +97851,9 @@ function GroupCard({ group, onOpen }) {
     }
   );
 }
+function scrollSurface(root4) {
+  return root4.ownerDocument.defaultView?.getComputedStyle(root4).overflowY === "visible" ? root4.closest(".workgraph") ?? root4 : root4;
+}
 var GROUP_OPTIONS = [
   { id: "holder", label: "Holder" },
   { id: "status", label: "Status" }
@@ -97859,6 +97866,7 @@ function WorkGraphOverview({
   highlightCriticalPath,
   hidden,
   onCards,
+  footer: footer2,
   selectedId,
   onSelect,
   returnTarget
@@ -97882,14 +97890,17 @@ function WorkGraphOverview({
     const wasOpen = previous3.current;
     if (!root4 || wasOpen === (group?.key ?? null)) return;
     previous3.current = group?.key ?? null;
+    const surface = scrollSurface(root4);
     if (group) {
-      root4.scrollTop = 0;
+      if (root4 === surface) root4.scrollTop = 0;
+      else surface.scrollTop += root4.getBoundingClientRect().top - surface.getBoundingClientRect().top;
       back.current?.focus({ preventScroll: true });
     } else {
       setOpen(null);
-      root4.scrollTop = position3.current;
+      surface.scrollTop = position3.current;
       const button = Array.from(root4.querySelectorAll("[data-group]")).find((node2) => node2.dataset.group === wasOpen);
       (button ?? root4).focus({ preventScroll: true });
+      button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
   }, [group?.key]);
   const page = (key, count3, size, label2) => {
@@ -97899,8 +97910,9 @@ function WorkGraphOverview({
       const root4 = scroll.current;
       const section = root4?.querySelector('[data-section="'.concat(key, '"]'));
       if (root4 && section) {
-        const offset = section.getBoundingClientRect().top - root4.getBoundingClientRect().top;
-        if (offset < 0) root4.scrollTop += offset - 6;
+        const surface = scrollSurface(root4);
+        const offset = section.getBoundingClientRect().top - surface.getBoundingClientRect().top;
+        if (offset < 0) surface.scrollTop += offset - 6;
       }
     } });
     return { ...range, controls };
@@ -97910,7 +97922,7 @@ function WorkGraphOverview({
   const detail = page("items", items.length, 24, "group items");
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row) => {
-    position3.current = scroll.current?.scrollTop ?? 0;
+    position3.current = scroll.current ? scrollSurface(scroll.current).scrollTop : 0;
     setPages((current) => ({ ...current, items: 0 }));
     setOpen(row.key);
   };
@@ -97933,7 +97945,7 @@ function WorkGraphOverview({
     }) });
   };
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
       "div",
       {
         hidden,
@@ -97949,66 +97961,72 @@ function WorkGraphOverview({
             setOpen(null);
           }
         },
-        children: group ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": "items", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "arrow-right" }),
-              " Overview"
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { title: group.name, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: group.name }) }),
-              " ",
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(items.length, "item") })
-            ] }),
-            detail.controls
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "work-map__grid work-map__items", children: items.slice(detail.start, detail.end).map(card) })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+        children: [
           map4.links.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             WorkGraphLinks,
             {
               model,
               links: map4.links,
               critical: map4.critical,
+              hidden: Boolean(group),
               highlightCriticalPath,
               card
             }
           ) : null,
-          map4.goals.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": "goals", children: [
+          group ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": "items", children: [
             /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { children: [
-                "Goals ",
-                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(map4.goalCount, "item") })
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "arrow-right" }),
+                " Overview"
               ] }),
-              goals.controls
-            ] }),
-            groups(map4.goals, goals)
-          ] }) : null,
-          map4.otherCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": by, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { children: [
-                map4.goalCount ? "Other work" : "Work by " + by,
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { title: group.name, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: group.name }) }),
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(map4.otherCount, "item") })
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(items.length, "item") })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(SegmentedControl, { options: GROUP_OPTIONS, value: by, onChange: setBy, ariaLabel: "Group work by" }),
-              other.controls
+              detail.controls
             ] }),
-            groups(map4[by], other)
-          ] }) : null
-        ] })
+            /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "work-map__grid work-map__items", children: items.slice(detail.start, detail.end).map(card) })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+            map4.goals.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": "goals", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { children: [
+                  "Goals ",
+                  /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(map4.goalCount, "item") })
+                ] }),
+                goals.controls
+              ] }),
+              groups(map4.goals, goals)
+            ] }) : null,
+            map4.otherCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": by, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { children: [
+                  map4.goalCount ? "Other work" : "Work by " + by,
+                  " ",
+                  /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("small", { children: plural(map4.otherCount, "item") })
+                ] }),
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(SegmentedControl, { options: GROUP_OPTIONS, value: by, onChange: setBy, ariaLabel: "Group work by" }),
+                other.controls
+              ] }),
+              groups(map4[by], other)
+            ] }) : null
+          ] })
+        ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { hidden, className: "workgraph-graph__bar", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-map__note", children: [
-        group ? group.name : map4.links.length || map4.goalCount ? "Overview" : "No visible links",
-        " \xB7 ",
-        plural(group ? items.length : map4.goalCount + map4.otherCount, "item")
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { hidden, className: "work-map__footer", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "workgraph-graph__bar", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-map__note", children: [
+          group ? group.name : map4.links.length || map4.goalCount ? "Overview" : "No visible links",
+          " \xB7 ",
+          plural(group ? items.length : map4.goalCount + map4.otherCount, "item")
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: onCards, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "graph" }),
+          " Card view"
+        ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: onCards, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "graph" }),
-        " Card view"
-      ] })
+      hidden ? null : footer2
     ] })
   ] });
 }
@@ -98744,6 +98762,7 @@ function WorkGraphGraphView({
   );
   const graphRef = import_react113.default.useRef(null);
   const mainRef = import_react113.default.useRef(null);
+  const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace), Boolean(selectedId || aside));
   const switched = import_react113.default.useRef(false);
   const switchView = (individual) => {
     switched.current = true;
@@ -98934,7 +98953,7 @@ function WorkGraphGraphView({
       children: aside.content
     }
   ) }) : null;
-  const main = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onKeyDown: (event) => {
+  const main = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onClickCapture: rememberPosition, onKeyDown: (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview) return;
     if (selectedId) onSelect?.(null);
     else if (trace) onFocus?.(null);
@@ -98981,7 +99000,8 @@ function WorkGraphGraphView({
         selectedId,
         onCards: () => switchView(true),
         returnTarget,
-        hidden: !overview
+        hidden: !overview,
+        footer: footer2
       },
       filterKey
     ) : null,
@@ -99058,7 +99078,7 @@ function WorkGraphGraphView({
         }
       )
     ] }) : null,
-    footer2
+    overview ? null : footer2
   ] });
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, "data-focus": graph.focus ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
     DrawerLayout,
@@ -99075,6 +99095,36 @@ function WorkGraphGraphView({
       testId: "workgraph-graph-layout"
     }
   ) });
+}
+function useMapPosition(main, active, drawer) {
+  const saved = import_react113.default.useRef(null);
+  import_react113.default.useLayoutEffect(() => {
+    if (!active || drawer) return;
+    const root4 = main.current;
+    const panel = root4?.closest(".workgraph");
+    if (!root4 || !panel) return;
+    const position3 = saved.current;
+    saved.current = null;
+    if (position3 && root4.contains(position3.target) && !position3.target.closest("[hidden]")) {
+      panel.scrollTop = position3.top;
+      position3.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const focused = root4.ownerDocument.activeElement;
+      if (focused && root4.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
+        focused.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [active, drawer, main]);
+  return (event) => {
+    if (!active || drawer || !(event.target instanceof Element)) return;
+    const target = event.target.closest(".work-map__item, .workgraph-strip__all");
+    const panel = target?.closest(".workgraph");
+    if (target && panel) saved.current = { target, top: panel.scrollTop };
+  };
 }
 
 // src/panels/WorkGraphPanel.tsx
@@ -99402,7 +99452,7 @@ function activityOffer(activity2, onRead) {
     return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph-strip__none", children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
     onRead ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity2.state === "failed" ? "Try again" : "Show activity" }) : null
   ] });
 }
@@ -99454,15 +99504,19 @@ function ActivityStrip({
           /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() }),
           " \xB7 "
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
           Button,
           {
             size: "sm",
             variant: "ghost",
             "data-testid": "workgraph-activity-reread",
+            title: activity2.state === "reading" ? "Reading activity" : "Read activity again",
             disabled: activity2.state === "reading",
             onClick: onRead,
-            children: activity2.state === "reading" ? "Reading\u2026" : "Read again"
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "refresh", className: "workgraph-strip__refresh" }),
+              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: activity2.state === "reading" ? "Reading\u2026" : "Read again" })
+            ]
           }
         )
       ] }) : null
@@ -100376,6 +100430,13 @@ function WorkGraphPanel({
       /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: cx("workgraph__scope", narrowed && "is-filtered"), children: [
         viewMode === "tree" && range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "workgraph__pages", "data-testid": "workgraph-outline-pages", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RangePager, { label: "outline rows", range, onChange: changeOutlinePage }) }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, filter) }),
+        viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
+          shownView.inScope.toLocaleString(),
+          " open \xB7 ",
+          shownView.hidden.total.toLocaleString(),
+          " hidden",
+          shownView.hidden.failed ? " (".concat(shownView.hidden.failed.toLocaleString(), " failed)") : ""
+        ] }) : null,
         shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
           Button,
           {
@@ -111795,7 +111856,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "2c86aecbb5a6".trim() : "";
+  const named = true ? "5b2fe1b8b577".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

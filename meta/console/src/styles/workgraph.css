@@ -1038,3 +1038,75 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph-strip__asof { font-size: 0; }
   .workgraph-strip__asof > :not(.cc-btn) { display: none; }
 }
+
+/* On a short graph the activity actions and Card view share the same
+   footer. Keep the chart and the event sentences on larger screens. */
+.work-map__footer:not([hidden]) {
+  display: contents;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  flex: none;
+  min-width: 0;
+  gap: 2px 6px;
+  min-height: 36px;
+  padding: 3px 6px;
+  border-top: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-surface-card);
+}
+.workgraph-strip__asof .workgraph-strip__refresh, .workgraph__scope-short { display: none; }
+@container work-canvas (max-height: 360px) or (max-width: 470px) {
+  .work-map__footer:not([hidden]) { display: flex; }
+  .work-map__footer .workgraph-graph__bar { display: contents; }
+  .work-map__footer .workgraph-strip { padding: 0; border-top: 0; max-width: 100%; }
+  .work-map__footer .workgraph-strip__chart { display: none; }
+}
+@container work-canvas (max-width: 470px) {
+  .work-map__footer .work-map__note,
+  .work-map__footer .workgraph-strip__asof .cc-btn span,
+  .work-map__footer .workgraph-strip__none.is-prompt {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+  .work-map__footer .workgraph-strip__asof { font-size: 0; }
+  .work-map__footer .workgraph-strip__asof > :not(.cc-btn) { display: none; }
+  .work-map__footer .workgraph-strip__asof .workgraph-strip__refresh { display: block; width: 14px; height: 14px; }
+  .work-map__footer .workgraph-strip__latest { gap: 2px 4px; }
+}
+@container cc-panel (max-width: 415px) {
+  .workgraph__scope:has(.workgraph__scope-short) .workgraph__scope-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .workgraph__scope-short { display: inline; }
+}
+
+/* Let a short pane scroll from the filters straight into the overview.
+   A second wheel/touch scroller here would trap the user in a sliver of
+   the graph. The canvas and an open drawer keep their own viewport. */
+@container cc-pane (max-height: 340px) {
+  .pane__body .cc-panel > .workgraph__body.is-graph:has(.cc-drawer-layout:not(.has-drawer) .work-map:not([hidden])) {
+    min-height: 0;
+    flex: none;
+    overflow: visible;
+    & .workgraph-graph, & .workgraph-graph__main { height: auto; }
+    & .workgraph-graph__main { container-type: inline-size; }
+    & .cc-drawer-layout__main { overflow: visible; }
+    & .work-map { overflow: visible; flex: none; padding-block: 4px; }
+    & .work-map__head { margin-bottom: 4px; }
+    /* The main area no longer has size containment. Height queries on
+       work-canvas do not apply, even when combined with a width check. */
+    & .work-map__footer:not([hidden]) { display: flex; }
+    & .work-map__footer .workgraph-graph__bar { display: contents; }
+    & .workgraph-strip { display: flex; padding: 0; border-top: 0; min-width: 0; }
+    & .workgraph-strip__chart, & .workgraph-strip__event { display: none; }
+    & .workgraph-strip__latest { flex-flow: row wrap; gap: 2px 4px; align-items: center; }
+    & .workgraph-strip__all.cc-btn { margin-left: 0; }
+  }
+}

@@ -1133,6 +1133,7 @@ export function WorkGraphGraphView({
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
   const mainRef = React.useRef<HTMLDivElement>(null);
+  const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace), Boolean(selectedId || aside));
   const switched = React.useRef(false);
   const switchView = (individual: boolean) => {
     switched.current = true;
@@ -1365,7 +1366,7 @@ export function WorkGraphGraphView({
   ) : null;
 
   const main = (
-    <div className="workgraph-graph__main" ref={mainRef} onKeyDown={event => {
+    <div className="workgraph-graph__main" ref={mainRef} onClickCapture={rememberPosition} onKeyDown={event => {
       if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
         || event.target instanceof HTMLSelectElement || (!trace && !overview)) return;
       if (selectedId) onSelect?.(null);
@@ -1424,6 +1425,7 @@ export function WorkGraphGraphView({
           onCards={() => switchView(true)}
           returnTarget={returnTarget}
           hidden={!overview}
+          footer={footer}
         />
       ) : null}
       {!overview && !trace ? (<>
@@ -1505,7 +1507,7 @@ export function WorkGraphGraphView({
           crossFrameHidden={graph.crossFrameHidden}
         />
       </>) : null}
-      {footer}
+      {overview ? null : footer}
     </div>
   );
 
@@ -1525,4 +1527,39 @@ export function WorkGraphGraphView({
       />
     </div>
   );
+}
+
+/** A short graph scrolls inside the panel, whose scroll range shrinks
+ * while the drawer takes over. Restore the opening position once the map
+ * is visible again. On resize track keyboard focus across both layouts. */
+function useMapPosition(main: React.RefObject<HTMLDivElement | null>, active: boolean, drawer: boolean) {
+  const saved = React.useRef<{ target: HTMLElement; top: number } | null>(null);
+  React.useLayoutEffect(() => {
+    if (!active || drawer) return;
+    const root = main.current;
+    const panel = root?.closest<HTMLElement>(".workgraph");
+    if (!root || !panel) return;
+    const position = saved.current;
+    saved.current = null;
+    if (position && root.contains(position.target) && !position.target.closest("[hidden]")) {
+      panel.scrollTop = position.top;
+      position.target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const focused = root.ownerDocument.activeElement;
+      if (focused && root.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
+        focused.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    });
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [active, drawer, main]);
+
+  return (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!active || drawer || !(event.target instanceof Element)) return;
+    const target = event.target.closest<HTMLElement>(".work-map__item, .workgraph-strip__all");
+    const panel = target?.closest<HTMLElement>(".workgraph");
+    if (target && panel) saved.current = { target, top: panel.scrollTop };
+  };
 }

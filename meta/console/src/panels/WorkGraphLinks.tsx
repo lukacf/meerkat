@@ -15,6 +15,7 @@ type LinksProps = {
   highlightCriticalPath: boolean;
   card: (item: WorkGraphModelItem) => React.ReactNode;
   initialId?: string;
+  hidden?: boolean;
   reveal?: { id: string } | null;
 };
 
@@ -139,7 +140,7 @@ function ImpactRows({ model, links, card, view, change, trace, restore }: LinksP
               {IMPACT_METRICS.map(({ value, label }) => (
                 <span key={value} data-ranked={value === order || undefined}>
                   {value === "sole" ? (
-                    <>Only blocker for <b>{row.sole.toLocaleString()}</b></>
+                    <><span>Only blocker<span className="work-impact__for"> for</span></span> <b>{row.sole.toLocaleString()}</b></>
                   ) : <><b>{row[value].toLocaleString()}</b> {label.toLowerCase()}</>}
                 </span>
               ))}
@@ -155,8 +156,10 @@ function ImpactRows({ model, links, card, view, change, trace, restore }: LinksP
   );
 }
 
-function LinkList({ model, links, card, critical, highlightCriticalPath }: LinksProps) {
-  const [page, setPage] = React.useState(0);
+function LinkList({ model, links, card, critical, highlightCriticalPath, page, setPage }: LinksProps & {
+  page: number;
+  setPage: (value: number) => void;
+}) {
   const range = pageRange(links.length, 6, page);
   return (
     <>
@@ -270,6 +273,7 @@ export function WorkGraphLinks(props: LinksProps) {
   const directory = useAgentDirectory();
   const index = React.useMemo(() => indexWorkGraphLinks(links, model), [links, model]);
   const [mode, setMode] = React.useState<"trace" | "impact" | "list" | null>(null);
+  const [listPage, setListPage] = React.useState(0);
   const [impact, setImpact] = React.useState<ImpactView>({ order: "downstream", page: 0 });
   const restoreImpact = React.useRef<string | null>(null);
   const [trail, setTrail] = React.useState<{ id: string; fromImpact?: string }[]>([]);
@@ -298,7 +302,7 @@ export function WorkGraphLinks(props: LinksProps) {
       setMode("trace");
     }
   }, [props.reveal]);
-  if (!current) return null;
+  if (!current || props.hidden) return null;
   const choose = (id: string, fromGraph = false) => {
     moveFocus.current = fromGraph && (id !== current.id || !showTrace);
     if (id !== current.id || showImpact) {
@@ -376,7 +380,7 @@ export function WorkGraphLinks(props: LinksProps) {
               links={current.after} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} /> : null}
           </div>
         </>
-      ) : <LinkList {...props} />}
+      ) : <LinkList {...props} page={listPage} setPage={setListPage} />}
     </section>
   );
 }

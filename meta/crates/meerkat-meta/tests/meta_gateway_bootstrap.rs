@@ -3360,6 +3360,277 @@ fn meta_gateway_starts_an_existing_dotted_state_directory() {
     );
 }
 
+/// `console_allowed_origins` is a top-level init parameter of meta_gateway,
+/// read by the parser of rpc_gateway's
+/// `runtime_options.console_allowed_origins`: a value that is no origin
+/// refuses the init on its id, names the parameter and the reason, and
+/// bootstraps nothing. Keyless.
+#[test]
+fn meta_gateway_refuses_an_origin_outside_its_form_at_init() {
+    let workspace = TempDir::new().expect("workspace tempdir");
+    let store = workspace.path().join("store");
+    for (origins, reason) in [
+        (
+            json!(["https://console.example.com/"]),
+            "`https://console.example.com/` carries a path; an origin ends after its host and \
+             port, without a trailing slash",
+        ),
+        (
+            json!(["*"]),
+            "a wildcard (`*`) is not an origin: each origin is listed by name, such as \
+             https://console.example.com",
+        ),
+        (
+            json!("https://console.example.com"),
+            "must be a list of origin strings",
+        ),
+    ] {
+        let refused = keyless_init_at(
+            workspace.path(),
+            &store,
+            json!({ "console_allowed_origins": origins }),
+            Duration::from_secs(45),
+        );
+        assert!(refused.get("result").is_none(), "{refused}");
+        assert_eq!(refused["id"], json!(1), "{refused}");
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            json!(format!("init params: console_allowed_origins: {reason}")),
+            "{refused}"
+        );
+    }
+    assert!(
+        !store.exists(),
+        "a refused init bootstraps nothing under {}",
+        store.display()
+    );
+}
+
+/// A keyless `meta_gateway` that stays up after its init, so that a row can
+/// ask its listener: the mob and the host config of the keyless rows
+/// ([`keyless_mob_toml`], [`write_keyless_host_config`]), the persistent
+/// init plus `overrides`, and no provider key variable in its environment.
+#[cfg(unix)]
+struct KeylessGateway {
+    child: std::process::Child,
+    /// Kept open: the gateway serves until its stdin closes.
+    stdin: std::process::ChildStdin,
+    http_base_url: String,
+}
+
+#[cfg(unix)]
+impl KeylessGateway {
+    /// `Err` carries the init answer of a gateway that refused to start.
+    fn launch(workspace: &Path, overrides: Value) -> Result<Self, Value> {
+        write_mob_toml(workspace, &keyless_mob_toml("", "a listed gateway"));
+        let mut params = json!({
+            "workspace_root": workspace,
+            "store_path": workspace.join("store"),
+            "persistent_sessions": true,
+            "meerkat_config_path": write_keyless_host_config(workspace),
+        });
+        for (key, value) in overrides.as_object().expect("init overrides") {
+            params[key.as_str()] = value.clone();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_meta_gateway"));
+        command
+            .current_dir(workspace)
+            .env("XDG_STATE_HOME", workspace.join("xdg-state"))
+            .env("XDG_CONFIG_HOME", workspace.join("xdg-config"))
+            .env("RUST_LOG", "error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for name in PROVIDER_KEY_VARIABLES {
+            command.env_remove(name);
+        }
+        let mut child = command.spawn().expect("spawn meta_gateway");
+        let stdin = child.stdin.take().expect("gateway stdin");
+        let stdout = child.stdout.take().expect("gateway stdout");
+        // The gateway is held from here on, so a row that fails below does
+        // not leave its process behind.
+        let mut gateway = Self {
+            child,
+            stdin,
+            http_base_url: String::new(),
+        };
+        writeln!(
+            gateway.stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "meta/init", "params": params })
+        )
+        .expect("write init");
+        gateway.stdin.flush().expect("flush init");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let line = rx
+            .recv_timeout(Duration::from_secs(90))
+            .expect("init answer");
+        let response: Value = serde_json::from_str(&line).expect("init JSON");
+        if response.get("error").is_some() {
+            return Err(response);
+        }
+        gateway.http_base_url = response["result"]["http_base_url"]
+            .as_str()
+            .expect("HTTP base URL")
+            .to_owned();
+        Ok(gateway)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KeylessGateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// meta_gateway takes `console_allowed_origins` at init and the
+/// `[[gateways]]` tables of its `config/console.toml`, and its console acts
+/// on both as rpc_gateway's does: the listed origin's preflight is
+/// answered, its request is refused while the gateway has no access
+/// control, and the experience document carries the listed gateways. A
+/// launch that lists neither answers no preflight and serves no list.
+/// Keyless: no member is built and no model is asked.
+#[cfg(unix)]
+#[test]
+fn meta_gateway_answers_the_origins_and_serves_the_gateways_its_launch_lists() {
+    const LISTED: &str = "https://console.example.com";
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("HTTP client");
+    let preflight = |gateway: &KeylessGateway| {
+        client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{}/console/experience", gateway.http_base_url),
+            )
+            .header("Origin", LISTED)
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .expect("the preflight is answered")
+    };
+    let allowed = |response: &reqwest::blocking::Response| {
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    let workspace = TempDir::new().expect("workspace");
+    let config = workspace.path().join("config");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("console.toml"),
+        "[[gateways]]\nid = \"west\"\nname = \"West region\"\n\
+         base_url = \"https://west.example.com\"\n",
+    )
+    .expect("console.toml");
+    let gateway = KeylessGateway::launch(
+        workspace.path(),
+        json!({ "console_allowed_origins": [LISTED] }),
+    )
+    .unwrap_or_else(|answer| panic!("the launch lists an origin and a gateway: {answer}"));
+    let experience = format!("{}/console/experience", gateway.http_base_url);
+
+    let answered = preflight(&gateway);
+    assert_eq!(
+        (answered.status().as_u16(), allowed(&answered).as_deref()),
+        (204, Some(LISTED))
+    );
+
+    let refused = client
+        .get(&experience)
+        .header("Origin", LISTED)
+        .send()
+        .expect("the listed page's read is answered");
+    assert_eq!(
+        (refused.status().as_u16(), allowed(&refused).as_deref()),
+        (403, Some(LISTED))
+    );
+    let refusal: Value = refused.json().expect("a JSON refusal");
+    assert_eq!(
+        (refusal["error"].as_str(), refusal["reason"].as_str()),
+        (Some("remote_reach_refused"), Some("access_control_off")),
+        "{refusal}"
+    );
+
+    let own = client
+        .get(&experience)
+        .send()
+        .expect("the own page's read is answered");
+    assert_eq!((own.status().as_u16(), allowed(&own)), (200, None));
+    let document: Value = own.json().expect("an experience document");
+    assert_eq!(
+        document["gateways"],
+        json!([{
+            "id": "west",
+            "name": "West region",
+            "base_url": "https://west.example.com",
+        }]),
+        "{document}"
+    );
+    drop(gateway);
+
+    let workspace = TempDir::new().expect("workspace");
+    let gateway = KeylessGateway::launch(workspace.path(), json!({}))
+        .unwrap_or_else(|answer| panic!("a launch that lists neither starts: {answer}"));
+    let unanswered = preflight(&gateway);
+    assert_eq!(
+        (unanswered.status().as_u16(), allowed(&unanswered)),
+        (405, None)
+    );
+    let document: Value = client
+        .get(format!("{}/console/experience", gateway.http_base_url))
+        .send()
+        .expect("the read is answered")
+        .json()
+        .expect("an experience document");
+    assert_eq!(document.get("gateways"), None, "{document}");
+}
+
+/// A `config/console.toml` whose list names the gateway itself, here by the
+/// public base URL its launch declares, refuses meta_gateway's init on the
+/// request id, with the file and the reason. Keyless.
+#[test]
+fn meta_gateway_refuses_a_list_of_gateways_that_names_itself() {
+    let workspace = TempDir::new().expect("workspace tempdir");
+    let config = workspace.path().join("config");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("console.toml"),
+        "[[gateways]]\nid = \"here\"\nname = \"This gateway\"\n\
+         base_url = \"https://ops.example.com\"\n",
+    )
+    .expect("console.toml");
+    let refused = keyless_init_at(
+        workspace.path(),
+        &workspace.path().join("store"),
+        json!({ "http_public_base_url": "https://ops.example.com" }),
+        Duration::from_secs(45),
+    );
+    assert!(refused.get("result").is_none(), "{refused}");
+    assert_eq!(refused["id"], json!(1), "{refused}");
+    assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("console.toml")
+            && message.ends_with(
+                " is invalid: gateway `here`: base_url `https://ops.example.com` is this \
+                 gateway's own origin; the list names the other gateways its Console reads"
+            ),
+        "{refused}"
+    );
+}
+
 /// A persistent `meta_gateway` keeps its metadata (the console audit log,
 /// the attention list, the gating owner's state, the identity records) and
 /// its console log (the console's requests and their answers) in its state

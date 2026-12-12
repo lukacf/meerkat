@@ -462,6 +462,8 @@ async fn enforced_access_reads_the_roster_at_most_once_per_replay_page() {
         durable_decisions: Default::default(),
         console_audit: None,
         console_attention: None,
+        allowed_origins: Default::default(),
+        listed_gateways: Default::default(),
     });
 
     let mut sse = open_stream(&app, "console:0")
@@ -587,6 +589,8 @@ fn console_over(
         durable_decisions: Default::default(),
         console_audit: None,
         console_attention: None,
+        allowed_origins: Default::default(),
+        listed_gateways: Default::default(),
     })
 }
 

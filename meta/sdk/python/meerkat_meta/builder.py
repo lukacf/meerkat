@@ -112,6 +112,9 @@ class MetaBuilderConfig:
     # plain function given one InitProgress per meta/init_progress line.
     # None observes nothing. Last, so that it moves no earlier field's place.
     init_progress_handler: Callable[[InitProgress], None] | None = None
+    # ``runtime_options.console_allowed_origins``; None or empty sends
+    # nothing. After the handler, so that it moves no earlier field's place.
+    console_allowed_origins: list[str] | None = None
 
 
 class MetaBuilder:
@@ -1134,6 +1137,37 @@ class MetaBuilder:
         TypeScript builder's ``consoleConfig``.
         """
         self._config.console_config_path = str(path)
+        return self
+
+    def console_allowed_origins(self, origins: Iterable[str]) -> MetaBuilder:
+        """List the origins whose pages this gateway's console answers.
+
+        Emitted as ``runtime_options.console_allowed_origins``. A browser
+        page of a listed origin (another gateway's console that lists this
+        gateway, for one) may ask this console's routes with the credentials
+        the browser holds for this gateway. Listing an origin lets that
+        origin's pages act at this gateway as whoever is signed in here,
+        within its rules: the caller is whoever those credentials name here,
+        and this gateway's access rules decide every read and every write.
+        The answer is given only while access control is on; while it is off
+        a request from a listed origin is refused (403
+        ``remote_reach_refused``, reason ``access_control_off``).
+
+        Each origin is an ``http`` or ``https`` origin (scheme, host,
+        optional port) with no path, at most 32 of them. The gateway is the
+        one parser: this setter passes the strings on as they are, and the
+        gateway refuses the launch for a value outside the form. Without this
+        call, or with an empty list, nothing is sent and no origin is
+        listed. A gateway older than the option refuses the launch as an
+        unsupported runtime option. Mirrors the TypeScript builder's
+        ``consoleAllowedOrigins``.
+        """
+        if isinstance(origins, (str, bytes)):
+            raise ValueError("console_allowed_origins must be a list of origin strings")
+        listed = list(origins)
+        if any(not isinstance(origin, str) or not origin for origin in listed):
+            raise ValueError("console_allowed_origins must hold non-empty origin strings")
+        self._config.console_allowed_origins = listed
         return self
 
     def http_listen(self, listen: str) -> MetaBuilder:

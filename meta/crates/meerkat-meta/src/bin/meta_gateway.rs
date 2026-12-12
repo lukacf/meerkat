@@ -138,6 +138,16 @@ struct InitParams {
     /// its own launch declared.
     #[serde(default)]
     console_log: Option<Value>,
+    /// The origins of other gateways' Console pages that may read this
+    /// gateway's Console routes: the list `rpc_gateway` takes as
+    /// `runtime_options.console_allowed_origins`, through the same parser
+    /// and the same refusals. Absent, `null` or empty, the gateway answers
+    /// no origin but its own page's, as before the option. A launch with
+    /// `--resume-from-registry` is answered only by a live runtime that
+    /// lists the same origins; the launch's fingerprint and the default
+    /// mob's id do not follow the list.
+    #[serde(default)]
+    console_allowed_origins: Option<Value>,
     /// Run this gateway identity-first (downstream ask K0): durable
     /// identities with continuity records, lease-fenced embodiment, and the
     /// tolerant identity lifecycle paths — instead of the session-owned
@@ -1407,6 +1417,30 @@ fn resume_key_with_console_listing(
             Sha256::digest(format!("{key}\nconsole_list_nested_mobs=false"))
         ),
     }
+}
+
+/// The resume key of a launch whose console answers the origins of other
+/// gateways' Console pages: the key itself while the launch lists none, as
+/// a launch without the option has it, and a key of its own for each set of
+/// origins otherwise, whatever order the launch names them in. The console
+/// is built once, at launch, so a launch that lists an origin must not
+/// resume a runtime that does not answer it, nor the other way round.
+fn resume_key_with_console_allowed_origins(
+    key: String,
+    origins: &meerkat_meta::ConsoleAllowedOrigins,
+) -> String {
+    if origins.is_empty() {
+        return key;
+    }
+    let mut listed: Vec<&str> = origins.iter().collect();
+    listed.sort_unstable();
+    format!(
+        "{:x}",
+        Sha256::digest(format!(
+            "{key}\nconsole_allowed_origins={}",
+            listed.join(",")
+        ))
+    )
 }
 
 /// The console app this gateway serves: the runtime's reference router with
@@ -3582,6 +3616,18 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .transpose()
         .map_err(|refusal| refuse_init(&request_id, -32602, format!("init params: {refusal}")))?
         .flatten();
+    // The origins of other gateways' Console pages that may read this
+    // gateway's Console routes, checked at parse; the runtime takes the list
+    // before its console routers are built.
+    let console_allowed_origins =
+        meerkat_meta::ConsoleAllowedOrigins::from_json(params.console_allowed_origins.as_ref())
+            .map_err(|refusal| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("init params: console_allowed_origins: {refusal}"),
+                )
+            })?;
     // Doctrine default: the identity substrate is ON. `identity_first: false`
     // remains as a one-release opt-out for deployments that need the pure
     // mob-plane console back (changelog-flagged).
@@ -3802,6 +3848,12 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         work_register_tools,
         params.work_order_exchange_toml.as_deref(),
     );
+    // The origins the console answers cross-origin join the registry's
+    // resume key alone, and only where the launch lists one: a launch with
+    // `--resume-from-registry` is never answered by a runtime whose console
+    // answers other origins than it asked for. The fingerprint, the
+    // discovery namespace and the default mob's id do not follow the list.
+    let resume_key = resume_key_with_console_allowed_origins(resume_key, &console_allowed_origins);
     let registry_file = layout
         .registry_file()
         .ok_or_else(|| anyhow!("gateway storage layout carries no gateway home"))?;
@@ -3922,6 +3974,26 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         Some(path) => load_console_ui_config_from_path_for_realm(path, realm)
             .with_context(|| format!("failed to load {}", path.display()))?,
         None => ConsoleUiConfig::default(),
+    };
+    // The same file's `[[gateways]]` tables: the other gateways this
+    // gateway's Console page reads. A list outside its form, or one that
+    // names this gateway itself (a loopback name with the listener's port,
+    // the address it is bound to, or its public base URL), refuses the
+    // launch on the request id, with the file and the reason.
+    let console_listed_gateways = match &paths.console_toml {
+        Some(path) => meerkat_meta::ConsoleListedGateways::from_console_config_path(path)
+            .and_then(|gateways| {
+                gateways
+                    .refusing_own_origin(http_binding.local_addr(), http_public_base_url.as_deref())
+            })
+            .map_err(|refusal| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("{} is invalid: {refusal}", path.display()),
+                )
+            })?,
+        None => meerkat_meta::ConsoleListedGateways::none(),
     };
     let escalation_routes = match &paths.gating_toml {
         Some(path) => load_gating_escalation_routes(path)
@@ -4377,6 +4449,12 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         Some(stores) => bootstrap_plan.with_persistent_metadata(Arc::clone(&stores.metadata)),
         None => bootstrap_plan,
     };
+    // The origins of other gateways' Console pages that this gateway
+    // answers, and the other gateways its own Console page reads: the
+    // runtime holds both from its bootstrap on.
+    let bootstrap_plan = bootstrap_plan
+        .with_console_allowed_origins(console_allowed_origins)
+        .with_console_listed_gateways(console_listed_gateways);
     let mut composition = meerkat_meta::gateway_composition::GatewayComposition::prepare(
         meerkat_meta::gateway_composition::GatewayCompatibilityProfile::ConsoleHttp,
         bootstrap_plan,
@@ -5912,6 +5990,116 @@ command = "files-server"
             resume_key_with_console_listing(key, Hidden),
             "the key of a launch with the listing off is stable"
         );
+    }
+
+    /// `console_allowed_origins` is an init param of this gateway, with the
+    /// name and the parser of `rpc_gateway`'s runtime option: a list of
+    /// origins is taken and kept in the serialized form, an absent value,
+    /// `null` and an empty list name none, and a value outside the form of
+    /// an origin is refused with its reason.
+    #[test]
+    fn init_params_take_console_allowed_origins() -> anyhow::Result<()> {
+        let origins_of = |params: Value| -> anyhow::Result<Result<Vec<String>, String>> {
+            let line = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string();
+            let (_id, params) = parse_init_request(&line)?;
+            Ok(meerkat_meta::ConsoleAllowedOrigins::from_json(
+                params.console_allowed_origins.as_ref(),
+            )
+            .map(|origins| origins.iter().map(str::to_string).collect())
+            .map_err(|refusal| refusal.to_string()))
+        };
+
+        assert_eq!(
+            origins_of(serde_json::json!({
+                "console_allowed_origins": [
+                    "https://console.example.com",
+                    "HTTP://127.0.0.1:8080"
+                ]
+            }))?,
+            Ok(vec![
+                "https://console.example.com".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            ])
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "console_allowed_origins": null }),
+            serde_json::json!({ "console_allowed_origins": [] }),
+        ] {
+            assert_eq!(origins_of(none.clone())?, Ok(Vec::new()), "{none}");
+        }
+        for (refused, words) in [
+            (serde_json::json!(["*"]), "wildcard"),
+            (serde_json::json!(["null"]), "`null` is not an origin"),
+            (
+                serde_json::json!(["https://console.example.com/"]),
+                "carries a path",
+            ),
+            (
+                serde_json::json!(["https://person@console.example.com"]),
+                "carries credentials",
+            ),
+            (
+                serde_json::json!("https://console.example.com"),
+                "must be a list of origin strings",
+            ),
+        ] {
+            let refusal = origins_of(serde_json::json!({
+                "console_allowed_origins": refused.clone()
+            }))?
+            .err()
+            .unwrap_or_default();
+            assert!(refusal.contains(words), "{refused}: {refusal}");
+        }
+        Ok(())
+    }
+
+    /// The resume key follows the option: a launch that lists no origin
+    /// keeps the key a launch without the option has, a launch that lists
+    /// origins gets a key of its own, whatever order it names them in, and
+    /// another list gets another key. The option joins the resume key
+    /// alone: it is no input of `config_fingerprint`, whose form without the
+    /// release version seeds the default mob's id, so no launch's
+    /// fingerprint and no mob's id moves with it.
+    #[test]
+    fn resume_key_changes_with_console_allowed_origins() -> anyhow::Result<()> {
+        let key = "a-resume-key".to_string();
+        let origins =
+            |listed: &[&str]| meerkat_meta::ConsoleAllowedOrigins::parse(listed.iter().copied());
+
+        assert_eq!(
+            resume_key_with_console_allowed_origins(
+                key.clone(),
+                &meerkat_meta::ConsoleAllowedOrigins::none()
+            ),
+            key,
+            "a launch that lists no origin keeps the key"
+        );
+        let two = resume_key_with_console_allowed_origins(
+            key.clone(),
+            &origins(&["https://west.example.com", "https://east.example.com"])?,
+        );
+        assert_ne!(two, key);
+        assert_eq!(
+            two,
+            resume_key_with_console_allowed_origins(
+                key.clone(),
+                &origins(&["https://east.example.com", "https://west.example.com"])?,
+            ),
+            "the order the launch names its origins in does not change the key"
+        );
+        assert_ne!(
+            two,
+            resume_key_with_console_allowed_origins(key, &origins(&["https://west.example.com"])?),
+            "another list is another key"
+        );
+        Ok(())
     }
 
     /// `META_CONSOLE_LIST_NESTED_MOBS` is the environment twin of the init

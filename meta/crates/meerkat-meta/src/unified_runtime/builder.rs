@@ -229,6 +229,10 @@ pub struct UnifiedRuntimeBuilder {
     mob_announcements: Option<crate::mob_announcements::AnnouncementConfig>,
     persistent_metadata: Option<Arc<dyn PersistentMetadataStore>>,
     access_controller: Option<crate::access::AccessController>,
+    /// See [`Self::console_allowed_origins`].
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    /// See [`Self::console_listed_gateways`].
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
     decision_ingresses: Option<crate::durable_decisions::DecisionIngressDeclarations>,
     /// Whether the runtime keeps the gating owner's state in its metadata
     /// store (see [`keep_gating_state`](Self::keep_gating_state)).
@@ -1507,6 +1511,35 @@ impl UnifiedRuntimeBuilder {
     /// off and every surface behaves exactly as before.
     pub fn access_controller(mut self, controller: crate::access::AccessController) -> Self {
         self.access_controller = Some(controller);
+        self
+    }
+
+    /// List the origins of other gateways' Console pages that may read this
+    /// runtime's Console routes: the launch option `console_allowed_origins`
+    /// of the gateways. The console routers the runtime builds answer the
+    /// browser's cross-origin checks for exactly these origins, and refuse a
+    /// request from one while access control is off. With no listed origin,
+    /// the default, every route answers as it did before the list existed.
+    pub fn console_allowed_origins(
+        mut self,
+        origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    ) -> Self {
+        self.console_allowed_origins = origins;
+        self
+    }
+
+    /// List the other gateways this runtime's Console page reads: the
+    /// `[[gateways]]` tables of the console configuration file
+    /// ([`crate::console_listed_gateways::ConsoleListedGateways::from_console_config_path`]).
+    /// The console routers the runtime builds serve the list as the
+    /// `gateways` key of the experience document. The list grants nothing:
+    /// each listed gateway decides what it answers. With no listed gateway,
+    /// the default, the document has no such key.
+    pub fn console_listed_gateways(
+        mut self,
+        gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    ) -> Self {
+        self.console_listed_gateways = gateways;
         self
     }
 
@@ -2852,6 +2885,8 @@ impl UnifiedRuntimeBuilder {
         let mut runtime = UnifiedRuntime::from_parts_unchecked(
             super::UnifiedRuntimeCore {
                 access_controller: self.access_controller,
+                console_allowed_origins: self.console_allowed_origins,
+                console_listed_gateways: self.console_listed_gateways,
                 flow_editor_host_deploy: self.flow_editor_host_deploy,
                 // A host deploy cannot carry the builder's credential store.
                 explicit_provider_credentials: self.provider_auth_persistence.is_some(),

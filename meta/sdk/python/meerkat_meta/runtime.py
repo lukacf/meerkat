@@ -2143,6 +2143,10 @@ class MetaRuntime:
             )
         if self._config.console_config_path:
             runtime_options["console_config_path"] = self._config.console_config_path
+        if self._config.console_allowed_origins:
+            runtime_options["console_allowed_origins"] = list(
+                self._config.console_allowed_origins
+            )
         if self._config.http_listen:
             runtime_options["http_listen"] = self._config.http_listen
         if self._config.http_public_base_url:

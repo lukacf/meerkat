@@ -23696,16 +23696,30 @@ mod admission_first_topology_tests {
         ExternallyBound,
     }
 
-    /// The body of the three rows below: Core refuses the unwire of an edge
+    /// `identity`'s roster row as the other end of the refused edge.
+    fn other_end_row(identity: &AgentIdentity, other_end: OtherEnd) -> DurableAgentSpec {
+        match other_end {
+            OtherEnd::Local => spec(identity),
+            OtherEnd::Placed => placed(identity),
+            OtherEnd::ExternallyBound => DurableAgentSpec {
+                backend: Some(meerkat_mob::MobBackendKind::External),
+                ..spec(identity)
+            },
+        }
+    }
+
+    /// The body of the four rows below: Core refuses the unwire of an edge
     /// the topology no longer names, from a placed agent to a second agent
     /// of the roster that is local, placed too, or bound to an external
-    /// runtime. Only the edge with a local end is passed over: a wire
-    /// between two placed agents delivers from host to host, an externally
-    /// bound agent is no agent of the gateway's own process, and the pass
-    /// does not go on with a path the topology took away.
+    /// runtime. Only the edge with a local end is passed over, whichever of
+    /// its two ends sorts first: a wire between two placed agents delivers
+    /// from host to host, an externally bound agent is no agent of the
+    /// gateway's own process, and the pass does not go on with a path the
+    /// topology took away.
     async fn restore_with_a_refused_unwire_from_a_placed_agent(
         instance: &str,
         other_end: OtherEnd,
+        placed_end_sorts_first: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let lead = AgentIdentity::parse("identity:lead-1")?;
         let member = AgentIdentity::parse("identity:member-1")?;
@@ -23713,16 +23727,16 @@ mod admission_first_topology_tests {
         let (_open_gate, gate) = watch::channel(false);
         let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
         let runtime = runtime_with(bridge.clone(), instance)?;
-        let lead_row = match other_end {
-            OtherEnd::Local => spec(&lead),
-            OtherEnd::Placed => placed(&lead),
-            OtherEnd::ExternallyBound => DurableAgentSpec {
-                backend: Some(meerkat_mob::MobBackendKind::External),
-                ..spec(&lead)
-            },
+        // The refused edge runs between the lead and the member, and the
+        // lead's name sorts first. One of the two is the placed agent; the
+        // other is the end the row varies.
+        let (lead_row, member_row) = if placed_end_sorts_first {
+            (placed(&lead), other_end_row(&member, other_end))
+        } else {
+            (other_end_row(&lead, other_end), placed(&member))
         };
         let lead_rt = register_active_as(&runtime, &bridge, lead_row.clone(), 0).await?;
-        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, member_row.clone(), 0).await?;
         register_active(&runtime, &bridge, &peer_member, 0).await?;
         bridge.land_wire(&lead_rt, &member_rt);
         bridge.refuse_unwire(&lead_rt, &member_rt);
@@ -23733,7 +23747,7 @@ mod admission_first_topology_tests {
         let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
         let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
         let topology = NamedEdges(vec![kept]);
-        let roster = [lead_row, placed(&member), spec(&peer_member)];
+        let roster = [lead_row, member_row, spec(&peer_member)];
         let ended =
             super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
                 .await;
@@ -23787,6 +23801,7 @@ mod admission_first_topology_tests {
         restore_with_a_refused_unwire_from_a_placed_agent(
             "restore-ends-on-two-placed-ends",
             OtherEnd::Placed,
+            false,
         )
         .await
     }
@@ -23800,6 +23815,7 @@ mod admission_first_topology_tests {
         restore_with_a_refused_unwire_from_a_placed_agent(
             "restore-ends-on-an-external-end",
             OtherEnd::ExternallyBound,
+            false,
         )
         .await
     }
@@ -23812,6 +23828,20 @@ mod admission_first_topology_tests {
         restore_with_a_refused_unwire_from_a_placed_agent(
             "restore-past-one-placed-end",
             OtherEnd::Local,
+            false,
+        )
+        .await
+    }
+
+    /// The pass goes on in the other order of the edge's ends too: here the
+    /// placed agent's name sorts first and the local agent's second.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_placed_end_of_that_refused_unwire_sorts_first()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-past-a-placed-end-first",
+            OtherEnd::Local,
+            true,
         )
         .await
     }

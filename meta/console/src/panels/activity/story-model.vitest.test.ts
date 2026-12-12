@@ -213,6 +213,46 @@ describe("Today's live story", () => {
     expect(select(entries, todayWindow("3h", NOW))).toBe(entries);
   });
 
+  it("moves a turn between hours, refolds quiet rows and expires old members without regrouping other hours", () => {
+    const project = createStoryProjection();
+    const before = buildActivityEntries([
+      ...turn("orders", "old", 190, 188),
+      ...turn("support", "middle", 115, 114),
+      ...turn("billing", "long", 80, null),
+      ...turn("billing", "normal", 79, 78),
+      ...turn("billing", "recent", 77, 76),
+    ]);
+    const first = project(before);
+    const fixed = first.find(hour => hour.rows.some(row => row.actor === "orders"))!;
+    expect(fixed).toBeDefined();
+    expect(storyRows(first).some(row => row.kind === "fold")).toBe(true);
+    const end = buildActivityEntries([
+      frame("billing", "interaction_failed", 1, { error_report: { class: "llm", message: "Failed" } },
+        { runId: "long", interactionId: "turn-long" }),
+    ]);
+    const completed = [...end, ...before];
+    const moved = project(completed);
+    expect(moved).toEqual(buildStory(completed));
+    expect(moved.find(hour => hour.key === fixed.key)).toBe(fixed);
+    expect(storyRows(moved).some(row => row.kind === "fold")).toBe(false);
+    const corrected = completed.map(entry => entry.actor === "support" ? { ...entry, title: "Revised" } : entry);
+    const revised = project(corrected);
+    expect(revised).toEqual(buildStory(corrected));
+    expect(revised.find(hour => hour.key === fixed.key)).toBe(fixed);
+    const latest = buildActivityEntries([frame("sales", "member_ready", -80)]);
+    const rolling = [...latest, ...corrected.slice(0, -2)];
+    const next = project(rolling);
+    expect(next).toEqual(buildStory(rolling));
+    expect(next.find(hour => hour.rows.some(row => row.actor === "billing" && row.severity === "crit")))
+      .toBe(moved.find(hour => hour.rows.some(row => row.actor === "billing" && row.severity === "crit")));
+    for (let i = rolling.length; i >= 0; i--) {
+      const current = rolling.slice(0, i);
+      expect(project(current)).toEqual(buildStory(current));
+    }
+    expect(first).toEqual(buildStory(before));
+    expect(moved).toEqual(buildStory(completed));
+  });
+
   it("reconciles partial turns, reordered ties and a late failure without changing the prior snapshot", () => {
     const story = createStoryProjection();
     const before = buildActivityEntries([

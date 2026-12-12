@@ -76592,23 +76592,95 @@ function createStoryProjection() {
   return (entries, options = {}) => {
     const kept = matchingEntries(entries, options);
     if (!sameEntries(previous3, kept)) {
-      hours = groupStory(kept, cache2);
+      hours = rollStory(previous3, kept, hours, cache2) ?? groupStory(kept, cache2);
       previous3 = kept;
     }
     return hours;
   };
+}
+function turnKey(entry, cache2) {
+  if (!entry.actor || !entry.interactionId || !TURN_FAMILIES.has(entry.family)) return void 0;
+  let key = cache2?.keys.get(entry);
+  if (key === void 0) {
+    key = "".concat(entry.actor, "\0").concat(entry.interactionId);
+    cache2?.keys.set(entry, key);
+  }
+  return key;
+}
+function standalone(entry, cache2) {
+  let event = cache2?.events.get(entry);
+  if (!event) {
+    event = eventRow(entry);
+    cache2?.events.set(entry, event);
+  }
+  return event;
+}
+function rollStory(previous3, kept, hours, cache2) {
+  if (!previous3.length || !kept.length) return void 0;
+  let added = 0;
+  while (added < kept.length && kept[added].key !== previous3[0].key && added < 128) added++;
+  const overlap = kept.length - added;
+  if (!overlap || overlap > previous3.length || previous3.length - overlap > 128) return void 0;
+  const stale = /* @__PURE__ */ new Set();
+  const fresh = [];
+  const corrections = /* @__PURE__ */ new Map();
+  const changed = /* @__PURE__ */ new Map();
+  const touch = (key) => {
+    let change = changed.get(key);
+    if (!change) {
+      change = { members: [], expired: 0 };
+      changed.set(key, change);
+    }
+    return change;
+  };
+  for (let i2 = 0; i2 < overlap; i2++) {
+    const next = kept[added + i2];
+    const old = previous3[i2];
+    if (next === old) continue;
+    if (next.key !== old.key || corrections.size >= 128) return void 0;
+    const key = turnKey(next, cache2);
+    if (key !== turnKey(old, cache2)) return void 0;
+    corrections.set(old, next);
+    if (key) touch(key);
+    else {
+      stale.add(standalone(old, cache2));
+      fresh.push(standalone(next, cache2));
+    }
+  }
+  for (let i2 = 0; i2 < added; i2++) {
+    const key = turnKey(kept[i2], cache2);
+    if (key) touch(key).members.push(kept[i2]);
+    else fresh.push(standalone(kept[i2], cache2));
+  }
+  for (let i2 = overlap; i2 < previous3.length; i2++) {
+    const key = turnKey(previous3[i2], cache2);
+    if (key) touch(key).expired++;
+    else stale.add(standalone(previous3[i2], cache2));
+  }
+  for (const [key, { members, expired }] of changed) {
+    const old = cache2.turns.get(key);
+    if (old?.row) stale.add(old.row);
+    if (old) for (let i2 = 0; i2 < old.members.length - expired; i2++) {
+      const entry = old.members[i2];
+      members.push(corrections.get(entry) ?? entry);
+    }
+    if (!members.length) {
+      cache2.turns.delete(key);
+      continue;
+    }
+    const row = turnRow(members[0].actor, members[0].interactionId, members);
+    cache2.turns.set(key, { members, row, count: 0 });
+    fresh.push(row);
+  }
+  return groupHours(fresh, hours, stale);
 }
 function groupStory(kept, cache2) {
   const turns = cache2?.turns ?? /* @__PURE__ */ new Map();
   const ordered = [];
   const rows2 = [];
   for (const entry of kept) {
-    if (entry.actor && entry.interactionId && TURN_FAMILIES.has(entry.family)) {
-      let key = cache2?.keys.get(entry);
-      if (key === void 0) {
-        key = "".concat(entry.actor, "\0").concat(entry.interactionId);
-        cache2?.keys.set(entry, key);
-      }
+    const key = turnKey(entry, cache2);
+    if (key) {
       let turn = turns.get(key);
       if (!turn) {
         turn = { members: [], count: 0 };
@@ -76623,12 +76695,7 @@ function groupStory(kept, cache2) {
       turn.count++;
       continue;
     }
-    let event = cache2?.events.get(entry);
-    if (!event) {
-      event = eventRow(entry);
-      cache2?.events.set(entry, event);
-    }
-    rows2.push(event);
+    rows2.push(standalone(entry, cache2));
   }
   if (turns.size !== ordered.length) {
     for (const [key, turn] of turns) if (!turn.count) turns.delete(key);
@@ -76644,20 +76711,41 @@ function groupStory(kept, cache2) {
     rows2.push(turn.row);
     turn.count = 0;
   }
-  rows2.sort((a2, b2) => b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : 1));
+  return groupHours(rows2);
+}
+function groupHours(fresh, previous3 = [], stale) {
   const hours = /* @__PURE__ */ new Map();
-  for (const row of rows2) {
+  const result = [];
+  if (stale) for (const row of stale) hours.set(startOfLocalHour(row.atMs), []);
+  for (const row of fresh) {
     const hour = startOfLocalHour(row.atMs);
     const list5 = hours.get(hour);
     if (list5) list5.push(row);
     else hours.set(hour, [row]);
   }
-  return [...hours.entries()].sort(([a2], [b2]) => b2 - a2).map(([startMs, hourRows]) => ({
-    key: "hour:".concat(startMs),
-    startMs,
-    rows: foldRuns(hourRows),
-    count: hourRows.reduce((sum, row) => sum + (row.kind === "turn" ? row.entries.length : 1), 0)
-  }));
+  for (const hour of previous3) {
+    const list5 = hours.get(hour.startMs);
+    if (!list5) {
+      result.push(hour);
+      continue;
+    }
+    for (const row of hour.rows) {
+      if (row.kind === "fold") {
+        for (const child of row.rows) if (!stale?.has(child)) list5.push(child);
+      } else if (!stale?.has(row)) list5.push(row);
+    }
+  }
+  for (const [startMs, rows2] of hours) {
+    if (!rows2.length) continue;
+    rows2.sort((a2, b2) => b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : 1));
+    result.push({
+      key: "hour:".concat(startMs),
+      startMs,
+      rows: foldRuns(rows2),
+      count: rows2.reduce((sum, row) => sum + (row.kind === "turn" ? row.entries.length : 1), 0)
+    });
+  }
+  return result.sort((a2, b2) => b2.startMs - a2.startMs);
 }
 function countWords(count3, one3, many = "".concat(one3, "s")) {
   return "".concat(count3, " ").concat(count3 === 1 ? one3 : many);
@@ -113127,7 +113215,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "280641b8d456".trim() : "";
+  const named = true ? "8d75acd8cf3c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

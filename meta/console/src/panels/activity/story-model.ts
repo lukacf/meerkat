@@ -315,11 +315,96 @@ export function createStoryProjection() {
   return (entries: readonly ActivityEntry[], options: StoryOptions = {}) => {
     const kept = matchingEntries(entries, options);
     if (!sameEntries(previous, kept)) {
-      hours = groupStory(kept, cache);
+      hours = rollStory(previous, kept, hours, cache) ?? groupStory(kept, cache);
       previous = kept;
     }
     return hours;
   };
+}
+
+function turnKey(entry: ActivityEntry, cache?: StoryCache) {
+  if (!entry.actor || !entry.interactionId || !TURN_FAMILIES.has(entry.family)) return undefined;
+  let key = cache?.keys.get(entry);
+  if (key === undefined) {
+    key = `${entry.actor}\u0000${entry.interactionId}`;
+    cache?.keys.set(entry, key);
+  }
+  return key;
+}
+
+function standalone(entry: ActivityEntry, cache?: StoryCache): StoryEvent {
+  let event = cache?.events.get(entry);
+  if (!event) {
+    event = eventRow(entry);
+    cache?.events.set(entry, event);
+  }
+  return event;
+}
+
+/** A live window grows at the front and expires at the back. Revisit
+ * only the affected turns if retained event keys stay in the same order.
+ * A corrected copy can replace a row, but a change of turn, reordering
+ * or a history insertion in the middle goes through full grouping. */
+function rollStory(
+  previous: readonly ActivityEntry[], kept: readonly ActivityEntry[], hours: StoryHour[], cache: StoryCache,
+): StoryHour[] | undefined {
+  if (!previous.length || !kept.length) return undefined;
+  let added = 0;
+  while (added < kept.length && kept[added].key !== previous[0].key && added < 128) added++;
+  const overlap = kept.length - added;
+  if (!overlap || overlap > previous.length || previous.length - overlap > 128) return undefined;
+  const stale = new Set<Unfolded>();
+  const fresh: Unfolded[] = [];
+  const corrections = new Map<ActivityEntry, ActivityEntry>();
+  const changed = new Map<string, { members: ActivityEntry[]; expired: number }>();
+  const touch = (key: string) => {
+    let change = changed.get(key);
+    if (!change) {
+      change = { members: [], expired: 0 };
+      changed.set(key, change);
+    }
+    return change;
+  };
+  for (let i = 0; i < overlap; i++) {
+    const next = kept[added + i];
+    const old = previous[i];
+    if (next === old) continue;
+    if (next.key !== old.key || corrections.size >= 128) return undefined;
+    const key = turnKey(next, cache);
+    if (key !== turnKey(old, cache)) return undefined;
+    corrections.set(old, next);
+    if (key) touch(key);
+    else {
+      stale.add(standalone(old, cache));
+      fresh.push(standalone(next, cache));
+    }
+  }
+  for (let i = 0; i < added; i++) {
+    const key = turnKey(kept[i], cache);
+    if (key) touch(key).members.push(kept[i]);
+    else fresh.push(standalone(kept[i], cache));
+  }
+  for (let i = overlap; i < previous.length; i++) {
+    const key = turnKey(previous[i], cache);
+    if (key) touch(key).expired++;
+    else stale.add(standalone(previous[i], cache));
+  }
+  for (const [key, { members, expired }] of changed) {
+    const old = cache.turns.get(key);
+    if (old?.row) stale.add(old.row);
+    if (old) for (let i = 0; i < old.members.length - expired; i++) {
+      const entry = old.members[i];
+      members.push(corrections.get(entry) ?? entry);
+    }
+    if (!members.length) {
+      cache.turns.delete(key);
+      continue;
+    }
+    const row = turnRow(members[0].actor!, members[0].interactionId!, members);
+    cache.turns.set(key, { members, row, count: 0 });
+    fresh.push(row);
+  }
+  return groupHours(fresh, hours, stale);
 }
 
 function groupStory(kept: readonly ActivityEntry[], cache?: StoryCache): StoryHour[] {
@@ -327,12 +412,8 @@ function groupStory(kept: readonly ActivityEntry[], cache?: StoryCache): StoryHo
   const ordered: TurnGroup[] = [];
   const rows: Unfolded[] = [];
   for (const entry of kept) {
-    if (entry.actor && entry.interactionId && TURN_FAMILIES.has(entry.family)) {
-      let key = cache?.keys.get(entry);
-      if (key === undefined) {
-        key = `${entry.actor}\u0000${entry.interactionId}`;
-        cache?.keys.set(entry, key);
-      }
+    const key = turnKey(entry, cache);
+    if (key) {
       let turn = turns.get(key);
       if (!turn) {
         turn = { members: [], count: 0 };
@@ -349,12 +430,7 @@ function groupStory(kept: readonly ActivityEntry[], cache?: StoryCache): StoryHo
       turn.count++;
       continue;
     }
-    let event = cache?.events.get(entry);
-    if (!event) {
-      event = eventRow(entry);
-      cache?.events.set(entry, event);
-    }
-    rows.push(event);
+    rows.push(standalone(entry, cache));
   }
   if (turns.size !== ordered.length) {
     for (const [key, turn] of turns) if (!turn.count) turns.delete(key);
@@ -370,22 +446,44 @@ function groupStory(kept: readonly ActivityEntry[], cache?: StoryCache): StoryHo
     rows.push(turn.row);
     turn.count = 0;
   }
-  rows.sort((a, b) => b.atMs - a.atMs || (a.key < b.key ? -1 : 1));
+  return groupHours(rows);
+}
+
+/** A turn's latest event chooses its hour. An update can take it out of
+ * one hour and insert it into another, changing adjacent folds in both. */
+function groupHours(fresh: Unfolded[], previous: StoryHour[] = [], stale?: Set<Unfolded>): StoryHour[] {
   const hours = new Map<number, Unfolded[]>();
-  for (const row of rows) {
+  const result: StoryHour[] = [];
+  if (stale) for (const row of stale) hours.set(startOfLocalHour(row.atMs), []);
+  for (const row of fresh) {
     const hour = startOfLocalHour(row.atMs);
     const list = hours.get(hour);
     if (list) list.push(row);
     else hours.set(hour, [row]);
   }
-  return [...hours.entries()]
-    .sort(([a], [b]) => b - a)
-    .map(([startMs, hourRows]) => ({
+  for (const hour of previous) {
+    const list = hours.get(hour.startMs);
+    if (!list) {
+      result.push(hour);
+      continue;
+    }
+    for (const row of hour.rows) {
+      if (row.kind === "fold") {
+        for (const child of row.rows) if (!stale?.has(child)) list.push(child);
+      } else if (!stale?.has(row)) list.push(row);
+    }
+  }
+  for (const [startMs, rows] of hours) {
+    if (!rows.length) continue;
+    rows.sort((a, b) => b.atMs - a.atMs || (a.key < b.key ? -1 : 1));
+    result.push({
       key: `hour:${startMs}`,
       startMs,
-      rows: foldRuns(hourRows),
-      count: hourRows.reduce((sum, row) => sum + (row.kind === "turn" ? row.entries.length : 1), 0),
-    }));
+      rows: foldRuns(rows),
+      count: rows.reduce((sum, row) => sum + (row.kind === "turn" ? row.entries.length : 1), 0),
+    });
+  }
+  return result.sort((a, b) => b.startMs - a.startMs);
 }
 
 /** Every row of a story, hours flattened, newest first. */

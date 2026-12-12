@@ -349,6 +349,24 @@ refuse the other three. An update through either replaces the stored profile
 whole, so it removes from a profile a host stored every one of these fields
 that the update does not send.
 
+A profile's tool config may state `placed_work_orders`, a boolean that is
+left out when it is false, in three places: a profile of the definition sent
+to `mob/create`, the profile sent to `mob/profile/create` or
+`mob/profile/update`, and the `override_profile` of a `mob/spawn`.
+`mob/create` stores it with the definition and the profile methods store it
+with the realm profile; a profile read back shows the key only where it is
+set. It gives the members of that profile that are placed on another host
+the four work order tools, and each placed spawn reads it from the profile
+its role names, a realm profile as the realm holds it at that spawn:
+`mob/profile/update` changes what the next placed member of such a role is
+given, and a spawn's `override_profile` carries the key and gives nothing.
+What else the tools need, on the member host and on the mob, is in
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+A server of an earlier release refuses the key in a definition and in a
+spawn's profile, as it refuses every member it does not know there, and its
+`mob/profile/create` and `mob/profile/update` do not keep it. The key
+matters on a host that places members; this server places none.
+
 <Note>
 Every `Schedule` result is one flattened public object. Configuration fields
 including `planning_horizon_days`, `planning_horizon_occurrences`, `labels`,
@@ -3551,6 +3569,14 @@ only on trusted in-process `SpawnMemberSpec` and the private remote-host
 from the stored predecessor role while keeping mob ID, member identity,
 session, and transcript fixed; live sessions and mismatched declarations fail
 closed.
+
+A `mob/spawn` or `mob/spawn_many` item with a `placement` is carried by this
+server and refused by it: every mob the stock server builds carries tools of
+its own, and a member built on another host cannot carry such tools. The
+answer is `INVALID_PARAMS` (-32602) with `NonPortableMobDefaultExternalTools`
+in the message, and nothing is built on the member host. See "Not every host
+places a member" under
+[Multi-Host Placement](/guides/mobs#multi-host-placement).
 
 A `mob/spawn` or `mob/spawn_many` item whose `launch_mode` resumes an existing
 session delivers the member's first turn (its kickoff or `initial_message`) only

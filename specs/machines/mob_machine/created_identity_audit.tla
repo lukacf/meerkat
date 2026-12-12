@@ -300,7 +300,7 @@ CRAuthorize(id) ==
 CROpenAs(id, ec, cc) ==
     BeginSpawnExecFresh(id, CRRid(id), CRFence(id), 0, AuditDigest, FALSE, AuditMode, Some(Sess3), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, ec, cc)
+                        None, None, None, None, FALSE, FALSE, ec, cc, FALSE)
 CROpen ==
     \/ CROpenAs(Id1, FALSE, FALSE)
     \/ \E ec \in BOOLEAN, cc \in BOOLEAN : CROpenAs(Id2, ec, cc)
@@ -799,7 +799,7 @@ CIncarnations == {<<Rid2, 2, 0>>, <<Rid3, 3, 1>>}
 COpenAt(inc, ec, cc) ==
     BeginSpawnExecFresh(Id2, inc[1], inc[2], inc[3], AuditDigest, FALSE, AuditMode, Some(Sess3), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, ec, cc)
+                        None, None, None, None, FALSE, FALSE, ec, cc, FALSE)
 CSeatAt(inc, archived) ==
     CommitDormantSeatRunning(Id2, inc[1], inc[2], inc[3], FALSE, AuditMode, Sess3, None, archived, FALSE, FALSE, FALSE, FALSE)
 CCommitAt(inc) ==
@@ -1488,7 +1488,7 @@ NotAuditWitnessPrepRosterLadderOpensAfterAcceptance == [][~AuditWitnessPrepRoste
 POpenAs(ec, cc) ==
     BeginSpawnExecRemote(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, None, None, Some(Host1),
                          FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                         None, Some(PlacedSpawn1), Some(AuditOperation), Some(Sess3), FALSE, FALSE, ec, cc)
+                         None, Some(PlacedSpawn1), Some(AuditOperation), Some(Sess3), FALSE, FALSE, ec, cc, FALSE)
 PeerOpenAs(ec, cc) ==
     BeginSpawnExecFreshPeerOnly(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, None, None, None,
                                 FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,

@@ -502,6 +502,13 @@ What to know:
   lift with work already queued may start that run before the write is
   tried; a lift, a start, a warm reload and a placed member do not pass
   this step; and the wake only tries the write, it does not guarantee it.
+  One more limit for an agent placed on a member host: a change of its
+  instructions that was made while the gateway was down, for an agent the
+  mob holds no instruction record of yet, is not found at the next start,
+  because the gateway cannot read what a placed agent's conversation was
+  built with. It reaches the agent with the next change the gateway
+  observes, or with a fresh conversation. A change the gateway observes
+  while it runs is recorded for a placed agent as for a local one.
 - **Models that take system instructions only ahead of the conversation**
   follow the change on the next fresh run. The session appends its own entry
   after the conversation. For each request, Meerkat places that entry at the
@@ -718,7 +725,11 @@ When Meerkat could not observe the member's session for the status (meerkat
 meerkat 0.9.11 `store_refused`: the store refuses to read the member's session
 until its realm is reopened), and a missing
 `output_preview` then does not mean an empty member. `meta/inspect_identity`
-and the console's per-member progress carry the same marker.
+and the console's per-member progress carry the same marker. An agent
+placed on a [member host](/api/rpc#an-agent-placed-on-a-member-host) is the
+exception, for `meta/member_status` and for the Console's per-member
+progress: its session is not read for the status and no marker says so, and
+in `meta/member_status` `output_preview` is absent and `tokens_used` is 0.
 
 The snapshot's Rust `agent_identity` is bridge-internal and skipped during
 serialization. The requested member ID identifies the result on the Meta RPC

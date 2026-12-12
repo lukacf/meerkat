@@ -46,6 +46,18 @@
  * reads that result on the offering member's own half. They need a gateway
  * whose Core answers `carried` and takes a close's `result`.
  *
+ * Two rows, which stand after the row of a colleague's offer and are not
+ * counted in the paragraph below, are about one spelling of Core's own
+ * designation: an agent key whose id is a name alone, with no
+ * `mob/<mob id>/agent/` before it. Such a key names the member of the
+ * handle's mob that the name names, as the member form does: the first row
+ * offers to a member by it (a name that is no member id, and a name that is
+ * one), and the member finds the order pending under its own key and
+ * accepts it; the second offers to names no member holds and is answered
+ * what the member form is answered. They need a gateway that reads such a
+ * key at the order door: a gateway that hands it on as it was written
+ * commits an order whose acceptor no member is.
+ *
  * The last four rows are about a member whose name is no member id as
  * written. A gateway seats a member under its name where the name is a
  * member id: an ASCII letter or `_`, then letters, digits, `-` or `_`, and
@@ -637,6 +649,14 @@ const COLLEAGUE = "team:alice";
 /** The owner key of the member of `mobId` seated under `memberId`. */
 function theKeyOf(mobId: string, memberId: string): Json {
   return { kind: "agent", id: `mob/${mobId}/agent/${memberId}` };
+}
+
+/**
+ * Core's own designation of an owner of this graph, with an agent key whose
+ * id is a name alone: no `mob/<mob id>/agent/` stands before it.
+ */
+function anAgentKeyThatHoldsTheNameAlone(name: string): Json {
+  return { kind: "local", key: { kind: "agent", id: name } };
 }
 
 /**
@@ -1768,6 +1788,117 @@ describe("the work order calls against a real gateway", { skip }, () => {
         orderId,
         "offered-by-a-colleague",
       );
+    });
+  });
+
+  it("an offer by an agent key that holds a name alone reaches the member", async () => {
+    // Core's own designation with an agent key whose id is a name alone
+    // names the member of the handle's mob that the name names: for a name
+    // that is no member id and for a name that is one. A gateway that hands
+    // such a key on as it was written commits an order no member can find:
+    // its acceptor is the key as written, with no seat.
+    const mobId = "work-orders-bare-key-typescript";
+    await withAGateway(mobId, async (handle, fake) => {
+      const members: [string, string, string][] = [
+        [NAMED, NAMED_ID, "name"],
+        ["clerk", "clerk", "member-id"],
+      ];
+      for (const [member] of members) await handle.ensureMember(member, "worker");
+
+      const readings: Json = {};
+      const wanted: Json = {};
+      const orderIds = new Map<string, string>();
+      for (const [member, memberId, step] of members) {
+        const committed = await handle.workgraphOrdersOffer(
+          `host-offers-by-a-bare-key-${step}`,
+          workOrderAssign(anAgentKeyThatHoldsTheNameAlone(member), "Check the figures"),
+        );
+        const orderId = committed.receipt?.orderId;
+        assert.ok(orderId, JSON.stringify(committed));
+        orderIds.set(member, orderId);
+        const stored = await handle.workgraphOrdersGet(orderId);
+        const acceptor = (stored.acceptor ?? {}) as Json;
+        const shown = await theMemberCalls(
+          handle,
+          fake,
+          member,
+          `bare-key-${step}-looks`,
+          "workgraph_order_pending",
+          { answer: "full" },
+        );
+        const pending = (JSON.parse(shown) as { orders?: Json[] }).orders ?? [];
+        readings[member] = {
+          outcome: committed.outcome,
+          "acceptor key": acceptor.key ?? null,
+          "acceptor has a seat": (acceptor.seat ?? null) !== null,
+          "the member finds the order pending":
+            pending.length === 1 && pending[0].id === orderId,
+        };
+        wanted[member] = {
+          outcome: "committed",
+          "acceptor key": theKeyOf(mobId, memberId),
+          "acceptor has a seat": true,
+          "the member finds the order pending": true,
+        };
+      }
+      assert.deepEqual(readings, wanted, JSON.stringify(readings));
+
+      // Each member accepts its order by its own tool.
+      for (const [member, memberId, step] of members) {
+        await theMemberFindsAndAccepts(
+          handle,
+          fake,
+          mobId,
+          member,
+          memberId,
+          orderIds.get(member) as string,
+          `bare-key-${step}`,
+        );
+      }
+    });
+  });
+
+  it("an offer by an agent key that holds a name nobody holds is refused as the member form is", async () => {
+    // Where no member of the handle's mob holds the name, such a key is
+    // answered what the member form is answered for that name: the one
+    // refusal about an acceptor, the same in every field, and nothing is
+    // written. A gateway that hands the key on as it was written commits
+    // the offer.
+    const mobId = "work-orders-bare-nobody-typescript";
+    await withAGateway(mobId, async (handle) => {
+      // The mob seats a member: the answers below are about the names.
+      await handle.ensureMember(NAMED, "worker");
+      const answered = async (operationKey: string, acceptor: string | Json): Promise<unknown[]> => {
+        try {
+          const committed = await handle.workgraphOrdersOffer(
+            operationKey,
+            workOrderAssign(acceptor, "Nobody's work"),
+          );
+          return [committed.outcome];
+        } catch (error) {
+          if (!(error instanceof WorkOrderRefusedError)) throw error;
+          return ["refused", error.code, error.kind, error.details, error.message];
+        }
+      };
+
+      const readings: Json = {};
+      const wanted: Json = {};
+      for (const [attempt, nobody] of ["ghost", "identity:nobody"].entries()) {
+        const byTheMemberForm = await answered(`host-offers-to-nobody-${attempt}-member`, nobody);
+        assert.deepEqual(
+          byTheMemberForm.slice(0, 3),
+          ["refused", -32061, "authority_not_live"],
+          `${nobody}: ${JSON.stringify(byTheMemberForm)}`,
+        );
+        readings[nobody] = await answered(
+          `host-offers-to-nobody-${attempt}-bare-key`,
+          anAgentKeyThatHoldsTheNameAlone(nobody),
+        );
+        wanted[nobody] = byTheMemberForm;
+      }
+      readings["orders written"] = (await handle.workgraphOrdersList()).orders.length;
+      wanted["orders written"] = 0;
+      assert.deepEqual(readings, wanted, JSON.stringify(readings));
     });
   });
 

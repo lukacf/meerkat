@@ -224,6 +224,9 @@ pub mod labels {
     pub const OPTED_TOOL_BUNDLES: &str = "Opted tool bundles";
     /// What a profile mounts closed until a tool grant opens it.
     pub const GRANT_GATED: &str = "Grant gated";
+    /// Whether a profile gives its agents placed on another host the work
+    /// order tools, shown only when the profile says so: `yes`.
+    pub const PLACED_WORK_ORDERS: &str = "Work orders on another host";
     /// The word of an absent value.
     pub const NONE: &str = "none";
     /// The word of an update field that does not change.
@@ -859,6 +862,7 @@ pub struct ProfileTools {
     bundles: Vec<String>,
     opted_bundles: Vec<String>,
     grant_gated: Vec<String>,
+    placed_work_orders: bool,
 }
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -958,6 +962,7 @@ impl ProfileTools {
             rust_bundles,
             bundles,
             grant_gated,
+            placed_work_orders,
         } = &profile.tools;
         let families = [
             (*builtins, "builtins"),
@@ -1015,6 +1020,7 @@ impl ProfileTools {
             bundles: sorted(rust_bundles.clone()),
             opted_bundles: sorted(bundles.clone()),
             grant_gated: sorted(gated),
+            placed_work_orders: *placed_work_orders,
         })
     }
 
@@ -1210,6 +1216,11 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
             &quoted_names(&profile.opted_bundles),
         );
         text.list(labels::GRANT_GATED, &profile.grant_gated);
+        // Shown only when the profile says so: a profile without the key
+        // keeps the rendering it had.
+        if profile.placed_work_orders {
+            text.field(labels::PLACED_WORK_ORDERS, "yes");
+        }
     }
 }
 

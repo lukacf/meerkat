@@ -84,6 +84,16 @@ on:
         required: false
         default: ""
         type: string
+      trailing_candidate_run:
+        description: "Promotion only, optional: the trailing candidate's run id; the promotion then adds that tier itself once that run's attempt is green"
+        required: false
+        default: ""
+        type: string
+      trailing_candidate_attempt:
+        description: "With trailing_candidate_run: the one attempt of that run to read (1 when empty); a later re-run is never read"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   actions: read
@@ -109,6 +119,8 @@ jobs:
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       ci_bypass: ${{ steps.resolve.outputs.ci_bypass }}
       tier: ${{ steps.resolve.outputs.tier }}
+      trailing_candidate_run: ${{ steps.resolve.outputs.trailing_candidate_run }}
+      trailing_candidate_attempt: ${{ steps.resolve.outputs.trailing_candidate_attempt }}
       build_matrix: ${{ steps.resolve.outputs.build_matrix }}
       source_date_epoch: ${{ steps.resolve.outputs.source_date_epoch }}
     steps:
@@ -129,6 +141,8 @@ jobs:
           PUBLISH_RELEASE_PACKAGES: ${{ inputs.publish_release_packages }}
           REGISTRY_DRY_RUN: ${{ inputs.registry_dry_run }}
           RELEASE_TIER: ${{ inputs.candidate_tier }}
+          TRAILING_CANDIDATE_RUN: ${{ inputs.trailing_candidate_run }}
+          TRAILING_CANDIDATE_ATTEMPT: ${{ inputs.trailing_candidate_attempt }}
         run: python3 meta/scripts/release-candidate.py resolve
 
   # Waits (bounded) rather than refuses: the release commit's exact-main CI
@@ -1648,6 +1662,70 @@ jobs:
       - name: Recover explicitly selected missing original assets
         if: needs.resolve_release.outputs.mode == 'assets'
         run: python3 .release-tools/meta/scripts/release-candidate.py recover
+
+  # A promotion told its trailing candidate's run (trailing_candidate_run,
+  # and which attempt of it: the first unless trailing_candidate_attempt says
+  # otherwise) adds the trailing tier itself once the core tier is public: it
+  # waits a bounded time for that attempt, forms the selection the attempt
+  # printed (its manifest artifact's id, ZIP digest and manifest hash, read
+  # from the run) and adds the tier by the add-only recovery an assets-mode
+  # dispatch runs, which verifies it the same way. Only the named attempt is
+  # read: a re-run of the run after the dispatch adds nothing. No job needs
+  # this one and it never fails the run: a candidate that is late, red or not
+  # this release's trailing candidate leaves the tier to assets-mode recovery,
+  # unchanged, and the job's warning and summary name the run and attempt it
+  # read, the time it gave up, why, and that recovery's command.
+  add_trailing_tier:
+    name: Add the trailing tier once its candidate is green
+    needs: [resolve_release, publish_github_release]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      needs.resolve_release.result == 'success' &&
+      needs.resolve_release.outputs.mode == 'promote' &&
+      needs.resolve_release.outputs.dry_run == 'false' &&
+      needs.resolve_release.outputs.trailing_candidate_run != '' &&
+      needs.publish_github_release.result == 'success'
+    runs-on: ubuntu-24.04
+    # The wait is at most 20 minutes (release-candidate.py
+    # TRAILING_WAIT_MINUTES), and the selection is read again for at most 10
+    # more when GitHub fails transiently while it is formed
+    # (RUN_REREAD_ATTEMPTS reads, RUN_REREAD_DELAY apart); the rest is the
+    # addition itself.
+    timeout-minutes: 45
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_MODE: ${{ needs.resolve_release.outputs.mode }}
+      RELEASE_SHA: ${{ needs.resolve_release.outputs.sha }}
+      RELEASE_VERSION: ${{ needs.resolve_release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve_release.outputs.tag }}
+      REGISTRY_DRY_RUN: ${{ needs.resolve_release.outputs.dry_run }}
+      TRAILING_CANDIDATE_RUN: ${{ needs.resolve_release.outputs.trailing_candidate_run }}
+      TRAILING_CANDIDATE_ATTEMPT: ${{ needs.resolve_release.outputs.trailing_candidate_attempt }}
+    steps:
+      - name: Checkout immutable source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve_release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout immutable workflow tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+      # A limit of the step's own, under the job's. A step cut at its limit
+      # is a failed step, and a failed step is what the job's
+      # `continue-on-error` covers; a job that reaches its own limit is
+      # cancelled, and the run would then conclude cancelled although every
+      # publication succeeded. The waits above are counted, so only a call
+      # that hangs reaches either limit.
+      - name: Wait for the trailing candidate and add its tier
+        timeout-minutes: 40
+        run: python3 .release-tools/meta/scripts/release-candidate.py add-trailing
 
   publish_sdk_packages:
     name: Publish Meta SDK packages

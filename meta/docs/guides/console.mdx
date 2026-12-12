@@ -314,6 +314,28 @@ member's stored frames from the first, or fail to be run again. The read
 asks the log to count the member's frames up to where it had read, and
 scans from the first only when one of them is gone.
 
+### An agent placed on a member host
+
+An agent that its mob places on a
+[member host](/api/rpc#an-agent-placed-on-a-member-host) runs in another
+process, and the Console does not yet show it as it shows a local agent. It
+is listed, and its timeline holds the frames of its turns. The Console
+does not show that the agent is placed, it does not load the agent's earlier
+conversation, and it shows no inline app of the agent's tools. The gateway
+does not replay its earlier history: the first read of its identity record
+(the identity listing, or the Details pane) writes one frame of kind
+`replay_unavailable` into its timeline in place of it. The identity listing
+(`meta/console/list_identities`) holds it
+twice in this release, once by its member's row and once by its
+registration; the Console's own page shows it once. A chat
+message to it is refused: the Console
+does not deliver a person's message to a placed agent yet. A schedule
+defined from its details is refused the same way each time it fires, and a
+side chat of it is refused. A host sends to it with `meta/send`. A wire
+between it and a local agent shows in the topology like any other, and the
+two cannot message each other yet. These are limits of this release, not
+the design.
+
 ## Layout
 
 The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:

@@ -96,7 +96,7 @@ fn assert_command_success(language: &str, step: &str, command: &mut Command) {
 
 /// Use the same named-case verifier as the standalone, install-free SDK check.
 fn assert_typescript_gateway_cases(node_path: &str) {
-    const RECEIPT: &str = "TypeScript gateway acceptance: 74 named cases passed";
+    const RECEIPT: &str = "TypeScript gateway acceptance: 76 named cases passed";
     let mut command = Command::new(resolve_program("node", node_path));
     command
         .current_dir(repo_root().join("sdk/typescript"))

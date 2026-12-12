@@ -560,6 +560,11 @@ pub struct WireMobToolConfig {
         skip_serializing_if = "crate::wire::WireGrantGatedTools::is_empty"
     )]
     pub grant_gated: crate::wire::WireGrantGatedTools,
+    /// Whether the profile gives its members that are placed on another host
+    /// the four work order tools of a placed member. Omitted when false, for
+    /// the same compatibility reason as `read_only`.
+    #[serde(default, skip_serializing_if = "read_only_is_false")]
+    pub placed_work_orders: bool,
 }
 
 fn read_only_is_false(value: &bool) -> bool {
@@ -721,6 +726,18 @@ pub struct MobToolConfigInput {
         skip_serializing_if = "crate::wire::WireGrantGatedTools::is_empty"
     )]
     pub grant_gated: crate::wire::WireGrantGatedTools,
+    /// Give the members of the profile that are placed on another host the
+    /// four work order tools of a placed member (`workgraph_order_pending`,
+    /// `workgraph_order_get`, `workgraph_order_accept` and
+    /// `workgraph_order_decline`). The role's profile in the mob's
+    /// definition decides: a spawn's own profile is not asked, and can
+    /// switch the tools neither on nor off. It
+    /// changes nothing for a member on the controlling host; the member host
+    /// has to serve the tools as well, and the mob needs a WorkGraph
+    /// service. Omitted when false: an older server refuses a profile that
+    /// states it, and never reads it as off.
+    #[serde(default, skip_serializing_if = "read_only_is_false")]
+    pub placed_work_orders: bool,
 }
 
 /// Profile binding input: either an inline profile or a realm profile reference.
@@ -5641,6 +5658,10 @@ pub struct WireHostCapabilityFlags {
     pub approval_forwarding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_endpoint: Option<String>,
+    /// The host's operator declared that members placed on the host act on
+    /// work orders offered to them. Absent when not declared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub member_work_orders: bool,
 }
 
 /// One tracked host row for `mob/hosts` (A13).
@@ -8061,6 +8082,40 @@ mod tests {
         );
     }
 
+    /// A bound host's declared member work orders is one of its capability
+    /// flags; a host that declared nothing answers the flags it always did.
+    #[test]
+    fn host_capability_flags_carry_a_declared_member_work_orders_and_omit_an_undeclared_one() {
+        let undeclared = serde_json::json!({
+            "protocol_min": 4,
+            "protocol_max": 4,
+            "engine_version": "engine-test",
+            "durable_sessions": true,
+            "autonomous_members": true,
+            "hard_cancel_member": true,
+            "tracked_input_cancel": true,
+            "memory_store": false,
+            "mcp": true,
+            "approval_forwarding": false
+        });
+        let flags: WireHostCapabilityFlags = serde_json::from_value(undeclared.clone())
+            .expect("flags without the member must decode");
+        assert_eq!(
+            serde_json::to_value(&flags).expect("serialize flags"),
+            undeclared,
+            "a host that declared nothing answers the flags it always did"
+        );
+
+        let mut declared = undeclared;
+        declared["member_work_orders"] = serde_json::json!(true);
+        let flags: WireHostCapabilityFlags = serde_json::from_value(declared.clone())
+            .expect("flags that carry a declared member_work_orders must decode");
+        assert_eq!(
+            serde_json::to_value(&flags).expect("serialize flags"),
+            declared
+        );
+    }
+
     #[test]
     fn host_status_and_grants_round_trip() {
         let host = MobHostStatus {
@@ -8081,6 +8136,7 @@ mod tests {
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
                 live_endpoint: None,
+                member_work_orders: false,
             }),
             control_reachability: Some(WireReachability::Reachable),
             last_seen_ms: Some(250),

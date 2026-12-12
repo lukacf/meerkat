@@ -2316,6 +2316,37 @@ async fn build_agent_workgraph_enabled_without_namespace_grant_fails_closed() {
     );
 }
 
+/// The whole text of that refusal. A mob says the same words where it
+/// refuses to place a member that would be given the work order tools while
+/// the mob holds no WorkGraph service (meerkat-mob's
+/// `placed_work_orders_without_a_workgraph`): such a member has no build on
+/// the controlling host, so the mob repeats what a local member's build
+/// ends with. A change of this text is a change of that one.
+#[tokio::test]
+async fn the_missing_namespace_grant_refusal_keeps_its_whole_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp);
+    let config = Config::default();
+
+    let build_config = AgentBuildConfig {
+        llm_client_override: Some(Arc::new(MockLlmClient)),
+        provider: Some(Provider::Anthropic),
+        max_tokens: Some(1024),
+        realm_id: Some(meerkat_core::RealmId::parse("dev").expect("valid realm")),
+        override_workgraph: ToolCategoryOverride::Enable,
+        workgraph_tools: Some(test_workgraph_tools()),
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    };
+
+    let Err(error) = factory.build_agent(build_config, &config).await else {
+        panic!("WorkGraph enable without a namespace grant must fail the build closed");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+    );
+}
+
 #[tokio::test]
 async fn build_agent_with_resume_preserves_explicit_override_masked_fields() {
     let temp = tempfile::tempdir().unwrap();

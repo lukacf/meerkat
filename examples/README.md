@@ -373,7 +373,7 @@ The suffix indicates the primary language/surface:
 ## Model Names
 
 When choosing a model for an example, use the newest supported model in its
-line, such as `claude-sonnet-5-5`, `gpt-6.2-astra`, or `gemini-4-hydrogen`.
+line, such as `claude-sonnet-5-5`, `gpt-6.3-astra`, or `gemini-4-hydrogen`.
 Some existing examples still name older models. After a catalog change,
 list those references:
 

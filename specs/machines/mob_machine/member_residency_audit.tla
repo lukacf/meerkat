@@ -650,7 +650,7 @@ RotationArms == RBeginRotation \/ RCommitRotation
 RReseatOpen ==
     BeginSpawnExecFresh(Id1, Rid2, 2, 1, AuditDigest, FALSE, AuditMode, Some(Sess1), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, FALSE, FALSE)
+                        None, None, None, None, FALSE, FALSE, FALSE, FALSE, FALSE)
 RReseat ==
     \E unborn \in BOOLEAN, ex \in BOOLEAN :
         CommitDormantSeatRunning(Id1, Rid2, 2, 1, FALSE, AuditMode, Sess1, None, FALSE, FALSE, unborn, FALSE, ex)
@@ -910,7 +910,7 @@ SAuthorize(id) ==
 SOpen(id, rid, fence, s) ==
     BeginSpawnExecFresh(id, rid, fence, 0, AuditDigest, FALSE, AuditMode, Some(s), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, FALSE, FALSE)
+                        None, None, None, None, FALSE, FALSE, FALSE, FALSE, FALSE)
 
 \* Member 1: Rid1, fence 1, session 1; member 2: Rid2, fence 2, session 2.
 SIncarnation(id) ==
@@ -1295,10 +1295,10 @@ E2Tcp == [name |-> "peername_2", peer_id |-> "peerid_2", address |-> "tcp://peer
 PCOwner == RecoverOwnerBridgeSessionRunning(Sess3, FALSE, FALSE)
 PCHost ==
     RecoverHostBindingRunning(AuditHost, "peersigningkey_3", "tcp://hostid_1", 1, 1, 4, 4, "engine_1",
-                              TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, {}, FALSE, None)
+                              TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, {}, FALSE, None, FALSE)
 PCPlace ==
     RecoverCommittedPlacedSpawnRunning("placedspawnid_1", Id2, Rid2, 0, 2, AuditHost, 1, Sess2, E2Tcp,
-                                       AuditProfile, AuditMode, FALSE, "operation_1", Sess3)
+                                       AuditProfile, AuditMode, FALSE, "operation_1", Sess3, FALSE)
 \* The edge between them, wired by the plain arm (member 1 Live or Waking)
 \* or by the arm that wakes a Dormant local end joined to a placed member,
 \* and unwired.

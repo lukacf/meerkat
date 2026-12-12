@@ -2421,6 +2421,7 @@ fn seam_begin_spawn_exec_input() -> CompositionWitnessInput {
             witness_field("effective_model_override_present", Expr::Bool(false)),
             witness_field("entry_custody", Expr::Bool(false)),
             witness_field("created_custody", Expr::Bool(false)),
+            witness_field("member_work_orders_required", Expr::Bool(false)),
         ],
     )
 }

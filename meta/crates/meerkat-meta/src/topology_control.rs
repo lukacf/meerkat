@@ -5600,6 +5600,84 @@ mod tests {
         Ok(())
     }
 
+    /// An interrupted connect is rolled back by unwiring its edge. When Core
+    /// refuses that unwire, the reconcile reports it on the edge and does
+    /// not read complete, so the operation stays pending and the edge stays
+    /// wired; the pass after Core takes the unwire rolls the operation back
+    /// and settles it.
+    #[tokio::test]
+    async fn a_refused_unwire_leaves_an_interrupted_connect_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let a = AgentIdentity::parse("domain:recovery-a")?;
+        let b = AgentIdentity::parse("domain:recovery-b")?;
+        let runtime_a = AgentRuntimeId::parse("rt:domain:recovery-a:0")?;
+        let runtime_b = AgentRuntimeId::parse("rt:domain:recovery-b:0")?;
+        let controller = restarted_pending_controller(
+            &temp.path().join("topology.json"),
+            "recovery-mob",
+            TopologyAction::Connect,
+            &a,
+            &b,
+        )
+        .await?;
+        let store = Arc::new(LocalContinuityStore::in_memory()?);
+        let leases = Arc::new(LocalLeaseProvider::new());
+        seed_recovery_continuity(
+            store.as_ref(),
+            leases.as_ref(),
+            &[
+                (a.clone(), runtime_a.clone()),
+                (b.clone(), runtime_b.clone()),
+            ],
+        )
+        .await?;
+        // The interrupted connect had wired its edge.
+        let bridge = Arc::new(RecoveryBridge::new(vec![(runtime_a, runtime_b)]));
+        let runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: store,
+            lease_provider: leases,
+            runtime_instance_id: "refused-rollback-runtime".to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: Some(bridge.clone()),
+            default_timeout: None,
+        }));
+        let roster = vec![recovery_spec(a.clone()), recovery_spec(b.clone())];
+        crate::identity_first::lazy_register_flow(runtime.as_ref(), &roster, None).await?;
+        runtime.set_topology_controller(controller.clone());
+        let context = IdentityFirstRuntimeContext::new_with_lazy_materialization(
+            runtime.clone(),
+            Arc::new(RecoveryRoster(roster)),
+            None,
+            None,
+            None,
+            true,
+        );
+        let edge = DesiredPeerEdge::new(a.to_string(), b.to_string())?;
+
+        bridge.refuse_unwires(true);
+        let refused = recover_pending(&controller, &context).await?;
+        assert!(!refused.is_complete(), "{refused:?}");
+        assert_eq!(refused.failures.len(), 1, "{refused:?}");
+        assert_eq!(refused.failures[0].edge, edge, "{refused:?}");
+        assert_eq!(refused.failures[0].operation, "unwire", "{refused:?}");
+        assert!(refused.unwired_edges.is_empty(), "{refused:?}");
+        assert!(refused.skipped_missing_members.is_empty(), "{refused:?}");
+        assert!(
+            controller.has_pending().await,
+            "the operation stays pending"
+        );
+        assert_eq!(bridge.wires().await.len(), 1, "the edge stays wired");
+
+        bridge.refuse_unwires(false);
+        let settled = recover_pending(&controller, &context).await?;
+        assert!(settled.is_complete(), "{settled:?}");
+        assert!(!controller.has_pending().await, "the operation is settled");
+        assert!(bridge.wires().await.is_empty(), "the edge is unwired");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn identity_topology_mutation_without_bridge_fails_closed() {
         let runtime = IdentityRuntime::new(IdentityRuntimeConfig {

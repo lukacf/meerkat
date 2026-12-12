@@ -1,5 +1,5 @@
 import React from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ConsoleApp } from "../ConsoleApp";
@@ -1097,5 +1097,43 @@ describe("a console whose host gives it another gateway while a listed gateway i
     expect(since.filter((request) => request.gateway === "east" && request.path.replace(/\?.*$/, "") === "/console/experience").length).toBeGreaterThan(0);
     expect(since.filter((request) => request.credentials === "include")).toEqual([]);
     expect(home.requests.length).toBe(askedOfHome);
+  });
+});
+
+describe("two consoles on one page", () => {
+  it("each keeps its own note of the gateways its host lists: when one ends, the other goes on asking the listed gateway it shows with the browser's credentials", async () => {
+    const home = homeGateway();
+    const east = eastGateway();
+    const sent = twoGateways(home, east);
+    const first = render(<ConsoleApp baseUrl="" />);
+    const second = render(<ConsoleApp baseUrl="" />);
+    const inFirst = within(first.container);
+    await inFirst.findByTestId("chat-composer:planner");
+    await within(second.container).findByTestId("chat-composer:planner");
+    // The first console shows the listed gateway.
+    await act(async () => { fireEvent.click(await inFirst.findByTestId("console-gateway-east")); });
+    await inFirst.findByTestId("sidebar-agent:east-only");
+    await settle(500);
+
+    // The second console ends.
+    await act(async () => { second.unmount(); });
+    await settle();
+    const before = sent.length;
+    // What the person does in the first console is still done at the listed
+    // gateway with the browser's credentials.
+    const composer = await inFirst.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
+    await act(async () => {
+      fireEvent.change(composer, { target: { value: "A note after the other console ended" } });
+      fireEvent.keyDown(composer, { key: "Enter" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(east.requests.filter((request) => JSON.stringify(request).includes("after the other console ended")).length).toBeGreaterThan(0));
+    const since = sent.slice(before).filter((request) => request.gateway === "east");
+    expect(since.length).toBeGreaterThan(0);
+    expect(since.filter((request) => request.credentials !== "include")).toEqual([]);
+
+    // When the first console ends too, no origin takes the credentials mode.
+    await act(async () => { first.unmount(); });
+    expect(consoleRequestCredentials(`${EAST}/console/experience`, consolePageOrigin())).toBeUndefined();
   });
 });

@@ -155,6 +155,29 @@ describe("which requests carry the browser's credentials to another origin", () 
     expect(consoleRequestCredentials(`${EAST.baseUrl}/console/experience`, PAGE)).toBeUndefined();
   });
 
+  it("keeps a list for each console that names itself: a console's new list and its end leave another console's list as it is", () => {
+    const first = {};
+    const second = {};
+    const mode = (gateway: { baseUrl: string }) => consoleRequestCredentials(`${gateway.baseUrl}/console/experience`, PAGE);
+    noteListedGateways([EAST], first);
+    noteListedGateways([EAST, WEST], second);
+    expect([mode(EAST), mode(WEST)]).toEqual(["include", "include"]);
+    // The second console's list changes: what only it listed takes the mode no more.
+    noteListedGateways([EAST], second);
+    expect([mode(EAST), mode(WEST)]).toEqual(["include", undefined]);
+    // The second console ends: the first one's list stands.
+    noteListedGateways([], second);
+    expect([mode(EAST), mode(WEST)]).toEqual(["include", undefined]);
+    // A list told for the page, by a caller that names no console, is one more list.
+    noteListedGateways([WEST]);
+    expect([mode(EAST), mode(WEST)]).toEqual(["include", "include"]);
+    noteListedGateways([]);
+    expect([mode(EAST), mode(WEST)]).toEqual(["include", undefined]);
+    // The first console ends: no origin takes the mode.
+    noteListedGateways([], first);
+    expect([mode(EAST), mode(WEST)]).toEqual([undefined, undefined]);
+  });
+
   it("reads the address of each kind of fetch input", () => {
     expect(consoleRequestUrl("https://east.example.test/console/rpc")).toBe("https://east.example.test/console/rpc");
     expect(consoleRequestUrl(new URL("https://east.example.test/console/rpc"))).toBe("https://east.example.test/console/rpc");

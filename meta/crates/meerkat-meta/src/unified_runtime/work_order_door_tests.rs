@@ -14164,3 +14164,1048 @@ async fn a_principals_key_and_an_agent_key_with_a_slash_are_left_as_they_are() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A declaration that names its acceptor by a member's name
+// ---------------------------------------------------------------------------
+
+/// What a row reads, beside what it must read: the readings that differ, in
+/// words. A row that walks several steps states all of them at its end, so
+/// one run shows every reading that is wrong and not only the first.
+#[derive(Default)]
+struct Readings {
+    wrong: Vec<String>,
+}
+
+impl Readings {
+    /// Note `got` for `what`, where it is not `want`.
+    fn is(&mut self, what: &str, got: &str, want: &str) {
+        if got != want {
+            self.wrong
+                .push(format!("{what}: `{got}`, where it must be `{want}`"));
+        }
+    }
+
+    /// Fail with every reading that differs.
+    fn none_differ(self, row: &str) {
+        assert!(self.wrong.is_empty(), "{row}:\n{}", self.wrong.join("\n"));
+    }
+}
+
+/// How the member a declaration names by the text `declared` stands in a
+/// result of the exchange doors: `pinned`, or `not_pinned` with its reason.
+fn standing_of(result: &Value, declared: &str) -> String {
+    let row = member_row(result, declared);
+    let standing = row["standing"].as_str().unwrap_or("no standing");
+    match row["reason"].as_str() {
+        Some(reason) => format!("{standing} ({reason})"),
+        None => standing.to_string(),
+    }
+}
+
+/// What the host door answers an offer of an item of its own to `to`, under
+/// the key `step`: `committed`, or the kind of the refusal.
+async fn the_door_answers_an_offer_to(host: &UnifiedRuntime, to: &str, step: &str) -> String {
+    let item = item_the_host_holds(host, &format!("an item for the step {step}")).await;
+    let answer = stdio(host, OFFER, offer_to(to, &item, step)).await;
+    match answer.get("error") {
+        Some(error) => error["data"]["kind"]
+            .as_str()
+            .unwrap_or("an error of no kind")
+            .to_string(),
+        None => answer["result"]["outcome"]
+            .as_str()
+            .unwrap_or("a result of no outcome")
+            .to_string(),
+    }
+}
+
+/// One host declares the member the name rule seats [`NAMED`] under as the
+/// acceptor of a pair, by the text `declared`, and walks the steps of a
+/// declared member: an apply before the member is seated, the seat, the
+/// read, an offer by the member id and one by the name, the same apply
+/// again, the two offers again, and the next load of the mob. The readings
+/// that differ from a declared member's.
+///
+/// A member a row names takes no local offer until an apply reaches its
+/// seat in this load of its mob. That holds whichever text the host wrote
+/// for the member, and whichever of the two the offer names it by.
+async fn a_declared_member_takes_no_offer_until_an_apply_reaches_its_seat(
+    declared: &str,
+) -> Readings {
+    const HELD: &str = "authority_not_live";
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    let mut readings = Readings::default();
+    let text = declaration(1, mob, &[("desk-to-lead", declared)]);
+
+    // The apply before the member is seated reaches no seat.
+    let first = stdio(&host, APPLY, json!({ "declaration": text })).await;
+    let first = result(&first);
+    readings.is(
+        "the first apply",
+        first["outcome"].as_str().unwrap_or_default(),
+        "applied",
+    );
+    readings.is(
+        "the member's row at the first apply",
+        &standing_of(first, declared),
+        "not_pinned (no_live_seat)",
+    );
+
+    // The host seats the member: under its member id, as every member is.
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    let read = stdio(&host, GET, json!({})).await;
+    let read = result(&read);
+    readings.is(
+        "the member's row once it is seated",
+        &standing_of(read, declared),
+        "not_pinned (no_apply_in_this_load)",
+    );
+    readings.is(
+        "the pair's member, in the text its host wrote",
+        read["pairs"][0]["acceptor_member"]
+            .as_str()
+            .unwrap_or_default(),
+        declared,
+    );
+
+    // No apply reached the seat: the member takes no offer, by its member
+    // id or by its name, and nothing is written.
+    for (step, to) in [
+        ("by-the-member-id-before-the-apply", SEATED_AS),
+        ("by-the-name-before-the-apply", NAMED),
+    ] {
+        readings.is(
+            &format!("an offer {step}"),
+            &the_door_answers_an_offer_to(&host, to, step).await,
+            HELD,
+        );
+    }
+    readings.is(
+        "the orders written before the apply",
+        &offered_by_the_host(&host).await.len().to_string(),
+        "0",
+    );
+
+    // The same text again is an apply to the seat the member has now.
+    let second = stdio(&host, APPLY, json!({ "declaration": text })).await;
+    let second = result(&second);
+    readings.is(
+        "the second apply",
+        second["outcome"].as_str().unwrap_or_default(),
+        "unchanged",
+    );
+    readings.is(
+        "the member's row at the second apply",
+        &standing_of(second, declared),
+        "pinned",
+    );
+    for (step, to) in [
+        ("by-the-member-id-after-the-apply", SEATED_AS),
+        ("by-the-name-after-the-apply", NAMED),
+    ] {
+        readings.is(
+            &format!("an offer {step}"),
+            &the_door_answers_an_offer_to(&host, to, step).await,
+            "committed",
+        );
+    }
+    let orders = offered_by_the_host(&host).await;
+    readings.is(
+        "the orders written after the apply",
+        &orders.len().to_string(),
+        "2",
+    );
+    let own_key =
+        serde_json::to_value(member_key(&mob_id, SEATED_AS)).expect("the member's key in JSON");
+    for order in &orders {
+        readings.is(
+            "the acceptor an order is stored under",
+            &order["acceptor"]["key"].to_string(),
+            &own_key.to_string(),
+        );
+    }
+
+    // The next load of the member's mob closes the member again.
+    host.work_order_host()
+        .exchange()
+        .await
+        .expect("the exchange")
+        .mob_loaded(mob);
+    for (step, to) in [
+        ("by-the-member-id-after-the-load", SEATED_AS),
+        ("by-the-name-after-the-load", NAMED),
+    ] {
+        readings.is(
+            &format!("an offer {step}"),
+            &the_door_answers_an_offer_to(&host, to, step).await,
+            HELD,
+        );
+    }
+    let read = stdio(&host, GET, json!({})).await;
+    readings.is(
+        "the member's row after the load",
+        &standing_of(result(&read), declared),
+        "not_pinned (no_apply_in_this_load)",
+    );
+    readings
+}
+
+/// A declaration that names its acceptor by the member's NAME, where the
+/// name is no member id, holds the member as a declaration by the member id
+/// does: the apply reaches the seat of the member the name rule seats the
+/// name under, the member's row says how it stands, and the member takes no
+/// local offer, by its member id or by its name, until an apply has reached
+/// its seat in this load of its mob. The row keeps the text the host wrote.
+#[tokio::test]
+async fn a_declaration_by_a_members_name_holds_the_member_until_an_apply_reaches_its_seat() {
+    a_declared_member_takes_no_offer_until_an_apply_reaches_its_seat(NAMED)
+        .await
+        .none_differ("a member declared by its name does not stand as a declared member does");
+}
+
+/// The control of the row above: the same member declared by its member id
+/// stands as it did before a name was read, at every step.
+#[tokio::test]
+async fn a_declaration_by_the_member_id_of_a_name_holds_the_member_as_it_did() {
+    a_declared_member_takes_no_offer_until_an_apply_reaches_its_seat(SEATED_AS)
+        .await
+        .none_differ("a member declared by its member id does not stand as a declared member does");
+}
+
+/// A member's own offer tool is held by a declaration that names the
+/// colleague by its name, as the host door is: before an apply has reached
+/// the colleague's seat the offer is refused with the one refusal, by the
+/// member id and by the name, and nothing is written; once the apply is
+/// made the same offer is admitted, stored under the colleague's own key,
+/// found pending and accepted.
+#[tokio::test]
+async fn a_members_own_offer_to_a_colleague_declared_by_its_name_waits_for_the_apply() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, mob_id) = host_whose_members_call(&temp, &model).await;
+    let mob = mob_id.as_str();
+    let declared = declaration(1, mob, &[("desk-to-lead", NAMED)]);
+    let applied = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    assert_eq!(
+        standing_of(result(&applied), NAMED),
+        "not_pinned (no_live_seat)",
+        "the member is not seated yet: {applied}"
+    );
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    seated(&host, &mob_id, "liaison", BTreeMap::new()).await;
+
+    let held = item_held_by(
+        &host,
+        "an item the liaison would hand on",
+        member_key(&mob_id, "liaison"),
+    )
+    .await;
+    for (step, named) in [("by-id-before", SEATED_AS), ("by-name-before", NAMED)] {
+        let refused = the_member_calls(
+            &host,
+            &model,
+            "liaison",
+            step,
+            "workgraph_order_offer",
+            tool_offer(&mob_id, named, &held, step),
+        )
+        .await;
+        assert!(
+            refused.contains("authority_not_live") && refused.contains("is_error: true"),
+            "no apply reached the seat, so the offer to {named} is refused: {refused}"
+        );
+    }
+    assert!(
+        orders_of(&host, &mob_id, "liaison").await.is_empty(),
+        "a refused offer writes nothing"
+    );
+
+    let again = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    assert_eq!(
+        standing_of(result(&again), NAMED),
+        "pinned",
+        "the apply reaches the seat the member has now: {again}"
+    );
+    let offered = the_member_calls(
+        &host,
+        &model,
+        "liaison",
+        "by-name-after",
+        "workgraph_order_offer",
+        tool_offer(&mob_id, NAMED, &held, "by-name-after"),
+    )
+    .await;
+    assert!(offered.contains("committed"), "the offer: {offered}");
+    the_member_takes_its_one_offer(&host, &mob_id, &model, SEATED_AS, "after-the-apply").await;
+}
+
+/// The same in a mob the host composes beside its launch mob: a member of
+/// that mob is declared by its name, and a colleague's own offer to it is
+/// refused until an apply has reached its seat in that mob.
+#[tokio::test]
+async fn a_member_of_a_mob_beside_the_launch_mob_declared_by_its_name_waits_for_the_apply() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, launch_mob) = host_whose_members_call(&temp, &model).await;
+    let vault = second_mob(&host, definition("orders-vault")).await;
+    let in_the_vault = format!("{}/{NAMED}", vault.as_str());
+    let declared = declaration(
+        1,
+        launch_mob.as_str(),
+        &[("desk-to-lead", in_the_vault.as_str())],
+    );
+    let applied = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    assert_eq!(
+        standing_of(result(&applied), NAMED),
+        "not_pinned (no_live_seat)",
+        "the member is not seated yet: {applied}"
+    );
+    seated(&host, &vault, "teller", BTreeMap::new()).await;
+    seated(&host, &vault, SEATED_AS, BTreeMap::new()).await;
+
+    let offer = |key: &str| {
+        json!({
+            "acceptor": {
+                "key": {
+                    "id": format!("mob/{}/agent/{NAMED}", vault.as_str()),
+                    "kind": "agent",
+                },
+                "kind": "local",
+            },
+            "input_key": key,
+            "kind": "assign",
+            "subject": {
+                "proposed": {
+                    "description": "count what the vault holds",
+                    "title": "a vault count",
+                },
+            },
+        })
+    };
+    let refused = the_member_of_calls(
+        &host,
+        &vault,
+        &model,
+        "teller",
+        "before-the-apply",
+        "workgraph_order_offer",
+        offer("teller-offers-before-the-apply"),
+    )
+    .await;
+    assert!(
+        refused.contains("authority_not_live") && refused.contains("is_error: true"),
+        "no apply reached the seat: {refused}"
+    );
+
+    let again = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    assert_eq!(
+        standing_of(result(&again), NAMED),
+        "pinned",
+        "the apply reaches the seat the member has now: {again}"
+    );
+    let offered = the_member_of_calls(
+        &host,
+        &vault,
+        &model,
+        "teller",
+        "after-the-apply",
+        "workgraph_order_offer",
+        offer("teller-offers-after-the-apply"),
+    )
+    .await;
+    assert!(offered.contains("committed"), "the offer: {offered}");
+    the_member_takes_its_one_offer(&host, &vault, &model, SEATED_AS, "vault").await;
+    shut_down(&host, &[&vault]).await;
+}
+
+/// The host's answers, with the exchange told that the member's mob was
+/// loaded again once Core has been given both answers about the member and
+/// before its commit asks for the hold: the seat an apply pinned is
+/// forgotten between the two.
+struct ThePinForgottenBetweenTheAnswersAndTheCommit {
+    inner: Arc<dyn WorkOrderHostFacts>,
+    exchange: Arc<WorkOrderExchange>,
+    mob: String,
+    asked: std::sync::Mutex<(bool, bool)>,
+}
+
+impl ThePinForgottenBetweenTheAnswersAndTheCommit {
+    fn new(
+        inner: &Arc<dyn WorkOrderHostFacts>,
+        exchange: Arc<WorkOrderExchange>,
+        mob: &str,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            exchange,
+            mob: mob.to_string(),
+            asked: std::sync::Mutex::new((false, false)),
+        })
+    }
+
+    /// Note one answer as given; once both are, forget the pin, once.
+    fn answered(&self, seat: bool) {
+        let both = {
+            let mut asked = self
+                .asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let before = asked.0 && asked.1;
+            if seat {
+                asked.0 = true;
+            } else {
+                asked.1 = true;
+            }
+            !before && asked.0 && asked.1
+        };
+        if both {
+            self.exchange.mob_loaded(&self.mob);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkOrderHostFacts for ThePinForgottenBetweenTheAnswersAndTheCommit {
+    async fn seat_end(&self, key: &WorkOwnerKey, seat: WorkMemberSeat) -> meerkat::WorkSeatEndFact {
+        self.inner.seat_end(key, seat).await
+    }
+
+    fn exchange_order_moved(&self, exchange: &WorkExchangeId) {
+        self.inner.exchange_order_moved(exchange);
+    }
+
+    async fn sending_half_carried(
+        &self,
+        exchange: &WorkExchangeId,
+        generation: u64,
+        order: &meerkat::WorkOrderId,
+    ) -> meerkat::WorkOrderCarried {
+        self.inner
+            .sending_half_carried(exchange, generation, order)
+            .await
+    }
+
+    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkMemberSeatFact {
+        let answer = self.inner.member_seat(key).await;
+        self.answered(true);
+        answer
+    }
+
+    async fn offer_apply(&self, key: &WorkOwnerKey) -> WorkOfferApplyFact {
+        let answer = self.inner.offer_apply(key).await;
+        self.answered(false);
+        answer
+    }
+
+    async fn exchange_generation(
+        &self,
+        exchange: &WorkExchangeId,
+        usage: meerkat::WorkExchangeUse<'_>,
+    ) -> meerkat::WorkExchangeAnswer {
+        self.inner.exchange_generation(exchange, usage).await
+    }
+
+    fn commit_while_current(
+        &self,
+        answers: &[WorkOrderHostAnswer],
+        commit: &mut dyn FnMut(),
+    ) -> meerkat::WorkOrderHoldAnswer {
+        self.inner.commit_while_current(answers, commit)
+    }
+}
+
+/// The hold of an offer's commit reads the apply again for a member a row
+/// names by its name: where the seat an apply pinned is forgotten between
+/// the host's answers and Core's commit (the member's mob was loaded
+/// again), the commit does not run. The offerer gets the one refusal and
+/// nothing is written; the same key is a new attempt once an apply has
+/// reached the seat again.
+#[tokio::test]
+async fn a_pin_forgotten_between_the_answers_and_the_commit_holds_a_member_declared_by_its_name() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    let declared = declaration(1, mob, &[("desk-to-lead", NAMED)]);
+    stdio(&host, APPLY, json!({ "declaration": declared })).await;
+
+    let key = member_key(&mob_id, SEATED_AS);
+    let real = host.work_order_host_facts(host.mob_handle());
+    let exchange = host
+        .work_order_host()
+        .exchange()
+        .await
+        .expect("the exchange");
+    let item = item_the_host_holds(&host, "an item for the lead").await;
+    let request =
+        OfferWorkOrderRequest::transfer(WorkOrderDesignation::local(key), item.0.clone(), item.1);
+    let admission = |text: &str| meerkat::WorkAdmissionKey::new(text).expect("a key");
+
+    let racing = as_the_host(
+        &host,
+        ThePinForgottenBetweenTheAnswersAndTheCommit::new(&real, exchange, mob),
+    );
+    let refused = racing
+        .offer_order(request.clone(), admission("offer-race"))
+        .await;
+    assert_eq!(
+        refusal_code(refused),
+        "authority_not_live",
+        "the pin was forgotten before the commit"
+    );
+    assert!(
+        offered_by_the_host(&host).await.is_empty(),
+        "nothing was written"
+    );
+
+    // The same key, once an apply has reached the member's seat again.
+    let again = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    assert_eq!(standing_of(result(&again), NAMED), "pinned", "{again}");
+    let admitted = as_the_host(&host, real)
+        .offer_order(request, admission("offer-race"))
+        .await
+        .expect("the offer is admitted");
+    assert!(
+        matches!(admitted, meerkat::WorkOrderOutcome::Committed { .. }),
+        "{admitted:?}"
+    );
+}
+
+/// One member declared under both texts, its name in one row and its member
+/// id in another, is held by each row: both rows are pinned by one apply,
+/// and while either row names the member and no apply of this load has
+/// reached its seat, the member takes no offer. A row the host withdraws
+/// names nobody for a new offer, and the row that stays holds the member
+/// alone: here the row by the member id is withdrawn and the row by the
+/// name stays.
+#[tokio::test]
+async fn a_member_declared_by_its_name_and_by_its_member_id_is_held_by_each_row() {
+    const HELD: &str = "authority_not_live";
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    let mut readings = Readings::default();
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    let forget_the_pins = || async {
+        host.work_order_host()
+            .exchange()
+            .await
+            .expect("the exchange")
+            .mob_loaded(mob);
+    };
+
+    // Both rows, applied while the member is seated: one apply pins both.
+    let both = declaration(
+        1,
+        mob,
+        &[("desk-to-the-name", NAMED), ("desk-to-the-id", SEATED_AS)],
+    );
+    let applied = stdio(&host, APPLY, json!({ "declaration": both })).await;
+    let applied = result(&applied);
+    readings.is(
+        "the row by the name, at the apply of both rows",
+        &standing_of(applied, NAMED),
+        "pinned",
+    );
+    readings.is(
+        "the row by the member id, at the apply of both rows",
+        &standing_of(applied, SEATED_AS),
+        "pinned",
+    );
+    readings.is(
+        "an offer while both rows are pinned",
+        &the_door_answers_an_offer_to(&host, SEATED_AS, "both-pinned").await,
+        "committed",
+    );
+    forget_the_pins().await;
+    readings.is(
+        "an offer after a load, both rows in force",
+        &the_door_answers_an_offer_to(&host, NAMED, "both-after-a-load").await,
+        HELD,
+    );
+
+    // The host withdraws the row by the member id: the row by the name is
+    // the one in force.
+    let by_the_name = declaration(2, mob, &[("desk-to-the-name", NAMED)]);
+    let narrowed = stdio(&host, APPLY, json!({ "declaration": by_the_name })).await;
+    let narrowed = result(&narrowed);
+    readings.is(
+        "the apply that withdraws the row by the member id",
+        narrowed["outcome"].as_str().unwrap_or_default(),
+        "applied",
+    );
+    readings.is(
+        "the row by the name, at that apply",
+        &standing_of(narrowed, NAMED),
+        "pinned",
+    );
+    readings.is(
+        "an offer by the member id while the row by the name is pinned",
+        &the_door_answers_an_offer_to(&host, SEATED_AS, "the-name-pinned").await,
+        "committed",
+    );
+    forget_the_pins().await;
+    for (step, to) in [
+        ("by-the-member-id-after-a-load", SEATED_AS),
+        ("by-the-name-after-a-load", NAMED),
+    ] {
+        readings.is(
+            &format!("an offer {step}, the row by the name in force"),
+            &the_door_answers_an_offer_to(&host, to, step).await,
+            HELD,
+        );
+    }
+    readings.none_differ("a member declared under both texts is not held by each row");
+}
+
+/// A member private to a person that a row names by its name reads as a
+/// private member in the row, as one a row names by its member id does: the
+/// apply reads the member the name rule seats the name under, and pins no
+/// seat of it.
+#[tokio::test]
+async fn a_member_private_to_a_person_declared_by_its_name_reads_as_private_and_is_not_pinned() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    let mut readings = Readings::default();
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    crate::workgraph_admission::read_a_member_as_private_in_tests(&mob_id, SEATED_AS, true);
+
+    let both = declaration(
+        1,
+        mob,
+        &[("desk-to-the-name", NAMED), ("desk-to-the-id", SEATED_AS)],
+    );
+    let applied = stdio(&host, APPLY, json!({ "declaration": both })).await;
+    let applied = result(&applied);
+    for (how, declared) in [("its name", NAMED), ("its member id", SEATED_AS)] {
+        readings.is(
+            &format!("the row of the private member declared by {how}"),
+            &standing_of(applied, declared),
+            "not_pinned (private_member)",
+        );
+    }
+    crate::workgraph_admission::read_a_member_as_private_in_tests(&mob_id, SEATED_AS, false);
+    readings.none_differ("a private member declared by its name does not read as one");
+}
+
+/// A row is asked about a member under the member id and under the NAME
+/// that names that member, and under no other text. `mk--desk-7` is a
+/// member id in the reserved form that the name rule does not write: it
+/// spells `desk-7`, which is its own member id, so another member's. A row
+/// that names `desk-7` holds the member seated as `desk-7`, and does not
+/// hold the member seated as `mk--desk-7`, which no row names.
+#[tokio::test]
+async fn a_row_that_names_a_member_does_not_hold_the_member_whose_id_spells_its_name() {
+    const NAMED_BY_THE_ROW: &str = "desk-7";
+    const SPELLS_IT: &str = "mk--desk-7";
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    assert_eq!(
+        meerkat_mob::ids::name_for_member_id(SPELLS_IT),
+        NAMED_BY_THE_ROW,
+        "the reserved form spells the other member's id"
+    );
+    let mut readings = Readings::default();
+    let declared = declaration(1, mob, &[("desk-to-desk-7", NAMED_BY_THE_ROW)]);
+    stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    seated(&host, &mob_id, NAMED_BY_THE_ROW, BTreeMap::new()).await;
+    seated(&host, &mob_id, SPELLS_IT, BTreeMap::new()).await;
+
+    readings.is(
+        "an offer to the member the row names, which no apply reached",
+        &the_door_answers_an_offer_to(&host, NAMED_BY_THE_ROW, "the-named-member").await,
+        "authority_not_live",
+    );
+    readings.is(
+        "an offer to the member no row names",
+        &the_door_answers_an_offer_to(&host, SPELLS_IT, "the-other-member").await,
+        "committed",
+    );
+    readings.none_differ("a row holds another member than the one it names");
+}
+
+/// A member of a mob that is not loaded reads as that in the row whichever
+/// text names it: the mob is asked for no member.
+#[tokio::test]
+async fn a_member_of_a_mob_that_is_not_loaded_reads_as_that_by_its_name_and_by_its_member_id() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, mob_id) = host(&temp).await;
+    let mob = mob_id.as_str();
+    let by_the_name = format!("mob-that-is-not-loaded/{NAMED}");
+    let by_the_id = format!("mob-that-is-not-loaded/{SEATED_AS}");
+    let declared = declaration(
+        1,
+        mob,
+        &[
+            ("desk-to-the-name", by_the_name.as_str()),
+            ("desk-to-the-id", by_the_id.as_str()),
+        ],
+    );
+    let applied = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    let applied = result(&applied);
+    for declared in [NAMED, SEATED_AS] {
+        assert_eq!(
+            standing_of(applied, declared),
+            "not_pinned (mob_not_loaded)",
+            "{applied}"
+        );
+    }
+}
+
+/// The members a row lets OFFER are read as written, as they were: only a
+/// row's acceptor is read through the name rule. A row that lets a member
+/// offer by a name that is no member id names no member its mob seats. The
+/// apply reads no seat for that text and marks none, the member's row reads
+/// that it has no live seat, at the apply and at the read, and the offer
+/// across that the member seated under the name's member id makes is
+/// refused, with nothing written. The acceptor of the same row is pinned.
+#[tokio::test]
+async fn a_member_a_row_lets_offer_by_a_name_that_is_no_member_id_is_read_as_written() {
+    use crate::work_order_exchange::{MemberStanding, SeatNow};
+
+    let state = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, desk) = host_whose_members_call(&state, &model).await;
+    let vault = second_mob(&host, definition("orders-vault")).await;
+    seated(&host, &desk, SEATED_AS, BTreeMap::new()).await;
+    seated(&host, &vault, "teller", BTreeMap::new()).await;
+    let declared = pair_between(1, ACROSS, &desk, &[NAMED], &vault, "teller");
+
+    // The exchange's own apply: what it read of the seat of the member the
+    // row lets offer, and how that member stands after it.
+    let exchange = host
+        .work_order_host()
+        .exchange()
+        .await
+        .expect("the exchange");
+    let answer = exchange
+        .apply_to_current_seats(
+            &ExchangeDeclaration::from_toml(&declared).expect("a declaration"),
+            host.work_order_host().seats(),
+        )
+        .await
+        .expect("the apply");
+    assert_eq!(
+        answer.offerers,
+        vec![(
+            desk.as_str().to_string(),
+            NAMED.to_string(),
+            SeatNow::NoLiveSeat
+        )],
+        "the apply reads no seat for a name among the members a row lets offer"
+    );
+    let stands: Vec<_> = exchange
+        .declared_offerers()
+        .into_iter()
+        .map(|member| (member.member, member.standing))
+        .collect();
+    assert_eq!(
+        stands,
+        vec![(NAMED.to_string(), MemberStanding::NotPinned)],
+        "the apply marks no seat for it"
+    );
+
+    // The door, at the same apply again and at the read.
+    let applied = stdio(&host, APPLY, json!({ "declaration": declared })).await;
+    let read = stdio(&host, GET, json!({})).await;
+    for shown in [result(&applied), result(&read)] {
+        assert_eq!(member_row(shown, "teller")["standing"], "pinned", "{shown}");
+        let offerer = offerer_row(shown, NAMED);
+        assert_eq!(offerer["standing"], "not_pinned", "{offerer}");
+        assert_eq!(offerer["reason"], "no_live_seat", "{offerer}");
+    }
+
+    // The member seated under the name's member id offers nothing across.
+    let refused = the_member_of_calls(
+        &host,
+        &desk,
+        &model,
+        SEATED_AS,
+        "offer-across",
+        "workgraph_order_offer",
+        TwoMobs::offer_across("count the vault", "the-named-member-offers-across"),
+    )
+    .await;
+    assert!(
+        refused.contains("authority_not_live") && refused.contains("is_error: true"),
+        "an offer across by a member its row names by a name alone: {refused}"
+    );
+    assert!(
+        orders_of(&host, &desk, SEATED_AS).await.is_empty(),
+        "nothing was written"
+    );
+    shut_down(&host, &[&vault]).await;
+}
+
+// The rows below read the functions a declared member is read by.
+
+/// The name that names the member seated under a member id, beside the
+/// member id itself
+/// ([`crate::member_comms_id::work_order_member_name_of`]): the name the
+/// member id spells, and only where the reading of an acceptor
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]) reads that
+/// name as this member id. So a row is asked about a member under at most
+/// two texts, and each of them is read as that member.
+#[test]
+fn a_member_id_is_named_by_itself_and_by_the_name_the_name_rule_seats_under_it() {
+    use crate::member_comms_id::{
+        work_order_acceptor_member_id as read, work_order_member_name_of as name_of,
+    };
+
+    // The member id the name rule writes for a name: that name names it,
+    // and both texts are read as the member id.
+    assert_eq!(name_of(SEATED_AS).as_deref(), Some(NAMED));
+    for text in [NAMED, SEATED_AS] {
+        assert_eq!(read(text), SEATED_AS, "{text}");
+    }
+    let dotted = meerkat_mob::ids::member_id_for_name("2nd.shift");
+    assert_eq!(name_of(&dotted).as_deref(), Some("2nd.shift"));
+    // A member id that is its own name has no other text.
+    assert_eq!(name_of("clerk"), None);
+    assert_eq!(name_of("desk-7"), None);
+    // A member id in the reserved form that the rule does not write: the
+    // name it spells is its own member id, another member's, and is no
+    // text for this one.
+    assert_eq!(meerkat_mob::ids::name_for_member_id("mk--desk-7"), "desk-7");
+    assert_eq!(read("desk-7"), "desk-7");
+    assert_eq!(name_of("mk--desk-7"), None);
+    // One that spells no name at all has none either.
+    assert_eq!(name_of("mk--desk_7"), None);
+    // The member id the rule writes for a name that begins with the marker:
+    // that name is read as a member id as written, so it is no text for the
+    // member the rule seats it under.
+    let seated_as = meerkat_mob::ids::member_id_for_name("mk--night");
+    assert_ne!(seated_as, "mk--night");
+    assert_eq!(read("mk--night"), "mk--night");
+    assert_eq!(name_of(&seated_as), None);
+    // A name is not a member id: asked for the name of a name, there is
+    // none beside it.
+    assert_eq!(name_of(NAMED), None);
+}
+
+/// The one answer for a member under two texts
+/// ([`crate::work_order_exchange::OfferAnswer::stricter_of`]), for every
+/// pair of answers, in both orders: not known where either is; else not
+/// applied where either is; else applied with the one seat, and not applied
+/// where the two texts name different seats; not declared only where
+/// neither text is declared.
+#[test]
+fn the_answer_for_a_member_under_two_texts_is_the_stricter_of_the_two() {
+    use crate::work_order_exchange::{MemberSeat, OfferAnswer};
+    let incarnation = meerkat_core::service::MobIncarnationId::mint();
+    let seat = |member_generation| MemberSeat {
+        mob_incarnation: incarnation,
+        member_generation,
+    };
+    let applied = OfferAnswer::AppliedInThisLoad(seat(1));
+    let applied_elsewhere = OfferAnswer::AppliedInThisLoad(seat(2));
+    let not_declared = OfferAnswer::NotDeclared;
+    let not_applied = OfferAnswer::NotApplied;
+    let not_known = OfferAnswer::NotKnown;
+
+    let rows = [
+        (not_declared, not_declared, not_declared),
+        (not_declared, applied, applied),
+        (not_declared, not_applied, not_applied),
+        (not_declared, not_known, not_known),
+        (applied, applied, applied),
+        (applied, applied_elsewhere, not_applied),
+        (applied, not_applied, not_applied),
+        (applied, not_known, not_known),
+        (not_applied, not_applied, not_applied),
+        (not_applied, not_known, not_known),
+        (not_known, not_known, not_known),
+    ];
+    for (one, other, both) in rows {
+        assert_eq!(one.stricter_of(other), both, "{one:?} with {other:?}");
+        assert_eq!(other.stricter_of(one), both, "{other:?} with {one:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A declared member named by an agent key that holds its name alone
+// ---------------------------------------------------------------------------
+
+/// The four offers to the member seated as [`SEATED_AS`] by an agent key
+/// that holds a name alone, under keys named after `phase`: from the host
+/// door and from the liaison's own tool, by a key that holds the member's
+/// name and by one that holds its member id. For each, the step and its
+/// answer: `committed`, or `authority_not_live` for Core's one refusal (the
+/// kind of the door's error, and at the tool the refused result the model
+/// was shown); any other answer whole.
+async fn the_four_offers_by_an_agent_key(
+    host: &UnifiedRuntime,
+    model: &StepCaller,
+    phase: &str,
+) -> Vec<(String, String)> {
+    let mut answers = Vec::new();
+    for (holds, written) in [("the-name", NAMED), ("the-member-id", SEATED_AS)] {
+        let step = format!("door-by-a-key-that-holds-{holds}-{phase}");
+        let item = item_the_host_holds(host, &format!("an item for the step {step}")).await;
+        let mut offer = offer_to(written, &item, &step);
+        offer["acceptor"] = by_an_agent_key_that_holds(written);
+        let answer = stdio(host, OFFER, offer).await;
+        let answer = match answer.get("error") {
+            Some(error) => match error["data"]["kind"].as_str() {
+                Some(kind) => kind.to_string(),
+                None => error.to_string(),
+            },
+            None => match answer["result"]["outcome"].as_str() {
+                Some(outcome) => outcome.to_string(),
+                None => answer.to_string(),
+            },
+        };
+        answers.push((step, answer));
+
+        let step = format!("tool-by-a-key-that-holds-{holds}-{phase}");
+        let shown = the_member_calls(
+            host,
+            model,
+            "liaison",
+            &step,
+            "workgraph_order_offer",
+            proposed_work_for(by_an_agent_key_that_holds(written), &step),
+        )
+        .await;
+        let refused = shown.contains("is_error: true");
+        let answer = if refused && shown.contains("authority_not_live") {
+            "authority_not_live".to_string()
+        } else if !refused && shown.contains("committed") {
+            "committed".to_string()
+        } else {
+            shown
+        };
+        answers.push((step, answer));
+    }
+    answers
+}
+
+/// One host declares the member the name rule seats [`NAMED`] under as the
+/// acceptor of a pair, by the text `declared`, and walks the offers an
+/// agent key that holds a name alone can make to it: before an apply has
+/// reached the member's seat, after one has, and after the next load of
+/// the mob. The readings that differ from a declared member's.
+///
+/// Such a key is read as the member it names before the offer is decided,
+/// so it is no way around the declaration: the member takes no offer by it
+/// until an apply reaches its seat in this load of its mob, from the host
+/// door or from a colleague's own tool, whether the key holds the member's
+/// name or its member id, and whichever text the host wrote for the
+/// member. A refused offer writes nothing; an admitted one is stored under
+/// the member's own key, with its seat.
+async fn a_declared_member_takes_no_offer_by_an_agent_key_until_an_apply_reaches_its_seat(
+    declared: &str,
+) -> Readings {
+    const HELD: &str = "authority_not_live";
+    let temp = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, mob_id) = host_whose_members_call(&temp, &model).await;
+    let mob = mob_id.as_str();
+    let mut readings = Readings::default();
+    let text = declaration(1, mob, &[("desk-to-lead", declared)]);
+
+    let first = stdio(&host, APPLY, json!({ "declaration": text })).await;
+    readings.is(
+        "the member's row at the first apply",
+        &standing_of(result(&first), declared),
+        "not_pinned (no_live_seat)",
+    );
+    seated(&host, &mob_id, SEATED_AS, BTreeMap::new()).await;
+    seated(&host, &mob_id, "liaison", BTreeMap::new()).await;
+
+    // No apply reached the seat: the four offers are refused, and nothing
+    // is written.
+    for (step, answer) in the_four_offers_by_an_agent_key(&host, &model, "before-the-apply").await {
+        readings.is(&format!("the offer {step}"), &answer, HELD);
+    }
+    readings.is(
+        "the host's orders written before the apply",
+        &offered_by_the_host(&host).await.len().to_string(),
+        "0",
+    );
+    readings.is(
+        "the colleague's orders written before the apply",
+        &orders_of(&host, &mob_id, "liaison").await.len().to_string(),
+        "0",
+    );
+
+    // The same text again is an apply to the seat the member has now: the
+    // four offers are admitted, each under the member's own key.
+    let second = stdio(&host, APPLY, json!({ "declaration": text })).await;
+    readings.is(
+        "the member's row at the second apply",
+        &standing_of(result(&second), declared),
+        "pinned",
+    );
+    for (step, answer) in the_four_offers_by_an_agent_key(&host, &model, "after-the-apply").await {
+        readings.is(&format!("the offer {step}"), &answer, "committed");
+    }
+    let orders = orders_of(&host, &mob_id, SEATED_AS).await;
+    readings.is(
+        "the orders the member is a party of after the apply",
+        &orders.len().to_string(),
+        "4",
+    );
+    let own_key = member_key(&mob_id, SEATED_AS);
+    for order in &orders {
+        readings.is(
+            "the acceptor an order is stored under",
+            &format!("{:?}", order.acceptor.owner_key()),
+            &format!("{:?}", Some(&own_key)),
+        );
+    }
+    // The host's two orders, as the door lists them: each is stored with
+    // the member's seat, so the member can act as its acceptor.
+    let listed = offered_by_the_host(&host).await;
+    readings.is(
+        "the host's orders after the apply",
+        &listed.len().to_string(),
+        "2",
+    );
+    readings.is(
+        "the host's orders whose acceptor is stored with a seat",
+        &listed
+            .iter()
+            .filter(|order| order["acceptor"]["seat"].is_object())
+            .count()
+            .to_string(),
+        "2",
+    );
+
+    // The next load of the member's mob closes the member again.
+    host.work_order_host()
+        .exchange()
+        .await
+        .expect("the exchange")
+        .mob_loaded(mob);
+    for (step, answer) in the_four_offers_by_an_agent_key(&host, &model, "after-the-load").await {
+        readings.is(&format!("the offer {step}"), &answer, HELD);
+    }
+    readings
+}
+
+/// A member a declaration names by its NAME is held against an offer by an
+/// agent key that holds its name alone, or its member id alone, as it is
+/// against an offer by its name or by its member id: the key is read as
+/// the member before the offer is decided, at the host door and at a
+/// colleague's own tool.
+#[tokio::test]
+async fn a_member_declared_by_its_name_takes_no_offer_by_an_agent_key_until_the_apply() {
+    a_declared_member_takes_no_offer_by_an_agent_key_until_an_apply_reaches_its_seat(NAMED)
+        .await
+        .none_differ("an agent key that holds a name alone passes a declaration by the name");
+}
+
+/// The control of the row above: the same member declared by its member
+/// id is held against such a key at every step.
+#[tokio::test]
+async fn a_member_declared_by_its_member_id_takes_no_offer_by_an_agent_key_until_the_apply() {
+    a_declared_member_takes_no_offer_by_an_agent_key_until_an_apply_reaches_its_seat(SEATED_AS)
+        .await
+        .none_differ("an agent key that holds a name alone passes a declaration by the member id");
+}

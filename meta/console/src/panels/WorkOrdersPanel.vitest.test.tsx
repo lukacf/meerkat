@@ -262,6 +262,51 @@ describe("mock: the one list of the Work orders panel", () => {
     for (const section of ["work-order-detail-who", "work-order-detail-standing"]) expect(within(detail).getByTestId(section).textContent).not.toContain("mob/team/agent");
   });
 
+  it("pages a colony of offers and matches titles, parties and order IDs beyond the current page", async () => {
+    const of = script({
+      pending: Array.from({ length: 520 }, (_, i) => wireOrder({
+        id: "request-" + (i + 1),
+        subject: { proposed: { title: "Manifest " + (i + 1), description: "Private instructions" } },
+      })),
+    });
+    const view = await shown(of);
+    const search = (value: string) => fireEvent.change(view.getByTestId("work-orders-search"), { target: { value } });
+    expect(rowsOf(view)).toHaveLength(24);
+    fireEvent.change(view.getByLabelText("Select range of work orders"), { target: { value: "21" } });
+    expect(rowsOf(view)).toHaveLength(16);
+    expect(titleOf(rowOf(view, "acceptor:request-520"))).toBe("Manifest 520");
+    search("manifest 219 lima");
+    expect(rowsOf(view)).toEqual(["work-order:acceptor:request-219"]);
+    search("request-305");
+    expect(rowsOf(view)).toEqual(["work-order:acceptor:request-305"]);
+    search("private instructions");
+    expect(rowsOf(view)).toEqual([]);
+    fireEvent.keyDown(view.getByTestId("work-orders-search"), { key: "Escape" });
+    expect(rowsOf(view)[0]).toBe("work-order:acceptor:request-1");
+    expect(of.reads).toHaveLength(3);
+  });
+
+  it("keeps a query over a server cursor and finds a title arriving on a later page", async () => {
+    let finish!: (title: WorkOrderItemWords) => void;
+    const pending = new Promise<WorkOrderItemWords>(resolve => { finish = resolve; });
+    const of = script({
+      taken: (cursor?: string) => cursor
+        ? { orders: [wireOrder({ id: "later", subject: { item: { item_id: "item-9", item_revision: 3 } } })], next_cursor: null }
+        : { orders: [wireOrder()], next_cursor: "next" },
+      titles: { "item-9": () => pending },
+    });
+    const view = await shown(of);
+    fireEvent.change(view.getByTestId("work-orders-search"), { target: { value: "overnight" } });
+    expect(view.getByTestId("work-orders-none").textContent).toContain("No matches in loaded orders");
+    fireEvent.click(view.getByTestId("work-orders-more"));
+    await waitFor(() => expect(of.titleReads).toEqual(["item-9"]));
+    expect(rowsOf(view)).toEqual([]);
+    await act(async () => { finish({ title: "Overnight shipment", description: null }); });
+    await waitFor(() => expect(rowsOf(view)).toEqual(["work-order:acceptor:later"]));
+    expect(of.reads).toHaveLength(4);
+    expect(of.cursors[3]).toBe("next");
+  });
+
   it("mock: filters the list by how an order stands, counts each group, and says a filter that shows nothing", async () => {
     const of = script({
       pending: [wireOrder()],
@@ -964,6 +1009,48 @@ describe("mock: the actions of a party", () => {
     expect(within(view.getByTestId("work-order-detail:order-1")).getByTestId("work-order-detail-parties").textContent).toBe("Offered by Ana Lima, taken by you");
   });
 
+  it("focuses a decline note, prevents a conflicting acceptance and cancels just the form with Escape", async () => {
+    const of = script({ pending: [wireOrder()] });
+    const view = await shown(of);
+    await detailOf(view, "acceptor:order-1");
+    const trigger = view.getByTestId("work-order-action:acceptor:order-1:decline");
+    fireEvent.click(trigger);
+    const note = view.getByTestId("work-order-decline-note:acceptor:order-1");
+    expect(document.activeElement).toBe(note);
+    const accept = view.getByTestId("work-order-action:acceptor:order-1:accept") as HTMLButtonElement;
+    expect(accept.disabled).toBe(true);
+    fireEvent.click(accept);
+    fireEvent.keyDown(note, { key: "Escape", isComposing: true });
+    expect(note.isConnected).toBe(true);
+    fireEvent.keyDown(note, { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
+    expect(accept.disabled).toBe(false);
+    expect(of.writes).toEqual([]);
+  });
+
+  it("requires a review before sending a draft on a different version of the order", async () => {
+    const of = script({ pending: [wireOrder()], next: { answer: committed("declined") } });
+    const view = await shown(of);
+    await detailOf(view, "acceptor:order-1");
+    fireEvent.click(view.getByTestId("work-order-action:acceptor:order-1:decline"));
+    const note = view.getByTestId("work-order-decline-note:acceptor:order-1") as HTMLTextAreaElement;
+    fireEvent.change(note, { target: { value: "Check with dispatch." } });
+    of.pending = [wireOrder({ version: 5 })];
+    fireEvent.click(view.getByTestId("work-orders-reread"));
+    await quiet(view);
+    const send = view.getByTestId("work-order-decline-send:acceptor:order-1") as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    fireEvent.click(send);
+    fireEvent.click(within(view.getByTestId("work-orders-version-changed")).getByRole("button"));
+    expect(note.value).toBe("Check with dispatch.");
+    expect(of.writes).toEqual([]);
+    expect(send.disabled).toBe(false);
+    fireEvent.click(send);
+    await waitFor(() => expect(of.writes).toHaveLength(1));
+    expect(of.writes[0].params).toMatchObject({ expected_version: 5, reason: { note: "Check with dispatch." } });
+    await quiet(view);
+  });
+
   it("mock: declines with a note", async () => {
     const of = script({ pending: [wireOrder()], next: { answer: committed("declined") } });
     const view = await shown(of);
@@ -986,10 +1073,10 @@ describe("mock: the actions of a party", () => {
     const form = view.getByTestId("work-order-close:acceptor:order-1");
     expect([...form.querySelectorAll("label > span")].map((label) => label.textContent)).toEqual([
       "How the work ended",
-      "Ids of the evidence recorded on the item",
+      "Evidence IDs recorded on the item",
       "Result for the offerer (optional)",
     ]);
-    expect(view.getByTestId("work-order-close-evidence:acceptor:order-1").getAttribute("placeholder")).toBe("One evidence id per line");
+    expect(view.getByTestId("work-order-close-evidence:acceptor:order-1").getAttribute("placeholder")).toBe("One evidence ID per line");
     const send = view.getByTestId("work-order-close-send:acceptor:order-1") as HTMLButtonElement;
     expect(send.disabled).toBe(true);
     const result = within(form).getByRole("textbox", { name: "Result for the offerer (optional)" });

@@ -94476,10 +94476,41 @@ function placeOf(order2, viewer) {
 }
 var PAGE_ACT_KEYS = /* @__PURE__ */ new Map();
 var PAGE_ITEM_TITLES = createWorkOrderItemTitles();
+var ORDERS_PER_PAGE = 24;
+function useTitleChanges(titles, searching) {
+  const subscribe2 = import_react104.default.useCallback((notify) => {
+    if (!searching || typeof requestAnimationFrame === "undefined") return titles.subscribe(notify);
+    let frame2;
+    let cleared = titles.clearings();
+    const unsubscribe = titles.subscribe(() => {
+      if (titles.clearings() !== cleared) {
+        cleared = titles.clearings();
+        notify();
+      } else if (frame2 === void 0) {
+        frame2 = requestAnimationFrame(() => {
+          frame2 = void 0;
+          notify();
+        });
+      }
+    });
+    return () => {
+      if (frame2 !== void 0) cancelAnimationFrame(frame2);
+      unsubscribe();
+    };
+  }, [titles, searching]);
+  const version2 = searching ? titles.version : titles.clearings;
+  return import_react104.default.useSyncExternalStore(subscribe2, version2, version2);
+}
+var noTitle = () => void 0;
+function WorkOrderTitle({ order: order2, titleOf, readTitles }) {
+  const snapshot = () => workOrderSubjectTitle(order2.subject, titleOf);
+  const title = import_react104.default.useSyncExternalStore(readTitles.subscribe, snapshot, snapshot);
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__title", title, children: title });
+}
 function WorkOrdersPanel({
   api,
-  memberTitle = () => void 0,
-  itemTitle = () => void 0,
+  memberTitle = noTitle,
+  itemTitle = noTitle,
   readTitles = PAGE_ITEM_TITLES,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
@@ -94492,10 +94523,44 @@ function WorkOrdersPanel({
   const [readAtMs, setReadAtMs] = import_react104.default.useState(void 0);
   const [more, setMore] = import_react104.default.useState("idle");
   const [filter, setFilter] = import_react104.default.useState(NO_WORK_ORDER_FILTER);
+  const [query, setQuery] = import_react104.default.useState("");
+  const [filtersOpen, setFiltersOpen] = import_react104.default.useState(false);
+  const [page, setPage] = import_react104.default.useState(0);
+  const listRef = import_react104.default.useRef(null);
+  const goToPage = (index3) => {
+    setPage(index3);
+    const scroller = listRef.current?.parentElement;
+    if (scroller) scroller.scrollTop = 0;
+  };
+  const clearFilters = () => {
+    setQuery("");
+    setFilter(NO_WORK_ORDER_FILTER);
+    goToPage(0);
+  };
   const [selected, setSelected] = import_react104.default.useState(null);
   const [said, setSaid] = import_react104.default.useState({});
   const [busy, setBusy] = import_react104.default.useState(null);
   const [opened, setOpened] = import_react104.default.useState(null);
+  const step = import_react104.default.useRef(null);
+  const stepTrigger = import_react104.default.useRef(null);
+  const restoreTrigger = import_react104.default.useRef(false);
+  const cancelStep = () => {
+    restoreTrigger.current = true;
+    setOpened(null);
+  };
+  import_react104.default.useLayoutEffect(() => {
+    if (opened) {
+      const target = step.current?.querySelector("select, textarea, [data-cancel]");
+      target?.focus({ preventScroll: true });
+      const drawer = step.current?.closest(".cc-drawer");
+      const pinned = drawer?.hasAttribute("data-pinned-heading") ? drawer.querySelector(".cc-drawer__head")?.clientHeight ?? 0 : 0;
+      const fits = step.current && drawer && step.current.offsetHeight + pinned + 12 <= drawer.clientHeight;
+      (fits ? step.current : target?.closest("label") ?? target)?.scrollIntoView?.({ block: "nearest" });
+    } else if (restoreTrigger.current) {
+      restoreTrigger.current = false;
+      stepTrigger.current?.focus();
+    }
+  }, [opened]);
   const [note, setNote] = import_react104.default.useState("");
   const [close, setClose] = import_react104.default.useState({ outcome: "completed", evidence: "" });
   const [density, setDensity] = usePanelDensity("work-orders");
@@ -94527,9 +94592,9 @@ function WorkOrdersPanel({
       };
       void read.current(question).then(
         (answer) => {
-          const page = parseWorkOrderListPage(answer);
-          if (turn.current === mine && key === "all" && page) titles.current.markOperator();
-          settle(page ? { kind: "page", page } : { kind: "unreadable" });
+          const page2 = parseWorkOrderListPage(answer);
+          if (turn.current === mine && key === "all" && page2) titles.current.markOperator();
+          settle(page2 ? { kind: "page", page: page2 } : { kind: "unreadable" });
         },
         (error48) => {
           const refusal2 = workOrderRefusalOf(error48);
@@ -94541,11 +94606,11 @@ function WorkOrdersPanel({
   import_react104.default.useEffect(() => {
     reload();
   }, [reload, operator]);
-  const pageOf = (key) => {
+  const pageOf = import_react104.default.useCallback((key) => {
     const load = loads[key];
     return load?.kind === "page" ? load.page : void 0;
-  };
-  ownIds.current = new Set(lists.flatMap(({ key }) => key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own9) => own9.order.id)));
+  }, [loads]);
+  ownIds.current = import_react104.default.useMemo(() => new Set(lists.flatMap(({ key }) => key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own9) => own9.order.id))), [lists, pageOf]);
   const noOperator = !operator || loads.all?.kind === "refused" && workOrdersAccessDeniedBy(loads.all.refusal);
   import_react104.default.useEffect(() => {
     if (!noOperator) return;
@@ -94568,8 +94633,8 @@ function WorkOrdersPanel({
       void read.current(question, before.nextCursor).then(
         (answer) => {
           if (turn.current !== mine) return;
-          const page = parseWorkOrderListPage(answer, before);
-          if (page) setLoads((all2) => ({ ...all2, [key]: { kind: "page", page } }));
+          const page2 = parseWorkOrderListPage(answer, before);
+          if (page2) setLoads((all2) => ({ ...all2, [key]: { kind: "page", page: page2 } }));
           else unread = true;
           one3();
         },
@@ -94659,7 +94724,9 @@ function WorkOrdersPanel({
   };
   const firstLoad = lists.some(({ key }) => !loads[key]);
   const refreshing = inFlight > 0;
-  const orders = listedWorkOrders(Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])));
+  const orders = import_react104.default.useMemo(() => listedWorkOrders(
+    Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)]))
+  ), [lists, pageOf]);
   const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
   const everyOrderListed = operator && loads.all?.kind === "page";
   const failures = lists.flatMap(({ key }) => {
@@ -94671,10 +94738,35 @@ function WorkOrdersPanel({
   const refusal = failures.find((failure2) => failure2 !== null) ?? null;
   const failureWords2 = refusal ? workOrderReadRefusalWords(refusal) : "These work orders could not be read.";
   const noLedger = failures.find((failure2) => failure2 !== null && workOrdersUnavailableBy(failure2)) ?? null;
-  const shownBy = { groups: filter.groups, mine: filter.mine && everyOrderListed };
-  const shownOrders = workOrdersShownBy(orders, shownBy);
-  const counts = workOrderFilterCounts(orders, shownBy);
-  const figures = workOrderListFigures(orders);
+  const titleOf = import_react104.default.useCallback((id) => itemTitle(id) ?? readTitles.titleOf(id) ?? void 0, [itemTitle, readTitles]);
+  const searching = Boolean(query.trim());
+  const titleVersion = useTitleChanges(readTitles, searching);
+  const searchFields = import_react104.default.useMemo(() => {
+    if (!searching) return null;
+    return new Map(orders.map((listed2) => {
+      const { order: order2 } = listed2;
+      const group = workOrderGroup(order2);
+      return [order2.id, [
+        workOrderPartiesWords(listed2, memberTitle),
+        workOrderWaitsForCaller(listed2) ? "Needs your answer" : workOrderShown(order2, workOrderViewerOf(listed2), formatAbsoluteTime).label,
+        group && WORK_ORDER_GROUP_LABELS[group],
+        order2.id,
+        order2.subject.kind === "item" ? order2.subject.itemId : ""
+      ].join(" ")];
+    }));
+  }, [orders, memberTitle, searching]);
+  const matches = import_react104.default.useMemo(
+    () => filterWords(orders, query, ({ order: order2 }) => "".concat(workOrderSubjectTitle(order2.subject, titleOf), " ").concat(searchFields?.get(order2.id))),
+    [orders, query, titleOf, searchFields, titleVersion]
+  );
+  const shownBy = import_react104.default.useMemo(() => ({ groups: filter.groups, mine: filter.mine && everyOrderListed }), [filter, everyOrderListed]);
+  const shownOrders = import_react104.default.useMemo(() => workOrdersShownBy(matches, shownBy), [matches, shownBy]);
+  const counts = import_react104.default.useMemo(() => workOrderFilterCounts(matches, shownBy), [matches, shownBy]);
+  const figures = import_react104.default.useMemo(() => workOrderListFigures(orders), [orders]);
+  const hasSearch = orders.length > 8 || Boolean(query) || withMore.length > 0;
+  const filterCount = shownBy.groups.length + Number(shownBy.mine);
+  const range = pageRange(shownOrders.length, ORDERS_PER_PAGE, page);
+  const visible = shownOrders.slice(range.start, range.end);
   const notShown = lists.reduce(
     (sum, { key }) => ({ unreadable: sum.unreadable + (pageOf(key)?.unreadable ?? 0), repeated: sum.repeated + (pageOf(key)?.repeated ?? 0) }),
     { unreadable: 0, repeated: 0 }
@@ -94682,17 +94774,22 @@ function WorkOrdersPanel({
   const notShownWords = workOrdersNotShownWords(notShown);
   const open = selected ? orders.find((listed2) => listed2.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
-  import_react104.default.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
-  const titleOf = (itemId2) => itemTitle(itemId2) ?? readTitles.titleOf(itemId2) ?? void 0;
   const openSubject = open?.order.subject;
   const openItem = openSubject?.kind === "item" ? openSubject.itemId : void 0;
-  const untitled = workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle);
-  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
+  const openTitle = () => openSubject ? workOrderSubjectTitle(openSubject, titleOf) : "";
+  const openDescription = () => openItem ? readTitles.descriptionOf(openItem) : void 0;
+  const detailTitle = import_react104.default.useSyncExternalStore(readTitles.subscribe, openTitle, openTitle);
+  const description = import_react104.default.useSyncExternalStore(readTitles.subscribe, openDescription, openDescription);
+  const untitled = import_react104.default.useMemo(
+    () => workOrderItemsWithoutTitle(orders.map((listed2) => listed2.order), itemTitle),
+    [orders, itemTitle]
+  );
+  const wanted = import_react104.default.useMemo(() => openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled, [openItem, untitled]);
   const toRead = import_react104.default.useRef(wanted);
   toRead.current = wanted;
   const readItem = import_react104.default.useRef(api.readItem);
   readItem.current = api.readItem;
-  const wantedKey = JSON.stringify(wanted);
+  const wantedKey = import_react104.default.useMemo(() => JSON.stringify(wanted), [wanted]);
   const holdsEvery = import_react104.default.useRef(everyOrderListed);
   holdsEvery.current = everyOrderListed;
   const clearings = readTitles.clearings();
@@ -94702,7 +94799,10 @@ function WorkOrdersPanel({
     if (holdsEvery.current) readTitles.markOperator();
     readTitles.read(toRead.current, read2);
   }, [readTitles, refreshing, wantedKey, clearings]);
-  const listedPlaces = new Set(orders.flatMap((listed2) => (listed2.sides.length ? listed2.sides : ["operator"]).map((viewer) => placeOf(listed2.order, viewer))));
+  const listedPlaces = import_react104.default.useMemo(
+    () => new Set(orders.flatMap((listed2) => (listed2.sides.length ? listed2.sides : ["operator"]).map((viewer) => placeOf(listed2.order, viewer)))),
+    [orders]
+  );
   const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
   const reread = () => {
     setSaid((before) => Object.fromEntries(Object.entries(before).filter(([at]) => listedPlaces.has(at))));
@@ -94712,10 +94812,22 @@ function WorkOrdersPanel({
     setSelected(orderId);
     setOpened(null);
   };
-  const actionsAt = (at, offered, words3, sendAction) => {
+  const actionsAt = (order2, at, offered, words3, sendAction) => {
     const answer = notice(at);
     if (!offered.length && !words3.none && !words3.withheld.length && !answer) return null;
-    const openHere = opened?.at === at ? opened.action : null;
+    const openHere = opened?.at === at && offered.some((entry) => entry.action === opened.action) ? opened.action : null;
+    const changed = Boolean(openHere && opened && opened.version !== order2.version);
+    const stepProps = {
+      ref: step,
+      className: "work-orders__form",
+      onKeyDown: (event) => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancelStep();
+      }
+    };
+    const cancel = /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", "data-cancel": true, onClick: cancelStep, children: "Cancel" });
     const closeProblem = closeDraftProblem(close);
     const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
     return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
@@ -94724,13 +94836,15 @@ function WorkOrdersPanel({
         {
           size: "sm",
           variant: action === "accept" ? "primary" : "default",
-          disabled: locked,
+          disabled: locked || Boolean(openHere),
+          "aria-expanded": action === "accept" || action === "withdraw" ? void 0 : openHere === action,
           "data-testid": "work-order-action:".concat(at, ":").concat(action),
-          onClick: () => {
+          onClick: (event) => {
             if (action === "decline" || action === "close" || action === "sever") {
               setNote("");
               setClose({ outcome: "completed", evidence: "" });
-              setOpened({ at, action });
+              stepTrigger.current = event.currentTarget;
+              setOpened({ at, action, version: order2.version });
             } else sendAction(action);
           },
           children: label2
@@ -94739,40 +94853,50 @@ function WorkOrdersPanel({
       )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
       offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
       words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
-      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-decline:".concat(at), children: [
+      changed && opened ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+        Notice,
+        {
+          tone: "warn",
+          role: "status",
+          testId: "work-orders-version-changed",
+          action: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: locked, onClick: () => setOpened({ ...opened, version: order2.version }), children: "Keep draft for this version" }),
+          children: "The order changed. Review the current details before continuing."
+        }
+      ) : null,
+      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { ...stepProps, "data-testid": "work-order-decline:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: "A note for the offerer (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { className: "cc-input", value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
+          cancel
         ] })
       ] }) : null,
-      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-close:".concat(at), children: [
+      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { ...stepProps, "data-testid": "work-order-close:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: "How the work ended" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("select", { value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("select", { className: "cc-input", value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: "Ids of the evidence recorded on the item" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { value: close.evidence, onChange: (event) => setClose({ ...close, evidence: event.target.value }), placeholder: "One evidence id per line", "data-testid": "work-order-close-evidence:".concat(at) })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: "Evidence IDs recorded on the item" }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { className: "cc-input", value: close.evidence, onChange: (event) => setClose({ ...close, evidence: event.target.value }), placeholder: "One evidence ID per line", "data-testid": "work-order-close-evidence:".concat(at) })
         ] }),
         close.outcome === "completed" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "work-orders__field", children: [
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: "Result for the offerer (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("textarea", { className: "cc-input", value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
         ] }) : null,
         closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: locked || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "primary", disabled: locked || changed || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
+          cancel
         ] })
       ] }) : null,
-      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__form", "data-testid": "work-order-sever:".concat(at), children: [
+      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { ...stepProps, "data-testid": "work-order-sever:".concat(at), children: [
         /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__text", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: locked, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => setOpened(null), children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
+          cancel
         ] })
       ] }) : null,
       answer
@@ -94782,6 +94906,7 @@ function WorkOrdersPanel({
     const { order: order2 } = listed2;
     if (listed2.sides.length) {
       return listed2.sides.map((side) => actionsAt(
+        order2,
         placeOf(order2, side),
         workOrderActions(order2, side, api.door),
         { none: workOrderNoActionWords(order2, side, api.door), withheld: workOrderWithheldWords(order2, side, api.door) },
@@ -94791,7 +94916,7 @@ function WorkOrdersPanel({
     const offered = workOrderOperatorActions(order2, api.door);
     const mark2 = workOrderMark(order2);
     const none = !offered.length && workOrderOperatorDoor(api.door) && (mark2 === "accepted" || mark2 === "stale_accepted") ? OPERATOR_NOTHING_TO_END : null;
-    return [actionsAt(placeOf(order2, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order2))];
+    return [actionsAt(order2, placeOf(order2, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order2))];
   };
   const detailOf = (listed2) => {
     const { order: order2 } = listed2;
@@ -94802,7 +94927,7 @@ function WorkOrdersPanel({
     const history = workOrderHistory(listed2, memberTitle);
     const taken = workOrderTaken(listed2);
     const result = order2.closure?.result;
-    const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? readTitles.descriptionOf(order2.subject.itemId) ?? void 0 : void 0;
+    const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? description ?? void 0 : void 0;
     const actions = actionsOf(listed2).filter(Boolean);
     const technical = [
       { label: "Work order", value: order2.id },
@@ -94816,7 +94941,7 @@ function WorkOrdersPanel({
     return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
       DetailDrawer,
       {
-        title: workOrderSubjectTitle(order2.subject, titleOf),
+        title: detailTitle,
         status: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
         subtitle: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
         onClose: () => select(null),
@@ -94841,14 +94966,15 @@ function WorkOrdersPanel({
           ] }) : null,
           work ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
           terms.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
-          history.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("ol", { className: "work-orders__history", children: history.map((step, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("li", { "data-testid": "work-order-step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__step", children: step.text }),
-            step.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("time", { className: "work-orders__when", dateTime: new Date(step.atMs).toISOString(), children: formatAbsoluteTime(step.atMs) }) : null,
-            step.reason ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__note", children: step.reason }) : null,
-            step.note ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("blockquote", { className: "work-orders__quote", children: step.note }) : null
+          history.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("ol", { className: "work-orders__history", children: history.map((step2, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("li", { "data-testid": "work-order-step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__step", children: step2.text }),
+            step2.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("time", { className: "work-orders__when", dateTime: new Date(step2.atMs).toISOString(), children: formatAbsoluteTime(step2.atMs) }) : null,
+            step2.reason ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__note", children: step2.reason }) : null,
+            step2.note ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("blockquote", { className: "work-orders__quote", children: step2.note }) : null
           ] }, index3)) }) }) : null
         ]
-      }
+      },
+      order2.id
     );
   };
   const row = (listed2) => {
@@ -94861,7 +94987,7 @@ function WorkOrdersPanel({
       ListRow,
       {
         testId: "work-order:".concat(placeOf(order2, viewer)),
-        title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__title", children: workOrderSubjectTitle(order2.subject, titleOf) }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(WorkOrderTitle, { order: order2, titleOf, readTitles }),
         subtitle: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
         meta: /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
           waits ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
@@ -94943,24 +95069,24 @@ function WorkOrdersPanel({
       }
     );
   } else {
-    const main = /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__main", children: [
-      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: shownOrders.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+    const main = /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__main", ref: listRef, children: [
+      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders__more", "data-testid": "work-orders-more-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__note", children: searching ? "Search covers loaded orders only." : "There are more than are shown here." }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: more === "reading" ? "Loading\u2026" : "Load more" })
+      ] }) : null,
+      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note work-orders__foot", role: "status", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null,
+      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: visible.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
         EmptyState,
         {
           kind: "filtered",
           illustration: "search",
-          title: workOrdersNoneShownWords(shownBy),
-          action: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: () => setFilter(NO_WORK_ORDER_FILTER), "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
+          title: searching ? withMore.length ? "No matches in loaded orders" : "No matching work orders" : workOrdersNoneShownWords(shownBy),
+          action: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: clearFilters, "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
           testId: "work-orders-none"
         }
       ),
       notShownWords.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-unreadable", children: notShownWords.unreadable }) : null,
-      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null,
-      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row work-orders__foot", "data-testid": "work-orders-more-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "work-orders__note", children: "There are more than are shown here. The counts are of what was read." }),
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: "Show more" })
-      ] }) : null,
-      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null
+      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null
     ] });
     body = /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
       DrawerLayout,
@@ -94982,9 +95108,34 @@ function WorkOrdersPanel({
     anyPage && orders.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
       FilterBar,
       {
-        className: "work-orders__filters",
+        className: filtersOpen ? "work-orders__filters is-expanded" : "work-orders__filters",
         testId: "work-orders-filters",
         ariaLabel: "Filter work orders",
+        afterSearch: hasSearch ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
+          Button,
+          {
+            className: "work-orders__refine",
+            size: "sm",
+            "aria-expanded": filtersOpen,
+            "data-testid": "work-orders-refine",
+            onClick: () => setFiltersOpen((value) => !value),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KitGlyph, { name: "filter" }),
+              " Filters",
+              filterCount ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "cc-count", children: filterCount }) : null
+            ]
+          }
+        ) : null,
+        search: hasSearch ? {
+          label: "Search work orders",
+          placeholder: withMore.length ? "Search loaded orders" : "Search work orders",
+          value: query,
+          testId: "work-orders-search",
+          onChange: (value) => {
+            setQuery(value);
+            goToPage(0);
+          }
+        } : void 0,
         chips: [
           ...WORK_ORDER_GROUPS.map((group) => ({
             key: group,
@@ -94992,10 +95143,13 @@ function WorkOrdersPanel({
             count: counts[group],
             tone: GROUP_TONE[group],
             pressed: filter.groups.includes(group),
-            onToggle: (pressed) => setFilter((before) => ({
-              ...before,
-              groups: pressed ? [...before.groups.filter((kept) => kept !== group), group] : before.groups.filter((kept) => kept !== group)
-            })),
+            onToggle: (pressed) => {
+              goToPage(0);
+              setFilter((before) => ({
+                ...before,
+                groups: pressed ? [...before.groups, group] : before.groups.filter((kept) => kept !== group)
+              }));
+            },
             testId: "work-orders-filter:".concat(group)
           })),
           // Only where every order of the team is listed are the caller's own a part of the list.
@@ -95004,12 +95158,16 @@ function WorkOrdersPanel({
             label: "Mine",
             count: counts.mine,
             pressed: filter.mine,
-            onToggle: (pressed) => setFilter((before) => ({ ...before, mine: pressed })),
+            onToggle: (pressed) => {
+              goToPage(0);
+              setFilter((before) => ({ ...before, mine: pressed }));
+            },
             testId: "work-orders-filter:mine"
           }] : []
         ],
         modified: shownBy.groups.length > 0 || shownBy.mine,
-        onClear: () => setFilter(NO_WORK_ORDER_FILTER)
+        onClear: clearFilters,
+        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RangePager, { range, label: "work orders", onChange: goToPage }) : searching ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "record-pages__count", role: "status", children: plural(shownOrders.length, "match", "matches") }) : null
       }
     ) : null,
     /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", "aria-busy": refreshing, children: [
@@ -109047,7 +109205,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "6e15d4782ec5".trim() : "";
+  const named = true ? "dbeb08b8e948".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

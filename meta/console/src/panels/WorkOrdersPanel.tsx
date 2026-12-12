@@ -1,5 +1,7 @@
 import React from "react";
 
+import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { filterWords } from "./record-pages";
 import { createConsoleId } from "../lib/id";
 import {
   CLOSE_OUTCOMES,
@@ -44,6 +46,7 @@ import {
   listedWorkOrders,
   parseWorkOrderListPage,
   workOrderFilterCounts,
+  workOrderGroup,
   workOrderHistory,
   workOrderLastChangeMs,
   workOrderListFigures,
@@ -75,6 +78,7 @@ import {
   FilterBar,
   IconButton,
   KeyValueList,
+  KitGlyph,
   ListRow,
   LoadingState,
   Notice,
@@ -85,6 +89,7 @@ import {
   StatusPill,
   TechnicalDetails,
   formatAbsoluteTime,
+  plural,
   standardPanelMenu,
   usePanelDensity,
   useShowTechnicalIds,
@@ -181,6 +186,48 @@ const PAGE_ACT_KEYS: WorkOrderActKeys = new Map();
 /** The titles the panel read for itself, where its host hands in no store
  * of its own: one for the page. */
 const PAGE_ITEM_TITLES: WorkOrderItemTitles = createWorkOrderItemTitles();
+const ORDERS_PER_PAGE = 24;
+
+// While a query is active, titles anywhere in the list can change its
+// results. Coalesce arrivals in the same frame. Access changes still
+// invalidate synchronously and never wait for the next animation frame.
+function useTitleChanges(titles: WorkOrderItemTitles, searching: boolean) {
+  const subscribe = React.useCallback((notify: () => void) => {
+    if (!searching || typeof requestAnimationFrame === "undefined") return titles.subscribe(notify);
+    let frame: number | undefined;
+    let cleared = titles.clearings();
+    const unsubscribe = titles.subscribe(() => {
+      if (titles.clearings() !== cleared) {
+        cleared = titles.clearings();
+        notify();
+      } else if (frame === undefined) {
+        frame = requestAnimationFrame(() => { frame = undefined; notify(); });
+      }
+    });
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      unsubscribe();
+    };
+  }, [titles, searching]);
+  const version = searching ? titles.version : titles.clearings;
+  return React.useSyncExternalStore(subscribe, version, version);
+}
+
+const noTitle = () => undefined;
+
+type TitleOf = (id: string) => string | undefined;
+
+// The store may finish hundreds of reads, four at a time. Subscribe to
+// this row's words, without redrawing the whole panel on every answer.
+function WorkOrderTitle({ order, titleOf, readTitles }: {
+  order: WorkOrderRead;
+  titleOf: TitleOf;
+  readTitles: WorkOrderItemTitles;
+}) {
+  const snapshot = () => workOrderSubjectTitle(order.subject, titleOf);
+  const title = React.useSyncExternalStore(readTitles.subscribe, snapshot, snapshot);
+  return <span className="work-orders__title" title={title}>{title}</span>;
+}
 
 /**
  * Work orders: one list of the orders the gateway shows the caller, and
@@ -205,8 +252,8 @@ const PAGE_ITEM_TITLES: WorkOrderItemTitles = createWorkOrderItemTitles();
  */
 export function WorkOrdersPanel({
   api,
-  memberTitle = () => undefined,
-  itemTitle = () => undefined,
+  memberTitle = noTitle,
+  itemTitle = noTitle,
   readTitles = PAGE_ITEM_TITLES,
   newKey = () => createConsoleId("work-order"),
   actKeys = PAGE_ACT_KEYS,
@@ -241,10 +288,46 @@ export function WorkOrdersPanel({
   const [readAtMs, setReadAtMs] = React.useState<number | undefined>(undefined);
   const [more, setMore] = React.useState<"idle" | "reading" | "unread">("idle");
   const [filter, setFilter] = React.useState<WorkOrderListFilter>(NO_WORK_ORDER_FILTER);
+  const [query, setQuery] = React.useState("");
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const [page, setPage] = React.useState(0);
+  const listRef = React.useRef<HTMLDivElement>(null);
+  const goToPage = (index: number) => {
+    setPage(index);
+    const scroller = listRef.current?.parentElement;
+    if (scroller) scroller.scrollTop = 0;
+  };
+  const clearFilters = () => {
+    setQuery("");
+    setFilter(NO_WORK_ORDER_FILTER);
+    goToPage(0);
+  };
   const [selected, setSelected] = React.useState<string | null>(null);
   const [said, setSaid] = React.useState<Record<string, Said>>({});
   const [busy, setBusy] = React.useState<string | null>(null);
-  const [opened, setOpened] = React.useState<{ at: string; action: Stepped } | null>(null);
+  const [opened, setOpened] = React.useState<{ at: string; action: Stepped; version: number } | null>(null);
+  const step = React.useRef<HTMLDivElement>(null);
+  const stepTrigger = React.useRef<HTMLButtonElement | null>(null);
+  const restoreTrigger = React.useRef(false);
+  const cancelStep = () => {
+    restoreTrigger.current = true;
+    setOpened(null);
+  };
+  React.useLayoutEffect(() => {
+    if (opened) {
+      // The first field, or the safe choice on an irreversible action.
+      const target = step.current?.querySelector<HTMLElement>("select, textarea, [data-cancel]");
+      target?.focus({ preventScroll: true });
+      const drawer = step.current?.closest(".cc-drawer");
+      const pinned = drawer?.hasAttribute("data-pinned-heading")
+        ? drawer.querySelector(".cc-drawer__head")?.clientHeight ?? 0 : 0;
+      const fits = step.current && drawer && step.current.offsetHeight + pinned + 12 <= drawer.clientHeight;
+      (fits ? step.current : target?.closest("label") ?? target)?.scrollIntoView?.({ block: "nearest" });
+    } else if (restoreTrigger.current) {
+      restoreTrigger.current = false;
+      stepTrigger.current?.focus();
+    }
+  }, [opened]);
   const [note, setNote] = React.useState("");
   const [close, setClose] = React.useState<CloseDraft>({ outcome: "completed", evidence: "" });
   const [density, setDensity] = usePanelDensity("work-orders");
@@ -296,11 +379,12 @@ export function WorkOrdersPanel({
   // Read at the mount, and again where the door's word of the caller changes: the lists asked are others then.
   React.useEffect(() => { reload(); }, [reload, operator]);
 
-  const pageOf = (key: WorkOrderListKey): WorkOrderListPage | undefined => {
+  const pageOf = React.useCallback((key: WorkOrderListKey): WorkOrderListPage | undefined => {
     const load = loads[key];
     return load?.kind === "page" ? load.page : undefined;
-  };
-  ownIds.current = new Set(lists.flatMap(({ key }) => (key === "all" ? [] : (pageOf(key)?.orders ?? []).map((own) => own.order.id))));
+  }, [loads]);
+  ownIds.current = React.useMemo(() => new Set(lists.flatMap(({ key }) =>
+    key === "all" ? [] : (pageOf(key)?.orders ?? []).map(own => own.order.id))), [lists, pageOf]);
 
   // The caller is no operator of the host, as far as this panel knows:
   // the door does not say that it is one, or the gateway refused it the
@@ -461,7 +545,9 @@ export function WorkOrdersPanel({
   // ── What is listed ──────────────────────────────────────────────────
   const firstLoad = lists.some(({ key }) => !loads[key]);
   const refreshing = inFlight > 0;
-  const orders = listedWorkOrders(Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])));
+  const orders = React.useMemo(() => listedWorkOrders(
+    Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])),
+  ), [lists, pageOf]);
   const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
   // The gateway answered the list of every order: the caller's own orders are a part of what is listed.
   const everyOrderListed = operator && loads.all?.kind === "page";
@@ -477,10 +563,36 @@ export function WorkOrdersPanel({
   const failureWords = refusal ? workOrderReadRefusalWords(refusal) : "These work orders could not be read.";
   // A read that was refused because there is no work ledger: there are no work orders to list.
   const noLedger = failures.find((failure): failure is WorkOrderRefusal => failure !== null && workOrdersUnavailableBy(failure)) ?? null;
-  const shownBy: WorkOrderListFilter = { groups: filter.groups, mine: filter.mine && everyOrderListed };
-  const shownOrders = workOrdersShownBy(orders, shownBy);
-  const counts = workOrderFilterCounts(orders, shownBy);
-  const figures = workOrderListFigures(orders);
+  const titleOf = React.useCallback((id: string) =>
+    itemTitle(id) ?? readTitles.titleOf(id) ?? undefined, [itemTitle, readTitles]);
+  const searching = Boolean(query.trim());
+  // Search all loaded orders, including titles arriving after typing.
+  // Never search the unshown descriptions or the contents of a result.
+  const titleVersion = useTitleChanges(readTitles, searching);
+  const searchFields = React.useMemo(() => {
+    if (!searching) return null;
+    return new Map(orders.map(listed => {
+      const { order } = listed;
+      const group = workOrderGroup(order);
+      return [order.id, [
+        workOrderPartiesWords(listed, memberTitle),
+        workOrderWaitsForCaller(listed) ? "Needs your answer" : workOrderShown(order, workOrderViewerOf(listed), formatAbsoluteTime).label,
+        group && WORK_ORDER_GROUP_LABELS[group], order.id, order.subject.kind === "item" ? order.subject.itemId : "",
+      ].join(" ")];
+    }));
+  }, [orders, memberTitle, searching]);
+  const matches = React.useMemo(() => filterWords(orders, query, ({ order }) =>
+    `${workOrderSubjectTitle(order.subject, titleOf)} ${searchFields?.get(order.id)}`),
+  [orders, query, titleOf, searchFields, titleVersion]);
+  const shownBy = React.useMemo<WorkOrderListFilter>(() =>
+    ({ groups: filter.groups, mine: filter.mine && everyOrderListed }), [filter, everyOrderListed]);
+  const shownOrders = React.useMemo(() => workOrdersShownBy(matches, shownBy), [matches, shownBy]);
+  const counts = React.useMemo(() => workOrderFilterCounts(matches, shownBy), [matches, shownBy]);
+  const figures = React.useMemo(() => workOrderListFigures(orders), [orders]);
+  const hasSearch = orders.length > 8 || Boolean(query) || withMore.length > 0;
+  const filterCount = shownBy.groups.length + Number(shownBy.mine);
+  const range = pageRange(shownOrders.length, ORDERS_PER_PAGE, page);
+  const visible = shownOrders.slice(range.start, range.end);
   const notShown = lists.reduce(
     (sum, { key }) => ({ unreadable: sum.unreadable + (pageOf(key)?.unreadable ?? 0), repeated: sum.repeated + (pageOf(key)?.repeated ?? 0) }),
     { unreadable: 0, repeated: 0 },
@@ -506,17 +618,21 @@ export function WorkOrdersPanel({
   // is woken by no such act. The item of the order whose detail is open is
   // asked for too, for its description: it is one more read only where the
   // console holds that item's title, which it does of no sleeping team.
-  React.useSyncExternalStore(readTitles.subscribe, readTitles.version, readTitles.version);
-  const titleOf = (itemId: string) => itemTitle(itemId) ?? readTitles.titleOf(itemId) ?? undefined;
   const openSubject = open?.order.subject;
   const openItem = openSubject?.kind === "item" ? openSubject.itemId : undefined;
-  const untitled = workOrderItemsWithoutTitle(orders.map((listed) => listed.order), itemTitle);
-  const wanted = openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled;
+  const openTitle = () => openSubject ? workOrderSubjectTitle(openSubject, titleOf) : "";
+  const openDescription = () => openItem ? readTitles.descriptionOf(openItem) : undefined;
+  const detailTitle = React.useSyncExternalStore(readTitles.subscribe, openTitle, openTitle);
+  const description = React.useSyncExternalStore(readTitles.subscribe, openDescription, openDescription);
+  const untitled = React.useMemo(() => workOrderItemsWithoutTitle(orders.map(listed => listed.order), itemTitle),
+    [orders, itemTitle]);
+  const wanted = React.useMemo(() =>
+    openItem && !untitled.includes(openItem) ? [...untitled, openItem] : untitled, [openItem, untitled]);
   const toRead = React.useRef(wanted);
   toRead.current = wanted;
   const readItem = React.useRef(api.readItem);
   readItem.current = api.readItem;
-  const wantedKey = JSON.stringify(wanted);
+  const wantedKey = React.useMemo(() => JSON.stringify(wanted), [wanted]);
   // Whether this panel holds the list of every order: its reads of items can then be of orders of others.
   const holdsEvery = React.useRef(everyOrderListed);
   holdsEvery.current = everyOrderListed;
@@ -535,7 +651,9 @@ export function WorkOrdersPanel({
 
   // What was said of an order that is no longer listed stays on the
   // screen: the sentence of an answer is never lost with its row.
-  const listedPlaces = new Set(orders.flatMap((listed) => (listed.sides.length ? listed.sides : (["operator"] as const)).map((viewer) => placeOf(listed.order, viewer))));
+  const listedPlaces = React.useMemo(() => new Set(orders.flatMap(listed =>
+    (listed.sides.length ? listed.sides : (["operator"] as const)).map(viewer => placeOf(listed.order, viewer)))),
+  [orders]);
   const unlisted = firstLoad || refreshing ? [] : Object.keys(said).filter((at) => !listedPlaces.has(at));
 
   const reread = () => {
@@ -553,6 +671,7 @@ export function WorkOrdersPanel({
   /** What the caller may do to an order at one place, with the second step
    * of an action that has one, and what was said of the last act there. */
   const actionsAt = (
+    order: WorkOrderRead,
     at: string,
     offered: readonly WorkOrderActionOffered[],
     words: { none: string | null; withheld: readonly string[] },
@@ -560,7 +679,19 @@ export function WorkOrdersPanel({
   ) => {
     const answer = notice(at);
     if (!offered.length && !words.none && !words.withheld.length && !answer) return null;
-    const openHere = opened?.at === at ? opened.action : null;
+    const openHere = opened?.at === at && offered.some(entry => entry.action === opened.action) ? opened.action : null;
+    const changed = Boolean(openHere && opened && opened.version !== order.version);
+    const stepProps = {
+      ref: step,
+      className: "work-orders__form",
+      onKeyDown: (event: React.KeyboardEvent) => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancelStep();
+      },
+    };
+    const cancel = <Button size="sm" variant="ghost" data-cancel onClick={cancelStep}>Cancel</Button>;
     const closeProblem = closeDraftProblem(close);
     const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
     return (
@@ -572,13 +703,15 @@ export function WorkOrdersPanel({
                 key={action}
                 size="sm"
                 variant={action === "accept" ? "primary" : "default"}
-                disabled={locked}
+                disabled={locked || Boolean(openHere)}
+                aria-expanded={action === "accept" || action === "withdraw" ? undefined : openHere === action}
                 data-testid={`work-order-action:${at}:${action}`}
-                onClick={() => {
+                onClick={event => {
                   if (action === "decline" || action === "close" || action === "sever") {
                     setNote("");
                     setClose({ outcome: "completed", evidence: "" });
-                    setOpened({ at, action });
+                    stepTrigger.current = event.currentTarget;
+                    setOpened({ at, action, version: order.version });
                   } else sendAction(action);
                 }}
               >
@@ -595,49 +728,58 @@ export function WorkOrdersPanel({
         {words.withheld.map((line, index) => (
           <p className="work-orders__note" key={index} data-testid={`work-order-withheld:${at}`}>{line}</p>
         ))}
+        {changed && opened ? (
+          <Notice tone="warn" role="status" testId="work-orders-version-changed"
+            action={<Button size="sm" disabled={locked} onClick={() => setOpened({ ...opened, version: order.version })}>
+              Keep draft for this version
+            </Button>}
+          >
+            The order changed. Review the current details before continuing.
+          </Notice>
+        ) : null}
         {openHere === "decline" ? (
-          <div className="work-orders__form" data-testid={`work-order-decline:${at}`}>
+          <div {...stepProps} data-testid={`work-order-decline:${at}`}>
             <label className="work-orders__field">
               <span>A note for the offerer (optional)</span>
-              <textarea value={note} onChange={(event) => setNote(event.target.value)} data-testid={`work-order-decline-note:${at}`} />
+              <textarea className="cc-input" value={note} onChange={(event) => setNote(event.target.value)} data-testid={`work-order-decline-note:${at}`} />
             </label>
             <div className="cc-btn-row">
-              <Button size="sm" disabled={locked} onClick={() => sendAction("decline", { note })} data-testid={`work-order-decline-send:${at}`}>Decline the offer</Button>
-              <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
+              <Button size="sm" variant="danger" disabled={locked || changed} onClick={() => sendAction("decline", { note })} data-testid={`work-order-decline-send:${at}`}>Decline the offer</Button>
+              {cancel}
             </div>
           </div>
         ) : null}
         {openHere === "close" ? (
-          <div className="work-orders__form" data-testid={`work-order-close:${at}`}>
+          <div {...stepProps} data-testid={`work-order-close:${at}`}>
             <label className="work-orders__field">
               <span>How the work ended</span>
-              <select value={close.outcome} onChange={(event) => setClose({ ...close, outcome: event.target.value })} data-testid={`work-order-close-outcome:${at}`}>
+              <select className="cc-input" value={close.outcome} onChange={(event) => setClose({ ...close, outcome: event.target.value })} data-testid={`work-order-close-outcome:${at}`}>
                 {CLOSE_OUTCOMES.map((outcome) => <option key={outcome.value} value={outcome.value}>{outcome.label}</option>)}
               </select>
             </label>
             <label className="work-orders__field">
-              <span>Ids of the evidence recorded on the item</span>
-              <textarea value={close.evidence} onChange={(event) => setClose({ ...close, evidence: event.target.value })} placeholder="One evidence id per line" data-testid={`work-order-close-evidence:${at}`} />
+              <span>Evidence IDs recorded on the item</span>
+              <textarea className="cc-input" value={close.evidence} onChange={(event) => setClose({ ...close, evidence: event.target.value })} placeholder="One evidence ID per line" data-testid={`work-order-close-evidence:${at}`} />
             </label>
             {close.outcome === "completed" ? (
               <label className="work-orders__field">
                 <span>Result for the offerer (optional)</span>
-                <textarea value={close.result ?? ""} onChange={(event) => setClose({ ...close, result: event.target.value })} data-testid={`work-order-close-result:${at}`} />
+                <textarea className="cc-input" value={close.result ?? ""} onChange={(event) => setClose({ ...close, result: event.target.value })} data-testid={`work-order-close-result:${at}`} />
               </label>
             ) : null}
             {closeProblem ? <p className="work-orders__note" data-testid={`work-order-close-problem:${at}`}>{closeProblem}</p> : null}
             <div className="cc-btn-row">
-              <Button size="sm" disabled={locked || closeProblem !== null} onClick={() => sendAction("close", { close })} data-testid={`work-order-close-send:${at}`}>Close the work order</Button>
-              <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
+              <Button size="sm" variant="primary" disabled={locked || changed || closeProblem !== null} onClick={() => sendAction("close", { close })} data-testid={`work-order-close-send:${at}`}>Close the work order</Button>
+              {cancel}
             </div>
           </div>
         ) : null}
         {openHere === "sever" && severStep ? (
-          <div className="work-orders__form" data-testid={`work-order-sever:${at}`}>
+          <div {...stepProps} data-testid={`work-order-sever:${at}`}>
             <p className="work-orders__text" data-testid={`work-order-sever-words:${at}`}>{severStep.words}</p>
             <div className="cc-btn-row">
-              <Button size="sm" disabled={locked} onClick={() => sendAction("sever")} data-testid={`work-order-sever-send:${at}`}>{severStep.label}</Button>
-              <Button size="sm" variant="ghost" onClick={() => setOpened(null)}>Cancel</Button>
+              <Button size="sm" variant="danger" disabled={locked || changed} onClick={() => sendAction("sever")} data-testid={`work-order-sever-send:${at}`}>{severStep.label}</Button>
+              {cancel}
             </div>
           </div>
         ) : null}
@@ -652,6 +794,7 @@ export function WorkOrdersPanel({
     const { order } = listed;
     if (listed.sides.length) {
       return listed.sides.map((side) => actionsAt(
+        order,
         placeOf(order, side),
         workOrderActions(order, side, api.door),
         { none: workOrderNoActionWords(order, side, api.door), withheld: workOrderWithheldWords(order, side, api.door) },
@@ -662,7 +805,7 @@ export function WorkOrdersPanel({
     const mark = workOrderMark(order);
     // An accepted order an operator cannot end says why; an order in another state has nothing to end.
     const none = !offered.length && workOrderOperatorDoor(api.door) && (mark === "accepted" || mark === "stale_accepted") ? OPERATOR_NOTHING_TO_END : null;
-    return [actionsAt(placeOf(order, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order))];
+    return [actionsAt(order, placeOf(order, "operator"), offered, { none, withheld: [] }, () => endAsOperator(order))];
   };
 
   // ── One order in the detail view ────────────────────────────────────
@@ -680,7 +823,7 @@ export function WorkOrdersPanel({
     // where the panel read that item.
     const work = order.subject.kind === "proposed"
       ? order.subject.description
-      : order.subject.kind === "item" ? readTitles.descriptionOf(order.subject.itemId) ?? undefined : undefined;
+      : order.subject.kind === "item" ? description ?? undefined : undefined;
     const actions = actionsOf(listed).filter(Boolean);
     const technical: Array<TechnicalDetail | null> = [
       { label: "Work order", value: order.id },
@@ -693,7 +836,8 @@ export function WorkOrdersPanel({
     ];
     return (
       <DetailDrawer
-        title={workOrderSubjectTitle(order.subject, titleOf)}
+        key={order.id}
+        title={detailTitle}
         status={<StatusPill tone={TONE[shown.tone] ?? "neutral"} testId="work-order-detail-state">{shown.label}</StatusPill>}
         subtitle={<span data-testid="work-order-detail-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
         onClose={() => select(null)}
@@ -758,7 +902,7 @@ export function WorkOrdersPanel({
       <ListRow
         key={order.id}
         testId={`work-order:${placeOf(order, viewer)}`}
-        title={<span className="work-orders__title">{workOrderSubjectTitle(order.subject, titleOf)}</span>}
+        title={<WorkOrderTitle order={order} titleOf={titleOf} readTitles={readTitles} />}
         subtitle={<span data-testid="work-order-parties">{workOrderPartiesWords(listed, memberTitle)}</span>}
         meta={(
           <>
@@ -849,27 +993,31 @@ export function WorkOrdersPanel({
     );
   } else {
     const main = (
-      <div className="work-orders__main">
+      <div className="work-orders__main" ref={listRef}>
+        {withMore.length ? (
+          <div className="work-orders__more" data-testid="work-orders-more-row">
+            <span className="work-orders__note">
+              {searching ? "Search covers loaded orders only." : "There are more than are shown here."}
+            </span>
+            <Button size="sm" disabled={more === "reading" || refreshing} onClick={showMore} data-testid="work-orders-more">
+              {more === "reading" ? "Loading…" : "Load more"}
+            </Button>
+          </div>
+        ) : null}
+        {more === "unread" ? <p className="work-orders__note work-orders__foot" role="status" data-testid="work-orders-more-unread">The next work orders could not be read.</p> : null}
         {shownOrders.length ? (
-          <RowList className="work-orders__rows" testId="work-orders-rows">{shownOrders.map(row)}</RowList>
+          <RowList className="work-orders__rows" testId="work-orders-rows">{visible.map(row)}</RowList>
         ) : (
           <EmptyState
             kind="filtered"
             illustration="search"
-            title={workOrdersNoneShownWords(shownBy)}
-            action={<Button size="sm" onClick={() => setFilter(NO_WORK_ORDER_FILTER)} data-testid="work-orders-filter-clear">Clear filters</Button>}
+            title={searching ? (withMore.length ? "No matches in loaded orders" : "No matching work orders") : workOrdersNoneShownWords(shownBy)}
+            action={<Button size="sm" onClick={clearFilters} data-testid="work-orders-filter-clear">Clear filters</Button>}
             testId="work-orders-none"
           />
         )}
         {notShownWords.unreadable ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-unreadable">{notShownWords.unreadable}</p> : null}
         {notShownWords.repeated ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-repeated">{notShownWords.repeated}</p> : null}
-        {withMore.length ? (
-          <div className="cc-btn-row work-orders__foot" data-testid="work-orders-more-row">
-            <span className="work-orders__note">There are more than are shown here. The counts are of what was read.</span>
-            <Button size="sm" variant="ghost" disabled={more === "reading" || refreshing} onClick={showMore} data-testid="work-orders-more">Show more</Button>
-          </div>
-        ) : null}
-        {more === "unread" ? <p className="work-orders__note work-orders__foot" data-testid="work-orders-more-unread">The next work orders could not be read.</p> : null}
       </div>
     );
     body = (
@@ -892,9 +1040,22 @@ export function WorkOrdersPanel({
       {teamNote ? <p className="work-orders__note work-orders__band" data-testid="work-orders-team-note">{teamNote}</p> : null}
       {anyPage && orders.length > 0 ? (
         <FilterBar
-          className="work-orders__filters"
+          className={filtersOpen ? "work-orders__filters is-expanded" : "work-orders__filters"}
           testId="work-orders-filters"
           ariaLabel="Filter work orders"
+          afterSearch={hasSearch ? (
+            <Button
+              className="work-orders__refine" size="sm" aria-expanded={filtersOpen}
+              data-testid="work-orders-refine" onClick={() => setFiltersOpen(value => !value)}
+            >
+              <KitGlyph name="filter" /> Filters
+              {filterCount ? <span className="cc-count">{filterCount}</span> : null}
+            </Button>
+          ) : null}
+          search={hasSearch ? {
+            label: "Search work orders", placeholder: withMore.length ? "Search loaded orders" : "Search work orders", value: query, testId: "work-orders-search",
+            onChange: value => { setQuery(value); goToPage(0); },
+          } : undefined}
           chips={[
             ...WORK_ORDER_GROUPS.map((group) => ({
               key: group,
@@ -902,10 +1063,13 @@ export function WorkOrdersPanel({
               count: counts[group],
               tone: GROUP_TONE[group],
               pressed: filter.groups.includes(group),
-              onToggle: (pressed: boolean) => setFilter((before) => ({
-                ...before,
-                groups: pressed ? [...before.groups.filter((kept) => kept !== group), group] : before.groups.filter((kept) => kept !== group),
-              })),
+              onToggle: (pressed: boolean) => {
+                goToPage(0);
+                setFilter(before => ({
+                  ...before,
+                  groups: pressed ? [...before.groups, group] : before.groups.filter(kept => kept !== group),
+                }));
+              },
               testId: `work-orders-filter:${group}`,
             })),
             // Only where every order of the team is listed are the caller's own a part of the list.
@@ -914,13 +1078,17 @@ export function WorkOrdersPanel({
               label: "Mine",
               count: counts.mine,
               pressed: filter.mine,
-              onToggle: (pressed: boolean) => setFilter((before) => ({ ...before, mine: pressed })),
+              onToggle: (pressed: boolean) => { goToPage(0); setFilter(before => ({ ...before, mine: pressed })); },
               testId: "work-orders-filter:mine",
             }] : []),
           ]}
           modified={shownBy.groups.length > 0 || shownBy.mine}
-          onClear={() => setFilter(NO_WORK_ORDER_FILTER)}
-        />
+          onClear={clearFilters}
+        >
+          {range.total > 1
+            ? <RangePager range={range} label="work orders" onChange={goToPage} />
+            : searching ? <span className="record-pages__count" role="status">{plural(shownOrders.length, "match", "matches")}</span> : null}
+        </FilterBar>
       ) : null}
       <div className="work-orders" data-testid="work-orders" aria-busy={refreshing}>
         {anyPage && failures.length ? (

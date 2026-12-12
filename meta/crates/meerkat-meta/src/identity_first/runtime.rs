@@ -23075,12 +23075,22 @@ mod admission_first_topology_tests {
         })
     }
 
+    /// A roster row placed on a member host.
+    fn placed(identity: &AgentIdentity) -> DurableAgentSpec {
+        DurableAgentSpec {
+            placement: Some(meerkat_contracts::WireHostRef("member-host-1".to_string())),
+            ..spec(identity)
+        }
+    }
+
     /// A restore pass goes on when Core refuses the unwire of an edge the
-    /// topology no longer names: the pass answers, the edge the topology
-    /// names is wired, the refused edge stays wired, and the refusal is
-    /// reported on the runtime's error hook as that edge's failed unwire.
+    /// topology no longer names, between two identities of the roster one
+    /// of which is placed on a member host: the pass answers, the edge the
+    /// topology names is wired, the refused edge stays wired, and the
+    /// refusal is reported on the runtime's error hook as that edge's failed
+    /// unwire.
     #[tokio::test]
-    async fn a_restore_pass_goes_on_when_core_refuses_the_unwire_of_a_withdrawn_edge()
+    async fn a_restore_pass_goes_on_past_the_refused_unwire_of_a_withdrawn_edge_to_a_placed_agent()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let lead = AgentIdentity::parse("identity:lead-1")?;
         let member = AgentIdentity::parse("identity:member-1")?;
@@ -23089,7 +23099,7 @@ mod admission_first_topology_tests {
         let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
         let runtime = runtime_with(bridge.clone(), "restore-past-a-refused-unwire")?;
         let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
-        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
         register_active(&runtime, &bridge, &peer_member, 0).await?;
         // A previous process wired this edge and the mob replayed it; Core
         // refuses to take it away.
@@ -23103,7 +23113,7 @@ mod admission_first_topology_tests {
         let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
         let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
         let topology = NamedEdges(vec![kept.clone()]);
-        let roster = [spec(&lead), spec(&member), spec(&peer_member)];
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
         let restored =
             super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
                 .await?;
@@ -23169,11 +23179,78 @@ mod admission_first_topology_tests {
         Ok(())
     }
 
+    /// A refused unwire between two local agents still ends the restore
+    /// pass, as it did: that wire still delivers, and the pass does not go
+    /// on with a path the topology took away. The refused edge stays wired
+    /// and nothing is reported as an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_between_local_agents()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-local-wire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), spec(&member), spec(&peer_member)];
+        let ended =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with the unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let incomplete = reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count();
+        assert_eq!(incomplete, 0, "no incomplete edge reconcile is reported");
+        Ok(())
+    }
+
     /// An edge with an end the roster stopped listing is not an edge the
     /// topology withdrew: the pass was to take that member away. When Core
     /// keeps the member and refuses the unwire, the whole roster's pass ends
-    /// with the unwire's error, as it did, the edge stays wired, and nothing
-    /// is reported as an incomplete edge reconcile.
+    /// with the unwire's error, as it did, though the edge's other end is
+    /// placed on a member host: the edge stays wired, and nothing is
+    /// reported as an incomplete edge reconcile.
     #[tokio::test]
     async fn a_whole_roster_pass_ends_on_the_refused_unwire_of_an_identity_it_dropped()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -23184,7 +23261,7 @@ mod admission_first_topology_tests {
         let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
         bridge.unlist_with_complete_rosters();
         let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-dropped-identity")?;
-        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let lead_rt = register_active_as(&runtime, &bridge, placed(&lead), 0).await?;
         let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
         register_active(&runtime, &bridge, &peer_member, 0).await?;
         bridge.land_wire(&lead_rt, &member_rt);
@@ -23194,7 +23271,7 @@ mod admission_first_topology_tests {
 
         // The whole roster lists all three, and the topology names the wire.
         let wire = ManagedPeerEdge::new(lead.clone(), member.clone())?;
-        let whole = [spec(&lead), spec(&member), spec(&peer_member)];
+        let whole = [placed(&lead), spec(&member), spec(&peer_member)];
         let named = NamedEdges(vec![wire.clone()]);
         super::super::orchestrator::restore_roster(&runtime, &whole, &[], Some(&named), None, true)
             .await?;
@@ -23204,7 +23281,7 @@ mod admission_first_topology_tests {
         // refuses to take its wire away.
         bridge.refuse_retirement_of(&member);
         bridge.refuse_unwire(&lead_rt, &member_rt);
-        let reduced = [spec(&lead), spec(&peer_member)];
+        let reduced = [placed(&lead), spec(&peer_member)];
         let none_named = NamedEdges(Vec::new());
         let ended = super::super::orchestrator::restore_roster(
             &runtime,

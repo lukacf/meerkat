@@ -56,6 +56,21 @@ describe("status words", () => {
 });
 
 describe("AgentDetailsPanel", () => {
+  it("does not repeat the role as a group when the gateway supplies both", () => {
+    const view = render(
+      <AgentDetailsPanel
+        identity="identity:coordinator"
+        inspect={inspect()}
+        agent={{ ...agent, group: "coordinators" }}
+        stateLabel="active"
+        actions={{}}
+      />,
+    );
+    const summary = view.getByTestId("inspect-summary:identity:coordinator").textContent;
+    expect(summary).toContain("Coordinator");
+    expect(summary).not.toContain("Coordinators");
+  });
+
   it("leads with the display name and role and keeps IDs in collapsed technical details", () => {
     const retire = vi.fn();
     const view = render(

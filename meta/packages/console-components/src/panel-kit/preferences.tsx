@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { copyTextToClipboard } from "../shared";
 import type { MenuEntry } from "./menu";
@@ -19,6 +19,8 @@ interface PanelPreferencesValue {
   /** The principal-aware preference scope ("default" without one). */
   scope: string;
   storage: PreferenceStorage | null;
+  /** Choices that could not be persisted, scoped to this provider. */
+  temporary: Map<string, string | null>;
 }
 
 function defaultStorage(): PreferenceStorage | null {
@@ -46,11 +48,14 @@ export function PanelPreferencesProvider({
   storage?: PreferenceStorage | null;
   children?: ReactNode;
 }) {
-  return (
-    <PanelPreferencesContext.Provider value={{ scope: scope?.trim() || "default", storage: storage === undefined ? defaultStorage() : storage }}>
-      {children}
-    </PanelPreferencesContext.Provider>
-  );
+  // A chat can stream beside another panel. Keep its preference consumers
+  // asleep until the scope or storage actually changes.
+  const value = useMemo(() => ({
+    scope: scope?.trim() || "default",
+    storage: storage === undefined ? defaultStorage() : storage,
+    temporary: new Map<string, string | null>(),
+  }), [scope, storage]);
+  return <PanelPreferencesContext.Provider value={value}>{children}</PanelPreferencesContext.Provider>;
 }
 
 /** The storage key of a preference: `<prefix>:<scope>`. */
@@ -73,9 +78,10 @@ export function usePanelPreference<T extends string>(
   const context = useContext(PanelPreferencesContext);
   const storage = context ? context.storage : defaultStorage();
   const key = panelPreferenceKey(prefix, context?.scope);
+  const temporary = context?.temporary;
   const read = useCallback((): T => {
     try {
-      const raw = storage?.getItem(key);
+      const raw = temporary?.has(key) ? temporary.get(key) : storage?.getItem(key);
       if (raw === null || raw === undefined) return initial;
       return !allowed || (allowed as readonly string[]).includes(raw) ? (raw as T) : initial;
     } catch {
@@ -83,13 +89,16 @@ export function usePanelPreference<T extends string>(
     }
     // `allowed` is a constant list at every call site.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storage, key, initial]);
+  }, [storage, temporary, key, initial]);
   const [value, setValue] = useState<T>(read);
   useEffect(() => {
     setValue(read());
     if (typeof window === "undefined") return undefined;
     const onStorage = (event: StorageEvent) => {
-      if (event.key === key) setValue(read());
+      if (!storage || (event.storageArea && event.storageArea !== storage)) return;
+      if (event.key !== key && event.key !== null) return;
+      temporary?.delete(key);
+      setValue(read());
     };
     const onLocal = (event: Event) => {
       if ((event as CustomEvent<string>).detail === key) setValue(read());
@@ -100,19 +109,28 @@ export function usePanelPreference<T extends string>(
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(CHANGE_EVENT, onLocal);
     };
-  }, [key, read]);
+  }, [key, read, storage, temporary]);
   const update = useCallback(
     (next: T) => {
       setValue(next);
-      try {
-        if (next === initial) storage?.removeItem(key);
-        else storage?.setItem(key, next);
-      } catch {
-        // Storage full or denied: the choice holds for this session only.
+      // The local change event also reaches this hook. If persistence
+      // fails, reading the previous value would undo the user's choice.
+      let saved = false;
+      if (storage) {
+        try {
+          if (next === initial) storage.removeItem(key);
+          else storage.setItem(key, next);
+          saved = true;
+        } catch {
+          // Quota exceeded or storage denied.
+        }
       }
+      if (saved) temporary?.delete(key);
+      else if (temporary) temporary.set(key, next === initial ? null : next);
+      else return;
       if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(CHANGE_EVENT, { detail: key }));
     },
-    [storage, key, initial],
+    [storage, temporary, key, initial],
   );
   return [value, update];
 }

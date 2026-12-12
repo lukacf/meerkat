@@ -3,6 +3,8 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import type { ConversationRichMarkdownBlock } from "@console-core";
+import { ScrollablePre, TableWrap } from "./scrollable-content";
+import { CopyButton } from "../copy-button";
 
 /** URL decisions are presentation policy. Resolvers must not fetch or grant access. */
 export interface MarkdownUrlPolicy {
@@ -137,6 +139,20 @@ function isJsonDocument(source: string): boolean {
   try { return typeof JSON.parse(source) === "object"; } catch { return false; }
 }
 
+// Keep controls out of the document's text. Selection, quotes and search
+// should see just the code, including its original indentation.
+function CodeCard({ language, text, children }: { language: string; text: string; children: ReactNode }) {
+  return (
+    <div className="cc-rich-code-card">
+      <div className="cc-rich-code-card__header">
+        <span className="cc-rich-code-language" data-language={language} />
+        <CopyButton text={text} label="Copy code" copiedLabel="Copied code" />
+      </div>
+      {children}
+    </div>
+  );
+}
+
 function markdownComponents(urlPolicy: MarkdownUrlPolicy | undefined, base: number): Components {
   return {
     a({ href = "", children, title, node, ...props }) {
@@ -152,9 +168,19 @@ function markdownComponents(urlPolicy: MarkdownUrlPolicy | undefined, base: numb
         : <span className="cc-markdown-image-placeholder" {...sourcePosition(node, base)}>{alt || "Image"}</span>;
     },
     p({ children, node }) { return <p className="cc-rich-paragraph" {...sourcePosition(node, base)}>{children}</p>; },
-    pre({ children, node }) { return <pre className="cc-rich-code-body" {...sourcePosition(node, base)}>{children}</pre>; },
+    pre({ children, node }) {
+      const body = <ScrollablePre className="cc-rich-code-body" {...sourcePosition(node, base)}>{children}</ScrollablePre>;
+      const code = node?.children[0];
+      if (code?.type !== "element" || code.tagName !== "code") return body;
+      const source = code.children[0];
+      if (source?.type !== "text") return body;
+      const classes = code.properties?.className;
+      const language = Array.isArray(classes) ? classes.find(name => String(name).startsWith("language-")) : null;
+      // mdast-util-to-hast adds one newline to non-empty code blocks.
+      return <CodeCard language={language ? String(language).slice(9) : "text"} text={source.value.replace(/\n$/, "")}>{body}</CodeCard>;
+    },
     code({ children, className: codeClass, node }) { return <code className={codeClass} {...sourcePosition(node, base)}>{children}</code>; },
-    table({ children, node }) { return <div className="cc-rich-table-wrap"><table className="cc-rich-table" {...sourcePosition(node, base)}>{children}</table></div>; },
+    table({ children, node }) { return <TableWrap><table className="cc-rich-table" {...sourcePosition(node, base)}>{children}</table></TableWrap>; },
     blockquote({ children, node }) { return <blockquote {...sourcePosition(node, base)}>{children}</blockquote>; },
     li({ children, node, className: listClass }) { return <li className={listClass} {...sourcePosition(node, base)}>{children}</li>; },
   };
@@ -188,7 +214,11 @@ export const ConversationMarkdown = memo(function ConversationMarkdown({ block, 
   if (block.streaming) streamed.current = true;
   let content: ReactNode;
   if (isJsonDocument(block.source)) {
-    content = <pre className="cc-rich-code-body" data-source-start={0} data-source-end={block.source.length}><code className="language-json">{block.source}</code></pre>;
+    content = (
+      <CodeCard language="json" text={block.source}>
+        <ScrollablePre className="cc-rich-code-body" data-source-start={0} data-source-end={block.source.length}><code className="language-json">{block.source}</code></ScrollablePre>
+      </CodeCard>
+    );
   } else {
     const clobberPrefix = `markdown-${encodeURIComponent(block.id)}-`;
     if (streamed.current && (block.streaming || chunksMatchWhole(block.source))) {

@@ -123,7 +123,7 @@ import {
   type OptimisticUserMessage,
   type TimelineDerivation,
 } from "./lib/adapters";
-import { accessSaveFailure, errorMessage, jsonRpcErrorCode } from "./lib/errors";
+import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
 import { workPanelReassignRefusal } from "./lib/work-panel-door";
 import { createSingleFlight } from "./lib/single-flight";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
@@ -143,7 +143,7 @@ import { announceConsoleCaller, consoleCallerFailure, createConsoleInstanceCalle
 import { useListedGatewayStates } from "./lib/use-listed-gateway-states";
 import { GatewayStrip } from "./panels/GatewayStrip";
 import { consolePageOrigin, listedGatewayConsoleUrl, listedGatewaysOf, noteListedGateways, type ListedGateway } from "../../packages/console-core/src/listed-gateways";
-import { adoptSharedSectionPreferences, rememberPreferenceScope, useBrowserPreference } from "./lib/preference-scope";
+import { adoptSharedSectionPreferences, rememberPreferenceScope } from "./lib/preference-scope";
 import {
   WORKGRAPH_CONFLICT_CODE,
   WORKGRAPH_UNOBSERVED_REVISION_MESSAGE,
@@ -180,7 +180,8 @@ import {
   topologyWiringRoles,
   type ConsoleTopologyRelationsState,
 } from "./lib/topology-relations";
-import { findPaneResizeRoot } from "./lib/pane-resize";
+import { ConsoleNotices } from "./panels/ConsoleNotices";
+import { PaneResizer, useWorkbenchLayout } from "./panels/workbench-layout";
 import { activeRunIdFromFrames, describeRunStopReceipt, parseRunStopResult, runStopOffered } from "./lib/run-stop";
 import {
   findSideChatAgent,
@@ -247,7 +248,9 @@ import type {
 } from "./types";
 import {
   type IdentityLogCore,
+  createIdentityLogCore,
   cursorSeq,
+  hasSortedPrefix,
   mergeFrameUpdate,
   pushFrame,
   resetIdentityLogCore,
@@ -330,7 +333,7 @@ import { feedHistoryToLedger, historyFramesOf } from "./panels/activity/history-
 import { railPresetsFromActivityFeed } from "./panels/activity/signals-model";
 import { ChatPane, imagesLimitedReason, interactiveViewsLimitedReason, type ChatTeamNotLoaded, type StagedAttachment } from "./panels/ChatPane";
 import { MetaDock } from "./panels/MetaDock";
-import { PendingStack, type PendingCheckView, type PendingDeliveredNotice, type PendingItem } from "./panels/PendingStack";
+import { PendingStack, removeReviewedMessages, type PendingCheckView, type PendingDeliveredNotice, type PendingItem } from "./panels/PendingStack";
 import { beginConsoleSendAttempt, classifyConsoleSendFailure, consoleCheckDelivered, consoleCheckNotFound, createConsoleSendAttempt, describeConsoleCheckFailure, finishConsoleSendAttempt, reconcileConsoleSendReceipt, recoverConsoleSendAttempt, type ConsoleFrozenSendEnvelope, type ConsoleSendAttempt, type ConsoleSendFailure } from "../../packages/console-core/src/send-attempt";
 import { createConsoleContextRecord, validateConsoleContexts, type ConsoleContextRecord } from "../../packages/console-core/src/context-record";
 import { createConsoleTimelineDedupe, insertConsoleFrame, type ConsoleTimelineDedupe, type ConsoleTimelineRecoveryInput } from "../../packages/console-core/src/timeline-recovery";
@@ -455,11 +458,12 @@ type DockPresetId = "single" | "two_columns" | "two_rows" | "grid";
 /// Per-identity event log ceiling. The console is a live view, not the
 /// archive: once an identity has more than this many frames in memory the
 /// oldest (in transcript order) are dropped and the identity's oldest
-/// cursor moves forward so "load older history" re-fetches them from the
-/// runtime's event log on demand. Trimming is amortised: it runs once the
+/// cursor moves forward. Older history beyond that boundary opens one page
+/// at a time outside the live log. Trimming is amortised: it runs once the
 /// log exceeds the ceiling by the slack, and removes down to the ceiling.
 const MAX_IDENTITY_LOG_EVENTS = 5000;
 const IDENTITY_LOG_TRIM_SLACK = 500;
+const HISTORY_PAGE_SIZE = 200;
 /// Coalesced render flush cadence while the tab is hidden (no rAF there).
 const HIDDEN_TAB_FLUSH_MS = 250;
 /// Animation frames between renders while only streamed text has arrived.
@@ -494,6 +498,7 @@ interface IdentityLog extends IdentityLogCore {
   olderHistoryExhausted?: boolean;
   olderHistoryExhaustedAtCursor?: string;
   olderHistoryLoading?: boolean;
+  olderHistoryFailed?: boolean;
 }
 
 /// The server holds older pages than the log has loaded: the pane offers
@@ -670,9 +675,6 @@ function isWorkGraphSignalFrame(frame: ConsoleFrame): boolean {
   return name.startsWith("workgraph_");
 }
 const DOCK_LAYOUT_STORAGE_PREFIX = "meta-console-dock-state";
-/** The sidebar's and the activity rail's collapse (per-user preferences). */
-const SIDEBAR_COLLAPSED_PREFERENCE = "meta-console-sidebar-collapsed";
-const RAIL_COLLAPSED_PREFERENCE = "meta-console-rail-collapsed";
 /** How many times the console asks for the gateway's capabilities again, with its roster reads, after a read that failed. */
 const CAPABILITIES_READ_RETRIES = 3;
 // A fork's side chat is listed once the console's read model has walked it;
@@ -1791,12 +1793,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [selectedRosterMemberId, setSelectedRosterMemberId] =
     React.useState("");
   const [loading, setLoading] = React.useState(true);
+  const [loadAttempt, retryLoad] = React.useReducer((attempt: number) => attempt + 1, 0);
   // Per-identity reactive flag for an in-flight initial session-history fetch, so
   // the chat pane can show a loading indicator instead of an empty "No messages
   // yet" while a (potentially large) history is loading. (timelineFetchInFlightRef
   // is a ref and doesn't trigger re-renders.)
   const [loadingHistory, setLoadingHistory] = React.useState<Record<string, boolean>>({});
-  const [error, setError] = React.useState("");
+  const [error, setError] = React.useState<{ message: string; status: number | null } | null>(null);
   // Recoverable per-action failures (e.g. an access-denied send). Rendered
   // as a dismissible banner inside the shell — never the fatal error screen.
   const [actionError, setActionError] = React.useState("");
@@ -2024,25 +2027,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const theme = display.settings.theme;
   const variant = display.settings.variant;
 
-  // The sidebar's and the rail's collapse: the user's own choice, else the
-  // configured default (never written), else expanded.
-  const [sidebarCollapseChoice, chooseSidebarCollapse] = useBrowserPreference(SIDEBAR_COLLAPSED_PREFERENCE, browserPreferenceScope);
-  const configuredSidebarCollapsed = experience?.console_config?.layout?.sidebar_collapsed;
-  const sidebarCollapsed = sidebarCollapseChoice !== null
-    ? sidebarCollapseChoice === "1"
-    : configuredSidebarCollapsed === true;
-  const toggleSidebarCollapsed = React.useCallback(() => {
-    chooseSidebarCollapse(sidebarCollapsed ? "0" : "1");
-  }, [chooseSidebarCollapse, sidebarCollapsed]);
-
-  const [railCollapseChoice, chooseRailCollapse] = useBrowserPreference(RAIL_COLLAPSED_PREFERENCE, browserPreferenceScope);
-  const configuredRailCollapsed = experience?.console_config?.rail?.collapsed;
-  const railCollapsed = railCollapseChoice !== null
-    ? railCollapseChoice === "1"
-    : configuredRailCollapsed === true;
-  const toggleRailCollapsed = React.useCallback(() => {
-    chooseRailCollapse(railCollapsed ? "0" : "1");
-  }, [chooseRailCollapse, railCollapsed]);
+  const railVisible = experience?.console_config?.rail?.visible !== false;
+  const workspaceId = React.useId();
+  const layout = useWorkbenchLayout(
+    browserPreferenceScope,
+    experience?.console_config?.layout?.sidebar_collapsed === true,
+    experience?.console_config?.rail?.collapsed === true,
+    railVisible,
+  );
+  const { sidebarCollapsed, railCollapsed } = layout;
 
   const defaultPinnedAgentIdsKey = React.useMemo(
     () => JSON.stringify(experience?.console_config?.agent_list?.default_pinned_agent_ids || []),
@@ -2391,6 +2384,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // wholesale replacement, no live-overlay wipe). The renderer makes
   // exactly one adapter pass over the merged log.
   const identityLogRef = React.useRef<Record<string, IdentityLog>>({});
+  const historyForLogs = React.useCallback((includeDeltas: boolean) =>
+    historyFramesOf(identityLogRef.current, includeDeltas), []);
   const timelineFetchInFlightRef = React.useRef<Record<string, Promise<void>>>(
     {},
   );
@@ -2402,13 +2397,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     let log = identityLogRef.current[identity];
     if (!log) {
       log = {
-        events: [],
-    version: 0,
-    sorted: null,
-    busyLifecycle: new ConsoleActivityProjection(),
-    busyFoldedThroughMs: Number.NEGATIVE_INFINITY,
-    busyFoldValid: true,
-        byKey: new Map(),
+        ...createIdentityLogCore(),
+        busyLifecycle: new ConsoleActivityProjection(),
+        busyFoldedThroughMs: Number.NEGATIVE_INFINITY,
+        busyFoldValid: true,
         hasServerLog: null,
         olderHistoryExhausted: false,
         olderHistoryLoading: false,
@@ -2681,7 +2673,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const log = getOrCreateLog(identity);
     const lifecycle = new ConsoleActivityProjection();
     let foldedThrough = log.idleSettledThrough?.timestampMs ?? Number.NEGATIVE_INFINITY;
+    // The rank for simultaneous lifecycle transitions is specific to
+    // this fold. Keep the cached transcript in timestamp and cursor order.
     const ordered = framesAfterIdleWatermark(sortedEvents(log), log.idleSettledThrough)
+      .slice()
       .sort((a, b) => {
         const timeDelta = (a.timestampMs || 0) - (b.timestampMs || 0);
         if (timeDelta !== 0) return timeDelta;
@@ -2812,6 +2807,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     log.latestTimelineCursor = undefined;
     log.olderHistoryExhausted = false;
     log.olderHistoryExhaustedAtCursor = undefined;
+    log.olderHistoryFailed = false;
     return changed;
   }
 
@@ -2929,27 +2925,68 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!normalized) return;
     if (by?.automatic && identityHeldBack(normalized)) return;
     const log = getOrCreateLog(normalized);
-    if (log.olderHistoryLoading || log.olderHistoryExhausted) return;
+    // Never spend the live buffer's trim allowance on a prepend. Trimming
+    // mid-page can drop the page we just fetched and reinstate its cursor,
+    // leaving a gap and an apparently open run at the start of the log.
+    const room = MAX_IDENTITY_LOG_EVENTS - log.events.length;
+    const before = log.oldestTimelineCursor;
+    if (room <= 0 || !before || log.olderHistoryLoading || log.olderHistoryExhausted) return;
+    if (by?.automatic && log.olderHistoryFailed) return;
+    log.olderHistoryFailed = false;
     log.olderHistoryLoading = true;
     forceRender();
     try {
       const { page } = await queryIdentityTimelinePage(normalized, {
         mode: "recent",
-        before: log.oldestTimelineCursor,
-        limit: 200,
+        before,
+        limit: Math.min(HISTORY_PAGE_SIZE, room),
         automatic: by?.automatic,
       });
+      if (identityLogRef.current[normalized] !== log) return;
       reconcileServerLog(normalized, page.frames, page.available);
+      if (!page.exhausted && log.oldestTimelineCursor === before) log.olderHistoryFailed = true;
       // Older frames just folded in may be the first page to contain a
       // workgraph card for this identity; re-run the (idempotent) hydration
       // check so that case doesn't stay permanently un-hydrated.
       void hydrateWorkGraphCardsForIdentity(normalized);
     } catch {
-      // The current view remains usable; a later scroll can retry.
+      // A retry is a deliberate action. A layout change at the top of
+      // the transcript must not create another request after a refusal.
+      log.olderHistoryFailed = true;
     } finally {
       log.olderHistoryLoading = false;
       forceRender();
     }
+  }
+
+  function earlierHistoryFor(identity: string, log: IdentityLog, agent: ConsoleAgent | null) {
+    if (!identityHasOlderHistory(log) || !log.oldestTimelineCursor || log.events.length < MAX_IDENTITY_LOG_EVENTS) {
+      return undefined;
+    }
+    return {
+      before: log.oldestTimelineCursor,
+      load: async (before: string) => {
+        // A page outside the live log never advances its cursor or folds
+        // partial history into the member's busy state.
+        const { value: page } = await consoleController.timeline.query({
+          identity, mode: "recent", before, limit: HISTORY_PAGE_SIZE,
+        });
+        if (sendScope !== sendScopeRef.current || identityLogRef.current[identity] !== log || !page.available) {
+          throw new Error("History unavailable");
+        }
+        let oldest = before;
+        for (const frame of page.frames) oldest = olderCursor(oldest, frame.cursor) ?? oldest;
+        if (!page.exhausted && oldest === before) throw new Error("History did not advance");
+        const frames = sortedEvents({ ...createIdentityLogCore(), events: page.frames });
+        const { entries } = deriveTimelineEntries(agent, frames, {
+          renderInteractionStartsAsUser: true,
+          renderTextDeltas: true,
+          blobBaseUrl: baseUrl,
+          hasOlderHistory: !page.exhausted,
+        });
+        return { entries: sanitizeConversationEntries(entries), before: page.exhausted ? null : oldest };
+      },
+    };
   }
 
   // Today's backfill (spec B4): one agent's recent history, up to 1000
@@ -2984,8 +3021,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       string,
       {
         version: number;
+        length: number;
         agent: ConsoleAgent | null;
         sortedFrames: ConsoleFrame[];
+        activeRunId: string | null;
         conversationEntries: ConversationTimelineEntry[];
         derivation: TimelineDerivation;
         agentKey: string;
@@ -2997,7 +3036,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     identity: string,
     panelId: string,
     agent: ConsoleAgent | null,
-  ): { sortedFrames: ConsoleFrame[]; conversationEntries: ConversationTimelineEntry[] } {
+  ) {
     const log = getOrCreateLog(identity);
     const cached = derivedTranscriptRef.current[identity];
     // Roster refreshes replace agent objects without changing them; the
@@ -3007,7 +3046,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (cached && cached.agentKey === agentKey) agent = cached.agent;
     // Paging metadata can change without a frame (an empty last page).
     const hasOlderHistory = identityHasOlderHistory(log);
-    if (cached && cached.version === log.version && cached.agent === agent
+    if (cached && cached.sortedFrames === log.sorted && cached.version === log.version && cached.agent === agent
       && cached.hasOlderHistory === hasOlderHistory) {
       return cached;
     }
@@ -3020,62 +3059,53 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       blobBaseUrl: baseUrl,
       hasOlderHistory,
     }, cached?.derivation);
-    const conversationEntries = derivation.entries;
-    const next = { version: log.version, agent, sortedFrames, conversationEntries, derivation, agentKey, hasOlderHistory };
+    // Visibility filtering belongs to this snapshot. Draft, layout and
+    // connection changes must not allocate another transcript for ChatPane.
+    const conversationEntries = sanitizeConversationEntries(derivation.entries);
+    const activeRunId = cached && hasSortedPrefix(log, cached)
+      && sortedFrames.slice(cached.length).every(frame => frame.event === "text_delta")
+      ? cached.activeRunId
+      : activeRunIdFromFrames(sortedFrames);
+    const next = {
+      version: log.version, length: sortedFrames.length, agent, sortedFrames, activeRunId,
+      conversationEntries, derivation, agentKey, hasOlderHistory,
+    };
     derivedTranscriptRef.current[identity] = next;
     return next;
   }
 
-  // Both scan the whole identity log; recompute only when it changed (or,
-  // for the phase, when its local or server inputs did), not every render.
-  const panelPhaseRef = React.useRef<Record<string, {
-    frames: ConsoleFrame[];
-    serverPhase: unknown;
-    phase: ReturnType<typeof resolvePanelResponsePhase>;
-  }>>({});
+  // The server fallback and each pane's local phase are independent of
+  // the timeline. Share the fold across panes showing the same identity.
+  const panelPhaseRef = React.useRef(new WeakMap<IdentityLog, {
+    sortedFrames: ConsoleFrame[];
+    length: number;
+    version: number;
+    watermark?: IdleWatermark;
+    activity: ConsoleActivityProjection;
+  }>());
   function panelPhaseFor(
-    panelKey: string,
+    log: IdentityLog,
     sortedFrames: ConsoleFrame[],
     inputs: Omit<Parameters<typeof resolvePanelResponsePhase>[0], "frames">,
   ): ReturnType<typeof resolvePanelResponsePhase> {
-    // A local phase wins outright (resolvePanelResponsePhase's first branch).
     if (inputs.hasLocalPhase) return inputs.localPhase ?? null;
-    const cached = panelPhaseRef.current[panelKey];
-    if (cached && cached.serverPhase === inputs.serverPhase && sortedFrames.length >= cached.frames.length) {
-      let same = true;
-      for (let i = 0; i < cached.frames.length && same; i++) same = sortedFrames[i] === cached.frames[i];
-      if (same) {
-        let phase = cached.phase;
-        let extendable = true;
-        for (let i = cached.frames.length; i < sortedFrames.length && extendable; i++) {
-          const frame = sortedFrames[i];
-          // Live text only: each one sets "generating", and none changes
-          // which earlier frames settled history covers.
-          extendable = frame.event === "text_delta" && frame.sourceKind !== "session_history";
-          if (extendable) phase = "generating";
-        }
-        if (extendable) {
-          if (sortedFrames.length !== cached.frames.length) {
-            panelPhaseRef.current[panelKey] = { frames: sortedFrames.slice(), serverPhase: inputs.serverPhase, phase };
-          }
-          return phase;
+    const cached = panelPhaseRef.current.get(log);
+    const prior = cached && cached.watermark === log.idleSettledThrough && hasSortedPrefix(log, cached) ? cached : null;
+    const activity = prior?.activity ?? new ConsoleActivityProjection();
+    if (!prior || prior.version !== log.version) {
+      for (let i = prior?.length ?? 0; i < sortedFrames.length; i++) {
+        const frame = sortedFrames[i];
+        if (PANEL_ROUTABLE_EVENTS.has(frame.event) && isAfterIdleWatermark(frame, log.idleSettledThrough)) {
+          activity.fold(frame);
         }
       }
+      panelPhaseRef.current.set(log, {
+        sortedFrames, length: sortedFrames.length, version: log.version,
+        watermark: log.idleSettledThrough, activity,
+      });
     }
-    const phase = resolvePanelResponsePhase({
-      frames: sortedFrames.filter((frame) => PANEL_ROUTABLE_EVENTS.has(frame.event)),
-      ...inputs,
-    });
-    panelPhaseRef.current[panelKey] = { frames: sortedFrames.slice(), serverPhase: inputs.serverPhase, phase };
-    return phase;
-  }
-  const activeRunIdRef = React.useRef<Record<string, { version: number; runId: string | null }>>({});
-  function activeRunIdFor(identity: string, version: number, sortedFrames: ConsoleFrame[]): string | null {
-    const cached = activeRunIdRef.current[identity];
-    if (cached && cached.version === version) return cached.runId;
-    const runId = activeRunIdFromFrames(sortedFrames);
-    activeRunIdRef.current[identity] = { version, runId };
-    return runId;
+    // Same terminal precedence as resolvePanelResponsePhase.
+    return activity.phase ?? (activity.terminal ? null : inputs.serverPhase ?? null);
   }
 
   function framesVisibleInPanel(
@@ -3120,6 +3150,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const sendScopeRef = React.useRef(sendScope);
   const persistentSendScopeRef = React.useRef(persistentSendScope);
   const pendingStackRef = React.useRef<Record<string, PendingItem[]>>({});
+  const pendingQuoteEditsRef = React.useRef(new Set<string>());
   const autoDrainRequestedRef = React.useRef(new Map<string, { inFlight: boolean; token: string }>());
   const sendRetryEpochRef = React.useRef(0);
   const pendingStorageErrorRef = React.useRef<Record<string, string>>({});
@@ -3172,6 +3203,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     sendScopeRef.current = sendScope;
     pendingStackRef.current = {};
     autoDrainRequestedRef.current.clear();
+    pendingQuoteEditsRef.current.clear();
     pendingStorageErrorRef.current = {};
     queueStorageBannerRef.current = null;
     loadedComposerDraftsRef.current = {};
@@ -3758,6 +3790,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         ? modulesJson.modules.map(String)
         : [];
       const nextAgents = normalizeAgents(experienceJson, loadedModules);
+      // A periodic refresh can recover a failed initial read without
+      // requiring a manual retry or a page reload.
+      setError(null);
       setExperience(experienceJson);
       // The page's own gateway names the gateways its host lists. A listed
       // gateway's own list is not followed (its transport leaves it out).
@@ -3797,10 +3832,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   React.useEffect(() => {
     let mounted = true;
     setLoading(true);
-    setError("");
+    setError(null);
     void loadExperience()
       .catch((e) => {
-        if (mounted) setError(errorMessage(e));
+        if (mounted) setError({ message: errorMessage(e), status: httpStatusCode(e) });
       })
       .finally(() => {
         if (mounted) setLoading(false);
@@ -3808,7 +3843,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return () => {
       mounted = false;
     };
-  }, [loadExperience]);
+  }, [loadExperience, loadAttempt]);
+
+  React.useEffect(() => {
+    if (!error) return;
+    const retry = () => { void loadExperience().catch(() => {}); };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [error, loadExperience]);
 
   React.useEffect(() => {
     const timer = window.setInterval(() => {
@@ -3821,7 +3863,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // asks, and when they come back to the tab: a sign-in at that gateway
   // happens in a tab of its own.
   const readListedGatewayAgain = React.useCallback(() => {
-    void loadExperience().then(() => setError(""), (e) => setError(errorMessage(e)));
+    void loadExperience().catch((e) => setError({ message: errorMessage(e), status: httpStatusCode(e) }));
   }, [loadExperience]);
   React.useEffect(() => {
     if (!listedGateway || !error) return undefined;
@@ -6512,6 +6554,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const dispatchController = sendControllerRef.current;
     const freeze = (): { attempting: PendingItem; target: { panelId: string; target: MetaDockTarget } } | null => {
       if (!lifetimeRef.current.active || generation !== lifetimeRef.current.generation || scope !== sendScopeRef.current || dispatchController !== sendControllerRef.current || consoleReadOnlyRef.current) return null;
+      // A person may have started editing while the drain was reading
+      // the caller or waiting for the storage lock. Check the local UI
+      // before loading the durable copy, which has no editor state.
+      if (handlingMode === "queue" && !resend && (
+        pendingQuoteEditsRef.current.has(`${scope}:${id}`) ||
+        getPendingStack(identity).some(item => item.id === id && item.editing)
+      )) return null;
       if (namespace) pendingStackRef.current[identity] = loadPendingStack(identity);
       const item = getPendingStack(identity).find((candidate) => candidate.id === id);
       const target = findChatTargetFor(identity);
@@ -6617,6 +6666,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function updatePendingContexts(identity: string, id: string, update: (contexts: ConsoleContextRecord[]) => ConsoleContextRecord[]) {
     setPendingStack(identity, (previous) => previous.map((item) => item.id === id && item.state === "draft" ? { ...item, contexts: update(item.contexts) } : item));
   }
+  function holdQuoteEdit(id: string) {
+    const scope = sendScopeRef.current;
+    const key = `${scope}:${id}`;
+    pendingQuoteEditsRef.current.add(key);
+    return () => {
+      pendingQuoteEditsRef.current.delete(key);
+      // The editor closes after the edit has been committed or cancelled.
+      // Let the usual effect re-evaluate the head, including any new work.
+      if (lifetimeRef.current.active && scope === sendScopeRef.current) forceRender();
+    };
+  }
   async function editPendingContext(identity: string, id: string, contextId: string, quote: string) {
     const saved = await setPendingStack(identity, (previous) => {
       const item = previous.find(candidate => candidate.id === id);
@@ -6658,7 +6718,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return next;
     });
   }
-  function onStackClearAll(identity: string) { setPendingStack(identity, () => []); }
+  function onStackClearAll(identity: string, reviewed: readonly PendingItem[]) {
+    setPendingStack(identity, current => removeReviewedMessages(current, reviewed));
+  }
   function onStackToggleExpand(identity: string, id: string) {
     setPendingStack(identity, (previous) => previous.map((item) => item.id === id ? { ...item, expanded: !item.expanded } : item));
   }
@@ -6684,6 +6746,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (head?.state === "draft" && !head.editing) {
       const target = findChatTargetFor(identity);
       const key = `${sendScopeRef.current}:${head.id}`;
+      if (pendingQuoteEditsRef.current.has(key)) return;
       if (!target) {
         if (!autoDrainRequestedRef.current.get(key)?.inFlight) autoDrainRequestedRef.current.delete(key);
         return;
@@ -6717,8 +6780,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           // The caller was bound while this drain stood back: try again now.
           autoDrainRequestedRef.current.delete(key);
           maybeDrainHead(identity);
-        } else if (current?.state === "draft") autoDrainRequestedRef.current.set(key, { inFlight: false, token: tokenFor() });
-        else autoDrainRequestedRef.current.delete(key);
+        } else if (current?.state === "draft" && !current.editing && !pendingQuoteEditsRef.current.has(key)) {
+          autoDrainRequestedRef.current.set(key, { inFlight: false, token: tokenFor() });
+        } else autoDrainRequestedRef.current.delete(key);
       });
     }
   }
@@ -7315,90 +7379,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   };
 
   // =========================================================================
-  // RESIZE HANDLERS (unchanged)
-  // =========================================================================
-
-  const SIDEBAR_MIN = 180,
-    SIDEBAR_MAX = 420;
-  function handleSidebarResize(event: React.PointerEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const startX = event.clientX;
-    const root = findPaneResizeRoot(event.currentTarget);
-    if (!root) return;
-    const startWidth =
-      parseInt(
-        getComputedStyle(root).getPropertyValue(
-          "--cc-workbench-sidebar-width",
-        ) || "260",
-        10,
-      ) || 260;
-    const handle = event.currentTarget;
-    if ("setPointerCapture" in handle)
-      handle.setPointerCapture(event.pointerId);
-    document.documentElement.setAttribute("data-cc-resizing", "true");
-    function onPointerMove(e: PointerEvent) {
-      root!.style.setProperty(
-        "--cc-workbench-sidebar-width",
-        `${Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, startWidth + (e.clientX - startX)))}px`,
-      );
-    }
-    function cleanup() {
-      document.documentElement.removeAttribute("data-cc-resizing");
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      if (
-        "hasPointerCapture" in handle &&
-        handle.hasPointerCapture(event.pointerId)
-      )
-        handle.releasePointerCapture(event.pointerId);
-    }
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
-  }
-
-  const ACTIVITY_MIN = 200,
-    ACTIVITY_MAX = 480;
-  function handleActivityResize(event: React.PointerEvent<HTMLDivElement>) {
-    event.preventDefault();
-    const startX = event.clientX;
-    const root = findPaneResizeRoot(event.currentTarget);
-    if (!root) return;
-    const startWidth =
-      parseInt(
-        getComputedStyle(root).getPropertyValue(
-          "--cc-workbench-activity-width",
-        ) || "280",
-        10,
-      ) || 280;
-    const handle = event.currentTarget;
-    if ("setPointerCapture" in handle)
-      handle.setPointerCapture(event.pointerId);
-    document.documentElement.setAttribute("data-cc-resizing", "true");
-    function onPointerMove(e: PointerEvent) {
-      root!.style.setProperty(
-        "--cc-workbench-activity-width",
-        `${Math.min(ACTIVITY_MAX, Math.max(ACTIVITY_MIN, startWidth - (e.clientX - startX)))}px`,
-      );
-    }
-    function cleanup() {
-      document.documentElement.removeAttribute("data-cc-resizing");
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      if (
-        "hasPointerCapture" in handle &&
-        handle.hasPointerCapture(event.pointerId)
-      )
-        handle.releasePointerCapture(event.pointerId);
-    }
-    window.addEventListener("pointermove", onPointerMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
-  }
-
-  // =========================================================================
   // RENDER GUARDS
   // =========================================================================
 
@@ -7533,29 +7513,43 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // when it cannot be read.
   if (gateway.listed && loading) return <ConsoleListedGatewayLoading strip={gateway.strip} look={gateway.display} />;
   if (gateway.listed && error) {
-    return <ConsoleGatewayUnreadState gateway={gateway.listed} strip={gateway.strip} look={gateway.display} detail={error} onRetry={readListedGatewayAgain} />;
+    return <ConsoleGatewayUnreadState gateway={gateway.listed} strip={gateway.strip} look={gateway.display} detail={error.message} onRetry={readListedGatewayAgain} />;
   }
-  if (loading)
+  if (loading || error) {
     return (
       <div
-        data-testid="console-loading"
-        aria-live="polite"
-        aria-busy="true"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: "0.6rem",
-          minHeight: "100vh",
-        }}
+        className={`cc-theme-scope console-start${display.settings.motion === "reduced" ? " reduced-motion" : ""}`}
+        data-cc-theme={theme}
+        data-cc-variant={variant}
+        data-testid={loading ? "console-loading" : "console-error"}
+        role={loading ? "status" : "alert"}
+        aria-busy={loading}
       >
-        <span className="msg__typing-dots" aria-hidden="true">
-          <span /><span /><span />
-        </span>
-        <span>Loading console…</span>
+        {loading ? (
+          <span className="console-start__loading">
+            <span className="msg__typing-dots" aria-hidden="true"><span /><span /><span /></span>
+            Loading console…
+          </span>
+        ) : (
+          <>
+            <h1 className="console-sign-in__title">Couldn’t load the console</h1>
+            <p className="console-sign-in__text">
+              {error?.status === 403
+                ? "Access was denied. Check your sign-in or ask the operator for access."
+                : "Check your connection. The console will retry automatically."}
+            </p>
+            {error?.message && (
+              <details className="console-start__details">
+                <summary>Technical details</summary>
+                <p>{error.message}</p>
+              </details>
+            )}
+            <button type="button" className="cc-btn cc-btn--primary" onClick={retryLoad}>Try again</button>
+          </>
+        )}
       </div>
     );
-  if (error) return <div data-testid="console-error">{error}</div>;
+  }
 
   // =========================================================================
   // BUILD VIEW STATES
@@ -7617,7 +7611,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     //
     // Keyed on the identity log's version: the sort and the adapter run
     // only when this identity's frames changed, not on every app render.
-    const { sortedFrames, conversationEntries } = derivedTranscriptFor(
+    const { sortedFrames, conversationEntries, activeRunId } = derivedTranscriptFor(
       identity,
       panel.id,
       agent,
@@ -7637,9 +7631,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // `conversationEntries` are already in transcript order. Re-sorting
     // rendered entries by createdAt here would lose the adapter's
     // same-turn grouping/tie-break rules.
-    const entries = sanitizeConversationEntries(
-      appendOptimisticConversationEntry(conversationEntries, optimisticEntry),
-    );
+    const entries = optimisticEntry
+      ? appendOptimisticConversationEntry(conversationEntries, sanitizeConversationEntries([optimisticEntry])[0])
+      : conversationEntries;
 
     const draftKey = scopedDraftKey(panelKey);
     const draft = draftByKey[draftKey] ?? storedComposerDraft(identity, panelKey).text;
@@ -7652,7 +7646,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       panelKey,
     );
     const honorLocalPhase = hasLocalPhase && (isSending || optimisticEntry !== null);
-    const phase = panelPhaseFor(panelKey, framesAfterIdleWatermark(sortedFrames, identityLog.idleSettledThrough), {
+    const phase = panelPhaseFor(identityLog, sortedFrames, {
       localPhase: honorLocalPhase ? phaseRef.current[panelKey] ?? null : null,
       hasLocalPhase: honorLocalPhase,
       serverPhase: agent?.response_phase ?? null,
@@ -7667,7 +7661,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       agent?.affordances?.can_retire === true;
     // Offered only while the timeline names the in-flight run, and with the
     // same authority as force-cancel (the gateway authorizes it as retire).
-    const activeRunId = activeRunIdFor(identity, identityLog.version, sortedFrames);
     const canStopRun = runStopOffered({ readOnly: consoleReadOnly, agent, activeRunId });
 
     const stackItems = getPendingStack(identity);
@@ -7769,6 +7762,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           }}
           onReconcile={(itemId) => onStackReconcile(identity, itemId)}
           onRemoveContext={(itemId, contextId) => updatePendingContexts(identity, itemId, (contexts) => contexts.filter((record) => record.id !== contextId))}
+          onEditContextStart={holdQuoteEdit}
           onEditContext={(itemId, contextId, quote) => editPendingContext(identity, itemId, contextId, quote)}
           onReorderContext={(itemId, contextId, direction) => updatePendingContexts(identity, itemId, (contexts) => reorderContexts(contexts, contextId, direction))}
           onTrash={(itemId) => onStackTrash(identity, itemId)}
@@ -7778,7 +7772,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onReorder={(dragId, dropId, where) =>
             onStackReorder(identity, dragId, dropId, where)
           }
-          onClearAll={() => onStackClearAll(identity)}
+          onClearAll={reviewed => onStackClearAll(identity, reviewed)}
           onToggleExpand={(itemId) => onStackToggleExpand(identity, itemId)}
         />
       ) : null}
@@ -7895,6 +7889,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         sendLabel={configuredActionLabels.send}
         hasOlderHistory={identityHasOlderHistory(identityLog)}
         loadingOlderHistory={identityLog.olderHistoryLoading === true}
+        olderHistoryFailed={identityLog.olderHistoryFailed === true}
+        earlierHistory={earlierHistoryFor(identity, identityLog, agent)}
         onLoadOlder={(by) => void loadOlderIdentityTimeline(identity, by)}
         stackSlot={stackSlot}
         voiceSlot={dock.viewState.focusedPanelId === panel.id ? voiceBar : null}
@@ -8088,7 +8084,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const environmentLabel =
     experience?.console_config?.environment?.label || "dev";
   const railConfig = experience?.console_config?.rail;
-  const railVisible = railConfig?.visible !== false;
   const mobStatus = consoleMobStatus(experience?.health_overview?.live_snapshot);
 
   function toggleTheme() {
@@ -8099,13 +8094,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function renderPanelBody(panel: {
     id: string;
     target?: MetaDockTarget | null;
-  }) {
+  }, browseAgents: () => void) {
     const target = panel.target as MetaDockTarget | null;
-    if (!target) return (
-      <PanelShell>
-        <EmptyState kind="unavailable" title="Nothing to show here" body="This pane has no panel. Pick one from the sidebar." />
-      </PanelShell>
-    );
+    if (!target) return null;
     if (target.kind === "custom/panel") return <ConsoleCustomPanel target={target} focused={dock.viewState.focusedPanelId === panel.id} />;
     if (target.kind === "agent-chat") return renderChatPanel(panel);
     if (target.kind === "operator-panel") {
@@ -8278,8 +8269,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target.kind === "timeline")
       return (
         <TimelinePanel
+          onBrowseAgents={browseAgents}
           frames={activityRef.current}
-          historyFrames={historyFramesOf(identityLogRef.current)}
+          historyFrames={historyFramesOf(identityLogRef.current, false)}
           agents={agents}
           approvals={activeApprovals?.requests}
           loadHistory={loadDayHistory}
@@ -8347,7 +8339,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return (
         <LogsPanel
           frames={activityRef.current}
-          historyFrames={historyFramesOf(identityLogRef.current)}
+          historyFrames={historyForLogs}
           agentDirectory={agentDirectory}
           agents={agents}
           loadHistory={loadDayHistory}
@@ -8616,29 +8608,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       data-testid="meerkat-console"
     >
       <SpriteSheet />
-      {gateway.strip}
-      {panelState.errors.length > 0 ? <div className="meta-action-error" role="alert">
-        Custom panels could not load: {panelState.errors.join("; ")}
-      </div> : null}
-      {bundleIsStale ? (
-        <div className="meta-update-notice" data-testid="console-bundle-notice" role="status">
-          <span>{bundleNotice}</span>
-          <button type="button" className="cc-btn cc-btn--sm" onClick={() => window.location.reload()}>Reload</button>
-        </div>
-      ) : null}
-      {actionError && (
-        <div className="meta-action-error" data-testid="console-action-error" role="alert">
-          <span>{actionError}</span>
-          <button
-            aria-label="Dismiss error"
-            data-testid="console-action-error-dismiss"
-            onClick={() => setActionError("")}
-            type="button"
-          >
-            ×
-          </button>
-        </div>
+      {!layout.drawer && (
+        <a
+          className="shell__skip"
+          href={`#${workspaceId}`}
+          onClick={event => {
+            event.preventDefault();
+            event.currentTarget.ownerDocument.getElementById(workspaceId)?.focus({ preventScroll: true });
+          }}
+        >
+          Skip to workspace
+        </a>
       )}
+      {gateway.strip}
+      <ConsoleNotices
+        panelErrors={panelState.errors}
+        error={actionError}
+        update={bundleIsStale ? bundleNotice : null}
+        dismiss={() => setActionError("")}
+      />
       <Topbar
         connectionStatus={<ConsoleTransportStatus state={transportState} onRetry={() => setTransportRetry((value) => value + 1)} />}
         identity={identityChip}
@@ -8657,16 +8645,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         sidebarCollapsed={sidebarCollapsed}
         railCollapsed={railCollapsed}
         railVisible={railVisible}
-        onToggleSidebar={toggleSidebarCollapsed}
-        onToggleRail={toggleRailCollapsed}
+        onToggleSidebar={layout.toggleSidebar}
+        onToggleRail={layout.toggleRail}
       />
       <div
+        ref={layout.attach}
         className="shell"
         data-console-workbench="root"
+        data-layout={layout.layout}
+        data-drawer={layout.drawer ?? undefined}
+        data-rail-visible={railVisible}
         data-sidebar-collapsed={sidebarCollapsed ? "true" : "false"}
         data-rail-collapsed={railCollapsed ? "true" : "false"}
       >
+        {layout.drawer && <button type="button" className="shell__backdrop" tabIndex={-1}
+          aria-label="Close side panel" onClick={layout.dismiss} />}
         <DesignSidebar
+          onExpand={layout.toggleSidebar}
+          inactive={layout.drawer === "rail"}
           agents={sidebarAgents}
           selectedMemberId={focusedMemberId}
           recentActivity={activityRef.current}
@@ -8674,17 +8670,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           visibleControls={visibleControls}
           customButtons={experience?.console_config?.sidebar?.buttons}
           customPanels={customPanels}
-          onOpenCustomPanel={openCustomPanel}
+          onOpenCustomPanel={layout.drawer ? id => { layout.navigate(); openCustomPanel(id); } : openCustomPanel}
           grouping={experience?.console_config?.agent_list}
           storageNamespace={sidebarSectionNamespace}
           preferenceScope={sidebarPreferenceScope}
           pinnedAgentIds={pinnedAgentIds}
-          onSelect={selectSidebarAgent}
+          onSelect={layout.drawer ? agent => { layout.navigate(); selectSidebarAgent(agent); } : selectSidebarAgent}
           onTogglePinnedAgent={togglePinnedAgent}
-          onOpenControl={openSidebarControl}
-          onOpenOperatorPanel={openOperatorPanel}
+          onOpenControl={layout.drawer ? kind => { layout.navigate(); openSidebarControl(kind); } : openSidebarControl}
+          onOpenOperatorPanel={layout.drawer ? id => { layout.navigate(); openOperatorPanel(id); } : openOperatorPanel}
           approvals={activeApprovals}
-          onOpenApproval={openApproval}
+          onOpenApproval={layout.drawer ? id => { layout.navigate(); openApproval(id); } : openApproval}
           hostAttentionCount={hostAttention?.items.length || 0}
           attentionReplyCount={consoleAttention?.items.length || 0}
           mobs={consoleMobs}
@@ -8700,16 +8696,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           alertCount={countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0)}
           density={display.settings.density}
           activeControl={sidebarActiveControl}
+          activeCustomPanelId={dock.focusedTarget?.kind === "custom/panel" ? dock.focusedTarget.payload.panelId : undefined}
+          activeOperatorPanelId={dock.focusedTarget?.kind === "operator-panel" ? dock.focusedTarget.buttonId : undefined}
           openControls={sidebarOpenControls}
           navAttention={sidebarNavAttention}
         />
-        <div
-          className="pane-resizer"
-          aria-hidden="true"
-          data-testid="resize:sidebar"
-          onPointerDown={handleSidebarResize}
-        />
-        <div className="main">
+        <div className="shell__sizes" role="region" aria-label="Side panel sizes">
+          {!sidebarCollapsed && layout.layout !== "phone" && (
+            <PaneResizer side="sidebar" scope={browserPreferenceScope} />
+          )}
+          {railVisible && !railCollapsed && layout.layout === "desktop" && (
+            <PaneResizer side="rail" scope={browserPreferenceScope} />
+          )}
+        </div>
+        <main className="main" id={workspaceId} tabIndex={-1} inert={!!layout.drawer}>
           {/* Panels without a density of their own follow the Display density (B21). */}
           <PanelDensityDefaultProvider density={display.settings.density}>
           <MetaDock
@@ -8717,6 +8717,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             agents={agents}
             renderPanelBody={renderPanelBody}
             customPanels={customPanels}
+            sidebarButtons={sidebarButtons}
             visibleControls={visibleControls}
             onSelectTab={(id) => dock.selectTab(id)}
             onCloseTab={(id) => dock.closeTab(id)}
@@ -8732,35 +8733,31 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
               if (target.kind === "custom/panel") {
                 const definition = customPanels.find(panel => panel.id === target.payload.panelId);
                 if (definition) openDockTarget(consoleCustomPanelTarget(definition, { conversation: panelSelection, scopeKey: sendScope }));
+              } else if (target.kind === "operator-panel") {
+                openOperatorPanel(target.buttonId);
               } else openDockTarget(target);
             }}
           />
           </PanelDensityDefaultProvider>
           {dock.focusedTarget?.kind !== "agent-chat" ? voiceBar : null}
-        </div>
+        </main>
         {railVisible ? (
-          <>
-            <div
-              className="pane-resizer pane-resizer--activity"
-              aria-hidden="true"
-              data-testid="resize:activity"
-              onPointerDown={handleActivityResize}
-            />
-            <SignalsRail
-              frames={activityRef.current}
-              collapsed={railCollapsed}
-              filterPresets={railFilterPresets}
-              approvals={activeApprovals?.requests}
-              activePresetId={
-                activeActivityPresetId || railConfig?.active_preset_id
-              }
-              emptyText={railConfig?.empty_text}
-              watchedIdentities={watchedIdentities}
-              agentDirectory={agentDirectory}
-              onPresetChange={setActiveActivityPresetId}
-              onSelect={experience?.memory?.can_read === true ? selectRailFrame : undefined}
-            />
-          </>
+          <SignalsRail
+            onExpand={layout.toggleRail}
+            onNavigate={layout.drawer ? layout.navigate : undefined}
+            frames={activityRef.current}
+            collapsed={railCollapsed}
+            filterPresets={railFilterPresets}
+            approvals={activeApprovals?.requests}
+            activePresetId={
+              activeActivityPresetId || railConfig?.active_preset_id
+            }
+            emptyText={railConfig?.empty_text}
+            watchedIdentities={watchedIdentities}
+            agentDirectory={agentDirectory}
+            onPresetChange={setActiveActivityPresetId}
+            onOpenMemory={experience?.memory?.can_read === true && visibleControls.includes("memory") ? selectRailFrame : undefined}
+          />
         ) : null}
       </div>
     </div>

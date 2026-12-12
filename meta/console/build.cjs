@@ -46,13 +46,19 @@ function renderHtml({ jsVersion, cssVersion }) {
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
     <meta name="meta-base-url" content="" />
     <title>Meta Console</title>
     <link rel="stylesheet" href="/console/assets/console-app.css?v=${cssVersion}" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="cc-theme-scope console-start console-start--initial" data-cc-theme="light">
+        <span role="status">Loading console…</span>
+        <noscript>Enable JavaScript to use Meta Console.</noscript>
+        <a class="cc-btn cc-btn--primary" href="">Reload</a>
+      </div>
+    </div>
     <script src="/console/assets/console-app.js?v=${jsVersion}" defer></script>
   </body>
 </html>
@@ -124,7 +130,13 @@ async function main() {
     target: ["es2020"],
     external: ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "react/jsx-dev-runtime"],
     define: { __META_CONSOLE_BUNDLE__: JSON.stringify(jsVersion) },
-    alias,
+    alias: {
+      ...alias,
+      // Markdown's browser decoder creates a DOM element at import time.
+      // Use its portable character table so the CJS entry can be required
+      // before a host creates its document. Keep browser Web Crypto for MCP.
+      "decode-named-character-reference": require.resolve("decode-named-character-reference"),
+    },
     nodePaths,
     loader: fontLoaders,
     ...bundleSyntaxOptions,

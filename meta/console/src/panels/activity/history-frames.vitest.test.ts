@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createActivityLedger } from "../../lib/activity-ledger";
 import type { ConsoleFrame } from "../../types";
-import { feedHistoryToLedger } from "./history-frames";
+import { feedHistoryToLedger, historyFramesOf } from "./history-frames";
 
 const NOW = Date.parse("2026-11-01T12:00:00Z");
 const RUN = "01900000-0000-7000-8000-00000000d0a1";
@@ -53,5 +53,41 @@ describe("history in the activity ledger", () => {
     const other = createActivityLedger({ now: () => NOW, notifyMs: 0 });
     expect(feedHistoryToLedger(other, "billing", page())).toBe(5);
     expect(other.totals("billing").turnsStarted).toBe(1);
+  });
+});
+
+describe("Activity history snapshots", () => {
+  it("keeps the ordinary list stable for streamed fragments while retaining all internal events", () => {
+    const source = { version: 1, events: page() };
+    const logs = { billing: source };
+    const original = historyFramesOf(logs, false);
+    const complete = historyFramesOf(logs);
+    source.events.push({ id: "token", data: {}, event: "text_delta" }, { id: "reasoning", data: {}, event: "reasoning_delta" });
+    source.version += 2;
+    expect(historyFramesOf(logs, false)).toBe(original);
+    expect(historyFramesOf(logs)).toHaveLength(complete.length + 2);
+    expect(complete).toHaveLength(original.length);
+    source.events.push({ id: "turn", data: {}, event: "interaction_complete" });
+    source.version++;
+    const updated = historyFramesOf(logs, false);
+    expect(updated).toHaveLength(original.length + 1);
+    expect(updated.at(-1)?.event).toBe("interaction_complete");
+    expect(historyFramesOf(logs, false)).toBe(updated);
+  });
+
+  it("rebuilds on corrections, trimming and replacement even at the same version and length", () => {
+    const source = { version: 1, events: page() };
+    const logs = { billing: source };
+    const original = historyFramesOf(logs, false);
+    source.events[0] = { ...source.events[0], id: "corrected" };
+    source.events.push({ id: "stream", data: {}, event: "text_delta" });
+    source.version += 2;
+    expect(historyFramesOf(logs, false)[0].id).toBe("corrected");
+    expect(original[0].id).not.toBe("corrected");
+    source.events = source.events.slice(1);
+    source.version++;
+    expect(historyFramesOf(logs, false)).toHaveLength(original.length - 1);
+    logs.billing = { version: source.version, events: page("next") };
+    expect(historyFramesOf(logs, false)[0].identity).toBe("next");
   });
 });

@@ -4,7 +4,7 @@ import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
 import { resetOffered, restartOffered } from "../lib/side-chat";
 import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
-import { agentStateWord as stateWord, isAgentRetired as isRetired, isAgentWorking as isWorking, type AgentHealth } from "../lib/agent-status";
+import { distinctAgentGroup, agentStateWord as stateWord, isAgentRetired as isRetired, isAgentWorking as isWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import {
   HOUR_MS,
@@ -209,11 +209,7 @@ function roleWords(agent: ConsoleAgent): string {
 export function roleAndGroup(agent: ConsoleAgent, section?: string): string {
   const role = roleWords(agent);
   const group = agent.group ? humanizeEnum(agent.group) : "";
-  const stem = (value: string) => value.toLowerCase().replace(/s$/, "");
-  const repeats = !group
-    || (role && (stem(group).startsWith(stem(role)) || stem(role).startsWith(stem(group))))
-    || (section && stem(group) === stem(section));
-  return joinMeta(role, repeats ? "" : group);
+  return joinMeta(role, distinctAgentGroup(role, group, section));
 }
 
 function lastChange(agent: ConsoleAgent): { words: string; at: number | null } {
@@ -466,7 +462,7 @@ export function RosterPanel({
     : [];
 
   const summary: Array<SummaryFact | null> = [
-    { key: "agents", text: plural(members.length, "agent"), testId: "roster-summary:agents" },
+    { key: "agents", text: plural(members.length, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
     working.length ? { key: "working", text: `${working.length} working`, tone: "live", testId: "roster-summary:working" } : null,
     problems.length
       ? { key: "attention", text: `${problems.length} need${problems.length === 1 ? "s" : ""} attention`, tone: critical ? "crit" : "warn", testId: "roster-summary:attention" }
@@ -1012,7 +1008,7 @@ function RosterDrawer({
       ariaLabel={`${entry.name}, details`}
       mark={<AgentAvatar name={entry.name} size={36} live={entry.working} />}
       status={<StatusPill tone={entry.status.tone}>{entry.status.word}</StatusPill>}
-      subtitle={joinMeta(humanizeEnum(agent.role || agent.kind || ""), agent.group ? humanizeEnum(agent.group) : "") || undefined}
+      subtitle={roleAndGroup(agent) || undefined}
       onClose={onClose}
       closeTestId="roster-detail-close"
       onOpenInPane={actionVisibility?.inspect !== false ? () => onDetails(agent) : undefined}

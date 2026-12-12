@@ -3,6 +3,7 @@ import React from "react";
 export function SpriteSheet() {
   return (
     <svg className="sprite-root" width="0" height="0" style={{ position: "absolute" }} aria-hidden="true">
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3" /><circle cx="8.5" cy="9.5" r="1.5" /><path d="m5 19 5-5 2 2 5-6 4 5" /></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
       <symbol id="i-compose" viewBox="0 0 24 24"><path d="m4 20 4.5-1 9.5-9.5-3.5-3.5L5 15.5 4 20z" /><path d="m13.5 4.5 3.5 3.5" /><path d="M9 19h11" /></symbol>
       <symbol id="i-new-thread" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" /><path d="m9 15 5.5-5.5 2 2L11 17H9v-2z" /><path d="m13 9 2 2" /></symbol>

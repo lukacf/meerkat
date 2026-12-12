@@ -74,6 +74,25 @@ describe("Logs v2", () => {
     expect(rows(view.container).length).toBe(4);
   });
 
+  it("keeps the complete snapshot at pause time when the internal filter changes", () => {
+    const token = (id: string): ConsoleFrame => ({
+      id, identity: "billing", event: "text_delta", timestampMs: at(1), data: { delta: id },
+    });
+    let detailed = [...frames, token("before")];
+    const historyFrames = (include: boolean) => include ? detailed : frames;
+    const view = render(<LogsPanel frames={[]} historyFrames={historyFrames} agentDirectory={directory} />);
+    expect(view.queryByTestId("log-line:before")).toBeNull();
+    fireEvent.click(view.getByTestId("logs-follow"));
+    detailed = [...detailed, token("after")];
+    fireEvent.click(view.getByTestId("logs-menu"));
+    fireEvent.click(view.getByTestId("logs-menu:internal"));
+    expect(view.getByTestId("log-line:before")).toBeTruthy();
+    expect(view.queryByTestId("log-line:after")).toBeNull();
+    fireEvent.click(view.getByTestId("logs-follow"));
+    expect(view.getByTestId("log-line:after")).toBeTruthy();
+    window.localStorage.removeItem("meta-console-logs-internal:default");
+  });
+
   it("groups a turn's events by interaction", () => {
     window.localStorage.setItem("meta-console-logs-group:default", "on");
     const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);

@@ -156,7 +156,7 @@
   .voice-bar__channel-label { flex-wrap: wrap; gap: 2px 6px; }
 }
 
-@container (max-width: 260px) {
+@container (max-width: 222px) {
   .voice-bar__header { flex-wrap: wrap; }
   .voice-bar__heading { flex-basis: 100%; }
   .voice-bar__controls { margin-inline-start: auto; }
@@ -167,9 +167,22 @@
   .composer__voice { width: 40px; height: 40px; }
 }
 
+/* Let the operator type and reach End at the same time with the keyboard
+   up. A hidden waveform has zero size and stops its animation loop. */
+@container cc-pane (max-height: 460px) {
+  .voice-bar { padding: 4px 8px; margin-bottom: 4px; }
+  .voice-bar__channels { display: none; }
+  .voice-bar__message { margin: 3px 0 0; line-height: 1.3; }
+}
+@media (max-height: 580px) {
+  .main > .voice-bar { padding: 4px 8px; margin: 0 8px 6px; }
+  .main > .voice-bar .voice-bar__channels { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .composer__voice { transition: none; }
   .composer__voice--checking { animation: none; opacity: 0.7; }
   .voice-bar__speaking { transition: none; }
 }
+.reduced-motion .voice-bar__speaking, .reduced-motion .composer__voice { transition: none; }
 .reduced-motion .composer__voice--checking { animation: none; opacity: 0.7; }

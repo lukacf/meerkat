@@ -31,6 +31,27 @@ export function zoomAt(viewport: VizViewport, factor: number, px: number, py: nu
   return { scale, tx: px - wx * scale, ty: py - wy * scale };
 }
 
+/** One finger moved while the other held still. Scale around the old
+ * midpoint and move that point to the new midpoint, also at zoom limits. */
+export function pinchAt(
+  viewport: VizViewport,
+  pivotX: number,
+  pivotY: number,
+  fromX: number,
+  fromY: number,
+  dx: number,
+  dy: number,
+): VizViewport {
+  const x = fromX - pivotX;
+  const y = fromY - pivotY;
+  const before = Math.hypot(x, y);
+  const after = Math.hypot(x + dx, y + dy);
+  // When the fingers meet, the direction and ratio are undefined.
+  const scaled = Math.min(before, after) < 2 ? viewport
+    : zoomAt(viewport, after / before, pivotX + x / 2, pivotY + y / 2);
+  return { ...scaled, tx: scaled.tx + dx / 2, ty: scaled.ty + dy / 2 };
+}
+
 /** Zoom to an exact scale around the screen point (px, py). */
 export function zoomTo(viewport: VizViewport, scale: number, px: number, py: number): VizViewport {
   return zoomAt(viewport, clampScale(scale) / viewport.scale, px, py);

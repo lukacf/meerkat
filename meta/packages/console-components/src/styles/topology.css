@@ -24,7 +24,7 @@
   min-width: 0;
   min-height: 0;
 }
-.topo__body {
+.topo__frame > .topo__body {
   position: relative;
   display: flex;
   flex: 1;

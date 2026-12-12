@@ -1,9 +1,7 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type ComponentPropsWithRef,
@@ -12,6 +10,7 @@ import {
 } from "react";
 
 import { Button } from "./button";
+import { useOverflowStrip } from "./overflow-strip";
 import { Count } from "./chip";
 import { cx } from "./cx";
 import { OverflowMenu, type MenuEntry } from "./menu";
@@ -399,8 +398,28 @@ export function PanelHeader({
   );
 }
 
-/** The edge fade of a scrolling tab strip, in px. */
-const TAB_FADE = 24;
+/** Shared overflow, roving focus and keyboard navigation for panel and
+ * workspace tabs. A data-tab-item wraps a tab with its close action. */
+export function useTabStrip(active: string | undefined, count: number, activateOnFocus = false) {
+  const strip = useOverflowStrip<HTMLDivElement>(count, active, '[role="tab"][aria-selected="true"]');
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const buttons = Array.from(strip.ref.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []);
+    const current = buttons.findIndex((button) => button === event.target);
+    if (current < 0 || !buttons.length) return;
+    event.preventDefault();
+    const next =
+      event.key === "Home" ? 0
+        : event.key === "End" ? buttons.length - 1
+          : event.key === "ArrowRight" ? (current + 1) % buttons.length
+            : (current - 1 + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+    if (activateOnFocus) buttons[next]?.click();
+  };
+  return { ...strip, onKeyDown };
+}
 
 export interface PanelTab<Id extends string = string> {
   id: Id;
@@ -445,73 +464,14 @@ export function PanelTabs<Id extends string>({
   tabClassName?: string;
   testId?: string;
 }) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const [fade, setFade] = useState({ start: false, end: false });
-  const updateFade = useCallback(() => {
-    const list = listRef.current;
-    if (!list) return;
-    const max = list.scrollWidth - list.clientWidth;
-    const next = { start: max > 1 && list.scrollLeft > 1, end: max > 1 && list.scrollLeft < max - 1 };
-    setFade((previous) => (previous.start === next.start && previous.end === next.end ? previous : next));
-  }, []);
-  // Scrolls the strip (never the page) so the active tab is wholly in view,
-  // clear of the edge fade.
-  const revealActive = useCallback(() => {
-    const list = listRef.current;
-    if (!list) return;
-    const tab = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
-    if (tab && list.scrollWidth > list.clientWidth + 1) {
-      const box = list.getBoundingClientRect();
-      const rect = tab.getBoundingClientRect();
-      const left = rect.left - box.left + list.scrollLeft;
-      const right = left + rect.width;
-      const view = list.clientWidth;
-      if (left - TAB_FADE < list.scrollLeft) list.scrollLeft = Math.max(0, left - TAB_FADE);
-      else if (right + TAB_FADE > list.scrollLeft + view) list.scrollLeft = Math.min(list.scrollWidth - view, right + TAB_FADE - view);
-    }
-    updateFade();
-  }, [updateFade]);
-  useLayoutEffect(() => {
-    revealActive();
-  }, [active, tabs.length, revealActive]);
-  useEffect(() => {
-    const list = listRef.current;
-    if (!list) return undefined;
-    const view = list.ownerDocument.defaultView;
-    list.addEventListener("scroll", updateFade, { passive: true });
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => revealActive()) : null;
-    if (observer) observer.observe(list);
-    else view?.addEventListener("resize", revealActive);
-    return () => {
-      list.removeEventListener("scroll", updateFade);
-      observer?.disconnect();
-      view?.removeEventListener("resize", revealActive);
-    };
-  }, [revealActive, updateFade]);
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
-    if (!keys.includes(event.key)) return;
-    const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []);
-    const current = buttons.findIndex((button) => button === event.target);
-    if (current < 0 || !buttons.length) return;
-    event.preventDefault();
-    const next =
-      event.key === "Home" ? 0
-        : event.key === "End" ? buttons.length - 1
-          : event.key === "ArrowRight" ? (current + 1) % buttons.length
-            : (current - 1 + buttons.length) % buttons.length;
-    buttons[next]?.focus();
-  };
+  const strip = useTabStrip(active, tabs.length);
   return (
     <div
-      ref={listRef}
+      {...strip}
       role="tablist"
       aria-label={ariaLabel}
       className={cx("cc-tabs", className)}
-      onKeyDown={onKeyDown}
       data-testid={testId}
-      data-fade-start={fade.start ? "" : undefined}
-      data-fade-end={fade.end ? "" : undefined}
     >
       {tabs.map((tab) => {
         const selected = tab.id === active;

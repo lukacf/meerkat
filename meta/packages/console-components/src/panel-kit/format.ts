@@ -9,13 +9,20 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+// Lists can show hundreds of dates at once. Reuse the locale formatters,
+// never a growing cache of individual timestamps.
+let shortDate: Intl.DateTimeFormat | undefined;
+let fullDate: Intl.DateTimeFormat | undefined;
+let absoluteTime: Intl.DateTimeFormat | undefined;
 
 /** Epoch milliseconds for an epoch-milliseconds number, an ISO string or a
  * Date. Anything unreadable (including zero and negative numbers) is null. */
 export function toEpochMs(value: TimeInput): number | null {
   if (value == null || value === "") return null;
   if (typeof value === "number") {
-    return Number.isFinite(value) && value > 0 ? value : null;
+    return value > 0 && value <= MAX_DATE_MS ? value : null;
   }
   const ms = value instanceof Date ? value.getTime() : Date.parse(value);
   return Number.isFinite(ms) && ms > 0 ? ms : null;
@@ -28,10 +35,11 @@ function sameYear(a: number, b: number): boolean {
 /** A calendar date for times outside the relative window: "Oct 23", or
  * "Oct 23, 2025" when the year differs from now. */
 export function formatShortDate(ms: number, now: number = Date.now()): string {
-  const options: Intl.DateTimeFormatOptions = sameYear(ms, now)
-    ? { month: "short", day: "numeric" }
-    : { month: "short", day: "numeric", year: "numeric" };
-  return new Date(ms).toLocaleDateString(undefined, options);
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) return "";
+  const formatter = sameYear(ms, now)
+    ? shortDate ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })
+    : fullDate ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+  return formatter.format(ms);
 }
 
 /**
@@ -59,7 +67,7 @@ export function formatRelativeTime(value: TimeInput, now: number = Date.now()): 
 export function formatAbsoluteTime(value: TimeInput): string {
   const ms = toEpochMs(value);
   if (ms === null) return "";
-  return new Date(ms).toLocaleString(undefined, {
+  absoluteTime ??= new Intl.DateTimeFormat(undefined, {
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -67,6 +75,7 @@ export function formatAbsoluteTime(value: TimeInput): string {
     minute: "2-digit",
     second: "2-digit",
   });
+  return absoluteTime.format(ms);
 }
 
 /** The calendar day of a time in the viewer's own zone: "2026-07-08". A
@@ -102,9 +111,10 @@ export function formatDuration(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
   // Seconds round down, so 59.6 s reads "59 s" and never "60 s".
   if (ms < MINUTE) return `${Math.max(0, Math.floor(ms / SECOND))} s`;
-  if (ms < HOUR) return `${Math.round(ms / MINUTE)} min`;
-  const hours = Math.floor(ms / HOUR);
-  const minutes = Math.round((ms % HOUR) / MINUTE);
+  const roundedMinutes = Math.round(ms / MINUTE);
+  if (roundedMinutes < 60) return `${roundedMinutes} min`;
+  const hours = Math.floor(roundedMinutes / 60);
+  const minutes = roundedMinutes % 60;
   return minutes ? `${hours} h ${minutes} min` : `${hours} h`;
 }
 

@@ -79,6 +79,26 @@ afterEach(() => {
 });
 
 describe("the docked Work panel on a gateway that hosts a second root", () => {
+  it("lets a keyboard user compose an owner and cancel without reassigning", async () => {
+    const gateway = await startWithTheWorkPanel();
+    gateway.clear();
+    const row = screen.getByTestId(`workgraph-panel-binding:${BINDING}`);
+    const open = [...row.querySelectorAll("button")].find(button => button.textContent === "Reassign")!;
+    fireEvent.click(open);
+    const input = await screen.findByTestId(`workgraph-panel-reassign-input:${BINDING}`);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "reviewer" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    await settle();
+    expect(gateway.calls(REASSIGN)).toEqual([]);
+    expect(input.isConnected).toBe(true);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.isConnected).toBe(false);
+    expect(document.activeElement).toBe(open);
+    expect(open.getAttribute("aria-expanded")).toBe("false");
+  }, 20_000);
+
   it("refuses a hosted root's agent typed as a binding's new owner, in words that say why, and sends nothing", async () => {
     const gateway = await startWithTheWorkPanel();
     gateway.clear();

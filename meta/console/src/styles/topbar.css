@@ -72,6 +72,30 @@
   object-fit: contain;
   display: block;
 }
+.meta-topbar__team-details {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  text-align: left;
+}
+.meta-topbar__team-details:is(:hover, [aria-expanded="true"]) { background: var(--_cc-surface-hover); }
+.meta-topbar__team-details:focus-visible { outline-offset: -2px; }
+.meta-topbar__team-chevron {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--_cc-foreground-meta);
+}
+.meta-topbar__team-popover dl {
+  margin: 0;
+  padding: 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  font-size: 12px;
+}
+.meta-topbar__team-popover dt { color: var(--_cc-foreground-meta); }
+.meta-topbar__team-popover dd { margin: 0; overflow-wrap: anywhere; font-weight: 500; }
 .meta-topbar__mob {
   display: flex; align-items: center; gap: 8px;
   padding: 0 14px;
@@ -170,6 +194,7 @@
 }
 .meta-topbar__identity-trigger:hover { color: var(--_cc-foreground); background: var(--_cc-surface-hover); }
 .meta-topbar__identity-trigger:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+.meta-topbar__identity-icon { display: none; }
 .meta-topbar__identity-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* A person: a filled circle; anyone else (a shared account, a service, an
    open console): a hollow one. */
@@ -187,6 +212,13 @@
 .meta-topbar__identity-popover { padding: 12px; display: flex; flex-direction: column; gap: 6px; }
 .meta-topbar__identity-name { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
 .meta-topbar__identity-detail { margin: 0; color: var(--_cc-foreground-meta); font-size: 12px; }
+.meta-topbar__identity-warning {
+  margin: 4px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--_cc-border-soft);
+  color: var(--_cc-foreground);
+  font-size: 12px;
+}
 .meta-topbar__identity-sign-out { margin: 6px 0 0; align-self: flex-start; }
 /* The connection (B15): its mark speaks in shape too. */
 .meta-topbar > .cc-transport-status { font-family: var(--_cc-font-display); color: var(--_cc-foreground-muted); }
@@ -225,3 +257,114 @@
   border-color: var(--line-strong);
 }
 
+
+/* Keep the controls reachable even with long, host-supplied names.
+   A connection that needs attention gets its own line on small screens. */
+.meta-topbar__brand { flex: none; min-width: 0; max-width: 16cqw; }
+.meta-topbar__env { flex: none; min-width: 0; max-width: 12cqw; }
+.meta-topbar__brand-mark, .meta-topbar__brand-logo, .meta-topbar__util { flex: none; }
+.meta-topbar__brand span:last-child, .meta-topbar__env .cc-chip {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.meta-topbar__team-state { flex: none; }
+.meta-topbar__identity { min-width: 40px; max-width: 16cqw; }
+.meta-topbar > .cc-transport-status { flex: none; padding-block: 4px; }
+.meta-topbar > .cc-transport-status .cc-transport-status__label {
+  max-width: 26cqw;
+  line-height: 1.25;
+  white-space: normal;
+  text-wrap: balance;
+}
+@container meta-console (max-width: 1120px) {
+  .meta-topbar__brand, .meta-topbar__mob, .meta-topbar__env { padding-inline: 9px; gap: 6px; }
+  .meta-topbar__team-state { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  .meta-topbar__identity { padding: 0; justify-content: center; }
+  .meta-topbar > .cc-transport-status { padding-inline: 8px; }
+  .meta-topbar > .cc-transport-status .cc-transport-status__label { max-width: 22ch; }
+}
+@container meta-console (min-width: 721px) and (max-width: 920px) {
+  .meta-topbar__brand { max-width: 12cqw; }
+  .meta-topbar__env { max-width: 11cqw; }
+  .meta-topbar__team-chevron { display: none; }
+}
+@container meta-console (max-width: 920px) {
+  .meta-topbar__identity { flex: none; width: 41px; }
+  .meta-topbar__identity-trigger { width: 40px; height: 38px; justify-content: center; }
+  .meta-topbar__identity-label { position: absolute; clip-path: inset(50%); width: 1px; }
+  .meta-topbar__identity-mark { display: none; }
+  .meta-topbar__identity-icon {
+    display: block;
+    width: 17px;
+    height: 17px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+  }
+}
+@container meta-console (max-width: 720px) {
+  .meta-topbar { flex-wrap: wrap; }
+  .meta-topbar__brand, .meta-topbar__toggle { min-height: 40px; }
+  .meta-topbar__brand { max-width: 17%; }
+  .meta-topbar__team-details, .meta-topbar__mob { flex: 1 1 0; }
+  .meta-topbar__env { max-width: 20cqw; }
+  .meta-topbar__spacer { display: none; }
+  .meta-topbar__util { padding-inline: 4px; }
+  .meta-topbar > .cc-transport-status[data-phase="live"] { padding-inline: 8px; }
+  .meta-topbar > .cc-transport-status[data-phase="live"] .cc-transport-status__label {
+    position: absolute; clip-path: inset(50%); width: 1px;
+  }
+  .meta-topbar > .cc-transport-status:not([data-phase="live"]) {
+    order: 1;
+    flex: none;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    padding: 4px 10px;
+    justify-content: flex-start;
+    border-top: 1px solid var(--line);
+    background: var(--bg-sunken);
+  }
+  .meta-topbar > .cc-transport-status:not([data-phase="live"]) .cc-transport-status__label {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    max-width: none;
+    margin-right: auto;
+  }
+}
+@container meta-console (max-width: 540px) {
+  .meta-topbar__team-chevron { display: none; }
+  .meta-topbar__brand { gap: 0; max-width: none; }
+  .meta-topbar__brand span:last-child { position: absolute; clip-path: inset(50%); width: 1px; }
+  .meta-topbar__env { padding-inline: 5px; max-width: clamp(62px, 16cqw, 88px); }
+  .meta-topbar__util .cc-btn { width: 34px; height: 34px; }
+}
+@container meta-console (max-width: 370px) {
+  .meta-topbar__brand { display: none; }
+  .meta-topbar__util { gap: 0; padding: 0; }
+  .meta-topbar__mob { padding-inline: 4px; gap: 4px; }
+  .meta-topbar > .cc-transport-status[data-phase="live"] { padding-inline: 5px; }
+  .meta-topbar__env { padding-inline: 3px; }
+}
+
+/* The Display trigger is in the first toolbar row. Use the space below
+   it, so even short windows can reach all four controls and Reset. */
+.meta-topbar__display.cc-view-options {
+  max-height: calc(100vh - 56px);
+  max-height: calc(100dvh - 56px);
+}
+@media (max-height: 440px) {
+  .meta-topbar__display .cc-view-options__body { gap: 8px; }
+  .meta-topbar__display .cc-view-options__control {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+    gap: 4px;
+    align-items: center;
+  }
+  .meta-topbar__display .cc-view-options__label { margin-bottom: 0; }
+  .meta-topbar__display .cc-view-options__seg .cc-seg__btn { padding-inline: 3px; }
+  .meta-topbar__display .cc-view-options__hint { grid-column: 1 / -1; margin-top: 0; }
+}

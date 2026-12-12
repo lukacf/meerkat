@@ -39,6 +39,7 @@ import {
 import { Swimlanes, type SwimlaneItem } from "../../../packages/console-components/src/viz/charts/swimlanes";
 import {
   buildActivityEntries,
+  createEntrySearch,
   entrySentence,
   isProblem,
   mergeFrameSources,
@@ -62,7 +63,7 @@ import {
   type TodayView,
 } from "./activity/story-model";
 import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
-import { useVirtualRows } from "./activity/use-virtual-rows";
+import { VirtualRows } from "./activity/use-virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
 
 interface TimelinePanelProps {
@@ -78,6 +79,8 @@ interface TimelinePanelProps {
   loadHistory?: HistoryLoader;
   /** A value that changes when the set of loaded mobs does: an agent not read while its mob was not loaded is asked again then. */
   loadedMobs?: string;
+  /** Start in this pane directly from a quiet day's activity. */
+  onBrowseAgents?: () => void;
   /** Fallbacks while the console provides no navigation context. */
   onOpenAgent?: (identity: string, how: "details" | "chat") => void;
   onOpenApproval?: (pendingId: string) => void;
@@ -165,13 +168,14 @@ function Sentence({ entry, link }: { entry: Pick<ActivityEntry, "segments">; lin
   );
 }
 
-export function TimelinePanel({
+export const TimelinePanel = React.memo(function TimelinePanel({
   frames,
   historyFrames,
   agents,
   approvals,
   loadHistory,
   loadedMobs,
+  onBrowseAgents,
   onOpenAgent,
   onOpenApproval,
 }: TimelinePanelProps): React.JSX.Element {
@@ -197,11 +201,11 @@ export function TimelinePanel({
   const loadedOnce = history.loaded;
 
   const merged = React.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
+  const activity = React.useMemo(() => buildActivityEntries(merged, { directory }), [merged, directory]);
   const allEntries = React.useMemo(() => {
-    const entries = buildActivityEntries(merged, { directory });
     const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
-    return approvalEntries.length ? [...approvalEntries, ...entries].sort((a, b) => b.atMs - a.atMs) : entries;
-  }, [merged, directory, approvals, nowMs]);
+    return approvalEntries.length ? [...approvalEntries, ...activity].sort((a, b) => b.atMs - a.atMs) : activity;
+  }, [activity, approvals, nowMs]);
   // The day ends now, or at its newest event when a clock runs ahead.
   const newestMs = allEntries[0]?.atMs;
   const range = React.useMemo(() => {
@@ -253,7 +257,8 @@ export function TimelinePanel({
   const toolProblems = entries.filter((entry) => (entry.family === "tool" || entry.family === "workgraph") && isProblem(entry)).length;
   const counts = React.useMemo(() => filterCounts(entries), [entries]);
 
-  const story = React.useMemo(() => buildStory(entries, { filter, query, nameOf }), [entries, filter, query, nameOf]);
+  const search = React.useMemo(() => createEntrySearch(nameOf), [nameOf]);
+  const story = React.useMemo(() => buildStory(entries, { filter, query, nameOf, search }), [entries, filter, query, nameOf, search]);
   const items = React.useMemo<StoryItem[]>(() => {
     const list: StoryItem[] = [];
     for (const hour of story) {
@@ -271,13 +276,22 @@ export function TimelinePanel({
   React.useLayoutEffect(() => {
     scrollRef.current = storyRef.current?.closest<HTMLElement>(".cc-drawer-layout__main") ?? null;
   });
-  const virtual = useVirtualRows({
-    count: items.length,
-    keyAt: (index) => items[index].key,
-    estimate: (index) => (items[index].kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density]),
-    scrollRef,
-    listRef: storyRef,
-  });
+  const estimate = React.useCallback((item: StoryItem) =>
+    item.kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density], [density]);
+  React.useLayoutEffect(() => {
+    // When filtering a long story, bring the newest match just below
+    // the sticky filters. Leave the chart visible if it was in view.
+    const scroller = scrollRef.current;
+    const list = storyRef.current;
+    if (!scroller || !list) return;
+    const searching = filter !== "all" || Boolean(query);
+    if (!scroller.scrollTop && !searching) return;
+    const inset = list.previousElementSibling?.getBoundingClientRect().height ?? 0;
+    const top = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    if (top < inset || (searching && top + HOUR_ESTIMATE + ROW_ESTIMATE[density] > scroller.clientHeight)) {
+      scroller.scrollTop += top - inset;
+    }
+  }, [filter, query, view, density]);
 
   const openChat = (identity: string) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "chat");
@@ -384,7 +398,7 @@ export function TimelinePanel({
     return next;
   });
 
-  const renderStoryRow = (item: Extract<StoryItem, { kind: "row" }>) => {
+  const renderStoryRow = (item: Extract<StoryItem, { kind: "row" }>, measure: React.RefCallback<HTMLElement>) => {
     const { row, depth } = item;
     const selected = selection?.kind === "row" && selection.key === row.key;
     const markTone = severityMarkTone(row);
@@ -436,7 +450,7 @@ export function TimelinePanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
+        ref={measure}
         className={[
           "today__row",
           `today__row--${row.kind}`,
@@ -569,20 +583,24 @@ export function TimelinePanel({
           setQuery("");
         }}
       />
-      <div className="today__story" ref={storyRef} role="list" aria-label="The day's events, newest first">
+      <div className="today__story" ref={storyRef} role={items.length ? "list" : undefined} aria-label={items.length ? "The day's events, newest first" : undefined}>
         {items.length ? (
-          <>
-            <div style={{ height: virtual.padTop }} aria-hidden="true" />
-            {items.slice(virtual.start, virtual.end).map((item) =>
-              item.kind === "hour" ? (
-                <div key={item.key} ref={virtual.measureRef(item.key)} className="today__hour" role="presentation" data-testid={`timeline-hour:${item.startMs}`}>
-                  <span className="today__hour-label">{formatClockTime(item.startMs)}</span>
-                  <span className="today__hour-count">{plural(item.count, "event")}</span>
-                </div>
-              ) : renderStoryRow(item),
+          <VirtualRows items={items} estimate={estimate} density={density} scrollRef={scrollRef} listRef={storyRef}>
+            {({ start, end, padTop, padBottom, measureRef }) => (
+              <>
+                <div style={{ height: padTop }} aria-hidden="true" />
+                {items.slice(start, end).map((item) =>
+                  item.kind === "hour" ? (
+                    <div key={item.key} ref={measureRef(item.key)} className="today__hour" role="presentation" data-testid={`timeline-hour:${item.startMs}`}>
+                      <span className="today__hour-label">{formatClockTime(item.startMs)}</span>
+                      <span className="today__hour-count">{plural(item.count, "event")}</span>
+                    </div>
+                  ) : renderStoryRow(item, measureRef(item.key)),
+                )}
+                <div style={{ height: padBottom }} aria-hidden="true" />
+              </>
             )}
-            <div style={{ height: virtual.padBottom }} aria-hidden="true" />
-          </>
+          </VirtualRows>
         ) : firstLoad ? (
           <LoadingState variant="rows" rows={6} label="Loading today's activity" />
         ) : entries.length ? (
@@ -598,6 +616,11 @@ export function TimelinePanel({
             illustration="timeline"
             title={view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
             body="Turns, approvals, messages and changes to the team appear here as they happen."
+            action={view !== "day" ? (
+              <Button size="sm" onClick={() => setView("day")}>Show full day</Button>
+            ) : onBrowseAgents && agents?.length ? (
+              <Button size="sm" onClick={onBrowseAgents}>Browse agents</Button>
+            ) : undefined}
             testId="timeline-empty"
           />
         )}
@@ -621,11 +644,11 @@ export function TimelinePanel({
       />
       <GlanceStrip ariaLabel="Today at a glance" testId="timeline-glance" className="today__glance">
         <FigureTile
-          label="Turns"
+          label="Turns started"
           value={totals.turnsStarted}
           trend={turnTrend}
           trendLive={workingNow > 0}
-          trendLabel={`Turns per ${bins.binMs >= 3_600_000 ? plural(bins.binMs / 3_600_000, "hour") : `${bins.binMs / 60_000} minutes`} ${windowWords}`}
+          trendLabel={`Turns started per ${bins.binMs >= 3_600_000 ? plural(bins.binMs / 3_600_000, "hour") : `${bins.binMs / 60_000} minutes`} ${windowWords}`}
           foot={workingNow ? `${workingNow} working now` : `${plural(totals.turnsFinished, "turn")} finished`}
           testId="timeline-glance:turns"
         />
@@ -667,7 +690,7 @@ export function TimelinePanel({
       </PanelBody>
     </PanelShell>
   );
-}
+});
 
 /** A pending approval as a Today event: the agent asked, a person decides. */
 function approvalEntry(approval: PendingApprovalLike, nowMs: number): ActivityEntry[] {

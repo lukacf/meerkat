@@ -142,6 +142,12 @@ describe("chat header", () => {
     expect(screen.getByTestId("conv-live:orders")).toHaveTextContent("50 s");
   });
 
+  it("names a running agent once before its first phase arrives", () => {
+    const view = renderHeader({ agent: agent({ progress: { health: "healthy", run_state: "run_open" } as never }) });
+    expect(screen.getByTestId("conv-live:orders")).toHaveTextContent("Working");
+    expect(view.container.textContent?.match(/Working/g)).toHaveLength(1);
+  });
+
   it("shows a quiet agent's last activity and no live ring", () => {
     const view = renderHeader({ agent: agent({ last_activity_ms: Date.now() - 4 * 60_000 }) });
     expect(screen.getByTestId("conv-status:orders")).toHaveTextContent("Idle");

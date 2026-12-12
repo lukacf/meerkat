@@ -88,6 +88,8 @@ describe("formatRelativeTime buckets", () => {
     expect(formatRelativeTime(0, NOW)).toBe("");
     expect(formatRelativeTime(null, NOW)).toBe("");
     expect(toEpochMs(-5)).toBe(null);
+    expect(toEpochMs(Number.MAX_VALUE)).toBe(null);
+    expect(formatRelativeTime(Number.MAX_VALUE, NOW)).toBe("");
     expect(toEpochMs("2026-10-30T12:00:00Z")).toBe(NOW);
   });
 });
@@ -111,6 +113,9 @@ describe("copy helpers", () => {
   it("rounds short durations down so a minute never reads as 60 s", () => {
     expect(formatDuration(59_600)).toBe("59 s");
     expect(formatDuration(60_000)).toBe("1 min");
+    expect(formatDuration(HOUR - 31 * SECOND)).toBe("59 min");
+    expect(formatDuration(HOUR - 30 * SECOND)).toBe("1 h");
+    expect(formatDuration(2 * HOUR - SECOND)).toBe("2 h");
     expect(formatDuration(4 * 60_000 + 20_000)).toBe("4 min");
   });
 

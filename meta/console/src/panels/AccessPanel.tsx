@@ -1,4 +1,5 @@
 import React from "react";
+import { ConfirmAction } from "./ConfirmAction";
 import type {
   ConsoleAccessConfig,
   ConsoleAccessEditBase,
@@ -870,6 +871,25 @@ function AccessCheckDrawer({
   );
 }
 
+type AccessChange =
+  | { kind: "disable" }
+  | { kind: "group"; name: string }
+  | { kind: "rule"; rule: ConsoleAccessRule };
+
+function AccessConfirmation({ change, onConfirm, onCancel }: {
+  change: AccessChange;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const title = change.kind === "disable" ? "Disable enforcement" : change.kind === "group" ? "Delete group" : "Delete rule";
+  const description = change.kind === "disable"
+    ? "Access rules will stop limiting what people can see and do in this console. Your rules will be kept."
+    : change.kind === "group"
+      ? `Delete the group "${change.name}" and its membership list? This keeps the individual accounts.`
+      : ruleDeleteConfirmText(change.rule);
+  return <ConfirmAction title={title} description={description} testId="access-confirm" onConfirm={onConfirm} onCancel={onCancel} />;
+}
+
 export function AccessPanel({
   status,
   config,
@@ -910,6 +930,10 @@ export function AccessPanel({
 
   const actions = status?.actions ?? [];
   const [saving, setSaving] = React.useState(false);
+  const [confirmation, setConfirmation] = React.useState<{
+    change: AccessChange;
+    base: ConsoleAccessEditBase;
+  } | null>(null);
   const [saveFailure, setSaveFailure] = React.useState<(ConsoleAccessSaveFailure & { edit: AccessSaveEdit }) | null>(null);
   const [adminsBase, setAdminsBase] = React.useState<ConsoleAccessEditBase | null>(null);
   const [ruleBase, setRuleBase] = React.useState<ConsoleAccessEditBase | null>(null);
@@ -975,6 +999,25 @@ export function AccessPanel({
   // base; owner, revision and capability failures need an explicit review.
   const requiresReview = saveFailure !== null && saveFailure.kind !== "failed" && saveFailure.kind !== "invalid";
   const canEdit = canReview && !requiresReview;
+  // Do not rebase an open confirmation onto a change the operator never
+  // reviewed. A refresh, permission change or new owner closes it.
+  if (confirmation && (!canEdit || editScope !== scope || status?.revision !== confirmation.base.revision
+    || status?.owner_instance !== confirmation.base.owner_instance)) {
+    setConfirmation(null);
+  }
+  function ask(change: AccessChange) {
+    const base = captureBase();
+    if (base && canEdit) setConfirmation({ change, base });
+  }
+  function confirmChange() {
+    if (!confirmation || !canEdit) return;
+    const { change, base } = confirmation;
+    setConfirmation(null);
+    if (change.kind === "disable") void mutate("toggle", base, saved => onSetEnabled(false, saved));
+    else if (change.kind === "group") void mutate("group-delete", base, saved => onDeleteGroup(change.name, saved));
+    else void mutate("rule-delete", base, saved => onDeleteRule(change.rule.id, saved));
+  }
+
   function captureBase(): ConsoleAccessEditBase | null {
     if (!canReview || !config) return null;
     return { owner_instance: status!.owner_instance!, revision: status!.revision!, config: structuredClone(config) };
@@ -1364,7 +1407,7 @@ export function AccessPanel({
               action={canEdit ? (
                 <Button
                   data-testid="access-toggle-enabled"
-                  onClick={() => void mutate("toggle", captureBase(), base => onSetEnabled(!enabled, base))}
+                  onClick={() => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), base => onSetEnabled(true, base))}
                 >
                   {enabled ? "Disable enforcement" : "Enable enforcement"}
                 </Button>
@@ -1483,11 +1526,7 @@ export function AccessPanel({
                           size="sm"
                           variant="danger"
                           data-testid={`access-group-delete:${name}`}
-                          onClick={() => {
-                            if (window.confirm(`Delete group "${name}"?`)) {
-                              void mutate("group-delete", captureBase(), base => onDeleteGroup(name, base));
-                            }
-                          }}
+                          onClick={() => ask({ kind: "group", name })}
                         >
                           Delete
                         </Button>
@@ -1577,11 +1616,7 @@ export function AccessPanel({
                             size="sm"
                             variant="danger"
                             data-testid={`access-rule-delete:${rule.id}`}
-                            onClick={() => {
-                              if (window.confirm(ruleDeleteConfirmText(rule))) {
-                                void mutate("rule-delete", captureBase(), base => onDeleteRule(rule.id, base));
-                              }
-                            }}
+                            onClick={() => ask({ kind: "rule", rule })}
                           >
                             Delete
                           </Button>
@@ -1735,6 +1770,9 @@ export function AccessPanel({
           ) : null}
         </div>
       ) : null}
+      {confirmation && (
+        <AccessConfirmation change={confirmation.change} onConfirm={confirmChange} onCancel={() => setConfirmation(null)} />
+      )}
       <div className="access-panel__workspace">
         <DrawerLayout
           main={tabBody}

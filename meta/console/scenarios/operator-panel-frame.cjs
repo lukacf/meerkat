@@ -158,9 +158,15 @@ async function runToolkitSetupInOperatorPanelFrame() {
   const setupUrl = `${fixture.origin}${button.panel}`;
   try {
     await page.goto(`${fixture.origin}/console`, { waitUntil: "domcontentloaded" });
+    await page.locator(".pane__title").first().click();
+    const search = page.getByTestId("pane-menu-search");
+    await search.fill(button.label);
+    await page.getByTestId(`pane-menu-operator:${button.id}`).waitFor();
+    await search.press("Escape");
     await page.getByTestId(`nav-panel:${button.id}`).click();
     const frameElement = page.getByTestId(`operator-panel:${button.id}`).locator("iframe.console-operator-panel__frame");
     await frameElement.waitFor();
+    assert.equal(await page.getByTestId(`nav-panel:${button.id}`).getAttribute("aria-current"), "true");
     assert.equal(await frameElement.getAttribute("src"), button.panel);
     assert.equal(await frameElement.getAttribute("title"), button.label);
     const panel = page.frameLocator(".console-operator-panel__frame");

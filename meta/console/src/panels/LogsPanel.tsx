@@ -34,7 +34,7 @@ import {
 import { SeverityStrip, severityBins, type TimeRange } from "../../../packages/console-components/src/viz/charts/severity-strip";
 import {
   buildActivityEntries,
-  entryMatches,
+  createEntrySearch,
   entrySentence,
   mergeFrameSources,
   type ActivityEntry,
@@ -53,7 +53,7 @@ import {
   type LogGroup,
   type LogLevel,
 } from "./activity/logs-model";
-import { useVirtualRows } from "./activity/use-virtual-rows";
+import { VirtualRows, type VirtualRowsApi } from "./activity/use-virtual-rows";
 import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 
 export { isLogFrameVisible, logIdentityLabel, sanitizeLogFrameData, summarizeLogFrame } from "./activity/logs-model";
@@ -61,8 +61,8 @@ export { isLogFrameVisible, logIdentityLabel, sanitizeLogFrameData, summarizeLog
 interface LogsPanelProps {
   /** The console's live activity buffer, newest first. */
   frames: ConsoleFrame[];
-  /** The agents' loaded history logs, in any order. */
-  historyFrames?: readonly ConsoleFrame[];
+  /** Only request streaming fragments while inspecting internal events. */
+  historyFrames?: readonly ConsoleFrame[] | ((includeDeltas: boolean) => readonly ConsoleFrame[]);
   /** Resolves identity keys to display names; keys show without their kind
    * prefix when absent. */
   agentDirectory?: AgentDirectory;
@@ -127,22 +127,37 @@ function DetailFacts({ entry, directory }: { entry: ActivityEntry; directory: Ag
   );
 }
 
-export function LogsPanel({
+// Resolve the requested projection outside the expensive panel. When a
+// neighbouring chat streams, its hidden text fragments do not render Logs.
+export function LogsPanel({ historyFrames: source, ...props }: LogsPanelProps) {
+  const [internal, setInternal] = usePanelPreference<"on" | "off">("meta-console-logs-internal", "off", ["on", "off"]);
+  const historyFrames = typeof source === "function" ? source(internal === "on") : source;
+  return <LogEvents {...props} historyFrames={historyFrames} source={source} internal={internal} setInternal={setInternal} />;
+}
+
+const LogEvents = React.memo(function LogEvents({
   frames,
   historyFrames,
+  source,
+  internal,
+  setInternal,
   agentDirectory = EMPTY_AGENT_DIRECTORY,
   agents,
   loadHistory,
   loadedMobs,
   onOpenAgent,
-}: LogsPanelProps): React.JSX.Element {
+}: Omit<LogsPanelProps, "historyFrames"> & {
+  historyFrames?: readonly ConsoleFrame[];
+  source: LogsPanelProps["historyFrames"];
+  internal: "on" | "off";
+  setInternal: (value: "on" | "off") => void;
+}): React.JSX.Element {
   const navigation = useConsoleNavigation();
   // The record of the day: the agents' history joins the live buffer.
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs);
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference<"on" | "off">("meta-console-logs-group", "off", ["on", "off"]);
-  const [internal, setInternal] = usePanelPreference<"on" | "off">("meta-console-logs-internal", "off", ["on", "off"]);
   const [query, setQuery] = React.useState("");
   const [level, setLevel] = React.useState<LevelFilter>("all");
   const [agent, setAgent] = React.useState("");
@@ -153,6 +168,7 @@ export function LogsPanel({
   // Paused keeps the frames shown when the operator paused, so rows stop
   // moving while they read; following live shows every new frame.
   const [paused, setPaused] = React.useState<{ frames: ConsoleFrame[]; history?: readonly ConsoleFrame[] } | null>(null);
+  const apiRef = React.useRef<VirtualRowsApi>(null);
   const streamRef = React.useRef<HTMLDivElement | null>(null);
   const nameOf = React.useCallback((key: string) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
 
@@ -192,11 +208,12 @@ export function LogsPanel({
 
   // Filters before the level: the level chips count within them, and the
   // strip draws them.
-  const scoped = React.useMemo(() => entries.filter((entry) => {
+  const needle = query.trim().toLowerCase();
+  const search = React.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
+  const scoped = React.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
     if (agent && entry.frame.identity !== agent && entry.actor !== agent) return false;
-    if (query && !entryMatches(entry, query, nameOf) && !summarizeLogFrame(entry.frame).toLowerCase().includes(query.trim().toLowerCase())) return false;
-    return true;
-  }), [entries, agent, query, nameOf]);
+    return !needle || search(entry, needle);
+  }), [entries, agent, needle, search]);
   const inRange = React.useMemo(
     () => (range ? scoped.filter((entry) => entry.atMs >= range.start && entry.atMs <= range.end) : scoped),
     [scoped, range],
@@ -207,6 +224,7 @@ export function LogsPanel({
     [inRange, level],
   );
   const totals = React.useMemo(() => levelCounts(entries), [entries]);
+  const stripCounts = React.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
   const bins = React.useMemo(() => (loaded
     ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level)
       .map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded.start, loaded.end, STRIP_BINS)
@@ -229,15 +247,12 @@ export function LogsPanel({
   }, [rows, grouped, openGroups]);
 
   const rowHeight = ROW_HEIGHT[density];
-  const virtual = useVirtualRows({
-    count: items.length,
-    keyAt: (index) => items[index].key,
-    estimate: (index) => {
-      const item = items[index];
-      return item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight;
-    },
-    scrollRef: streamRef,
-  });
+  const estimate = React.useCallback((item: ListItem) =>
+    item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
+
+  React.useLayoutEffect(() => {
+    if (streamRef.current) streamRef.current.scrollTop = 0;
+  }, [needle, agent, level, range, grouped, internal]);
 
   React.useEffect(() => {
     if (!target) return undefined;
@@ -273,7 +288,7 @@ export function LogsPanel({
     });
     if (position < 0) return;
     setTarget(items[position].key);
-    virtual.scrollToIndex(position, "center");
+    apiRef.current?.scrollToIndex(position, "center");
   };
   const clearFilters = () => {
     setQuery("");
@@ -333,7 +348,6 @@ export function LogsPanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
         className={[
           "logline",
           `logline--${rowLevel}`,
@@ -412,7 +426,6 @@ export function LogsPanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
         className={["logs__group", `logs__group--${group.level}`, open ? "is-open" : "", target === item.key ? "is-target" : ""].filter(Boolean).join(" ")}
         data-testid={`logs-group:${group.interactionId ?? group.key}`}
       >
@@ -463,7 +476,11 @@ export function LogsPanel({
             size="sm"
             className="logs__follow"
             aria-pressed={follow}
-            onClick={() => setPaused((current) => (current ? null : { frames, history: historyFrames }))}
+            onClick={() => {
+              // Capture both views so showing internal events while paused
+              // never pulls in anything that happened after the pause.
+              setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
+            }}
             data-testid="logs-follow"
           >
             <StatusMark tone={follow ? "live" : "neutral"} />
@@ -482,7 +499,7 @@ export function LogsPanel({
             range={range}
             onRange={setRange}
             onBinActivate={(index) => showBin(index)}
-            label={`${plural(scoped.length, "event")} over ${formatTimeRange(loaded)}, ${plural(levelCounts(scoped).warn, "warning")}, ${plural(levelCounts(scoped).error, "error")}. Drag to pick a time range.`}
+            label={`${plural(scoped.length, "event")} over ${formatTimeRange(loaded)}, ${plural(stripCounts.warn, "warning")}, ${plural(stripCounts.error, "error")}. Drag to pick a time range.`}
             testIdPrefix="logs"
           />
         </div>
@@ -499,7 +516,6 @@ export function LogsPanel({
         ]}
         modified={filtered}
         onClear={clearFilters}
-        clearLabel="Clear filters"
       >
         {range ? (
           <span className="logs__range" data-testid="logs-range">
@@ -522,20 +538,26 @@ export function LogsPanel({
         />
       </FilterBar>
       <div className="logs__body">
-        <div className="logs__stream" ref={streamRef} role="list" aria-label="Events, newest first">
+        <div className="logs__stream" ref={streamRef}>
           {follow ? null : (
             <NewItemsPill count={newWhilePaused} onClick={() => setPaused(null)} testId="logs-new" />
           )}
           {items.length > 0 ? (
-            <>
-              <div className="logs__pad" style={{ height: virtual.padTop }} aria-hidden="true" />
-              {items.slice(virtual.start, virtual.end).map((item) => (
-                <div role="listitem" key={item.key} className="logs__item">
-                  {item.kind === "row" ? renderRow(item) : renderGroup(item)}
-                </div>
-              ))}
-              <div className="logs__pad" style={{ height: virtual.padBottom }} aria-hidden="true" />
-            </>
+            <div className="logs__list" role="list" aria-label="Events, newest first">
+              <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef}>
+                {({ start, end, padTop, padBottom, measureRef }) => (
+                  <>
+                    <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />
+                    {items.slice(start, end).map((item, index) => (
+                      <div role="listitem" key={item.key} ref={measureRef(item.key)} className="logs__item" aria-posinset={start + index + 1} aria-setsize={items.length}>
+                        {item.kind === "row" ? renderRow(item) : renderGroup(item)}
+                      </div>
+                    ))}
+                    <div className="logs__pad" style={{ height: padBottom }} aria-hidden="true" />
+                  </>
+                )}
+              </VirtualRows>
+            </div>
           ) : filtered ? (
             <EmptyState
               kind="filtered"
@@ -555,4 +577,4 @@ export function LogsPanel({
       </div>
     </PanelShell>
   );
-}
+});

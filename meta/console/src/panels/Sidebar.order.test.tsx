@@ -35,6 +35,29 @@ const NESTED_CONTROLS = [
 ].join(", ");
 
 describe("Roster manual order", () => {
+  it("navigates the roster without reordering and accepts a unique search result", () => {
+    const onSelect = vi.fn();
+    const view = render(<Sidebar {...props} onSelect={onSelect} />);
+    const search = view.getByTestId("sidebar-search");
+    const agentButton = (id: string) => view.getByTestId("sidebar-agent:" + id);
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(agentButton("a"));
+    fireEvent.keyDown(agentButton("a"), { key: "End" });
+    expect(document.activeElement).toBe(agentButton("c"));
+    fireEvent.keyDown(agentButton("c"), { key: "ArrowUp" });
+    expect(document.activeElement).toBe(agentButton("b"));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+    search.focus();
+    fireEvent.change(search, { target: { value: "bravo" } });
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onSelect.mock.calls[0]?.[0].member_id).toBe("b");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
   it("moves the focused agent with Alt+ArrowDown, names it in the announcement and keeps focus", async () => {
     const view = render(<Sidebar {...props} />);
     const alpha = view.getByTestId("sidebar-agent:a");

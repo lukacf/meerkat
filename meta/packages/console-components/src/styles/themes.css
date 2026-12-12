@@ -252,3 +252,34 @@
   --_cc-member-surface-default:      oklch(0.96 0.02 250);
   --_cc-surface-overlay-default:     var(--_cc-surface-raised);
 }
+
+/* SVG paint and colors read by the charts can bypass the browser's forced
+   palette. Derive those paints from the same system colors as the UI. */
+@media (forced-colors: active) {
+  .cc-theme-scope {
+    --_cc-foreground: CanvasText;
+    --_cc-foreground-strong: CanvasText;
+    --_cc-foreground-muted: CanvasText;
+    --_cc-foreground-subtle: CanvasText;
+    --_cc-foreground-meta: CanvasText;
+    --_cc-viz-plate: Canvas;
+    --_cc-border-soft: CanvasText;
+    --_cc-border-strong: CanvasText;
+    --_cc-link: LinkText;
+    --_cc-viz-live: LinkText;
+    --_cc-member-accent-soft: Canvas;
+    --_cc-focus-ring: Highlight;
+    --_cc-viz-mid: CanvasText;
+    --_cc-viz-edge: CanvasText;
+    --_cc-positive: CanvasText;
+    --_cc-negative: LinkText;
+    --_cc-warning: LinkText;
+  }
+  .cc-theme-scope svg {
+    --_cc-surface-card: Canvas;
+    --_cc-surface-soft: Canvas;
+    --_cc-surface-canvas: Canvas;
+    --_cc-surface-raised: Canvas;
+    --_cc-member-accent: LinkText;
+  }
+}

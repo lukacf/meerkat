@@ -203,7 +203,9 @@ export function useConversationScrollController(options: ConversationScrollContr
   const applyLayout = useCallback(() => {
     const viewport = optionsRef.current.viewportRef.current;
     const session = sessionRef.current;
-    if (!viewport || !session) return;
+    // A compact split or a hidden host has no measurable rows. Wait for
+    // the next nonzero resize instead of overwriting its reading position.
+    if (!viewport || !session || !viewport.clientHeight) return;
     // Row geometry forces layout and reads every mounted row. Following the
     // live edge needs none of it, and this runs on every commit, so measure
     // only on the paths that use rows.
@@ -336,7 +338,9 @@ export function useConversationScrollController(options: ConversationScrollContr
     applyLayout();
   }, [applyLayout]);
 
-  const jumpToRow = useCallback((rowId: string): boolean => {
+  // A match deep inside a tall message can request a negative row offset.
+  // Keep it in the anchor so a resize or another token preserves that spot.
+  const jumpToRow = useCallback((rowId: string, offset = CONVERSATION_ANCHOR_OFFSET_PX): boolean => {
     const viewport = optionsRef.current.viewportRef.current;
     const session = sessionRef.current;
     if (!viewport || !session) return false;
@@ -345,7 +349,7 @@ export function useConversationScrollController(options: ConversationScrollContr
     session.requestedAnchor = null;
     cancelReveal(session);
     session.missingAnchor = false;
-    session.anchor = { rowId, offset: CONVERSATION_ANCHOR_OFFSET_PX, neighbors: [] };
+    session.anchor = { rowId, offset, neighbors: [] };
     applyLayout();
     // No smooth scrolling: a rail jump is exact, including under reduced motion.
     return rowGeometryOf(viewport, [rowId]).length > 0;
@@ -397,7 +401,7 @@ export function useConversationScrollController(options: ConversationScrollContr
     viewport.style.scrollSnapType = "none";
     const onScroll = () => {
       const session = sessionRef.current;
-      if (!session) return;
+      if (!session || !viewport.clientHeight) return;
       const observed = viewport.scrollTop;
       const previous = session.lastScrollTop;
       session.lastScrollTop = observed;

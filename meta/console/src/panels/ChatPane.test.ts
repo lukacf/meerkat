@@ -237,6 +237,37 @@ test("chat pane groups messages into user-addressable scroll turns", () => {
   });
 });
 
+test("incremental chat turns match full grouping through appends, rewrites, prepends and truncation", () => {
+  const row = (id: string, role: "user" | "assistant", text = id) =>
+    message({ id, role, createdAt: "2026-05-20T06:43:02.000Z", text });
+  const first = [row("start", "assistant"), row("q1", "user"), row("a1", "assistant")];
+  const second = [row("q2", "user"), row("a2", "assistant")];
+  const third = [row("q3", "user"), row("a3", "assistant")];
+  const all = [...first, ...second, ...third];
+  let state = __chatPaneTest.extendChatMessages(null, all);
+  const old = state.turns;
+  const streamed = [...all.slice(0, -1), row("a3", "assistant", "new answer")];
+  for (const entries of [
+    streamed,
+    [...all, row("more", "assistant")],
+    all.slice(0, -1),
+    [...first, ...second, row("continued", "assistant")],
+    [...first, ...third],
+    [row("earlier", "user"), ...all],
+    all.slice(1),
+    first,
+    [],
+    all,
+  ]) {
+    state = __chatPaneTest.extendChatMessages(state, entries);
+    assert.deepEqual(state.turns, __chatPaneTest.buildChatTurns(__chatPaneTest.buildChatMessages(entries)));
+    if (entries === streamed) {
+      assert.equal(state.turns[1], old[1], "completed turns retain their reference during a streamed update");
+    }
+  }
+  assert.deepEqual(old, state.turns, "the previous turn objects were not mutated");
+});
+
 test("chat pane renders turn rail markers when multiple turns are present", () => {
   const html = renderChat({
     entries: [
@@ -480,6 +511,7 @@ test("side_chat_header_names_its_audience", () => {
 });
 
 function renderChat(args: {
+  readOnly?: boolean;
   entries: ConversationTimelineEntry[];
   phase: "waiting" | "tool-executing" | "generating" | null;
   isLoadingHistory?: boolean;
@@ -507,7 +539,7 @@ function renderChat(args: {
       isLoadingHistory: args.isLoadingHistory ?? false,
       draft: "",
       sending: false,
-      readOnly: false,
+      readOnly: args.readOnly ?? false,
       staged: [],
       onDraftChange: () => undefined,
       onStagedChange: () => undefined,
@@ -660,6 +692,12 @@ test("chat pane shows a loading indicator while an empty session history is fetc
   const empty = renderChat({ entries: [], phase: null, isLoadingHistory: false });
   assert.match(empty, /No messages yet/);
   assert.doesNotMatch(empty, /Loading conversation/);
+  assert.match(empty, /Send a message to Agent/);
+  assert.doesNotMatch(empty, /role="feed"/);
+  const locked = renderChat({ entries: [], phase: null, readOnly: true });
+  assert.match(locked, /No messages yet/);
+  assert.doesNotMatch(locked, /Send a message to Agent/);
+  assert.doesNotMatch(renderChat({ entries: [], phase: "generating" }), /No messages yet/);
 });
 
 // ── WorkGraph inline card ───────────────────────────────────────────────────
@@ -823,6 +861,12 @@ test("windowTurnRail respects tiny panes but never drops below the floor", () =>
   const tiny = windowTurnRail(200, 40); // 4 slots by height -> floor of 6 applies
   assert.ok(200 - tiny.start >= 5, "at least five recent turns stay railed");
   assert.ok(200 - tiny.start <= 6, "tiny panes stay tightly bounded");
+});
+
+test("windowTurnRail fits separate touch targets even beside the onscreen keyboard", () => {
+  assert.deepEqual(windowTurnRail(30, 104, true), { start: 27, overflow: 27 });
+  assert.deepEqual(windowTurnRail(30, 52, true), { start: 29, overflow: 29 });
+  assert.deepEqual(windowTurnRail(4, 104, true), { start: 0, overflow: 0 });
 });
 
 test("windowTurnRail treats an unmeasured band as the hard ceiling", () => {

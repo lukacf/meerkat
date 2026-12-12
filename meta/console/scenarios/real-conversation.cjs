@@ -1055,11 +1055,11 @@ async function layoutMutations(host) {
     }, `${host} delayed blob load`));
 
     // Expanding a genuine completed tool above the reader cannot move the anchor.
-    const closedHeader = viewport.locator('[data-testid^="workgraph-item:"][aria-expanded="false"], .cc-tool-call__header[role="button"][aria-expanded="false"]').first();
+    const closedHeader = viewport.locator('[data-testid^="workgraph-item:"][aria-expanded="false"], button.cc-tool-call__header[aria-expanded="false"]').first();
     assert(await closedHeader.count(), "real completed WorkGraph tool has a disclosure");
     const toolHeaderId = await closedHeader.getAttribute("data-testid");
-    const headerIndex = toolHeaderId ? -1 : await closedHeader.evaluate(node => [...node.closest('[aria-label="Conversation transcript"]').querySelectorAll('.cc-tool-call__header[role="button"]')].indexOf(node));
-    const toolHeader = toolHeaderId ? viewport.getByTestId(toolHeaderId) : viewport.locator('.cc-tool-call__header[role="button"]').nth(headerIndex);
+    const headerIndex = toolHeaderId ? -1 : await closedHeader.evaluate(node => [...node.closest('[aria-label="Conversation transcript"]').querySelectorAll('button.cc-tool-call__header')].indexOf(node));
+    const toolHeader = toolHeaderId ? viewport.getByTestId(toolHeaderId) : viewport.locator('button.cc-tool-call__header').nth(headerIndex);
     const toolTitle = await toolHeader.innerText();
     result.checks.push(await measureAnchor(viewport, anchor, async () => {
       // Activate the disclosure without Playwright scrolling the earlier control into view.

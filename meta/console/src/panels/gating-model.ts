@@ -129,6 +129,32 @@ export function riskMix(rows: readonly AuditRow[]): Record<RiskTier, number> & {
   return mix;
 }
 
+interface InboxTime {
+  createdAtMs?: number;
+  deadlineAtMs?: number;
+}
+
+/** All items counted by the Pending tab contribute to Waiting and Next
+ * deadline. Scan once instead of sorting another copy of the queue. */
+export function inboxTiming(
+  approvals: readonly PendingApproval[],
+  questions: readonly (InboxTime & { title?: string })[],
+  alerts: readonly InboxTime[],
+): { oldest: number | null; next: { deadlineAtMs: number; action: string } | null } {
+  let oldest: number | null = null;
+  let next: { deadlineAtMs: number; action: string } | null = null;
+  function consider({ createdAtMs, deadlineAtMs }: InboxTime, action: string) {
+    if (createdAtMs !== undefined && (oldest === null || createdAtMs < oldest)) oldest = createdAtMs;
+    if (deadlineAtMs !== undefined && (next === null || deadlineAtMs < next.deadlineAtMs)) {
+      next = { deadlineAtMs, action };
+    }
+  }
+  for (const approval of approvals) consider(approval, approval.action);
+  for (const question of questions) consider(question, question.title || "Question set");
+  for (const alert of alerts) consider(alert, "Agent alert");
+  return { oldest, next };
+}
+
 export interface DayGroup<T> {
   key: string;
   label: string;

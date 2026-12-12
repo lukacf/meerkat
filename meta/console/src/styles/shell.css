@@ -4,122 +4,123 @@
 /* ── Shell ──────────────────────────────────────────────────── */
 
 .meta-shell {
-  display: flex; flex-direction: column;
+  display: flex;
+  flex-direction: column;
   height: 100%;
+  min-width: 0;
   background: var(--bg);
   overflow: hidden;
+  container: meta-console / inline-size;
 }
 
+.shell__skip {
+  position: absolute;
+  z-index: 100;
+  top: 6px;
+  left: 8px;
+  padding: 6px 12px;
+  border-radius: var(--_cc-radius-sm);
+  background: var(--_cc-surface-card);
+  color: var(--_cc-foreground);
+  outline: 2px solid var(--_cc-focus-ring);
+}
+.shell__skip:not(:focus) { clip-path: inset(50%); pointer-events: none; }
+.main:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+
 .shell {
+  --side-track: var(--cc-workbench-sidebar-width, 260px);
+  --signals-track: var(--cc-workbench-activity-width, 300px);
+  --side-divider: 1px;
+  --signals-divider: 1px;
   flex: 1;
   min-height: 0;
   min-width: 0;
   display: grid;
-  grid-template-columns:
-    var(--cc-workbench-sidebar-width, 260px)
-    1px
-    minmax(0, 1fr)
-    1px
-    var(--cc-workbench-activity-width, 300px);
+  grid-template-columns: var(--side-track) var(--side-divider) minmax(0, 1fr) var(--signals-divider) var(--signals-track);
   grid-template-areas: "sidebar rs main ra rail";
   background: var(--bg);
   position: relative;
   overflow: hidden;
+  isolation: isolate;
 }
 
-/* Collapsed sidebars: shrink the column to a thin rail and hide the
-   adjacent resizer. The sidebar/rail components render only their
-   expand chevron when `data-collapsed="true"`. */
 .shell[data-sidebar-collapsed="true"] {
-  grid-template-columns:
-    var(--cc-workbench-collapsed-rail-width, 28px)
-    0
-    minmax(0, 1fr)
-    1px
-    var(--cc-workbench-activity-width, 300px);
+  --side-track: var(--cc-workbench-collapsed-rail-width, 28px);
+  --side-divider: 0px;
 }
 .shell[data-rail-collapsed="true"] {
-  grid-template-columns:
-    var(--cc-workbench-sidebar-width, 260px)
-    1px
-    minmax(0, 1fr)
-    0
-    var(--cc-workbench-collapsed-rail-width, 28px);
+  --signals-track: var(--cc-workbench-collapsed-rail-width, 28px);
+  --signals-divider: 0px;
 }
-.shell[data-sidebar-collapsed="true"][data-rail-collapsed="true"] {
-  grid-template-columns:
-    var(--cc-workbench-collapsed-rail-width, 28px)
-    0
-    minmax(0, 1fr)
-    0
-    var(--cc-workbench-collapsed-rail-width, 28px);
+.shell[data-rail-visible="false"], .shell:not([data-layout="desktop"]) {
+  --signals-track: 0px;
+  --signals-divider: 0px;
 }
-.shell[data-sidebar-collapsed="true"] .pane-resizer:not(.pane-resizer--activity) { display: none; }
-.shell[data-rail-collapsed="true"] .pane-resizer--activity { display: none; }
+.shell[data-layout="phone"] {
+  --side-track: 0px;
+  --side-divider: 0px;
+}
+
+/* Release the tracks during layout, before ResizeObserver delivers the
+   new mode. Otherwise a wide split can disappear for a frame when the
+   signals rail becomes a drawer, and each pane reflows three times. */
+@container meta-console (width < 1100px) {
+  .shell[data-layout="desktop"] { --signals-track: 0px; --signals-divider: 0px; }
+}
+@container meta-console (width < 560px) {
+  .shell:not([data-layout="phone"]) { --side-track: 0px; --side-divider: 0px; }
+}
 
 .shell > .sidebar { grid-area: sidebar; }
-.shell > .main { grid-area: main; }
+/* Prevent sticky headers and composers in the work area from painting over
+   the scrim or a side drawer, even when they have their own z-index. */
+.shell > .main { grid-area: main; isolation: isolate; }
 .shell > .rail { grid-area: rail; }
-.shell > .pane-resizer {
-  position: relative;
-  left: auto;
-  top: auto;
-  bottom: auto;
-  transform: none;
-  width: 1px;
-  grid-area: rs;
-  background: var(--line);
-  z-index: 5;
+.shell__sizes { display: contents; }
+.shell__sizes:empty, .shell[data-drawer] .shell__sizes { display: none; }
+.shell__sizes > .pane-resizer { grid-area: rs; }
+.shell__sizes > .pane-resizer--activity { grid-area: ra; }
+.shell__expand {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
 }
-.shell > .pane-resizer--activity { grid-area: ra; right: auto; }
-.shell > .pane-resizer::before {
-  background: var(--accent);
-  width: 3px;
-  left: -1px;
-}
+.shell__expand:hover { background: var(--bg-elev-2); }
+.shell__expand:is(:hover, :focus-visible) i { background: var(--accent); opacity: 1; }
+.shell__expand:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
-/* Main area inside the shell */
 .main {
-  display: flex; flex-direction: column;
-  min-width: 0; min-height: 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   background: var(--bg);
   overflow: hidden;
 }
-.main > * { flex: 1; min-height: 0; }
+.main > .mkdock { flex: 1; min-height: 0; }
 
-@media (max-width: 700px) {
-  .cc-theme-scope {
-    --cc-workbench-sidebar-width: min(220px, 42vw);
-    --cc-workbench-activity-width: 0px;
-  }
-
-  .shell,
-  .shell[data-sidebar-collapsed="true"],
-  .shell[data-rail-collapsed="true"],
-  .shell[data-sidebar-collapsed="true"][data-rail-collapsed="true"] {
-    grid-template-columns:
-      var(--cc-workbench-sidebar-width, 180px)
-      1px
-      minmax(0, 1fr)
-      0
-      0;
-  }
-
-  .shell[data-sidebar-collapsed="true"],
-  .shell[data-sidebar-collapsed="true"][data-rail-collapsed="true"] {
-    grid-template-columns:
-      var(--cc-workbench-collapsed-rail-width, 28px)
-      0
-      minmax(0, 1fr)
-      0
-      0;
-  }
-
-  .shell > .rail,
-  .shell > .pane-resizer--activity {
-    display: none;
-  }
+.shell__backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: color-mix(in oklch, black 28%, transparent);
 }
+.shell[data-layout="phone"] > .sidebar--collapsed,
+.shell:not([data-layout="desktop"]) > .rail--collapsed { display: none; }
+.shell[data-drawer="sidebar"] > .sidebar,
+.shell[data-drawer="rail"] > .rail {
+  grid-area: auto;
+  position: absolute;
+  inset-block: 0;
+  z-index: 21;
+  width: min(328px, 100% - 44px);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 14%);
+  outline: none;
+}
+.shell[data-drawer="sidebar"] > .sidebar { left: 0; }
+.shell[data-drawer="rail"] > .rail { right: 0; }
 
 /* ── Workbench tune-ups ───────────────────────────────────────── */
 
@@ -139,30 +140,25 @@
 /* ── Pane resizer ────────────────────────────────────────────── */
 
 .pane-resizer {
-  position: absolute;
-  top: 0; bottom: 0;
-  left: var(--cc-workbench-sidebar-width, 260px);
-  width: 14px; z-index: 50;
+  position: relative;
+  justify-self: center;
+  width: 11px;
+  z-index: 5;
   cursor: col-resize;
-  transform: translateX(-50%);
   touch-action: none;
-  background: transparent;
 }
 .pane-resizer::before {
   content: "";
   position: absolute;
-  top: 0; bottom: 0; left: 50%;
-  width: 1px;
-  opacity: 0;
-  background: var(--line-strong);
-  transition: opacity 120ms ease;
+  inset: 0 5px;
+  background: var(--line);
 }
-.pane-resizer--activity {
-  left: auto;
-  right: var(--cc-workbench-activity-width, 300px);
+.pane-resizer:is(:hover, :active, :focus-visible)::before {
+  inset-inline: 4px;
+  background: var(--accent);
 }
-.pane-resizer:hover::before,
-[data-cc-resizing="true"] .pane-resizer::before { opacity: 1; }
+.pane-resizer:focus-visible { outline: none; }
+.pane-resizer:focus-visible::before { background: var(--focus-ring); }
 
 /* ── Fallback / legacy console-panel style ──────────────────── */
 
@@ -176,39 +172,34 @@
   color: var(--ink);
 }
 
-/* === Recoverable action errors (e.g. access-denied send) === */
-.meta-action-error {
+/* One scroll area leaves the top bar and workspace within reach even if
+   a custom panel fails while the gateway also reports an action error. */
+.meta-notices {
+  flex: none;
+  max-height: 28%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.meta-update-notice, .meta-action-error {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 8px 14px;
+  padding: 6px 12px;
   background: var(--bg-elev-1);
-  color: var(--crit-ink);
   border-bottom: 1px solid var(--line);
   font-size: 12px;
-}
-.meta-action-error button {
-  background: none;
-  border: none;
-  color: inherit;
-  cursor: pointer;
-  font-size: 14px;
-  line-height: 1;
-  padding: 2px 6px;
-}
-
-/* === The gateway serves another console bundle than this page runs === */
-.meta-update-notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 14px;
-  background: var(--bg-elev-1);
   color: var(--ink);
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
+}
+.meta-action-error { color: var(--crit-ink); }
+.meta-action-error > button, .meta-update-notice > button {
+  position: sticky;
+  top: 6px;
+  align-self: flex-start;
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
 }
 
 /* === The gateways the host lists, and which one this page shows ===
@@ -270,24 +261,69 @@
 }
 
 /* === One sign-in state: the login ended, or this browser signed out === */
-.console-sign-in {
+.console-start, .console-sign-in {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 12px;
-  min-height: 100%;
+  height: 100%;
+  overflow: auto;
+  justify-content: safe center;
   padding: 32px;
   text-align: center;
   background: var(--_cc-surface-canvas);
   color: var(--_cc-foreground);
   font-family: var(--_cc-font-display);
 }
+/* Before the app bundle arrives there is no user scope yet. Provide a
+   retry link even if that download fails. */
+@media (prefers-color-scheme: dark) {
+  .console-start--initial { background: inherit; color: inherit; }
+}
+/* Only offer Reload if the script is slow or did not arrive. */
+@media (scripting: enabled) {
+  .console-start--initial .cc-btn { animation: console-retry 0s 2s backwards; }
+}
+@keyframes console-retry { from { visibility: hidden; } }
+@media (scripting: none) {
+  .console-start--initial [role="status"] { display: none; }
+}
+.console-start__loading { display: flex; align-items: center; gap: 10px; }
+.console-start > *, .console-sign-in > * { max-width: 100%; overflow-wrap: anywhere; flex: none; }
 .console-sign-in__title { margin: 0; font-size: 18px; font-weight: 600; }
 .console-sign-in__text { margin: 0; max-width: 32rem; color: var(--_cc-foreground-muted); }
-.console-sign-in__actions { display: flex; gap: 8px; }
-
+.console-sign-in__actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.console-start__details {
+  max-width: min(100%, 32rem);
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+}
+.console-start__details summary { cursor: pointer; }
+.console-start__details p { margin: 8px 0 0; }
 
 .runtime-scoped-panel { display:flex; flex-direction:column; height:100%; min-height:0; }
 .runtime-scoped-panel > :last-child { flex:1; min-height:0; }
 .runtime-panel-control .cc-select__control { max-width: 220px; }
+
+/* Confirming a destructive change should not depend on the size of the
+   current pane, or inherit the browser's unthemed prompt. */
+.console-confirm {
+  position: fixed;
+  inset: 0;
+  width: min(390px, 100vw - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 18px 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--_cc-foreground);
+  background: var(--_cc-surface-card);
+  border: 1px solid var(--_cc-border-strong);
+  border-radius: var(--_cc-radius-md);
+  box-shadow: var(--_cc-shadow-lg);
+  font-family: var(--_cc-font-display);
+}
+.console-confirm::backdrop { background: rgb(0 0 0 / 28%); }
+.console-confirm h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; }
+.console-confirm p { margin: 8px 0 18px; font-size: 13px; line-height: 1.5; color: var(--_cc-foreground-muted); overflow-wrap: anywhere; }
+.console-confirm .cc-btn-row { justify-content: flex-end; flex-wrap: wrap; }

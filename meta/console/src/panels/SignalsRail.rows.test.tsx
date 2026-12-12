@@ -78,6 +78,33 @@ describe("Signals rail rows", () => {
 });
 
 describe("Signals lead somewhere", () => {
+  it("only offers actions that have a destination and returns from empty filters", () => {
+    const view = render(<SignalsRail frames={frames} collapsed={false} />);
+    const memory = view.getByTestId("signal:single:mem-quarantine");
+    expect(within(memory).queryByRole("button", { name: /Memory write quarantined/ })).toBeNull();
+    const list = view.container.querySelector<HTMLElement>(".rail__list")!;
+    list.scrollTop = 320;
+    fireEvent.scroll(list);
+    fireEvent.click(view.getByRole("button", { name: "Back to latest" }));
+    expect(list.scrollTop).toBe(0);
+    expect(list.contains(document.activeElement)).toBe(true);
+    list.scrollTop = 220;
+    fireEvent.click(view.getByTestId("signals-filter:critical"));
+    expect(list.scrollTop).toBe(0);
+    fireEvent.click(view.getByRole("button", { name: "Show all signals" }));
+    expect(view.getByTestId("signal:interaction:turn-1")).toBeTruthy();
+  });
+
+  it("a memory link does not turn unrelated events into empty buttons", () => {
+    const onOpenMemory = vi.fn();
+    const view = render(<SignalsRail frames={frames} collapsed={false} onOpenMemory={onOpenMemory} />);
+    fireEvent.click(view.getByRole("button", { name: /Turn activity/ }));
+    expect(view.container.querySelectorAll("button.signal__event").length).toBe(0);
+    fireEvent.click(view.getByTestId("signal-memory-pivot"));
+    expect(onOpenMemory).toHaveBeenCalledTimes(1);
+    expect(onOpenMemory.mock.calls[0][0].id).toBe("mem-quarantine");
+  });
+
   it("draws the 15-minute pulse and offers Review on an approval waiting for a decision", () => {
     const onOpenApproval = vi.fn();
     const approvals = [{ pendingId: "pending-1", action: "Refund 1,240 EUR on order 77310", actorId: "billing", status: "pending", createdAtMs: now - 60_000, deadlineAtMs: now + 3_600_000 }];

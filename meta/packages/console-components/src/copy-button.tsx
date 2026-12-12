@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 
-import { CopyGlyph } from "./copy-glyph";
+import { CopyGlyph, type CopyGlyphState } from "./copy-glyph";
 import { copyTextToClipboard, type IconRenderer } from "./shared";
 
 type CopyButtonProps = {
-  text: string;
+  /** A large block such as a tool transcript can be assembled on demand. */
+  text: string | (() => string);
   label: string;
   copiedLabel?: string;
+  failedLabel?: string;
   className?: string;
   Icon?: IconRenderer | null;
 };
@@ -15,17 +17,21 @@ export function CopyButton({
   text,
   label,
   copiedLabel = "Copied",
+  failedLabel = "Copy failed. Try again",
   className,
   Icon,
 }: CopyButtonProps) {
-  const [copied, setCopied] = useState(false);
+  const [outcome, setOutcome] = useState<CopyGlyphState>("idle");
+  const latest = useRef(0);
+  const copied = outcome === "copied";
+  const failed = outcome === "failed";
+  const title = failed ? failedLabel : copied ? copiedLabel : label;
   const resetTimerRef = useRef<number | null>(null);
-  const disabled = !text.trim();
+  const disabled = typeof text === "string" && !text.trim();
 
   useEffect(() => () => {
-    if (resetTimerRef.current != null) {
-      window.clearTimeout(resetTimerRef.current);
-    }
+    latest.current += 1;
+    if (resetTimerRef.current != null) window.clearTimeout(resetTimerRef.current);
   }, []);
 
   async function handleClick() {
@@ -33,17 +39,21 @@ export function CopyButton({
       return;
     }
 
-    const wasCopied = await copyTextToClipboard(text);
-    if (!wasCopied) {
-      return;
+    const attempt = ++latest.current;
+    let wasCopied = false;
+    try {
+      const value = typeof text === "function" ? text() : text;
+      wasCopied = Boolean(value) && await copyTextToClipboard(value);
+    } catch {
+      // A host may refuse clipboard access or fail to produce the text.
     }
-
-    setCopied(true);
+    if (attempt !== latest.current) return;
+    setOutcome(wasCopied ? "copied" : "failed");
     if (resetTimerRef.current != null) {
       window.clearTimeout(resetTimerRef.current);
     }
     resetTimerRef.current = window.setTimeout(() => {
-      setCopied(false);
+      setOutcome("idle");
       resetTimerRef.current = null;
     }, 1600);
   }
@@ -52,15 +62,17 @@ export function CopyButton({
     <button
       className={className ? `cc-copy-btn ${className}` : "cc-copy-btn"}
       type="button"
-      aria-label={copied ? copiedLabel : label}
-      title={copied ? copiedLabel : label}
+      aria-label={title}
+      title={title}
+      data-copy-outcome={outcome === "idle" ? undefined : outcome}
+      data-copy-failed={failed ? "true" : undefined}
       data-copied={copied ? "true" : undefined}
       disabled={disabled}
       onClick={() => {
         void handleClick();
       }}
     >
-      {Icon ? <Icon name={copied ? "i-check" : "i-copy"} /> : <CopyGlyph state={copied ? "copied" : "idle"} />}
+      {Icon && !failed ? <Icon name={copied ? "i-check" : "i-copy"} /> : <CopyGlyph state={outcome} />}
     </button>
   );
 }

@@ -144,6 +144,7 @@
    ══════════════════════════════════════════════════════════════ */
 
 .sidebar {
+  container: cc-sidebar / inline-size;
   background: var(--_cc-surface-soft);
   border-right: 1px solid var(--_cc-border-soft);
   overflow: hidden;
@@ -222,10 +223,7 @@
 .sidebar__view-trigger { flex: none; margin-top: -2px; }
 .sidebar__view-trigger .cc-btn__badge { box-shadow: 0 0 0 1.5px var(--_cc-surface-soft); }
 
-/* Collapsed sidebar - content is fully replaced by a thin vertical
-   "grip" bar centered in the rail. The actual collapse toggle lives
-   in the topbar; this is just a visual signal that the column has
-   content waiting behind it. */
+/* Collapsed navigation can be reopened along its entire edge. */
 .sidebar--collapsed {
   padding: 0;
   overflow: hidden;
@@ -478,7 +476,9 @@
   left: 0;
   right: 0;
   overflow: hidden;
-  will-change: transform;
+  /* The list scrolls as a unit. Isolate row updates without asking the
+     browser to composite every visible and overscanned row separately. */
+  contain: layout paint;
 }
 
 .sidebar__virtual-row--section {
@@ -694,7 +694,7 @@
    the button's left padding. */
 .agent-row {
   display: grid;
-  grid-template-columns: 14px 1fr auto auto;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
   column-gap: 9px;
   align-items: center;
   position: relative;
@@ -796,7 +796,7 @@
 }
 .agent__detail-kind { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent__detail-separator { flex: none; white-space: pre; }
-.agent__detail-status { flex: none; }
+.agent__detail-status { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
 /* Manual order: a grip on hover or focus, and a line where the row lands. */
 /* The 6-dot grip (A5): two columns of three dots in the row's left gutter,
    on a 12 x 24 hit area. */
@@ -937,6 +937,7 @@
   transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background 120ms ease;
 }
 .agent-row:hover .agent__pin,
+.agent__pin[data-active="true"],
 .agent__pin:focus-visible {
   opacity: 1;
 }
@@ -1075,3 +1076,42 @@
 .sidebar .cc-approval-attention:is([data-state="stale"], [data-state="unavailable"]) .cc-approval-attention__count {
   color: var(--_cc-warning-ink);
 }
+
+/* Long lists of host views and short windows must leave a reachable roster. */
+.sidebar:not(.sidebar--collapsed) { overflow-y: auto; overscroll-behavior: contain; }
+.sidebar__navlist {
+  max-height: min(45dvh, 480px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  /* Local covers move away at either edge to reveal a scroll cue, even
+     with an overlay scrollbar. No scroll listeners or extra layout. */
+  background:
+    linear-gradient(var(--_cc-surface-soft) 40%, transparent) top / 100% 20px local no-repeat,
+    linear-gradient(to top, var(--_cc-surface-soft) 40%, transparent) bottom / 100% 20px local no-repeat,
+    linear-gradient(var(--_cc-border-soft), transparent) top / 100% 8px scroll no-repeat,
+    linear-gradient(to top, var(--_cc-border-soft), transparent) bottom / 100% 8px scroll no-repeat;
+}
+.sidebar__navitem { flex: none; }
+/* On a phone, let the stock views share rows so the last actions and
+   the roster are both visible without scrolling a list inside a drawer. */
+@container cc-sidebar (min-width: 264px) {
+  .shell[data-layout="phone"] .sidebar__navlist {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-height: min(52dvh, 480px);
+  }
+  .shell[data-layout="phone"] .sidebar__navitem { gap: 6px; padding-inline: 10px 6px; }
+  .shell[data-layout="phone"] .sidebar__navbadge { padding-inline: 4px; }
+}
+/* In a resized, narrow sidebar give names priority over the sparkline,
+   but keep the status, unread count and actions. */
+@container cc-sidebar (max-width: 239px) {
+  .agent-row, .agent { column-gap: 4px; }
+  .agent-row--child { grid-template-columns: 24px 8px minmax(0, 1fr) auto auto; }
+  .agent-row--child[data-depth] { grid-template-columns: 32px 8px minmax(0, 1fr) auto auto; }
+  .agent--child[data-depth] { padding-inline-start: 10px; }
+  .agent__meta { min-width: 0; }
+  .agent__spark, .agent__time, .agent__meta:not(:has(.agent__inbox)) { display: none; }
+  .agent__detail-kind:has(~ .agent__detail-status), .agent__detail-separator { display: none; }
+}
+.sidebar__virtual-list { min-height: min(128px, 42dvh); }

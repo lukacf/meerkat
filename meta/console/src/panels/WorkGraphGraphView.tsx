@@ -194,6 +194,7 @@ export function WorkGraphAttentionRow({
   const directory = useAgentDirectory();
   const now = useNow();
   const inputId = React.useId();
+  const reassignButton = React.useRef<HTMLButtonElement>(null);
   const [reassignOpen, setReassignOpen] = React.useState(false);
   const [reassignIdentity, setReassignIdentity] = React.useState("");
   const bindingId = binding.binding_id || "";
@@ -216,12 +217,16 @@ export function WorkGraphAttentionRow({
   const confirm = canManage && onGoalConfirm && live;
   const requestClose = canManage && onGoalRequestClose && live;
   const reassignable = canManage && onAttentionReassign && canReassign;
+  const closeReassign = () => {
+    setReassignOpen(false);
+    setReassignIdentity("");
+    reassignButton.current?.focus({ preventScroll: true });
+  };
   const submitReassign = () => {
     const identity = reassignIdentity.trim();
     if (!identity || !onAttentionReassign) return;
     onAttentionReassign({ ...bindingInput, identity });
-    setReassignOpen(false);
-    setReassignIdentity("");
+    closeReassign();
   };
   const pausedUntil = isPaused ? binding.status?.until : undefined;
   return (
@@ -269,9 +274,11 @@ export function WorkGraphAttentionRow({
             {reassignable ? (
               <Button
                 size="sm"
+                ref={reassignButton}
                 title="Hand the goal to another agent"
                 aria-expanded={reassignOpen}
-                onClick={() => setReassignOpen((value) => !value)}
+                aria-controls={reassignOpen ? inputId : undefined}
+                onClick={() => reassignOpen ? closeReassign() : setReassignOpen(true)}
               >
                 Reassign
               </Button>
@@ -285,13 +292,21 @@ export function WorkGraphAttentionRow({
           <input
             id={inputId}
             className="cc-input"
+            autoFocus
+            autoCapitalize="none"
+            spellCheck={false}
             placeholder="Agent identity"
             value={reassignIdentity}
             onChange={(event) => setReassignIdentity(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
               if (event.key === "Enter") {
                 event.preventDefault();
-                submitReassign();
+                if (!event.repeat) submitReassign();
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeReassign();
               }
             }}
             data-testid={`workgraph-panel-reassign-input:${bindingId}`}
@@ -848,7 +863,10 @@ function WorkGraphZoomBar({
           onClick={() => graphRef.current?.fitAll()}
         />
       </div>
-      <span className="workgraph-graph__hint">Scroll to move, Ctrl + scroll to zoom</span>
+      <span className="workgraph-graph__hint">
+        <span>Scroll to move, Ctrl + scroll to zoom</span>
+        <span>Drag to move, pinch to zoom</span>
+      </span>
       {crossFrameHidden > 0 ? (
         <span
           className="workgraph-graph__links-note"

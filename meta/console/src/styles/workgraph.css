@@ -4,6 +4,10 @@
    from the kit tokens; the graph itself is the kit's GraphView (viz.css),
    and the rules here only place it and dress the WorkGraph parts. */
 
+@container cc-panel (max-width: 599px) {
+  .workgraph__filters:has(~ * .cc-drawer-layout.has-drawer) { display: none; }
+}
+
 /* === Header and glance strip ======================================== */
 
 /* The team picker sits next to the title as a quiet chip; the native
@@ -221,6 +225,11 @@
   font-variant-numeric: tabular-nums;
 }
 .workgraph-graph__hint { margin-right: auto; }
+.workgraph-graph__hint > :last-child { display: none; }
+@media (pointer: coarse) {
+  .workgraph-graph__hint > :first-child { display: none; }
+  .workgraph-graph__hint > :last-child { display: inline; }
+}
 .workgraph-graph__links-note { cursor: help; }
 /* The focus on one item's dependencies: what is drawn, and the way back. */
 .workgraph-graph__focus {
@@ -267,7 +276,15 @@
   stroke: none;
   font-family: inherit;
 }
-.workgraph-graph__node.is-cancelled { opacity: 0.55; }
+/* A card outside the critical path is still an actionable result. Quiet
+   its surface and status mark, keeping the title and metadata readable. */
+.workgraph-graph__node:is(.is-dim, .is-cancelled, .cc-viz-item--cancelled) { opacity: 1; }
+.workgraph-graph__node:is(.is-dim, .is-cancelled) .cc-viz-card { fill: var(--_cc-surface-soft); }
+.workgraph-graph__node:is(.is-dim, .is-cancelled) .cc-viz-card__title {
+  fill: var(--_cc-foreground-muted);
+  opacity: 1;
+}
+.workgraph-graph__node.is-dim .cc-viz-square { opacity: .7; }
 .workgraph-graph__node.is-cancelled .workgraph-graph__node-title { text-decoration: line-through; }
 /* An attention binding rests on the node: a quiet dashed ring around its
    mark, in the strong edge ink (never the accent: it is not "now"). */
@@ -770,7 +787,7 @@ button.workgraph-drawer__link-title:focus-visible {
 .workgraph-goal.is-context .workgraph-goal__title { color: var(--_cc-foreground-muted); font-weight: 400; }
 .workgraph-row.is-context .cc-row__meta,
 .workgraph-goal.is-context .workgraph-goal__chips,
-.workgraph-goal.is-context .workgraph-goal__owner { opacity: 0.6; }
+.workgraph-goal.is-context .workgraph-goal__owner { color: var(--_cc-foreground-meta); }
 .workgraph-goal.is-context { box-shadow: none; }
 .workgraph-row__bindings {
   display: flex;

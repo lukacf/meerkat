@@ -60,14 +60,25 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 0;
+  gap: 4px 16px;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+  overflow-wrap: anywhere;
   margin: 10px 0 0;
   font-size: var(--_cc-text-xs);
   color: var(--_cc-foreground-muted);
 }
+/* Separators occupy the gap. A leading dot on a wrapped line falls
+   outside the clip, while the link's focus ring has room to paint. */
+.cc-approval__asked > * + * { position: relative; }
 .cc-approval__asked > * + *::before {
   content: "·";
-  margin: 0 7px;
+  position: absolute;
+  right: 100%;
+  width: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
   color: var(--_cc-foreground-meta);
 }
 .cc-approval__asker {

@@ -30,6 +30,7 @@ import {
   RowList,
   SectionHeader,
   StatTile,
+  StatusMark,
   StatusPill,
   cx,
   formatAbsoluteTime,
@@ -102,7 +103,7 @@ function CheckCell({
             // Over the cell's corner, outside the text flow: a re-check never
             // grows the cell or moves the cells around it.
             <span className="memory-check__recheck" data-testid={`memory-verdict-recheck:${tile.id}`}>
-              <span className="memory-check__recheck-mark" aria-hidden="true" />
+              <StatusMark className="memory-check__recheck-mark" tone="live" />
               re-checking
             </span>
           ) : null}

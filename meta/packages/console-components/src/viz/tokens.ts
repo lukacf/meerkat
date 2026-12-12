@@ -171,20 +171,26 @@ export function prefersReducedMotion(element?: Element | null): boolean {
   return window.matchMedia(REDUCED_QUERY).matches;
 }
 
-/** `prefersReducedMotion` as state: follows the media query and re-checks the class on every render. */
+/** Follow both the OS and the host's motion setting. A memoised graph
+ * or audio channel may otherwise never render after a display change. */
 export function useReducedMotion(ref: React.RefObject<Element | null>): boolean {
-  const [media, setMedia] = React.useState(() =>
-    typeof window !== "undefined" && typeof window.matchMedia === "function"
-      ? window.matchMedia(REDUCED_QUERY).matches
-      : false,
-  );
-  React.useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return undefined;
-    const query = window.matchMedia(REDUCED_QUERY);
-    const update = () => setMedia(query.matches);
-    query.addEventListener?.("change", update);
-    return () => query.removeEventListener?.("change", update);
-  }, []);
-  const element = ref.current;
-  return media || Boolean(element?.closest(".reduced-motion"));
+  const [reduced, setReduced] = React.useState(() => prefersReducedMotion());
+  React.useLayoutEffect(() => {
+    const element = ref.current;
+    const query = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_QUERY) : null;
+    const update = () => setReduced(Boolean(query?.matches || element?.closest(".reduced-motion")));
+    update();
+    query?.addEventListener?.("change", update);
+    const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(update);
+    // Only an ancestor can change this setting. Observing the full subtree
+    // would receive every card hover and every streaming transcript change.
+    for (let parent = element; parent; parent = parent.parentElement) {
+      observer?.observe(parent, { attributes: true, attributeFilter: ["class"] });
+    }
+    return () => {
+      query?.removeEventListener?.("change", update);
+      observer?.disconnect();
+    };
+  }, [ref]);
+  return reduced;
 }

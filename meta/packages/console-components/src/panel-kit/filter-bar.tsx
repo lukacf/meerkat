@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
-import { IconButton } from "./button";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
+import { useOverflowStrip } from "./overflow-strip";
 import { StatusMark } from "./status-mark";
 import { SearchField } from "./toolbar";
 import type { Tone } from "./tone";
@@ -54,8 +54,8 @@ export interface FilterBarSearch {
  * The filter row under a panel's header or tabs (spec A3.11): a search
  * field ("/" focuses it while focus is in the panel), then filter chips,
  * then a quiet Clear that shows only while something is not default. The
- * filters scope everything below them. In a pane under 480 px the search
- * folds into an icon button that opens it over the row.
+ * filters scope everything below them. On small screens the search shares
+ * a row with Clear, keeping the filters accessible while entering a query.
  */
 export function FilterBar({
   search,
@@ -85,63 +85,59 @@ export function FilterBar({
   children?: ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const pressed = chips?.filter(chip => chip.pressed);
+  const selected = pressed?.length === 1 ? pressed[0] : null;
+  const chipStrip = useOverflowStrip<HTMLSpanElement>(
+    chips?.length ?? 0, selected?.testId ?? selected?.ariaLabel ?? String(selected?.label ?? ""),
+    selected ? '[aria-pressed="true"]' : undefined,
+  );
+  const hasSearch = Boolean(search);
   const modified = modifiedProp ?? Boolean((search && search.value) || chips?.some((chip) => chip.pressed));
   useEffect(() => {
     const root = rootRef.current;
-    if (!root || !search) return undefined;
+    if (!root || !hasSearch) return undefined;
     const scope: HTMLElement | Document = root.closest<HTMLElement>(".cc-panel") ?? root.ownerDocument;
     const onKeyDown = (event: Event) => {
       const key = event as KeyboardEvent;
-      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey) return;
+      if (key.key !== "/" || key.ctrlKey || key.metaKey || key.altKey || key.defaultPrevented || key.isComposing) return;
       const target = key.target as HTMLElement | null;
-      if (target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu]")) return;
       const input = root.querySelector<HTMLInputElement>(".cc-filterbar__search input");
-      if (!input) return;
+      if (!input || input.disabled || input.checkVisibility?.({ visibilityProperty: true }) === false) return;
       key.preventDefault();
-      setSearchOpen(true);
       input.focus();
     };
     scope.addEventListener("keydown", onKeyDown);
     return () => scope.removeEventListener("keydown", onKeyDown);
-  }, [search]);
+  }, [hasSearch]);
   return (
     <div
       ref={rootRef}
-      className={cx("cc-filterbar", searchOpen && "is-search-open", className)}
+      className={cx("cc-filterbar", className)}
       role="toolbar"
       aria-label={ariaLabel}
       data-testid={testId}
     >
       {search ? (
-        <>
-          <IconButton
-            label={search.label}
-            glyph="search"
-            size="sm"
-            className="cc-filterbar__search-toggle"
-            aria-expanded={searchOpen}
-            onClick={() => {
-              setSearchOpen(true);
-              requestAnimationFrame(() => rootRef.current?.querySelector<HTMLInputElement>(".cc-filterbar__search input")?.focus());
-            }}
-          />
-          <SearchField
-            label={search.label}
-            value={search.value}
-            onChange={(value) => search.onChange(value)}
-            placeholder={search.placeholder ?? search.label}
-            shortcut="/"
-            testId={search.testId}
-            className="cc-filterbar__search"
-            onBlur={() => {
-              if (!search.value) setSearchOpen(false);
-            }}
-          />
-        </>
+        <SearchField
+          label={search.label}
+          value={search.value}
+          onChange={search.onChange}
+          placeholder={search.placeholder ?? search.label}
+          shortcut="/"
+          aria-keyshortcuts="/"
+          testId={search.testId}
+          className="cc-filterbar__search"
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !search.value || event.nativeEvent.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            event.stopPropagation();
+            search.onChange("");
+          }}
+        />
       ) : null}
       {chips?.length ? (
-        <span className="cc-filterbar__chips">
+        <span className="cc-filterbar__chips" {...chipStrip}>
           {chips.map(({ key, ...chip }, index) => (
             <FilterChip key={key ?? chip.testId ?? index} {...chip} />
           ))}
@@ -149,7 +145,15 @@ export function FilterBar({
       ) : null}
       {children}
       {onClear && modified ? (
-        <button type="button" className="cc-filterbar__clear" data-testid={clearTestId} onClick={onClear}>
+        <button
+          type="button"
+          className="cc-filterbar__clear"
+          data-testid={clearTestId}
+          onClick={() => {
+            rootRef.current?.querySelector<HTMLInputElement>(".cc-filterbar__search input")?.focus({ preventScroll: true });
+            onClear();
+          }}
+        >
           {clearLabel}
         </button>
       ) : null}

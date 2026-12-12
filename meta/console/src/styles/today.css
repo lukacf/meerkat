@@ -242,6 +242,14 @@
 .today__drawer-arrow { width: 14px; height: 14px; color: var(--_cc-foreground-meta); }
 .today__drawer-words .cc-agent { display: inline; }
 
+/* Allow the title, time span and two actions to share the row on a phone. */
+@container cc-panel (max-width: 359px) {
+  .today .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) .cc-panel-head__actions {
+    max-width: calc(100cqw - 96px);
+  }
+  .today .cc-panel-head__view { margin-right: 0; }
+}
+
 /* Narrow panes: the time column shrinks, the rail stays. */
 @container cc-panel (max-width: 479px) {
   .today__row { grid-template-columns: 36px 12px minmax(0, 1fr) auto; column-gap: 8px; }

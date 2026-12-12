@@ -579,6 +579,15 @@ describe("Approvals at a glance (v2)", () => {
     expect(view.getByText("No pending approvals.")).toBeTruthy();
   });
 
+  it("accounts for records without a recognized tier in the text and bar", () => {
+    const audit = [...seededAudit, { audit_id: "missing", action_id: "other", event_type: "evaluated", timestamp_ms: now }];
+    const view = render(<GatingInboxPanel pending={[]} audit={audit} onDecide={vi.fn()} resource={ready([])} />);
+    const risk = view.getByTestId("gating-glance:risk");
+    expect(risk.textContent).toContain("Unknown 1");
+    expect(risk.querySelector('[role="img"]')?.getAttribute("aria-label")).toContain("High 3, Unknown 1");
+    expect(risk.querySelector('[data-tier="unknown"]')).toBeTruthy();
+  });
+
   it("shows a withdrawn request as a quiet Withdrawn row, never as a rejection", () => {
     const audit = [
       { audit_id: "w0", event_type: "pending_created", action_id: "rotate", risk_tier: "r3", actor_id: "ops", outcome: "pending_approval", timestamp_ms: now - 15 * 60_000, detail: { action: "Rotate the signing key" } },

@@ -1,6 +1,6 @@
 import React from "react";
 import { StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
-import { useVizTokens } from "../../../packages/console-components/src/viz/tokens";
+import { useReducedMotion, useVizTokens } from "../../../packages/console-components/src/viz/tokens";
 import { Icon } from "../icon";
 import type { VoiceSessionSnapshot } from "../lib/voice-session";
 import { voiceContextFailureMessage } from "../lib/voice-context";
@@ -129,15 +129,13 @@ function AudioWaveform({
   // waveform in viz-mid, the one speaking now in viz-live. Resolved again
   // when the theme or the variant changes.
   const tokens = useVizTokens(canvasRef);
-  const colours = React.useRef({ quiet: tokens.mid, speaking: tokens.live });
-  colours.current = { quiet: tokens.mid, speaking: tokens.live };
+  const reduced = useReducedMotion(canvasRef);
   React.useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const context = canvas.getContext("2d");
     if (!context) return;
     const samples = new Float32Array(512);
-    const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
     let frame = 0;
     let lastDraw = -Infinity;
     let width = 0;
@@ -152,12 +150,20 @@ function AudioWaveform({
       canvas.width = Math.round(width * scale);
       canvas.height = Math.round(height * scale);
       context.setTransform(scale, 0, 0, scale, 0, 0);
+      lastDraw = -Infinity;
+      schedule();
+    };
+    const schedule = () => {
+      if (!frame && width && height && !document.hidden) frame = window.requestAnimationFrame(draw);
     };
     const draw = (now: number) => {
-      frame = window.requestAnimationFrame(draw);
-      if (document.hidden || now - lastDraw < (motionQuery.matches ? 125 : 33)) return;
+      frame = 0;
+      if (document.hidden || !width || !height) return;
+      // A muted microphone and a connecting channel need one still line.
+      // Keep showing received audio even when speaker playback is muted.
+      if (active) schedule();
+      if (now - lastDraw < (reduced ? 125 : 33)) return;
       lastDraw = now;
-      if (!width || !height) return;
       samples.fill(0);
       if (active) sampleWaveform(source, samples);
       let energy = 0;
@@ -170,7 +176,7 @@ function AudioWaveform({
         if (speaking) canvas.setAttribute("data-speaking", "true");
         else canvas.removeAttribute("data-speaking");
       }
-      const colour = speaking ? colours.current.speaking : colours.current.quiet;
+      const colour = speaking ? tokens.live : tokens.mid;
       context.clearRect(0, 0, width, height);
       const middle = height / 2;
       context.strokeStyle = colour;
@@ -197,13 +203,14 @@ function AudioWaveform({
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(canvas);
-    frame = window.requestAnimationFrame(draw);
+    document.addEventListener("visibilitychange", schedule);
     return () => {
+      document.removeEventListener("visibilitychange", schedule);
       window.cancelAnimationFrame(frame);
       observer.disconnect();
       canvas.removeAttribute("data-speaking");
     };
-  }, [active, sampleWaveform, source]);
+  }, [active, sampleWaveform, source, reduced, tokens]);
 
   return <canvas className={`voice-waveform voice-waveform--${source}`} ref={canvasRef} aria-hidden="true" />;
 }

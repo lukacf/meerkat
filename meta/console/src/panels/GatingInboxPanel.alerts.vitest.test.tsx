@@ -58,6 +58,8 @@ describe("GatingInboxPanel alerts", () => {
     expect(set.compareDocumentPosition(approval) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     // The approval, the question set and the alert.
     expect(tabCount(view)).toBe("3");
+    expect(view.getByTestId("gating-glance:waiting").textContent).toContain("3");
+    expect(view.getByTestId("gating-glance:deadline").textContent).toContain("Agent alert");
     expect(view.getByTestId("gating-summary-alerts").textContent).toBe("1 alert");
     fireEvent.click(within(card).getByRole("button", { name: "Acknowledge" }));
     expect(onAcknowledge.mock.calls).toEqual([[ALERT_ID]]);
@@ -105,6 +107,7 @@ describe("GatingInboxPanel alerts", () => {
       <GatingInboxPanel pending={[]} audit={[]} onDecide={vi.fn()} resource={approvals()} alerts={{ snapshot: alerts({ status: "stale" }), onAcknowledge: vi.fn() }} />,
     );
     expect(view.getByTestId(`alert:${ALERT_ID}`).dataset.state).toBe("stale");
+    expect(view.getByTestId("gating-glance:deadline").textContent).toContain("None");
     expect(tabCount(view)).toBe("1");
     expect(view.queryByTestId("gating-summary-alerts")).toBeNull();
   });

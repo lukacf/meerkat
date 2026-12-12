@@ -34,7 +34,7 @@
 .schedules__agenda .cc-agenda { padding: 0 var(--_cc-panel-pad-x); }
 .schedules__agenda .cc-panel-empty--inline,
 .schedules__week .cc-panel-empty--inline { padding: var(--_cc-sp-6, 16px) var(--_cc-panel-pad-x); }
-.schedules__week { padding: var(--_cc-sp-6, 16px) var(--_cc-panel-pad-x) 0; gap: var(--_cc-sp-5, 12px); }
+.schedules__week { margin: var(--_cc-sp-6, 16px) var(--_cc-panel-pad-x) 0; gap: var(--_cc-sp-5, 12px); }
 .schedules__caption {
   margin: 0;
   font-size: var(--_cc-panel-fs-meta);
@@ -129,6 +129,33 @@
 }
 .schedules__runs li { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 
+/* Let the title use the width above the action row on a narrow list.
+   A docked drawer reduces the list width even in a wide panel. */
+.schedules__list { container: schedule-list / inline-size; }
+@container schedule-list (max-width: 539px) {
+  .schedules__group .cc-entity--row {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-areas: "mark name name state" "next next actions actions";
+    gap: 6px 8px;
+    padding-block: 9px;
+  }
+  .schedules__group .cc-entity__mark { grid-area: mark; }
+  .schedules__group .cc-entity__main { grid-area: name; }
+  .schedules__group .cc-entity__status { grid-area: state; }
+  .schedules__group .cc-entity__time { grid-area: next; text-align: left; min-width: 0; }
+  .schedules__group .cc-entity__title { white-space: normal; overflow-wrap: anywhere; }
+  .schedules__group .cc-entity__actions { grid-area: actions; justify-self: end; opacity: 1; }
+  .schedules__group .cc-entity--row:not(:has(.cc-entity__actions)) .cc-entity__time { grid-column: 2 / -1; }
+}
+@container schedule-list (max-width: 359px) {
+  .schedules__group .cc-entity--row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas: "mark name state" ". next next" ". actions actions";
+  }
+  .schedules__group .cc-entity__actions { justify-self: start; }
+  .schedules__actions { flex-wrap: wrap; }
+}
 @container cc-panel (max-width: 480px) {
   .schedules__legend { display: none; }
   .schedules__group-note { display: none; }

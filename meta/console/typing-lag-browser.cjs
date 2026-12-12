@@ -494,7 +494,7 @@ async function measureSize(browser, baseUrl, turns) {
           details.open = true;
           count += 1;
         }
-        for (const header of document.querySelectorAll('.conv__body [role="button"][aria-expanded="false"]')) {
+        for (const header of document.querySelectorAll('.conv__body :is([role="button"], button.cc-tool-call__header)[aria-expanded="false"]')) {
           header.click();
           count += 1;
         }
@@ -1273,7 +1273,7 @@ async function pinning(page, turns) {
   }
   await scrollTo(0.5);
   const opened = await page.evaluate(() => {
-    const header = document.querySelector('.conv__body > [data-chat-turn-index]:not([hidden]) [role="button"][aria-expanded="false"]');
+    const header = document.querySelector('.conv__body > [data-chat-turn-index]:not([hidden]) :is([role="button"], button.cc-tool-call__header)[aria-expanded="false"]');
     if (!header) return null;
     const row = header.closest("[data-conversation-row-id]")?.dataset.conversationRowId;
     header.click();
@@ -1284,7 +1284,7 @@ async function pinning(page, turns) {
     await scrollTo(0.5);
     const still = await page.evaluate((row) => {
       const element = [...document.querySelectorAll("[data-conversation-row-id]")].find((candidate) => candidate.dataset.conversationRowId === row);
-      return element ? element.querySelector('[role="button"][aria-expanded="true"]') !== null : null;
+      return element ? element.querySelector(':is([role="button"], button.cc-tool-call__header)[aria-expanded="true"]') !== null : null;
     }, opened);
     if (still === false) failures.push(`turns=${turns}: an opened tool call closed after its turn scrolled out and back`);
   }

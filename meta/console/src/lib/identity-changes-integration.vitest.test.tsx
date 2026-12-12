@@ -531,6 +531,7 @@ describe("long-term agents in the console", () => {
     // A name that is taken: the console's sentence, at the name, and the
     // gateway's own behind Details.
     setField(form, "identity-field:name", "warden");
+    within(form).getByTestId("identity-submit").focus();
     fireEvent.submit(form);
     const atName = await find(view, "identity-field-error:name");
     expect(atName.textContent).toBe("This name is taken. Choose another; a removed agent's name is never free again.");
@@ -538,6 +539,9 @@ describe("long-term agents in the console", () => {
       .toBe("The name is taken: choose another. A removed agent's name is never available again.");
     expect(form.querySelector("[data-field='name']")?.getAttribute("data-invalid")).toBe("true");
     expect(within(form).getByTestId("identity-field:name").getAttribute("aria-invalid")).toBe("true");
+    const rejected = within(form).getByTestId("identity-field:name");
+    expect(document.activeElement).toBe(rejected);
+    expect(rejected.getAttribute("aria-describedby")?.split(" ")).toContain(atName.id);
     expect(form.textContent).not.toContain("name_taken");
     expect(present(view, "identity-notice")).toBe(false);
     // Changing the field takes its refusal away.
@@ -1381,7 +1385,10 @@ describe("long-term agents in the console", () => {
     fireEvent.click(within(again).getByTestId("identity-profile:worker"));
     setField(again, "identity-field:name", "warden");
     fireEvent.submit(again);
+    const other = view.getByTestId("wstab-add");
+    other.focus();
     await find(view, "identity-field-error:name");
+    expect(document.activeElement).toBe(other);
     setField(again, "identity-field:name", "sentry");
     fireEvent.submit(again);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("sentry is created"), { timeout: 5_000 });

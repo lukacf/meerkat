@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { memo, useSyncExternalStore } from "react";
 
 import { cx } from "./cx";
 import { formatAbsoluteTime, formatRelativeTime, toEpochMs, type TimeInput } from "./format";
@@ -49,7 +49,7 @@ export function useNow(): number {
  * A compact relative time ("12m ago") in a <time> element whose title holds
  * the absolute local time. Renders nothing for unreadable values.
  */
-export function RelativeTime({
+export const RelativeTime = memo(function RelativeTime({
   value,
   now,
   title,
@@ -86,7 +86,7 @@ export function RelativeTime({
       {prefix ? `${prefix} ${text}` : text}
     </time>
   );
-}
+});
 
 /** RelativeTime in a 20 px pill on the soft surface with the clock glyph
  * (spec A3.5): for a time that stands alone in a card or a strip. */

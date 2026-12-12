@@ -133,6 +133,30 @@ export function RefusalDetails({ detail }: { detail?: string | null }): React.JS
 
 type FieldErrors = Partial<Record<IdentityFormField, Said>>;
 
+/** A save can fail a long way above the submit button. Bring the refused
+ * choice and its explanation back together, without moving focus out of a
+ * different panel if the operator left this one while the request ran. */
+function useFieldErrorFocus(errors: FieldErrors, toolsError: ToolsFieldError | null) {
+  const ref = React.useRef<HTMLFormElement>(null);
+  const problem = toolsError ?? Object.values(errors).find(Boolean);
+  React.useLayoutEffect(() => {
+    const form = ref.current;
+    if (!form || !problem) return;
+    const { activeElement, body } = form.ownerDocument;
+    if (activeElement && activeElement !== body && !form.contains(activeElement)) return;
+    const field = form.querySelector<HTMLElement>('.identity-form__field[data-invalid="true"]');
+    if (!field) return;
+    // Tools can have a more specific error on a family or individual entry.
+    const error = field.querySelector(".identity-form__error");
+    const target = error?.closest<HTMLElement>('[data-invalid="true"]') ?? field;
+    const control = target.querySelector<HTMLElement>("input:checked:enabled")
+      ?? target.querySelector<HTMLElement>("input:enabled, textarea:enabled, select:enabled, button:enabled");
+    control?.focus({ preventScroll: true });
+    (error ?? target).scrollIntoView?.({ block: "center", inline: "nearest" });
+  }, [problem]);
+  return ref;
+}
+
 /** What the notice under a form or a confirmation shows. A note is the
  * console's own word: that nothing is changed yet, or (an alert) that the
  * agent's record could not be read. `settled` is a request that waited
@@ -152,20 +176,29 @@ function Field({
   label,
   hint,
   error,
+  required,
   children,
 }: {
   field: IdentityFormField;
   label: string;
   hint?: React.ReactNode;
   error?: Said;
-  children: (ids: { describedBy?: string; invalid: boolean }) => React.ReactNode;
+  required?: boolean;
+  children: (ids: { inputId: string; describedBy?: string; invalid: boolean }) => React.ReactNode;
 }) {
-  const errorId = React.useId();
+  const inputId = React.useId();
+  const errorId = inputId + "-error";
+  const hintId = inputId + "-hint";
+  const describedBy = [error && errorId, hint && hintId].filter(Boolean).join(" ") || undefined;
+  const group = ["profile", "peers", "addressability", "runtime_mode", "labels"].includes(field);
   return (
     <div className="identity-form__field" data-field={field} data-invalid={error ? "true" : undefined}>
-      <span className="identity-form__label">{label}</span>
-      {children({ describedBy: error ? errorId : undefined, invalid: Boolean(error) })}
-      {hint ? <span className="identity-form__hint">{hint}</span> : null}
+      <span className="identity-form__label">
+        {group ? label : <label htmlFor={inputId}>{label}</label>}
+        {required && <span className="identity-form__required">Required</span>}
+      </span>
+      {children({ inputId, describedBy, invalid: Boolean(error) })}
+      {hint ? <span id={hintId} className="identity-form__hint">{hint}</span> : null}
       {error ? (
         <>
           <span className="identity-form__error" id={errorId} role="alert" data-testid={`identity-field-error:${field}`}>
@@ -223,7 +256,7 @@ function ProfilePicker({
     ? directory.profiles
     : [{ profile: value, verdict: "", lines: [] }, ...directory.profiles];
   return (
-    <div className="identity-form__options" role="radiogroup" aria-label="Profile" aria-describedby={describedBy} aria-invalid={invalid || undefined} data-testid="identity-field:profile">
+    <div className="identity-form__options" role="radiogroup" aria-label="Profile" aria-required={verdicts || undefined} aria-describedby={describedBy} aria-invalid={invalid || undefined} data-testid="identity-field:profile">
       {listed.map((entry) => {
         const pickable = !verdicts || verdictWords(entry).pickable;
         return (
@@ -520,7 +553,10 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
   const [busy, setBusy] = React.useState(false);
   const [result, setResult] = React.useState<ShownResult | null>(null);
   const alive = React.useRef(true);
-  React.useEffect(() => () => { alive.current = false; }, []);
+  React.useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
   const send = async (request: Record<string, unknown>): Promise<ShownResult> => {
     // The same request keeps its id; a changed request takes a new one.
     slot.current = requestIdFor(slot.current, change, request, api.mintRequestId);
@@ -605,6 +641,7 @@ function GroupField({ value, onChange, error, hostGroup }: {
         <>
           <input
             className="cc-input"
+            id={ids.inputId}
             value={value}
             onChange={(event) => onChange(event.target.value)}
             list={listId}
@@ -807,14 +844,16 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
   };
   const complete = Boolean(draft.name.trim() && draft.profile);
   const open = keepsForm(sender.result);
+  const formRef = useFieldErrorFocus(errors, toolsError);
   return (
     <form
+      ref={formRef}
       className="identity-form"
       data-testid="identity-new-agent"
       aria-label="New agent"
       onSubmit={(event) => {
         event.preventDefault();
-        if (complete && !sender.busy) void submit();
+        if (open && directory && complete && !sender.busy) void submit();
       }}
     >
       {open ? (
@@ -828,7 +867,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
           <LoadingState label="Loading the team's profiles" rows={3} />
         ) : (
           <>
-            <Field field="profile" label="Profile" hint="The profile gives the agent its model, tools and skills." error={errors.profile}>
+            <Field field="profile" label="Profile" required hint="The profile gives the agent its model, tools and skills." error={errors.profile}>
               {(ids) => <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} {...ids} />}
             </Field>
             {/* What the chosen profile gives a new agent, where the gateway serves that read; and the new agent's own choices, where the gateway lets the caller. */}
@@ -849,13 +888,15 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 handle={toolsField}
               />
             ) : null}
-            <Field field="name" label="Name" hint="How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again." error={errors.name}>
+            <Field field="name" label="Name" required hint="How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again." error={errors.name}>
               {(ids) => (
                 <input
                   className="cc-input"
+                  id={ids.inputId}
                   value={draft.name}
                   onChange={(event) => set("name", "name", event.target.value)}
                   aria-label="Name"
+                  required
                   aria-describedby={ids.describedBy}
                   aria-invalid={ids.invalid || undefined}
                   autoComplete="off"
@@ -868,6 +909,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
               {(ids) => (
                 <input
                   className="cc-input"
+                  id={ids.inputId}
                   value={draft.displayName}
                   onChange={(event) => set("displayName", "display_name", event.target.value)}
                   aria-label="Display name"
@@ -883,6 +925,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 <textarea
                   className="cc-input"
                   rows={5}
+                  id={ids.inputId}
                   value={draft.instructions}
                   onChange={(event) => set("instructions", "instructions", event.target.value)}
                   aria-label="Instructions"
@@ -924,6 +967,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 <textarea
                   className="cc-input"
                   rows={3}
+                  id={ids.inputId}
                   value={draft.firstMessage}
                   onChange={(event) => set("firstMessage", "first_message", event.target.value)}
                   aria-label="First message"
@@ -1279,6 +1323,7 @@ export function EditAgentForm({
     read();
   };
   const open = keepsForm(sender.result);
+  const formRef = useFieldErrorFocus(errors, toolsError);
   const ready = record && draft && directory;
   const failed = loadError ?? directoryError;
   // A profile change is its own change under its own rules: the gateway
@@ -1330,12 +1375,13 @@ export function EditAgentForm({
   const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
   return (
     <form
+      ref={formRef}
       className="identity-form"
       data-testid={`identity-edit:${name}`}
       aria-label={`Edit ${displayName}`}
       onSubmit={(event) => {
         event.preventDefault();
-        if (ready && !sender.busy) void submit();
+        if (open && ready && !sender.busy) void submit();
       }}
     >
       {open ? (
@@ -1352,6 +1398,7 @@ export function EditAgentForm({
               {(ids) => (
                 <input
                   className="cc-input"
+                  id={ids.inputId}
                   value={draft.displayName}
                   onChange={(event) => set("displayName", "display_name", event.target.value)}
                   aria-label="Display name"
@@ -1380,6 +1427,7 @@ export function EditAgentForm({
                       key={index}
                       className="cc-input"
                       rows={5}
+                      id={index === 0 ? ids.inputId : undefined}
                       value={section}
                       onChange={(event) => set("instructions", "instructions", draft.instructions.map((entry, at) => (at === index ? event.target.value : entry)))}
                       aria-label={draft.instructions.length > 1 ? `Instructions, section ${index + 1}` : "Instructions"}
@@ -1502,6 +1550,7 @@ export function EditAgentForm({
                 <textarea
                   className="cc-input identity-form__code"
                   rows={4}
+                  id={ids.inputId}
                   value={draft.context}
                   onChange={(event) => set("context", "context", event.target.value)}
                   aria-label="Context"

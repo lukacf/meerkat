@@ -209,16 +209,38 @@
   flex-wrap: nowrap;
   gap: 7px;
 }
-.memory-check .cc-tile__status { position: static; }
-/* A narrow cell ends its label with an ellipsis instead of cutting it. */
+/* Let two-line labels share their baselines with adjacent checks. */
+@supports (grid-template-rows: subgrid) {
+  .memory-checks > .memory-check.cc-tile {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: subgrid;
+    grid-row: span 4;
+    align-items: start;
+    justify-items: start;
+    gap: 0;
+  }
+  .memory-check .cc-tile__head { display: contents; }
+  .memory-check :is(.cc-tile__status, .cc-tile__summary, .cc-tile__links) { margin-top: 7px; }
+}
+/* Contain only the status, since containment on the tile itself would
+   break the subgrid and put the badge over its label. */
+.memory-check .cc-tile__status {
+  position: relative;
+  width: 100%;
+  container: memory-status / inline-size;
+}
 .memory-check .cc-tile__head,
-.memory-check .cc-tile__label { max-width: 100%; min-width: 0; }
+.memory-check .cc-tile__label,
+.memory-check .cc-tile__status { max-width: 100%; min-width: 0; }
+.memory-check .cc-tile__label, .memory-block .cc-section-head__label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  overflow: visible;
+}
 .memory-check__pill { font-size: 10.5px; letter-spacing: 0.04em; }
 .memory-check .cc-tile__summary {
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
   font-size: 12px;
   line-height: 1.4;
   color: var(--_cc-foreground-muted);
@@ -236,8 +258,8 @@
    never grows and the cells below it never move. */
 .memory-check__recheck {
   position: absolute;
-  top: 9px;
-  right: 10px;
+  top: 2px;
+  right: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -248,9 +270,16 @@
 .memory-check__recheck-mark {
   width: 6px;
   height: 6px;
-  border-radius: var(--_cc-radius-round);
-  background: var(--_cc-viz-live);
-  animation: cc-live-pulse var(--_cc-dur-pulse) ease-in-out infinite;
+}
+
+/* A moving mark fits beside a long label without covering its words.
+   The accessible name of the re-check remains available. */
+@container memory-status (max-width: 220px) {
+  .memory-check__recheck { top: -18px; gap: 0; font-size: 0; }
+}
+.memory-check .cc-tile__label { padding-right: 10px; }
+@container memory-status (max-width: 135px) {
+  .memory-check__pill.cc-chip { padding-inline: 4px; letter-spacing: 0; font-size: 10px; }
 }
 
 /* ── Holdings: where memory lives ────────────────────────────────────── */
@@ -467,6 +496,8 @@
   padding: 0;
   border: 0;
 }
+.memory-toolbar__toggle.cc-btn { display: none; }
+.memory-toolbar__fields { display: contents; }
 .memory-toolbar__agent { flex: 1 1 150px; min-width: 130px; max-width: 220px; }
 .memory-toolbar__select { flex: none; }
 .memory-toolbar__select.cc-field { flex-direction: row; align-items: center; gap: 5px; }
@@ -1285,10 +1316,12 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
 /* ── Narrow panes (A4.8) ─────────────────────────────────────────────── */
 
 /* The view's own width: the drawer may be docked beside it. */
-@container memory-main (max-width: 899px) {
+@container memory-main (max-width: 1059px) {
   .memory-checks { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .memory-checks > .memory-check.cc-tile:nth-child(3n + 1) { border-left: 0; }
   .memory-checks > .memory-check.cc-tile:nth-child(n + 4) { border-top: 1px solid var(--_cc-border-soft); }
+}
+@container memory-main (max-width: 899px) {
   .memory-landscape { --memory-landscape-cols: minmax(130px, 1fr) 64px minmax(160px, 2.2fr) 92px; }
 }
 @container memory-main (max-width: 719px) {
@@ -1306,9 +1339,7 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: thin;
-    padding: 0 28px 2px 0;
-    -webkit-mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
-    mask-image: linear-gradient(to right, black calc(100% - 32px), transparent);
+    padding-block: 2px;
   }
   .memory-refine .cc-filter-chip { flex: none; }
 }
@@ -1330,14 +1361,26 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
   .memory-week__row-label,
   .memory-week__axis-label { display: none; }
   .memory-week__foot { padding-left: 0; }
+  .memory-records__bar { gap: 6px; padding-block: 8px; position: relative; }
+  .memory-toolbar__toggle.cc-btn { display: inline-flex; }
+  .memory-toolbar__toggle[aria-expanded="true"] { background: var(--_cc-surface-soft); }
+  .memory-toolbar__fields { display: none; }
+  .memory-toolbar__fields[data-expanded="true"] {
+    display: flex;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    min-width: 0;
+    order: 1;
+  }
   .memory-toolbar__agent { max-width: none; }
+  .memory-refine .cc-filterbar__search ~ .cc-filterbar__clear { top: 0; right: 0; }
   /* The view switch keeps its glyphs; the words stay its accessible names. */
   .memory-records__view-word { display: none; }
 }
 
-/* ── Motion ──────────────────────────────────────────────────────────── */
-
-@media (prefers-reduced-motion: reduce) {
-  .memory-check__recheck-mark { animation: none; box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live); }
+/* The loaded records must remain reachable below the filters even in
+   a short split where a sticky toolbar would cover the whole list. */
+@container cc-pane (max-height: 600px) {
+  .memory-records__bar { position: relative; }
 }
-.reduced-motion .memory-check__recheck-mark { animation: none; box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live); }

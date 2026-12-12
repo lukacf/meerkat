@@ -8,10 +8,24 @@
 .roster__measure { height: 0; flex: none; }
 .roster__filters { flex: none; }
 .roster__groups .cc-count { color: var(--_cc-foreground-meta); }
-/* In a narrow pane the group pills scroll sideways instead of overflowing. */
-.roster__groups { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
-.roster__groups::-webkit-scrollbar { display: none; }
+/* Keep all groups visible without a second, hidden horizontal scroll area. */
+.roster__groups { max-width: 100%; }
 .roster__groups .cc-seg__btn { flex: none; }
+@container cc-panel (max-width: 479px) {
+  .roster__groups {
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 1px;
+    background: var(--_cc-border-soft);
+  }
+  .roster__groups .cc-seg__btn {
+    flex: 1 1 27%;
+    border: 0;
+    padding-inline: 7px;
+    background: var(--_cc-surface-card);
+  }
+  .roster__groups .cc-seg__btn:is(:hover, [aria-pressed="true"]) { background: var(--_cc-surface-soft); }
+}
 .roster__layout { flex: 1 1 auto; min-height: 0; }
 .roster__main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .roster__main > .cc-panel-empty { margin: auto 0; }
@@ -115,6 +129,7 @@
 .roster__peer:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
 .roster__peer.is-static { padding-left: 8px; color: var(--_cc-foreground-muted); cursor: default; }
 .roster__peer.is-static:hover { border-color: var(--_cc-border-soft); background: transparent; }
-.roster__drawer .cc-heat { max-width: 100%; overflow-x: auto; }
 /* Four short rows in the drawer: labels a step smaller than the cells' pitch. */
+.roster__drawer .cc-activity,
+.roster__drawer .cc-activity__svg { max-width: 100%; }
 .roster__drawer .cc-heat__label { font-size: 9.5px; }

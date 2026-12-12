@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
-import { Sidebar, sidebarAgentsWithLineage } from "./Sidebar";
+import { Sidebar, sidebarAgentsWithLineage, type NavKind } from "./Sidebar";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 
 // DOM assertions compare booleans and strings, never elements.
@@ -289,6 +289,33 @@ describe("Workbench nav (B14)", () => {
     expect(view.getByTestId("nav:gating").hasAttribute("aria-current")).toBe(false);
     fireEvent.click(view.getByTestId("nav:gating"));
     expect(withAttention.onOpenControl.mock.calls.at(-1)?.[0]).toBe("gating");
+  });
+
+  it("navigates custom and operator views in order and marks only the focused view", () => {
+    const configured = {
+      ...props,
+      visibleControls: ["topology", "memory"] as NavKind[],
+      customPanels: [{ id: "host/tasks", title: "Tasks", mount: () => {} }],
+      customButtons: [
+        { id: "tools", label: "Tools", panel: "/tools" },
+        { id: "docs", label: "Documentation", href: "/docs" },
+      ],
+      onOpenOperatorPanel: vi.fn(),
+    };
+    const view = render(<Sidebar {...configured} activeCustomPanelId="host/tasks" />);
+    const selected = () => [...view.container.querySelectorAll(".sidebar__navitem[aria-current]")]
+      .map(node => node.getAttribute("data-testid"));
+    expect(selected()).toEqual(["nav-custom-panel:host/tasks"]);
+    const control = view.getByTestId("nav-custom-panel:host/tasks");
+    control.focus();
+    fireEvent.keyDown(control, { key: "ArrowDown" });
+    expect(focused()).toBe("nav-panel:tools");
+    view.rerender(<Sidebar {...configured} activeOperatorPanelId="tools" />);
+    expect(selected()).toEqual(["nav-panel:tools"]);
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(focused()).toBe("nav-custom:docs");
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(focused()).toBe("nav:topology");
   });
 
   it("sits between Needs you and the Roster mast, whose controls are directly above the roster list", () => {

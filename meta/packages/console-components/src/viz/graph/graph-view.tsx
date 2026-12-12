@@ -47,6 +47,7 @@ import {
   centreOn,
   fitViewport,
   needsMinimap,
+  pinchAt,
   revealViewport,
   viewportTransform,
   wheelPixels,
@@ -340,7 +341,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // The legend starts folded where asked, and in a narrow frame (until the user unfolds it).
   const [legendChoice, setLegendChoice] = React.useState<boolean | null>(null);
   const narrowFrame = size.width > 0 && size.width < LEGEND_NARROW;
-  const legendCollapsed = legendChoice ?? (legend === "collapsed" || narrowFrame);
+  const shortFrame = size.height > 0 && size.height < 500;
+  const legendCollapsed = legendChoice ?? (legend === "collapsed" || narrowFrame || (shortFrame && legend === "auto"));
   const panel = panelOfKey(cacheKey) || testIdPrefix || "";
   const [minimapHidden, setMinimapHidden] = React.useState(() => readMinimapHidden(panel));
 
@@ -358,6 +360,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Layout. Lanes and clusters spread across the frame; force settles in idle chunks.
   // Layered pictures sit closer to the frame's edge (the A3.9 WorkGraph frames, 24 px in).
   const fitPad = fitPadding !== undefined && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
+  const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
   const layoutWidth = size.width > 0 ? Math.max(320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   // The bottom-left chrome (legend and zoom controls) stays clear of the fitted picture.
@@ -400,7 +403,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       density,
       width: layoutWidth,
       // Lanes share the height the fit leaves them (clear of the chrome).
-      height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - ZOOM.pad - fitBottom) : layoutHeight,
+      height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
       wrapLoose,
       clearSkippedRows,
@@ -410,7 +413,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     // picture fitted below 1 is laid out wider by as much, so it still fills
     // the frame from side to side.
     if (kind === "lanes" && first.bounds.h > 0 && size.height > 0) {
-      const fitScale = Math.max(LANE_MIN_SCALE, Math.min(1, (size.height - ZOOM.pad - fitBottom) / first.bounds.h));
+      const fitScale = Math.max(LANE_MIN_SCALE, Math.min(1, (size.height - fitTop - fitBottom) / first.bounds.h));
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     // Frames, likewise, fill the width at the scale that fits their height.
@@ -419,7 +422,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom, wrapLoose, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, clearSkippedRows]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 
@@ -564,9 +567,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }, [layout, model.nodes, measures.label, kind]);
   const fit = React.useMemo(
-    () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad }),
+    () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitBottom],
+    [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitTop, fitBottom],
   );
   const fitRef = React.useRef(fit);
   fitRef.current = fit;
@@ -580,16 +583,22 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // The whole picture, below the scale a layered picture's own fit stops
   // at. The person asked for it, so a refresh leaves it alone. A picture
   // the ordinary fit already shows whole is fitted the ordinary way.
-  const fitBoundsRef = React.useRef(fitBounds);
-  fitBoundsRef.current = fitBounds;
+  const whole = React.useMemo(
+    () => fitViewport(fitBounds, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, {
+      top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad,
+    }),
+    [fitBounds, size.width, size.height, fitTop, fitPad, fitBottom],
+  );
   const fitMinScale = limits.minScale;
   const fitAll = React.useCallback(() => {
     if (size.width <= 0) return;
-    const pad = { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad };
-    const whole = fitViewport(fitBoundsRef.current, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, pad);
     if (whole.scale >= fitMinScale) doFit();
     else setViewport(whole, true);
-  }, [setViewport, doFit, size.width, size.height, fitPad, fitBottom, fitMinScale]);
+  }, [setViewport, doFit, size.width, whole, fitMinScale]);
+
+  // On a small map the opening scale keeps marks apart. The explicit Fit
+  // command should still be able to show every lane and cluster.
+  const fitMap = kind === "lanes" || kind === "clusters" ? fitAll : doFit;
 
   // The scale labels and edge labels are placed for: it settles 120 ms after zooming stops.
   const [labelScale, setLabelScale] = React.useState(viewport.scale);
@@ -790,6 +799,21 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return (dot !== undefined ? dot * scale : markGeometry(node.kind, node.size).outer) + (node.memory && node.memory !== "none" ? 2 : 0);
   }, [dots]);
 
+  // A fitted map can place labels against its edges. Once the person pans,
+  // keep labels attached to the marks without recomputing on every move.
+  const fitted = viewport === fit || viewport === whole ? viewport : undefined;
+  const labelFrame = React.useMemo(() => {
+    if (!fitted || !size.width || !size.height || labelScale !== fitted.scale) return undefined;
+    // At overview scales the marks shrink toward the pinned lane headings.
+    const inset = labelScale < LANE_MIN_SCALE ? Math.min(layout.gutter, size.width / 3) : 0;
+    return {
+      x0: inset - fitted.tx,
+      x1: size.width - fitted.tx,
+      y0: -fitted.ty,
+      y1: size.height - fitted.ty - (chromeHeight ? chromeHeight + 12 : 0),
+    };
+  }, [fitted, layout.gutter, size.width, size.height, labelScale, chromeHeight]);
+
   // The labels that stand at this zoom: the level of detail, then collision
   // placement. Hover does not reflow them (see hoverLabels).
   const baseLabels = React.useMemo(() => {
@@ -820,7 +844,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         y: (box?.y ?? 0) * labelScale,
         r: labelRadius(node, labelScale),
         priority: (selectedSet.has(node.id) ? 1e6 : 0) + (node.id === focusedId ? 5e5 : 0) + (model.hubs.has(node.id) ? 1e4 : 0) + (node.live ? 1e3 : 0) + (model.degree.get(node.id) ?? 0),
-        force: always.has(node.id) || model.hubs.has(node.id),
+        force: always.has(node.id) || (labelScale >= LANE_MIN_SCALE && model.hubs.has(node.id)),
         sides: sidesFor(node),
       };
     });
@@ -830,8 +854,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       const outer = isCardKind(node.kind) ? (Math.max(box?.w ?? 0, box?.h ?? 0) / 2) * labelScale : dot !== undefined ? dot * labelScale : markGeometry(node.kind, node.size).outer;
       return { id: node.id, x: (box?.x ?? 0) * labelScale, y: (box?.y ?? 0) * labelScale, r: outer };
     });
-    return placeLabels(inputs, obstacles);
-  }, [model, layout, dots, labels, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
+    return placeLabels(inputs, obstacles, labelFrame);
+  }, [model, layout, dots, labels, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
 
   // A hover shows the dropped labels of the hovered node and its
   // neighbours, on their first side (the rest dims, so overlap is fine).
@@ -900,8 +924,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     // to where the card will be, not to where it is on its way.
     const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
-    setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
-  }, [setViewport, size.width, size.height]);
+    const clearHeight = chromeHeight ? Math.max(size.height / 2, size.height - chromeHeight - 12) : size.height;
+    setViewport((current) => revealViewport(current, {
+      x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale),
+    }, size.width, clearHeight), false);
+  }, [setViewport, size.width, size.height, chromeHeight]);
   const nodeElement = React.useCallback((id: string): SVGGElement | null => {
     const svg = svgRef.current;
     if (!svg) return null;
@@ -963,7 +990,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (action === "in") zoomBy(ZOOM.buttonStep);
     else if (action === "out") zoomBy(1 / ZOOM.buttonStep);
     else if (action === "reset") setViewport((current) => zoomTo(current, 1, size.width / 2, size.height / 2), true);
-    else if (action === "fit") doFit();
+    else if (action === "fit") fitMap();
     else if (action === "minimap") {
       setMinimapHidden((hidden) => {
         writeMinimapHidden(panel, !hidden);
@@ -996,24 +1023,62 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return {};
   };
 
-  const pressRef = React.useRef<{ id: number; x: number; y: number; node?: string; edge?: string; pan: boolean; moved: boolean } | null>(null);
+  type Finger = { id: number; x: number; y: number };
+  type Press = Finger & {
+    node?: string;
+    edge?: string;
+    pan: boolean;
+    moved: boolean;
+    touch: boolean;
+    second?: Finger & { left: number; top: number };
+  };
+  const pressRef = React.useRef<Press | null>(null);
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if ((event.button ?? 0) !== 0) return;
     const target = targetOf(event);
     if (target.chrome) return;
-    const pan = !target.node && !target.edge;
-    pressRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, node: target.node, edge: target.edge, pan, moved: false };
-    if (pan) {
+    const touch = event.pointerType === "touch";
+    const current = pressRef.current;
+    const finger = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    if (touch && current?.touch) {
+      if (current.second || current.id === finger.id) return;
+      const { left, top } = rootRect();
+      current.second = { ...finger, left, top };
+      current.pan = current.moved = true;
+    } else {
+      pressRef.current = { ...finger, touch, node: target.node, edge: target.edge, pan: !target.node && !target.edge, moved: false };
+    }
+    if (touch || pressRef.current?.pan) {
       event.currentTarget.setPointerCapture?.(event.pointerId);
       event.preventDefault();
     }
   };
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const press = pressRef.current;
+    if (press?.second) {
+      const second = press.second;
+      if (press.id !== event.pointerId && second.id !== event.pointerId) return;
+      const moving = press.id === event.pointerId ? press : second;
+      const pivot = moving === press ? second : press;
+      const px = pivot.x - second.left;
+      const py = pivot.y - second.top;
+      const x = moving.x - second.left;
+      const y = moving.y - second.top;
+      const dx = event.clientX - moving.x;
+      const dy = event.clientY - moving.y;
+      moving.x = event.clientX;
+      moving.y = event.clientY;
+      if (dx || dy) setViewport((current) => pinchAt(current, px, py, x, y, dx, dy), true);
+      return;
+    }
     if (press && press.id === event.pointerId) {
       const dx = event.clientX - press.x;
       const dy = event.clientY - press.y;
-      if (!press.moved && Math.hypot(dx, dy) > 3) press.moved = true;
+      if (!press.moved && Math.hypot(dx, dy) > (press.touch ? 6 : 3)) {
+        press.moved = true;
+        // A small tap selects. A drag can start anywhere on a dense touch graph.
+        if (press.touch) press.pan = true;
+      }
       if (press.pan && press.moved) {
         press.x = event.clientX;
         press.y = event.clientY;
@@ -1028,7 +1093,19 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   };
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     const press = pressRef.current;
-    if (!press || press.id !== event.pointerId) return;
+    if (!press) return;
+    if (press.second) {
+      // Continue panning with whichever finger remains. Releasing it must
+      // never activate the card where the two-finger gesture began.
+      if (press.id === event.pointerId) {
+        press.id = press.second.id;
+        press.x = press.second.x;
+        press.y = press.second.y;
+      } else if (press.second.id !== event.pointerId) return;
+      press.second = undefined;
+      return;
+    }
+    if (press.id !== event.pointerId) return;
     pressRef.current = null;
     if (press.pan) {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
@@ -1050,7 +1127,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const target = targetOf(event);
     if (target.chrome) return;
     if (target.node) props.onOpen?.(target.node);
-    else if (!target.edge) doFit();
+    else if (!target.edge) fitMap();
   };
   const hoverClearRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelHoverClear = () => {
@@ -1062,7 +1139,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (hoverClearRef.current !== null) clearTimeout(hoverClearRef.current);
   }, []);
   const onPointerOver = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (useCanvas || pressRef.current?.pan) return;
+    if (event.pointerType === "touch" || useCanvas || pressRef.current?.pan) return;
     const target = targetOf(event);
     if (target.chrome) return;
     if (target.node) {
@@ -1137,10 +1214,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
-    if (element?.closest(".cc-viz-chrome")) return;
+    if (element?.closest(".cc-viz-chrome") || event.altKey || event.ctrlKey || event.metaKey) return;
     const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
     if (isNavigationKey(event.key)) {
-      if (event.altKey || event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       const next = nodeToward(layout.nodes, fromId, event.key, cards);
       if (next) focusNode(next);
@@ -1178,11 +1254,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         return;
       case "0":
         event.preventDefault();
-        doFit();
+        fitMap();
         return;
       case "f":
       case "F":
-        if (event.altKey || event.ctrlKey || event.metaKey) return;
         event.preventDefault();
         setFocusMode((on) => !on && selection.length > 0);
         return;
@@ -1258,8 +1333,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Chrome visibility.
   const showLegend = legend === "on" || legend === "collapsed" || (legend === "auto" && (model.relations.size >= 2 || model.kinds.size >= 2 || Boolean(props.legendNote)));
   const minimapWanted = minimap === "on" || (minimap === "auto" && needsMinimap(layout.bounds, viewport, size.width, size.height));
-  const minimapAvailable = minimap !== "off" && minimapWanted && model.nodes.length > 0;
-  const showMinimap = minimapAvailable && !minimapHidden && size.width >= 420;
+  // Reserve space for both the map and its controls. A toggle that cannot
+  // open a minimap at the current size would also change a saved preference.
+  const minimapAvailable = minimapWanted && model.nodes.length > 0 && size.width >= 420 && size.height >= 280;
+  const showMinimap = minimapAvailable && !minimapHidden;
 
   const hovering = highlight !== null;
   const frameById = React.useMemo(() => new Map((frames ?? []).map((frame) => [frame.id, frame])), [frames]);
@@ -1392,8 +1469,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={() => {
-        pressRef.current = null;
+      onPointerCancel={() => { pressRef.current = null; }}
+      onLostPointerCapture={(event) => {
+        const press = pressRef.current;
+        if (press && (event.pointerId === press.id || event.pointerId === press.second?.id)) pressRef.current = null;
       }}
       onPointerOver={onPointerOver}
       onPointerLeave={onPointerLeave}

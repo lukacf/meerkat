@@ -21,15 +21,6 @@ export interface TopbarIdentity {
   onSignOut?: () => Promise<void> | void;
 }
 
-/** Runs the sign-out first: when it returns a promise, the browser leaves
- * (`leave`) once that settled instead of at once. */
-function signOutThen(event: React.SyntheticEvent, onSignOut: TopbarIdentity["onSignOut"], leave: () => void): void {
-  const pending = onSignOut?.();
-  if (!pending) return;
-  event.preventDefault();
-  void pending.then(leave, leave);
-}
-
 /** Posts to the host's sign-out from a form of its own, so the browser
  * leaves even when the popover closed in the meantime. */
 function postSignOut(href: string): void {
@@ -97,6 +88,65 @@ export function teamStateWords(status: string): string {
     default:
       return status.replace(/_/g, " ");
   }
+}
+
+/** Keep the team and its environment readable when the bar only has
+ * room for an abbreviated name or a status mark. */
+function TeamDetails({ mobName, mobStatus, environment, brandLabel }: {
+  mobName: string;
+  mobStatus: string;
+  environment: string;
+  brandLabel: string;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const triggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const id = `${React.useId()}-team`;
+  const state = teamStateWords(mobStatus);
+  const label = [mobName, state, environment].filter(Boolean).join(" · ");
+  return (
+    <>
+      <button
+        type="button"
+        ref={triggerRef}
+        className="meta-topbar__team-details"
+        aria-label={`Team details, ${label}`}
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        aria-haspopup="dialog"
+        title={label}
+        onClick={() => setOpen(value => !value)}
+      >
+        <span className="meta-topbar__mob meta-topbar__team" data-testid="topbar-team">
+          <span className="meta-topbar__mob-status" data-status={mobStatus} aria-hidden="true" />
+          <span className="meta-topbar__team-name">{mobName}</span>
+          <span className="meta-topbar__team-state">{state}</span>
+          <Icon name="i-chevron" className="meta-topbar__team-chevron" />
+        </span>
+        {environment ? (
+          <span className="meta-topbar__env" data-testid="topbar-environment">
+            <Chip tone="neutral" title={`Environment: ${environment}`}>{environment}</Chip>
+          </span>
+        ) : null}
+      </button>
+      <Popover
+        id={id}
+        open={open}
+        anchorRef={triggerRef}
+        onClose={() => setOpen(false)}
+        placement="bottom-start"
+        ariaLabel="Team details"
+        className="meta-topbar__team-popover"
+        width={280}
+      >
+        <dl>
+          <dt>Team</dt><dd>{mobName}</dd>
+          <dt>Status</dt><dd>{state}</dd>
+          {environment ? <><dt>Environment</dt><dd>{environment}</dd></> : null}
+          <dt>Console</dt><dd>{brandLabel}</dd>
+        </dl>
+      </Popover>
+    </>
+  );
 }
 
 /**
@@ -207,6 +257,19 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
   const triggerRef = React.useRef<HTMLButtonElement | null>(null);
   const popoverId = `${React.useId()}-identity`;
   const signOut = identity.signOut;
+  const [leaving, setLeaving] = React.useState(false);
+  const warningId = React.useId();
+  function signOutThen(event: React.SyntheticEvent, leave: () => void) {
+    if (leaving) {
+      event.preventDefault();
+      return;
+    }
+    const pending = identity.onSignOut?.();
+    if (!pending) return; // Synchronous hosts keep native link/form navigation.
+    event.preventDefault();
+    setLeaving(true);
+    void pending.then(leave, leave);
+  }
   return (
     <div className="meta-topbar__identity" data-testid="identity-chip" data-kind={identity.kind}>
       <button
@@ -220,6 +283,7 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
         title={`${identity.label} (${identity.detail})`}
         onClick={() => setOpen((value) => !value)}
       >
+        <Icon name="i-person" className="meta-topbar__identity-icon" />
         <span className="meta-topbar__identity-mark" aria-hidden="true" />
         <span className="meta-topbar__identity-label">{identity.label}</span>
       </button>
@@ -228,6 +292,7 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
         anchorRef={triggerRef}
         onClose={() => setOpen(false)}
         ariaLabel="Who this console acts as"
+        initialFocus={popover => popover}
         id={popoverId}
         testId="identity-popover"
         className="meta-topbar__identity-popover"
@@ -235,22 +300,31 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
       >
         <p className="meta-topbar__identity-name">{identity.label}</p>
         <p className="meta-topbar__identity-detail">{identity.detail}</p>
+        {signOut && identity.onSignOut ? (
+          <p id={warningId} className="meta-topbar__identity-warning">
+            Signing out clears your queued messages and drafts across all tabs of this console in this browser.
+          </p>
+        ) : null}
         {signOut?.method === "post" ? (
           <form
             method="post"
             action={signOut.href}
             className="meta-topbar__identity-sign-out"
-            onSubmit={(event) => signOutThen(event, identity.onSignOut, () => postSignOut(signOut.href))}
+            onSubmit={(event) => signOutThen(event, () => postSignOut(signOut.href))}
           >
-            <Button type="submit" size="sm">Sign out</Button>
+            <Button type="submit" size="sm" disabled={leaving} aria-describedby={identity.onSignOut ? warningId : undefined}>
+              {leaving ? "Signing out…" : "Sign out"}
+            </Button>
           </form>
         ) : signOut ? (
           <a
             className="cc-btn cc-btn--sm meta-topbar__identity-sign-out"
             href={signOut.href}
-            onClick={(event) => signOutThen(event, identity.onSignOut, () => window.location.assign(signOut.href))}
+            aria-disabled={leaving || undefined}
+            aria-describedby={identity.onSignOut ? warningId : undefined}
+            onClick={(event) => signOutThen(event, () => window.location.assign(signOut.href))}
           >
-            Sign out
+            {leaving ? "Signing out…" : "Sign out"}
           </a>
         ) : null}
       </Popover>
@@ -279,14 +353,14 @@ export function Topbar({
   onToggleSidebar,
   onToggleRail,
 }: TopbarProps): React.JSX.Element {
-  const stateWords = teamStateWords(mobStatus);
   return (
-    <div className="meta-topbar" data-testid="meta-topbar">
+    <header className="meta-topbar" data-testid="meta-topbar">
+      <h1 className="cc-visually-hidden">{brandLabel} · {mobName}</h1>
       <button
         type="button"
         className="meta-topbar__toggle meta-topbar__toggle--left"
         onClick={onToggleSidebar}
-        aria-pressed={!sidebarCollapsed}
+        aria-expanded={!sidebarCollapsed}
         aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
         title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
         data-testid="sidebar-collapse-toggle"
@@ -297,19 +371,9 @@ export function Topbar({
         {brandLogoUrl
           ? <img className="meta-topbar__brand-logo" src={brandLogoUrl} alt={brandLogoAlt || brandLabel} />
           : <span className="meta-topbar__brand-mark" />}
-        <span>{brandLabel}</span>
+        <span title={brandLabel}>{brandLabel}</span>
       </div>
-      {/* The team and its state: the mark's shape and colour, and the words. */}
-      <div className="meta-topbar__mob meta-topbar__team" data-testid="topbar-team">
-        <span className="meta-topbar__mob-status" data-status={mobStatus} title={stateWords} aria-hidden="true" />
-        <span className="meta-topbar__team-name">{mobName}</span>
-        <span className="meta-topbar__team-state">{stateWords}</span>
-      </div>
-      {environment ? (
-        <div className="meta-topbar__env" data-testid="topbar-environment">
-          <Chip tone="neutral" title={`Environment: ${environment}`}>{environment}</Chip>
-        </div>
-      ) : null}
+      <TeamDetails mobName={mobName} mobStatus={mobStatus} environment={environment} brandLabel={brandLabel} />
       <div className="meta-topbar__spacer" />
       {connectionStatus}
       {identity ? <IdentityChip identity={identity} /> : null}
@@ -330,7 +394,7 @@ export function Topbar({
           type="button"
           className="meta-topbar__toggle meta-topbar__toggle--right"
           onClick={onToggleRail}
-          aria-pressed={!railCollapsed}
+          aria-expanded={!railCollapsed}
           aria-label={railCollapsed ? "Expand signals rail" : "Collapse signals rail"}
           title={railCollapsed ? "Expand signals rail" : "Collapse signals rail"}
           data-testid="signals-rail-collapse-toggle"
@@ -338,6 +402,6 @@ export function Topbar({
           <PanelGlyph side="right" open={!railCollapsed} />
         </button>
       ) : null}
-    </div>
+    </header>
   );
 }

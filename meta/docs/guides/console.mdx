@@ -851,25 +851,46 @@ older than alerts (no `meta/gating/alerts`) shows no cards and no error.
 
 ### Dock — Chat panels
 
-The center area is a multi-panel tabbed workspace. Each panel contains a `ConversationPane` with a `ConsoleComposer`.
+A workspace can hold several panes. Choose **New workspace** (`+`) for a
+blank tab. Select the pane title, or press <kbd>Ctrl</kbd>+<kbd>K</kbd>
+(<kbd>⌘</kbd>+<kbd>K</kbd> on Mac) outside a text field, to search views,
+configured panels and agents. Use the arrow keys to choose a result,
+<kbd>Enter</kbd> to open it in that pane, or <kbd>Escape</kbd> to go back.
 
-**Tab strip** at the top:
-- Click a tab to switch panels
-- `+` to create a new empty tab
-- `×` to close a tab
+**Arrange the workspace.** Use **Split right** or **Split down** in a
+pane header. Drag a divider to resize, or focus it and press the arrow
+keys. Hold <kbd>Shift</kbd> for larger steps. Double-click to reset the
+divider. If the panes no longer fit, **Previous pane** and **Next pane**
+switch between them. The split returns when there is room again.
+With a workspace tab focused, the left and right arrows switch tabs,
+<kbd>Home</kbd> and <kbd>End</kbd> jump to either end, and
+<kbd>Delete</kbd> closes that tab when another remains.
 
-**Split panels** — click the split controls (← → ↑ ↓, visible on hover) to divide a panel. This lets you chat with multiple agents side-by-side.
+On small screens, use the buttons at the ends of the top bar to open
+navigation and signals. Select a destination or press <kbd>Escape</kbd>
+to dismiss an open drawer. These drawers leave your desktop layout intact.
+Select the team name for the full team, state and environment.
 
-**Composer** at the bottom of each panel:
-- Textarea with `Message {agent}...` placeholder
-- The textarea is two lines tall, and one line taller for each further line
-  of the draft, up to ten lines; a longer draft scrolls inside it. A line that
-  wraps at the textarea's width counts as one that a line break starts. The
-  height follows the draft as it is typed, pasted and deleted, and is two
-  lines again once a send has emptied it. Every chat panel has this composer:
-  a docked chat, each panel of a split and a side chat.
-- Send button (↑) — also supports Enter to send, Shift+Enter for newline
-- Footer shows: target agent, member ID, profile, and status
+**Find earlier messages.** Choose **Find in transcript** in a chat header
+to search the loaded conversation, including messages outside the visible
+area. <kbd>Enter</kbd> goes to the next match and <kbd>Shift</kbd>+<kbd>Enter</kbd>
+goes to the previous one. Scroll up or choose **Load older history** to
+load more. Once the live view reaches its history limit, **Browse earlier
+history** opens earlier pages for reading. Use **Older** and **Newer** to
+move between them and **Back to live chat** to return to your draft.
+
+**Write a message.** Each chat, including a side chat, has its own composer.
+Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a
+new line. The input starts at two lines and grows with the draft, including
+wrapped lines, up to ten lines. Short panes leave more space for the
+conversation. Longer drafts scroll inside the input. When the model accepts
+images, choose **Attach images** or paste or drop them into the composer.
+
+**Review queued messages.** Expand **Queue** above the input to edit,
+reorder or remove drafts. Use the move buttons, drag the grip, or focus a
+draft and press <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Alt</kbd>+<kbd>↓</kbd>.
+**Clear queue** asks for confirmation before removing the listed messages
+from this browser. Messages the gateway already accepted can still arrive.
 
 The runtime's record of the reasoning effort a request was sent with
 (`request_reasoning_effort_resolved`) is not shown as a notice in a chat.

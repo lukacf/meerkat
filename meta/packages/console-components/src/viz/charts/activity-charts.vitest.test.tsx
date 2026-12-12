@@ -89,6 +89,34 @@ describe("Swimlanes", () => {
     expect(view.getByTestId("t-problem:p-1").getAttribute("data-tone")).toBe("crit");
   });
 
+  it("draws overlapping short turns once per state and lets the keyboard inspect every turn", () => {
+    const onSelect = vi.fn();
+    const turns: SwimlaneSpan[] = Array.from({ length: 200 }, (_, index) => ({
+      id: "turn-" + index, label: "Turn " + index, lane: "triage", state: "done",
+      start: at(30) + index, end: at(30) + index + 1,
+    }));
+    const failed = { ...turns[120], state: "failed" as const, id: "failed" };
+    const view = render(<Swimlanes lanes={LANES} spans={[...turns, failed]} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={onSelect} testIdPrefix="d" />);
+    const svg = view.container.querySelector("svg")!;
+    expect(svg.querySelectorAll("[data-item]")).toHaveLength(2);
+    const failedBar = view.getByTestId("d-span:failed").querySelector("rect")!;
+    expect(failedBar).toBeTruthy();
+    expect(view.getByTestId("d-span:turn-0").getAttribute("aria-label")).toContain("200 turns");
+    for (const [key, index] of [["ArrowRight", 1], ["ArrowRight", 2], ["End", 199], ["Home", 0]] as const) {
+      fireEvent.keyDown(svg, { key });
+      expect(document.activeElement).toBe(view.getByTestId("d-span:turn-" + index));
+      expect(svg.querySelectorAll('[data-item][tabindex="0"]')).toHaveLength(1);
+      expect(svg.querySelectorAll("[data-item]").length).toBeLessThanOrEqual(3);
+      fireEvent.keyDown(svg, { key: "Enter" });
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "turn-" + index }));
+    }
+    // A direct click on the failed bar must win over the completed bar
+    // underneath it, even when both fill the exact same pixels.
+    fireEvent.click(failedBar, { clientX: x(30) + 1, clientY: 34 });
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "failed" }));
+  });
+
   it("shows no problems lane without problems", () => {
     const view = lanes(undefined, []);
     expect(view.queryByTestId("t-lane:problems")).toBeNull();

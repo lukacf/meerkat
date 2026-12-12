@@ -104,6 +104,8 @@ describe("routing words", () => {
     expect(deliveryClock(1_717_171_710)).toBe("runtime");
     expect(runtimeOffsetWords(45_000)).toBe("45 s after start");
     expect(runtimeOffsetWords(12 * 60_000)).toBe("12 min after start");
+    expect(runtimeOffsetWords(3_599_900)).toBe("1 h after start");
+    expect(runtimeOffsetWords(7_190_000)).toBe("2 h after start");
     expect(runtimeOffsetWords(2 * 3_600_000 + 5 * 60_000)).toBe("2 h 5 min after start");
   });
 

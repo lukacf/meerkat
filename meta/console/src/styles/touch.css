@@ -1,0 +1,59 @@
+/* Keep the same density for a mouse. On a coarse pointer, give frequent
+   controls more room and keep text fields at the mobile browser's native
+   editing size so focusing them doesn't zoom the entire workbench. */
+@media (pointer: coarse) {
+  .meta-shell { --_cc-panel-control-h: 34px; }
+  .meta-shell :is(input, textarea).cc-input,
+  .meta-shell .cc-search input,
+  .meta-shell .pane-menu__search input,
+  .meta-shell .conv__find input {
+    min-height: 36px;
+    font-size: 16px;
+  }
+  .meta-shell .cc-input::placeholder { font-size: 14px; }
+  .meta-shell :is(.cc-btn--sm, .cc-field--chip .cc-select__control, .cc-filter-chip, .cc-filterbar__clear,
+                  .cc-viz-list__select, .cc-viz-list__open, .cc-viz-list__sort, .pane__title) {
+    min-height: 32px;
+  }
+  .meta-shell .cc-btn--sm.cc-btn--icon { min-width: 32px; }
+  .meta-shell .cc-btn--sm { font-size: 12px; }
+  .meta-shell :is(.cc-menu__item, .sidebar__navitem, .sidebar__nav-head) { min-height: 36px; }
+  .meta-shell :is(.cc-menu__item, .sidebar__navitem) { font-size: 13px; }
+  .meta-shell .pane__bar { min-height: 36px; }
+  .meta-shell .routing-flow__route-button { min-height: 32px; }
+  .meta-shell .cc-filterbar__search ~ .cc-filterbar__clear { margin-block: 1px; }
+  /* Roster section toggles can use the whole existing 36px virtual row. */
+  .sidebar__virtual-row--section .sidebar__section { padding-block: 0; }
+  .sidebar__virtual-row--section .sidebar__sec-head { height: 35px; padding-block: 0; }
+  .sidebar__virtual-row--subgroup .sidebar__subgroup { height: 28px; padding-block: 0; }
+  .meta-shell .agent__grip { left: 2px; }
+  /* Hover actions must be visible before a tap, especially Pin. */
+  .meta-shell .agent__pin { opacity: 1; width: 30px; height: 32px; }
+  .meta-shell .agent__copy {
+    display: inline-flex;
+    position: static;
+    transform: none;
+    background: transparent;
+  }
+  .meta-shell .agent__copy .cc-copy-btn {
+    width: 30px;
+    height: 32px;
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+  }
+  .meta-shell .agent-row, .meta-shell .agent { column-gap: 5px; }
+  @container cc-sidebar (max-width: 300px) {
+    .agent__spark { display: none; }
+    .agent__detail-kind:has(~ .agent__detail-status), .agent__detail-separator { display: none; }
+    .agent__meta { min-width: 0; }
+  }
+  .meta-shell .conv__actions { gap: 1px; }
+  .meta-shell .msg__copy { min-width: 32px; min-height: 32px; }
+  .meta-shell .conv-turn-rail { width: 26px; }
+  .meta-shell .conv-turn-rail__list { gap: 0; max-height: none; }
+  .meta-shell .conv-turn-rail__item,
+  .meta-shell .conv-turn-rail__button { width: 26px; height: 26px; }
+  .meta-shell .conv-turn-rail__button { padding-inline-start: 4px; }
+  .meta-shell .conv-turn-preview { display: none; }
+}

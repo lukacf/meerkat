@@ -1,5 +1,5 @@
 import { act, fireEvent, render } from "@testing-library/react";
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -634,6 +634,43 @@ function OptionsProbe() {
 }
 
 describe("panel preferences", () => {
+  it("does not render a quiet panel for unrelated host updates", () => {
+    const painted = vi.fn();
+    const Panel = memo(function Panel() {
+      const [density] = usePanelDensity("logs");
+      painted(density);
+      return null;
+    });
+    const tree = (scope: string) => <PanelPreferencesProvider scope={scope}><Panel /></PanelPreferencesProvider>;
+    const view = render(tree("one"));
+    painted.mockClear();
+    view.rerender(tree("one"));
+    expect(painted).not.toHaveBeenCalled();
+    view.rerender(tree("two"));
+    expect(painted).toHaveBeenCalled();
+  });
+
+  it.each(["blocked", "full"])("keeps local choices in step and scoped when storage is %s", (reason) => {
+    const fail = () => { throw new Error("Quota exceeded"); };
+    const storage = reason === "blocked" ? null : { getItem: () => null, setItem: fail, removeItem: fail };
+    const tree = (scope: string, visible = true) => (
+      <PanelPreferencesProvider storage={storage} scope={scope}>
+        <DensityProbe kind="logs" testId="a" />
+        {visible && <DensityProbe kind="logs" testId="b" />}
+      </PanelPreferencesProvider>
+    );
+    const view = render(tree("one"));
+    fireEvent.click(view.getByTestId("a"));
+    expect(view.getByTestId("a").textContent).toBe("compact");
+    expect(view.getByTestId("b").getAttribute("data-ids")).toBe("true");
+    view.rerender(tree("one", false));
+    view.rerender(tree("one"));
+    expect(view.getByTestId("b").textContent).toBe("compact");
+    view.rerender(tree("two"));
+    expect(view.getByTestId("a").textContent).toBe("comfortable");
+    expect(view.getByTestId("b").getAttribute("data-ids")).toBe("false");
+  });
+
   it("persists density and technical ids per kind under the preference scope and keeps panels in step", () => {
     window.localStorage.clear();
     const view = render(
@@ -1189,7 +1226,9 @@ describe("kit stylesheet", () => {
     const five = ".cc-glance:has(> :nth-child(5))";
     const onlyFour = `${four}:not(:has(> :nth-child(5)))`;
     expect(body(four)).toMatch(/grid-template-columns:\s*repeat\(2,/);
-    expect(body(five)).toMatch(/grid-template-columns:\s*repeat\(3,/);
+    expect(body(five)).toMatch(/grid-template-columns:\s*repeat\(6,/);
+    expect(body(`${five} > *`)).toMatch(/grid-column:\s*span 2/);
+    expect(body(".cc-glance:has(> :nth-child(5):last-child) > :nth-child(n + 4)")).toMatch(/grid-column:\s*span 3/);
     expect(body(`${onlyFour} > :nth-child(2n + 1)`)).toMatch(/border-left:\s*0/);
     expect(body(`${onlyFour} > :nth-child(n + 3)`)).toMatch(/border-top:\s*1px solid/);
     expect(body(`${five} > :nth-child(3n + 1)`)).toMatch(/border-left:\s*0/);

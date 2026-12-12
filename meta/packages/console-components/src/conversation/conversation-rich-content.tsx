@@ -17,16 +17,14 @@ import {
   type ConversationRichThinkingBlock,
 } from "@console-core";
 
-import { cloneElement, useEffect, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
-
-import { copyTextToClipboard } from "../shared";
+import { cloneElement, type ReactElement, type ReactNode } from "react";
 
 import { ConversationMarkdown, type MarkdownUrlPolicy } from "./conversation-markdown";
 import { useConversationImageSource } from "./blob-image";
 
 import { ChangeStatPair } from "./change-stat-pair";
+import { ScrollablePre, TableWrap } from "./scrollable-content";
 import { CopyButton } from "../copy-button";
-import { CopyGlyph } from "../copy-glyph";
 import type { IconRenderer } from "../shared";
 
 type ConversationRichContentProps = {
@@ -175,7 +173,7 @@ function renderBlock(
             text={codeBlock.body}
           />
         </div>
-        <pre className="cc-rich-code-body">
+        <ScrollablePre className="cc-rich-code-body">
           {codeBlock.highlightedHtml ? (
             <code
               className={`cc-rich-code-content language-${codeBlock.language || "text"}`}
@@ -184,14 +182,14 @@ function renderBlock(
           ) : (
             <code className={`cc-rich-code-content language-${codeBlock.language || "text"}`}>{codeBlock.body}</code>
           )}
-        </pre>
+        </ScrollablePre>
       </section>
     );
   }
 
   if (block.type === "table") {
     return (
-      <div className="cc-rich-table-wrap" key={`table-${index}`}>
+      <TableWrap key={`table-${index}`}>
         <table className="cc-rich-table">
           <thead>
             <tr>
@@ -218,7 +216,7 @@ function renderBlock(
             ))}
           </tbody>
         </table>
-      </div>
+      </TableWrap>
     );
   }
 
@@ -236,8 +234,8 @@ function renderBlock(
               text={commandCopyText(block)}
             />
           </div>
-          <pre className="cc-rich-command-card__body">{block.body}</pre>
-          {block.output ? <pre className="cc-rich-command-card__output">{block.output}</pre> : null}
+          <ScrollablePre className="cc-rich-command-card__body">{block.body}</ScrollablePre>
+          {block.output ? <ScrollablePre className="cc-rich-command-card__output">{block.output}</ScrollablePre> : null}
           {block.footer ? <div className="cc-rich-command-card__footer">{block.footer}</div> : null}
         </div>
       </div>
@@ -417,49 +415,28 @@ function peerDetailRows(block: ConversationRichToolCallBlock): Array<{ label: st
   ].filter(Boolean) as Array<{ label: string; value: string }>;
 }
 
-function CopyBtn({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [outcome, setOutcome] = useState<"idle" | "copied" | "failed">("idle");
-  // The reset timer must not outlive the component. An uncleared timer fires
-  // into an unmounted tree, and React reads `window` to resolve update priority
-  // before it discovers the update is a no-op - so on a torn-down DOM it throws
-  // rather than quietly doing nothing.
-  const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (resetTimer.current) clearTimeout(resetTimer.current);
-    },
-    [],
-  );
-  const title = outcome === "copied" ? "Copied" : outcome === "failed" ? "Copy failed" : label;
+/** Copy and expand are independent controls. Nesting a button inside a
+ * disclosure used to route Enter and Space on Copy to the disclosure. */
+function ToolHeader({ blocks, expanded, toggle, children }: {
+  blocks: ConversationRichToolCallBlock[];
+  expanded: boolean;
+  toggle: () => void;
+  children: ReactNode;
+}) {
   return (
-    <button
-      className="cc-tool-call__copy"
-      type="button"
-      title={title}
-      aria-label={title}
-      data-copy-outcome={outcome === "idle" ? undefined : outcome}
-      onClick={(e) => {
-        e.stopPropagation();
-        // Await the RESULT. The previous version marked success before the
-        // copy could have happened, so the mark carried no information.
-        void copyTextToClipboard(text).then((ok) => {
-          setOutcome(ok ? "copied" : "failed");
-          if (resetTimer.current) clearTimeout(resetTimer.current);
-          resetTimer.current = setTimeout(() => setOutcome("idle"), 1500);
-        });
-      }}
-    >
-      <CopyGlyph state={outcome} />
-    </button>
+    <>
+      <button type="button" className="cc-tool-call__header" onClick={toggle} aria-expanded={expanded}>
+        <span className="cc-tool-call__chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+        {children}
+      </button>
+      <CopyButton
+        className="cc-tool-call__copy"
+        label="Copy"
+        failedLabel="Copy failed"
+        text={() => blocks.map(toolBlockCopyText).join("\n")}
+      />
+    </>
   );
-}
-
-function onToolHeaderKeyDown(event: KeyboardEvent<HTMLDivElement>, toggle: () => void) {
-  if (event.key !== "Enter" && event.key !== " ") {
-    return;
-  }
-  event.preventDefault();
-  toggle();
 }
 
 function toolCompletionLabel(block: ConversationRichToolCallBlock): string {
@@ -510,15 +487,7 @@ function ToolCallBlock({
     const detailRows = peerDetailRows(block);
     return (
       <section data-quote-exclude className={clsx("cc-tool-call cc-tool-call--peer", block.peerIncoming && "cc-tool-call--incoming", statusClass, className)}>
-        <div
-          className="cc-tool-call__header"
-          role="button"
-          tabIndex={0}
-          onClick={toggle}
-          onKeyDown={(event) => onToolHeaderKeyDown(event, toggle)}
-          aria-expanded={expanded}
-        >
-          <span className="cc-tool-call__chevron">{expanded ? "▾" : "▸"}</span>
+        <ToolHeader blocks={[block]} toggle={toggle} expanded={expanded}>
           <span className="cc-tool-call__icon">{arrow}</span>
           <span className="cc-tool-call__name" title={block.peerIdentity || block.peerTarget}>{block.peerIncoming ? `Received from ${target}` : target}</span>
           <span className="cc-tool-call__peer-summary">
@@ -526,15 +495,14 @@ function ToolCallBlock({
             {content && <span className="cc-tool-call__peer-body">{content}</span>}
           </span>
           <span className="cc-tool-call__status">{statusIcon}</span>
-          <CopyBtn text={toolBlockCopyText(block)} />
-        </div>
+        </ToolHeader>
         <ToolCallImages images={block.peerImages} />
         {expanded && detailRows.length > 0 && (
           <div className="cc-tool-call__body">
             {detailRows.map((row) => (
               <div className="cc-tool-call__section" key={`${row.label}:${row.value}`}>
                 <div className="cc-tool-call__section-label">{row.label}</div>
-                <pre className="cc-tool-call__pre">{formatJsonIfPossible(row.value)}</pre>
+                <ScrollablePre className="cc-tool-call__pre">{formatJsonIfPossible(row.value)}</ScrollablePre>
               </div>
             ))}
           </div>
@@ -556,34 +524,25 @@ function ToolCallBlock({
 
   return (
     <section data-quote-exclude className={clsx("cc-tool-call", statusClass, className)}>
-      <div
-        className="cc-tool-call__header"
-        role="button"
-        tabIndex={0}
-        onClick={toggle}
-        onKeyDown={(event) => onToolHeaderKeyDown(event, toggle)}
-        aria-expanded={expanded}
-      >
-        <span className="cc-tool-call__chevron">{expanded ? "▾" : "▸"}</span>
+      <ToolHeader blocks={[block]} toggle={toggle} expanded={expanded}>
         <span className="cc-tool-call__icon">⚙</span>
         <span className="cc-tool-call__name" title={block.name}>{explicitDisplayLabel(block.name, displayLabels?.tools)}</span>
         {argsPreview && <span className="cc-tool-call__preview">{argsPreview}</span>}
         <span className="cc-tool-call__status">{statusIcon} {toolCompletionLabel(block)}</span>
-        <CopyBtn text={toolBlockCopyText(block)} />
-      </div>
+      </ToolHeader>
       <ToolCallImages images={block.images} />
       {expanded && (
         <div className="cc-tool-call__body">
           {argsPreview && (
             <div className="cc-tool-call__section">
               <div className="cc-tool-call__section-label">Input</div>
-              <pre className="cc-tool-call__pre">{block.arguments}</pre>
+              <ScrollablePre className="cc-tool-call__pre">{block.arguments}</ScrollablePre>
             </div>
           )}
           {block.result && (
             <div className="cc-tool-call__section">
               <div className="cc-tool-call__section-label">Result</div>
-              <pre className="cc-tool-call__pre">{block.result}</pre>
+              <ScrollablePre className="cc-tool-call__pre">{block.result}</ScrollablePre>
             </div>
           )}
         </div>
@@ -651,21 +610,12 @@ function ToolCallGroup({ blocks }: { blocks: ConversationRichToolCallBlock[] }) 
 
   return (
     <section data-quote-exclude className={clsx("cc-tool-call cc-tool-call--group", statusClass)}>
-      <div
-        className="cc-tool-call__header"
-        role="button"
-        tabIndex={0}
-        onClick={toggle}
-        onKeyDown={(event) => onToolHeaderKeyDown(event, toggle)}
-        aria-expanded={expanded}
-      >
-        <span className="cc-tool-call__chevron">{expanded ? "▾" : "▸"}</span>
+      <ToolHeader blocks={blocks} toggle={toggle} expanded={expanded}>
         <span className="cc-tool-call__icon">⚙</span>
         <span className="cc-tool-call__name" title={name}>{explicitDisplayLabel(name, displayLabels?.tools)}</span>
         <span className="cc-tool-call__count">×{blocks.length}</span>
         <span className="cc-tool-call__status">{statusIcon} {statusLabel}</span>
-        <CopyBtn text={blocks.map((b) => toolBlockCopyText(b)).join("\n")} />
-      </div>
+      </ToolHeader>
       {expanded && (
         <div className="cc-tool-call__body">
           {blocks.map((block, i) => {
@@ -689,13 +639,13 @@ function ToolCallGroup({ blocks }: { blocks: ConversationRichToolCallBlock[] }) 
                 {args && (
                   <div className="cc-tool-call__section">
                     <div className="cc-tool-call__section-label">Input</div>
-                    <pre className="cc-tool-call__pre">{args}</pre>
+                    <ScrollablePre className="cc-tool-call__pre">{args}</ScrollablePre>
                   </div>
                 )}
                 {result && (
                   <div className="cc-tool-call__section">
                     <div className="cc-tool-call__section-label">Result</div>
-                    <pre className="cc-tool-call__pre">{result}</pre>
+                    <ScrollablePre className="cc-tool-call__pre">{result}</ScrollablePre>
                   </div>
                 )}
                 <ToolCallImages images={block.images} />
@@ -729,20 +679,11 @@ function PeerToolGroup({ blocks }: { blocks: ConversationRichToolCallBlock[] }) 
 
   return (
     <section data-quote-exclude className={clsx("cc-tool-call cc-tool-call--peer-group", isIncoming && "cc-tool-call--incoming", statusClass)}>
-      <div
-        className="cc-tool-call__header"
-        role="button"
-        tabIndex={0}
-        onClick={toggle}
-        onKeyDown={(event) => onToolHeaderKeyDown(event, toggle)}
-        aria-expanded={expanded}
-      >
-        <span className="cc-tool-call__chevron">{expanded ? "▾" : "▸"}</span>
+      <ToolHeader blocks={blocks} toggle={toggle} expanded={expanded}>
         <span className="cc-tool-call__icon">{arrow}</span>
         <span className="cc-tool-call__name" title={Array.from(peers.keys()).join(", ")}>{label}</span>
         <span className="cc-tool-call__status">{statusIcon}</span>
-        <CopyBtn text={blocks.map((b) => toolBlockCopyText(b)).join("\n")} />
-      </div>
+      </ToolHeader>
       {expanded && (
         <div className="cc-tool-call__body">
           {blocks.map((block, i) => {
@@ -762,7 +703,7 @@ function PeerToolGroup({ blocks }: { blocks: ConversationRichToolCallBlock[] }) 
                 {block.result && toolAttentionKey(block) && (
                   <div className="cc-tool-call__peer-result">
                     <div className="cc-tool-call__section-label">{toolCompletionLabel(block)}</div>
-                    <pre className="cc-tool-call__pre">{block.result}</pre>
+                    <ScrollablePre className="cc-tool-call__pre">{block.result}</ScrollablePre>
                   </div>
                 )}
                 <span className={`cc-tool-call__peer-status cc-tool-call__peer-status--${block.status}`}>

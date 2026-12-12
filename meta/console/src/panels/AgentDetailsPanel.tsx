@@ -3,7 +3,7 @@ import type { IdentityInspectViewState } from "@console-core";
 import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
 import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
-import { agentHealth, isAgentWorking, type AgentHealth } from "../lib/agent-status";
+import { agentHealth, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type LedgerRunSpan } from "../lib/activity-ledger";
 import {
   DAY_MS,
@@ -324,7 +324,8 @@ export function AgentDetailsPanel({
   const lastActivity = view?.last_activity_ms && view.last_activity_ms > 0
     ? view.last_activity_ms
     : activity.lastActivityMs;
-  const roleGroup = [humanizeEnum(role || ""), agent?.group ? humanizeEnum(agent.group) : ""].filter(Boolean).join(" · ");
+  const roleWords = humanizeEnum(role || "");
+  const roleGroup = [roleWords, distinctAgentGroup(roleWords, humanizeEnum(agent?.group || ""))].filter(Boolean).join(" · ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
 
   const menuItems: MenuEntry[] = [];

@@ -742,15 +742,15 @@ export function groupMatchesPreset(
   watchedIdentities?: ReadonlySet<string>,
 ): boolean {
   if (preset.watchedOnly) {
-    const watched = watchedIdentities || new Set<string>();
+    if (!watchedIdentities?.size) return false;
     const isWatched = group.items.some((item) => {
       const identity = item.raw.identity || "";
-      return identity && watched.has(identity);
+      return identity && watchedIdentities.has(identity);
     });
     if (!isWatched) return false;
   }
-  const alertLevels = new Set((preset.alertLevels || []).map((level) => level.toLowerCase()));
-  if (alertLevels.size > 0 && !alertLevels.has(group.severity)) return false;
+  const levels = preset.alertLevels;
+  if (levels?.length && !levels.some((level) => level.toLowerCase() === group.severity)) return false;
   const eventTypes = preset.eventTypes;
   if (eventTypes?.length && !group.items.some((item) => eventTypes.includes(item.raw.event))) return false;
   return true;

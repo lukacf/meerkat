@@ -124,6 +124,19 @@ beforeEach(() => { vi.stubGlobal("ResizeObserver", DeliveredResizeObserver); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); resizeCallbacks.clear(); });
 
 describe("conversation scroll intent", () => {
+  test("a hidden pane keeps its reading anchor through a zero-size resize and a history prepend", () => {
+    const view = render(<Harness />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 280);
+    view.rerender(<Harness rows={[]} height={0} />);
+    userScroll(viewport, 0);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    expect(screen.queryByRole("status")).toBeNull();
+    view.rerender(<Harness rows={[{ id: "earlier", height: 110 }, ...baseRows]} />);
+    expect(viewport.scrollTop).toBe(390);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  });
+
   test("a pending browser reveal scroll after a live-edge tool expands keeps following", () => {
     const view = render(<Harness />);
     const viewport = screen.getByTestId("viewport");

@@ -409,18 +409,25 @@ export function agentNamer(directory: AgentDirectory = EMPTY_AGENT_DIRECTORY): (
   return (agent) => agentDisplayName(agent, directory) || agent;
 }
 
-/** Whether an entry matches a search: its sentence, excerpt, title and family words. */
-export function entryMatches(entry: ActivityEntry, query: string, nameOf: (agent: string) => string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return true;
-  const haystack = [
-    entrySentence(entry, nameOf),
-    entry.snippet ?? "",
-    entry.title,
-    entry.familyWord,
-    entry.frame.event,
-  ].join("\n").toLowerCase();
-  return haystack.includes(needle);
+/** Build search text only after a search starts. Each panel keeps its own
+ * directory and only indexes the text it is allowed to display. */
+export function createEntrySearch(nameOf: (agent: string) => string, detail?: (frame: ConsoleFrame) => string) {
+  const cache = new WeakMap<ActivityEntry, string>();
+  return (entry: ActivityEntry, needle: string) => {
+    let text = cache.get(entry);
+    if (text === undefined) {
+      text = [
+        entrySentence(entry, nameOf),
+        entry.snippet,
+        entry.title,
+        entry.familyWord,
+        entry.frame.event,
+        detail?.(entry.frame),
+      ].join("\n").toLowerCase();
+      cache.set(entry, text);
+    }
+    return text.includes(needle);
+  };
 }
 
 /** Whether a frame is worth a problem mark: a warning or a failure. */

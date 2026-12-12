@@ -12,6 +12,12 @@ html, body, #root {
   overflow: hidden;
 }
 
+/* Use the visible height as the browser bars and virtual keyboard move.
+   An embedded console continues to respect its host's height. */
+@supports (height: 100dvh) {
+  html { height: 100dvh; }
+}
+
 body {
   font-family: "Inter Tight", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -28,6 +34,10 @@ button {
   cursor: pointer; padding: 0;
 }
 button:disabled { cursor: default; }
+:where(button, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: 1px;
+}
 
 svg {
   width: 16px; height: 16px;
@@ -92,3 +102,29 @@ svg[data-svg="fit"],
   background-clip: padding-box;
 }
 
+
+@media (forced-colors: active) {
+  .meta-shell :is(.agent, .sidebar__navitem).is-active {
+    outline: 1px dashed CanvasText;
+    outline-offset: -2px;
+  }
+  .meta-shell .composer__send {
+    outline: 1px solid ButtonText;
+    outline-offset: -1px;
+  }
+  .meta-shell :is(.wstab__mark, .meta-topbar__brand-mark, .meta-topbar__mob-status, .conv-turn-rail__tick),
+  .meta-shell .pane.is-focused::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .meta-shell .conv-turn-rail__tick--overflow {
+    background: transparent;
+    border-color: CanvasText;
+  }
+  .meta-shell .conv-turn-rail__button.is-active .conv-turn-rail__tick,
+  .meta-shell .wstab.is-active .wstab__mark {
+    background: LinkText;
+  }
+  ::highlight(transcript-find) { background: Highlight; color: HighlightText; }
+  ::-webkit-scrollbar-thumb { background: CanvasText; }
+}

@@ -20,10 +20,11 @@ export function ConsoleTransportStatus({ state, onRetry }: {
   onRetry?: () => void;
 }) {
   const retryable = state.phase === "retrying" || state.phase === "offline" || state.phase === "stopped";
+  const label = consoleTransportLabel(state);
   return (
-    <div className="cc-transport-status" data-testid="console-transport-status" data-phase={state.phase} role="status">
+    <div className="cc-transport-status" title={label} data-testid="console-transport-status" data-phase={state.phase} role="status">
       <span className="cc-transport-status__dot" aria-hidden="true" />
-      <span className="cc-transport-status__label">{consoleTransportLabel(state)}</span>
+      <span className="cc-transport-status__label">{label}</span>
       {retryable && onRetry ? <button type="button" onClick={onRetry}>Reconnect</button> : null}
     </div>
   );

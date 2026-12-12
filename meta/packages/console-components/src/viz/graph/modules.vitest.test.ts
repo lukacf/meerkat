@@ -86,6 +86,15 @@ describe("labels", () => {
     expect(moved.get("a")?.side).toBe("right");
   });
 
+  it("keeps labels in the fitted frame when there is room on another side", () => {
+    const frame = { x0: 0, y0: 0, x1: 120, y1: 100 };
+    const node = { id: "a", x: 110, y: 80, r: 5, width: 60, priority: 1, force: false };
+    expect(placeLabels([node], [], frame).get("a")?.side).toBe("left");
+    const obstacle = { id: "b", x: 62, y: 82, r: 6 };
+    expect(placeLabels([node], [obstacle], frame).has("a")).toBe(false);
+    expect(placeLabels([{ ...node, force: true }], [obstacle], frame).get("a")?.side).toBe("left");
+  });
+
   it("tries outward first around a radial centre and fits text with an ellipsis", () => {
     expect(outwardSides(0)[0]).toBe("right");
     expect(outwardSides(Math.PI)[0]).toBe("left");

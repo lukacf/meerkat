@@ -32,6 +32,7 @@ export function Sparkline({
   values,
   width = 64,
   height = 16,
+  fillWidth,
   kind = "line",
   live,
   area,
@@ -45,6 +46,8 @@ export function Sparkline({
   values: SparkValues;
   width?: number;
   height?: number;
+  /** Stretch a non-interactive bar chart to the full width of its container. */
+  fillWidth?: boolean;
   kind?: "line" | "bars";
   /** Data in the last 5 minutes: the last point or bin takes the accent. */
   live?: boolean;
@@ -140,13 +143,16 @@ export function Sparkline({
       </>
     );
   }
+  const fluid = fillWidth && isBars && !interactive;
+  const size = { width: fluid ? "100%" : width, height };
   return (
-    <span className={cx("cc-spark", interactive && "is-interactive", className)} data-testid={testId} style={{ width, height }}>
+    <span className={cx("cc-spark", interactive && "is-interactive", className)} data-testid={testId} style={size}>
       <svg
         className="cc-spark__svg"
         width={width}
         height={height}
-        style={{ width, height }}
+        style={size}
+        preserveAspectRatio={fluid ? "none" : undefined}
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={label}

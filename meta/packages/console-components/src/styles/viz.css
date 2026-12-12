@@ -948,6 +948,13 @@
   max-width: calc(100% - 24px);
 }
 
+/* A folded legend and zoom controls only need one row in a short map. */
+.cc-viz-chrome__left:has(.cc-viz-legend.is-collapsed) {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .cc-viz-controls,
 .cc-viz-legend,
 .cc-viz-minimap {

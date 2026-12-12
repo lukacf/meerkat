@@ -112,7 +112,11 @@ export function labelAt(side: LabelSide, input: Pick<LabelInput, "width" | "r">)
  * Places labels greedily by priority against the marks and the labels
  * already placed. Returns the placed labels; the missing ones were dropped.
  */
-export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly Obstacle[]): Map<string, LabelPlacement> {
+export function placeLabels(
+  inputs: readonly LabelInput[],
+  obstacles: readonly Obstacle[],
+  frame?: Omit<Rect, "owner">,
+): Map<string, LabelPlacement> {
   const grid = new Grid();
   for (const mark of obstacles) {
     grid.add({ x0: mark.x - mark.r, y0: mark.y - mark.r, x1: mark.x + mark.r, y1: mark.y + mark.r, owner: mark.id });
@@ -121,7 +125,8 @@ export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly O
   const order = [...inputs].sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1));
   for (const input of order) {
     const sides = input.sides ?? DEFAULT_SIDES;
-    let chosen: { placement: LabelPlacement; rect: Rect } | null = null;
+    let chosen: { placement: LabelPlacement; rect: Rect } | undefined;
+    let fallback: typeof chosen;
     for (const side of sides) {
       const { placement, box } = labelAt(side, input);
       const rect: Rect = {
@@ -131,11 +136,16 @@ export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly O
         y1: input.y + box[1] + box[3] + HALO / 2,
         owner: input.id,
       };
+      if (frame && (rect.x0 < frame.x0 || rect.x1 > frame.x1 || rect.y0 < frame.y0 || rect.y1 > frame.y1)) continue;
+      if (input.force && !fallback) fallback = { placement, rect };
       if (!grid.hits(rect)) {
         chosen = { placement, rect };
         break;
       }
     }
+    // When every side collides, keep a required label inside the frame
+    // if possible. Pan and zoom can still reveal an oversized label.
+    chosen ??= fallback;
     if (!chosen && input.force) {
       const { placement, box } = labelAt(sides[0], input);
       chosen = {

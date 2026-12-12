@@ -55,6 +55,6 @@ export function consoleBundleIsStale(running: string | undefined, served: string
  *  is needed when it stays. */
 export function consoleBundleNotice(): string {
   return builtBeside() !== undefined
-    ? "This Console is of another build than its gateway's. Reload the page; if this notice stays, the application needs the Console of its gateway's release."
-    : "This page is of another Console build than its gateway's. Reload the page to use the gateway's version.";
+    ? "The Console and gateway versions differ. Reload the page. If this message stays, update the app to use the gateway’s Console version."
+    : "Reload to match the gateway’s Console version.";
 }

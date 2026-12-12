@@ -121,7 +121,7 @@ describe("RosterPanel", () => {
     expect(view.getByTestId("roster-row:identity:writer").getAttribute("data-health")).toBe("wedged");
     const summary = view.getByTestId("roster-summary");
     expect(summary.classList.contains("cc-panel-head__sub")).toBe(true);
-    expect(summary.textContent).toBe("3 agents · 2 working · 1 needs attention · 1 retired");
+    expect(summary.textContent).toBe("3 agents on team · 2 working · 1 needs attention · 1 retired");
     expect(summary.querySelector('[data-tone="live"]')?.textContent?.includes("2 working")).toBe(true);
   });
 

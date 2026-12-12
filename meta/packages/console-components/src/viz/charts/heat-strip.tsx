@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
@@ -79,7 +79,26 @@ export function HeatStrip({
   const level = heatLevels(rows.flatMap((row) => row.values));
   const step = cell + gap;
   const tickH = 12;
-  const width = rowLabelWidth + columnCount * step - gap;
+  // Preserve row height for readable labels. Fit all columns to the
+  // available width, including in the space left by a resizable drawer.
+  // Observe the natural box, never the fitted svg (which would feed back).
+  const boxRef = useRef<HTMLSpanElement>(null);
+  const [available, setAvailable] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setAvailable(entry.contentRect.width);
+    });
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+  const naturalWidth = Math.max(1, rowLabelWidth + columnCount * step - gap);
+  const width = Math.min(naturalWidth, available ?? naturalWidth);
+  const labelWidth = width < naturalWidth ? Math.min(rowLabelWidth, Math.floor(width * 0.4)) : rowLabelWidth;
+  const columnGap = width < naturalWidth ? Math.min(2, gap) : gap;
+  const columnStep = (width - labelWidth + columnGap) / Math.max(1, columnCount);
+  const cellWidth = Math.max(1, columnStep - columnGap);
   const height = tickH + rows.length * step - gap;
   const tickAt = columnTick ?? ((index: number) => (index % 6 === 0 ? columns?.[index]?.slice(0, 2) ?? String(index) : null));
   const describe = (rowIndex: number, column: number) => {
@@ -89,17 +108,17 @@ export function HeatStrip({
   };
   const pick = (event: PointerEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
-    const x = ((event.clientX - box.left) / Math.max(1, box.width)) * width - rowLabelWidth;
+    const x = ((event.clientX - box.left) / Math.max(1, box.width)) * width - labelWidth;
     const y = ((event.clientY - box.top) / Math.max(1, box.height)) * height - tickH;
-    const column = Math.floor(x / step);
+    const column = Math.floor(x / columnStep);
     const row = Math.floor(y / step);
     if (row < 0 || row >= rows.length || column < 0 || column >= columnCount) setActive(null);
-    else setActive({ row, column });
+    else setActive(current => current?.row === row && current.column === column ? current : { row, column });
   };
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
     const moves: Record<string, [number, number]> = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] };
     const move = moves[event.key];
-    if (!move || !rows.length) return;
+    if (!move || !rows.length || !columnCount) return;
     event.preventDefault();
     const current = active ?? { row: 0, column: 0 };
     setActive({
@@ -109,7 +128,7 @@ export function HeatStrip({
   };
   return (
     <div className={cx("cc-heat", className)} data-testid={testId}>
-      <span className="cc-heat__box" style={{ width, height }}>
+      <span ref={boxRef} className="cc-heat__box" style={{ width: naturalWidth, height }}>
         <svg
           className="cc-heat__svg"
           width={width}
@@ -118,9 +137,10 @@ export function HeatStrip({
           viewBox={`0 0 ${width} ${height}`}
           role="img"
           aria-label={label}
-          tabIndex={rows.length ? 0 : undefined}
+          tabIndex={rows.length && columnCount ? 0 : undefined}
+          onPointerDown={pick}
           onPointerMove={pick}
-          onPointerLeave={() => setActive(null)}
+          onPointerLeave={(event) => { if (event.pointerType !== "touch") setActive(null); }}
           onFocus={() => setActive((current) => current ?? (rows.length ? { row: 0, column: 0 } : null))}
           onBlur={() => setActive(null)}
           onKeyDown={onKeyDown}
@@ -128,17 +148,19 @@ export function HeatStrip({
           {Array.from({ length: columnCount }, (_, column) => {
             const tick = tickAt(column);
             return tick ? (
-              <text key={`tick-${column}`} className="cc-viz-tick" x={rowLabelWidth + column * step} y={tickH - 3}>
+              <text key={`tick-${column}`} className="cc-viz-tick" x={labelWidth + column * columnStep} y={tickH - 3}>
                 {tick}
               </text>
             ) : null;
           })}
           {rows.map((row, rowIndex) => (
             <g key={row.key}>
-              {rowLabelWidth > 0 ? (
-                <text className="cc-heat__label" x={0} y={tickH + rowIndex * step + cell - 1.5}>
-                  {row.label}
-                </text>
+              {labelWidth > 0 ? (
+                <svg style={{ width: Math.max(1, labelWidth - 4), height, overflow: "hidden" }}>
+                  <text className="cc-heat__label" x={0} y={tickH + rowIndex * step + cell - 1.5}>
+                    {row.label}
+                  </text>
+                </svg>
               ) : null}
               {Array.from({ length: columnCount }, (_, column) => {
                 const value = row.values[column] ?? 0;
@@ -148,9 +170,9 @@ export function HeatStrip({
                     key={column}
                     className={cx("cc-heat__cell", isActive && "is-active")}
                     data-level={level(value)}
-                    x={rowLabelWidth + column * step}
+                    x={labelWidth + column * columnStep}
                     y={tickH + rowIndex * step}
-                    width={cell}
+                    width={cellWidth}
                     height={cell}
                     rx={2}
                   />
@@ -159,8 +181,8 @@ export function HeatStrip({
             </g>
           ))}
         </svg>
-        {active ? (
-          <ChartTooltip x={rowLabelWidth + active.column * step + cell / 2} y={tickH + active.row * step} width={width}>
+        {active && rows[active.row] && active.column < columnCount ? (
+          <ChartTooltip x={labelWidth + active.column * columnStep + cellWidth / 2} y={tickH + active.row * step} width={width}>
             {describe(active.row, active.column)}
           </ChartTooltip>
         ) : null}

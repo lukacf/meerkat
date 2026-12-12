@@ -188,6 +188,25 @@ describe("Memory panel v2", () => {
     expect(view.container.querySelectorAll('[data-testid^="memory-record:"]').length).toBe(3);
   });
 
+  it("keeps the query and view intact when compact filters are closed", () => {
+    const view = renderPanel({ onQueryRecords: async () => null });
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    const toggle = view.getByTestId("memory-filter-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const agent = view.getByTestId("memory-filter-input") as HTMLInputElement;
+    fireEvent.change(agent, { target: { value: "billing" } });
+    fireEvent.click(toggle);
+    expect(toggle.textContent).toContain("(1)");
+    expect(agent.value).toBe("billing");
+    fireEvent.click(view.getByTestId("memory-records-kind:procedure"));
+    fireEvent.click(view.getByTestId("memory-records-refine-clear"));
+    expect(agent.value).toBe("billing");
+    expect(view.getByTestId("memory-records-kind:procedure").getAttribute("aria-pressed")).toBe("false");
+    expect(view.getByTestId("memory-records-view:list").getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("finds loaded records by text in titles, descriptions and tags, highlighted", () => {
     const view = renderPanel();
     fireEvent.click(view.getByTestId("memory-tab:records"));

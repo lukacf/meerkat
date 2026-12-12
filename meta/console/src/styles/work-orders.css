@@ -19,6 +19,15 @@
 /* A line under the list. */
 .work-orders__foot { padding: var(--_cc-sp-4, 8px) var(--_cc-panel-pad-x) 0; }
 .work-orders__title { overflow-wrap: anywhere; }
+@container cc-panel (max-width: 479px) {
+  .work-orders__rows .cc-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "main" "meta";
+    row-gap: 5px;
+  }
+  .work-orders__rows .cc-row__title { white-space: normal; }
+  .work-orders__rows .cc-row__meta { justify-content: space-between; }
+}
 .work-orders__text {
   margin: 0;
   font-size: var(--_cc-panel-fs-body);

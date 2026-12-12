@@ -33,6 +33,8 @@ export { buildSignalGroupsForTest, signalNameResolver } from "./activity/signals
 interface SignalsRailProps {
   frames: ConsoleFrame[];
   collapsed: boolean;
+  onExpand?: () => void;
+  onNavigate?: () => void;
   filterPresets?: ConsoleRailFilterPresetConfig[];
   activePresetId?: string;
   emptyText?: string;
@@ -45,6 +47,8 @@ interface SignalsRailProps {
   approvals?: readonly PendingApprovalLike[];
   onPresetChange?: (presetId: string) => void;
   /** Opens a memory signal's record (offered only with memory access). */
+  onOpenMemory?: (frame: ConsoleFrame) => void;
+  /** Optional frame inspector in a host that handles arbitrary events. */
   onSelect?: (frame: ConsoleFrame) => void;
   /** Fallbacks while the console provides no navigation context. */
   onOpenAgent?: (identity: string, how: "details" | "chat") => void;
@@ -78,12 +82,72 @@ function openLabel(target: SignalTarget): string {
   }
 }
 
+/** Only this small header subscribes to the ledger. A token in the
+ * activity count must not remount or reconcile the list of signals. */
+function SignalPulse({ groups, list }: {
+  groups: readonly SignalGroup[];
+  list: React.RefObject<HTMLDivElement | null>;
+}) {
+  const ledger = useActivityLedger({ tickMs: 60_000 });
+  const [away, setAway] = React.useState(false);
+  React.useEffect(() => {
+    const node = list.current;
+    if (!node) return;
+    const onScroll = () => setAway(node.scrollTop > 80);
+    node.addEventListener("scroll", onScroll, { passive: true });
+    return () => node.removeEventListener("scroll", onScroll);
+  }, [list]);
+  function latest() {
+    const node = list.current;
+    if (!node) return;
+    node.scrollTop = 0;
+    node.querySelector<HTMLElement>("button, a[href]")?.focus({ preventScroll: true });
+  }
+  const nowMs = ledger.nowMs;
+  const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1000).length;
+  const pulse = React.useMemo(
+    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: 60_000, endMs: nowMs }),
+    // The ledger's version moves with every change it counts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ledger.version, nowMs],
+  );
+  const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
+
+  return (
+    <>
+      <div className="rail__head">
+        <span className="rail__title">Signals</span>
+        {away ? (
+          <Button size="sm" variant="ghost" className="rail__latest" onClick={latest}>Back to latest</Button>
+        ) : <span className="rail__sub">{recent15m} in 15m</span>}
+      </div>
+      <div className="rail__pulse">
+        <Sparkline
+          values={pulse}
+          kind="bars"
+          fillWidth
+          width={260}
+          height={22}
+          live={pulse[pulse.length - 1] > 0}
+          label={pulseTotal
+            ? `Activity in the last 15 minutes: ${pulseTotal} ${pulseTotal === 1 ? "event" : "events"}, ${pulse[pulse.length - 1]} in the last minute`
+            : "No activity in the last 15 minutes"}
+          className="rail__spark"
+          testId="signals-pulse"
+        />
+      </div>
+    </>
+  );
+}
+
 /// Memoised: the app root re-renders on every coalesced frame flush and on
 /// each debounced draft publish, and the props here are stable references
 /// (see ConsoleApp), so unchanged input skips the whole subtree.
 export const SignalsRail = React.memo(function SignalsRail({
   frames,
   collapsed,
+  onExpand,
+  onNavigate,
   filterPresets,
   activePresetId,
   emptyText,
@@ -92,13 +156,14 @@ export const SignalsRail = React.memo(function SignalsRail({
   approvals,
   onPresetChange,
   onSelect,
+  onOpenMemory,
   onOpenAgent,
   onOpenApproval,
   onOpenPanel,
 }: SignalsRailProps): React.JSX.Element {
   countRender("SignalsRail");
   const navigation = useConsoleNavigation();
-  const ledger = useActivityLedger({ tickMs: 60_000 });
+  const list = React.useRef<HTMLDivElement>(null);
   const presets = React.useMemo(() => {
     const configured = (filterPresets || []).filter((preset) => preset.id && preset.label);
     return configured.length > 0 ? configured : DEFAULT_FILTER_PRESETS;
@@ -114,8 +179,8 @@ export const SignalsRail = React.memo(function SignalsRail({
   }, [activePresetId, presets]);
 
   const groups: SignalGroup[] = React.useMemo(
-    () => buildSignalGroups(frames, agentDirectory, { approvals }),
-    [frames, agentDirectory, approvals],
+    () => collapsed ? [] : buildSignalGroups(frames, agentDirectory, { approvals }),
+    [collapsed, frames, agentDirectory, approvals],
   );
   const nameOf = React.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
 
@@ -124,16 +189,19 @@ export const SignalsRail = React.memo(function SignalsRail({
     preset.id,
     groups.filter((group) => groupMatchesPreset(group, preset, watchedIdentities)).length,
   ])), [groups, presets, watchedIdentities]);
-  const shown = groups.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities));
-  const nowMs = ledger.nowMs;
-  const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1000).length;
-  const pulse = React.useMemo(
-    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: 60_000, endMs: nowMs }),
-    // The ledger's version moves with every change it counts.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ledger.version, nowMs],
+  const shown = React.useMemo(
+    () => groups.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities)),
+    [groups, activePreset, watchedIdentities],
   );
-  const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
+  const fallback = presets.find((preset) => counts.get(preset.id) === groups.length);
+  const selectPreset = (id: string) => {
+    setFilter(id);
+    onPresetChange?.(id);
+  };
+  React.useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+  }, [activePreset.id]);
+  const openMemory = onOpenMemory ?? onSelect;
 
   /** Opens where a signal leads; false when the console cannot open it. */
   const canOpen = (target: SignalTarget | undefined): boolean => {
@@ -142,12 +210,13 @@ export const SignalsRail = React.memo(function SignalsRail({
       case "chat":
       case "agent": return Boolean(navigation?.openAgent || onOpenAgent);
       case "approval": return Boolean(navigation?.openApproval || onOpenApproval);
-      case "memory": return Boolean(onSelect);
+      case "memory": return Boolean(openMemory);
       case "routing": return Boolean((target.routeKey && navigation?.openRoute) || navigation?.openPanel || onOpenPanel);
     }
   };
   const open = (target: SignalTarget | undefined): void => {
-    if (!target) return;
+    if (!target || !canOpen(target)) return;
+    onNavigate?.();
     switch (target.kind) {
       case "chat":
       case "agent": {
@@ -162,7 +231,7 @@ export const SignalsRail = React.memo(function SignalsRail({
         return;
       case "memory":
         // The memory pivot stays behind the console's memory read gate.
-        onSelect?.(target.frame);
+        openMemory?.(target.frame);
         return;
       case "routing":
         if (target.routeKey && navigation?.openRoute) navigation.openRoute(target.routeKey);
@@ -175,7 +244,7 @@ export const SignalsRail = React.memo(function SignalsRail({
   function toggleGroup(group: SignalGroup): void {
     if (group.items.length <= 1) {
       const item = group.items[0];
-      if (item.target?.kind === "memory" || !canOpen(item.target)) onSelect?.(item.raw);
+      if (!canOpen(item.target)) onSelect?.(item.raw);
       else open(item.target);
       return;
     }
@@ -194,39 +263,22 @@ export const SignalsRail = React.memo(function SignalsRail({
         data-collapsed="true"
         data-testid="signals-rail"
       >
-        <i className="rail__grip" aria-hidden="true" />
+        <button type="button" className="shell__expand" aria-label="Show signals" title="Expand signals rail" onClick={onExpand}>
+          <i className="rail__grip" aria-hidden="true" />
+        </button>
       </aside>
     );
   }
 
   return (
-    <aside className="rail" data-testid="signals-rail" aria-label="Signals">
-      <div className="rail__head">
-        <span className="rail__title">Signals</span>
-        <span className="rail__sub">{recent15m} in 15m</span>
-      </div>
-      <div className="rail__pulse">
-        <Sparkline
-          values={pulse}
-          kind="bars"
-          width={260}
-          height={22}
-          live={pulse[pulse.length - 1] > 0}
-          label={pulseTotal
-            ? `Activity in the last 15 minutes: ${pulseTotal} ${pulseTotal === 1 ? "event" : "events"}, ${pulse[pulse.length - 1]} in the last minute`
-            : "No activity in the last 15 minutes"}
-          className="rail__spark"
-          testId="signals-pulse"
-        />
-      </div>
+    <aside className="rail" tabIndex={-1} data-testid="signals-rail" aria-label="Signals">
+      <SignalPulse groups={groups} list={list} />
       <SegmentedControl
         className="rail__filters"
+        scrollable
         ariaLabel="Show signals"
         value={activePreset.id}
-        onChange={(id) => {
-          setFilter(id);
-          onPresetChange?.(id);
-        }}
+        onChange={selectPreset}
         options={presets.map((preset) => ({
           id: preset.id,
           label: preset.label,
@@ -234,11 +286,14 @@ export const SignalsRail = React.memo(function SignalsRail({
           testId: `signals-filter:${preset.id}`,
         }))}
       />
-      <div className="rail__list">
+      <div className="rail__list" ref={list}>
         {shown.length === 0 && (
           <div className="rail__empty">
             <EmptyIllustration name={groups.length ? "search" : "timeline"} size="inline" className="rail__empty-art" />
-            <span>{groups.length ? "Nothing here at this level." : emptyText || "No meaningful signals yet."}</span>
+            <span>{groups.length ? `No signals match “${activePreset.label}”.` : emptyText || "No meaningful signals yet."}</span>
+            {groups.length > 0 && fallback && (
+              <Button size="sm" onClick={() => selectPreset(fallback.id)}>Show all signals</Button>
+            )}
           </div>
         )}
         {shown.map((s, index) => {
@@ -249,7 +304,9 @@ export const SignalsRail = React.memo(function SignalsRail({
           const single: Signal | undefined = grouped ? undefined : s.items[0];
           const approval = single?.approval;
           const target = s.target;
-          const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && onSelect);
+          const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && openMemory);
+          const actionable = grouped || canOpen(target) || Boolean(onSelect);
+          const Label = actionable ? "button" : "span";
           const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
           const tone = signalTone(s);
           return (
@@ -260,7 +317,9 @@ export const SignalsRail = React.memo(function SignalsRail({
               data-tone={tone}
               data-testid={`signal:${s.id}`}
               data-expanded={expanded ? "true" : "false"}
+              data-static={!actionable || undefined}
               onClick={(event) => {
+                if (!actionable) return;
                 // The label button and the row's other controls handle their
                 // own clicks; anywhere else on the row opens it.
                 const clicked = event.target as Element | null;
@@ -274,25 +333,25 @@ export const SignalsRail = React.memo(function SignalsRail({
                   <StatusMark tone={tone} className="signal__mark" />
                   {/* The label is the row's button; the Memory pivot, Review
                       and the grouped events sit beside it, never inside. */}
-                  <button
-                    type="button"
+                  <Label
+                    type={actionable ? "button" : undefined}
                     className="signal__hit"
                     aria-expanded={grouped ? expanded : undefined}
                     aria-describedby={detailId}
-                    onClick={() => toggleGroup(s)}
+                    onClick={actionable ? () => toggleGroup(s) : undefined}
                   >
                     <span className="signal__label">
                       {grouped && <span className="signal__chevron" aria-hidden="true" />}
                       {s.title}
                       {grouped && <span className="signal__count">{s.items.length}</span>}
                     </span>
-                  </button>
+                  </Label>
                   {s.atMs ? <RelativeTime value={s.atMs} className="signal__time" /> : null}
                 </span>
                 <span className="signal__detail" id={detailId}>{s.detail}</span>
                 <span className="signal__foot">
                   {agentKey ? (
-                    <AgentName id={agentKey} avatar={18} link directory={agentDirectory} className="signal__agent" />
+                    <AgentName id={agentKey} avatar={18} link onNavigate={onNavigate} directory={agentDirectory} className="signal__agent" />
                   ) : (
                     <span className="signal__agent cc-agent"><span className="cc-agent__name">{nameOf(s.agent)}</span></span>
                   )}
@@ -317,7 +376,8 @@ export const SignalsRail = React.memo(function SignalsRail({
                         data-testid="signal-memory-pivot"
                         onClick={(event) => {
                           event.stopPropagation();
-                          onSelect?.(s.items[0].raw);
+                          onNavigate?.();
+                          openMemory?.(s.items[0].raw);
                         }}
                       >
                         Open in Memory
@@ -342,21 +402,27 @@ export const SignalsRail = React.memo(function SignalsRail({
                 </span>
                 {s.items.length > 1 && expanded && (
                   <span className="signal__events">
-                    {s.items.map((item) => (
-                      <button
-                        key={item.id}
-                        className="signal__event"
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onSelect?.(item.raw);
-                          if (item.target && item.target.kind !== "memory") open(item.target);
-                        }}
-                      >
+                    {s.items.map((item) => {
+                      const content = <>
                         <span className="signal__event-label">{item.label}</span>
                         <span className="signal__event-detail">{item.detail}</span>
-                      </button>
-                    ))}
+                      </>;
+                      if (!canOpen(item.target) && !onSelect) {
+                        return <span key={item.id} className="signal__event">{content}</span>;
+                      }
+                      return (
+                        <button
+                          key={item.id}
+                          className="signal__event"
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (canOpen(item.target)) open(item.target);
+                            else onSelect?.(item.raw);
+                          }}
+                        >{content}</button>
+                      );
+                    })}
                   </span>
                 )}
               </span>

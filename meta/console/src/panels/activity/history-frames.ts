@@ -13,17 +13,45 @@ export interface HistoryLogLike {
   readonly version: number;
 }
 
-const CACHE = new WeakMap<object, { signature: string; frames: ConsoleFrame[] }>();
+interface HistorySource {
+  events: readonly ConsoleFrame[];
+  version: number;
+  length: number;
+}
+interface HistoryView {
+  sources: HistorySource[];
+  frames: ConsoleFrame[];
+}
+const complete = new WeakMap<object, HistoryView>();
+const activity = new WeakMap<object, HistoryView>();
+const isDelta = (frame: ConsoleFrame) => frame.event === "text_delta" || frame.event === "reasoning_delta";
 
-/** The frames of every log, the same array while no log changed. */
-export function historyFramesOf(logs: Readonly<Record<string, HistoryLogLike>>): ConsoleFrame[] {
-  let signature = "";
-  for (const [identity, log] of Object.entries(logs)) signature += `${identity}:${log.version}:${log.events.length}|`;
-  const held = CACHE.get(logs);
-  if (held && held.signature === signature) return held.frames;
+/** Today and ordinary Logs do not display text fragments. Keep their
+ * snapshot stable during streaming, even when another pane is reading
+ * every fragment. Logs can still request the complete internal record. */
+export function historyFramesOf(logs: Readonly<Record<string, HistoryLogLike>>, includeDeltas = true): ConsoleFrame[] {
+  const cache = includeDeltas ? complete : activity;
+  const held = cache.get(logs);
+  const current = Object.values(logs);
+  if (held && held.sources.length === current.length && current.every((log, index) => {
+    const source = held.sources[index];
+    if (source.events !== log.events) return false;
+    const added = log.events.length - source.length;
+    if (!added) return source.version === log.version;
+    // The arrival array only grows at its end. Any update to an earlier
+    // frame also bumps the version, and trimming replaces the array.
+    if (includeDeltas || added < 0 || log.version - source.version !== added) return false;
+    for (let i = source.length; i < log.events.length; i++) if (!isDelta(log.events[i])) return false;
+    source.version = log.version;
+    source.length = log.events.length;
+    return true;
+  })) return held.frames;
+  const sources = current.map(({ events, version }) => ({ events, version, length: events.length }));
   const frames: ConsoleFrame[] = [];
-  for (const log of Object.values(logs)) frames.push(...log.events);
-  CACHE.set(logs, { signature, frames });
+  for (const { events } of sources) {
+    for (const frame of events) if (includeDeltas || !isDelta(frame)) frames.push(frame);
+  }
+  cache.set(logs, { sources, frames });
   return frames;
 }
 

@@ -74,10 +74,10 @@ export function planTurnWindow(input: TurnWindowInput): TurnWindowPlan {
   // mounted regardless, so its slot is only used for placing the viewport.
   const tops = new Array<number>(count + 1);
   tops[0] = input.top;
-  let anyUnmeasured = false;
+  const unmeasured: number[] = [];
   for (let i = 0; i < count; i += 1) {
     const measurement = measured(input, i);
-    if (!measurement) anyUnmeasured = true;
+    if (!measurement) unmeasured.push(i);
     tops[i + 1] = tops[i] + (measurement?.height ?? 0) + input.gap;
   }
   const viewTop = input.scrollTop;
@@ -109,16 +109,22 @@ export function planTurnWindow(input: TurnWindowInput): TurnWindowPlan {
   // Keep the current window while it still covers the viewport with margin.
   const needed = span(TURN_WINDOW_MARGIN, TURN_WINDOW_MARGIN);
   const current = input.current;
-  const range = !anyUnmeasured && current && current.from <= needed.from && current.to >= needed.to && current.to <= count
+  const range = !unmeasured.length && current && current.from <= needed.from && current.to >= needed.to && current.to <= count
     ? current
     : span(TURN_WINDOW_OVERSCAN, TURN_WINDOW_OVERSCAN);
-  const mounted: number[] = [];
+  // With the row tops known, only walk the window, the find band and the
+  // explicit exceptions. A typical reply has one unmeasured turn at most.
+  const mounted = new Set(unmeasured);
+  for (const index of input.pinned) if (index >= 0 && index < count) mounted.add(index);
+  mounted.add(count - 1);
   const parked: number[] = [];
-  for (let i = 0; i < count; i += 1) {
-    if ((i >= range.from && i < range.to) || i === count - 1 || input.pinned.has(i) || !measured(input, i)) mounted.push(i);
-    else if (i >= range.from - TURN_FIND_BAND && i < range.to + TURN_FIND_BAND) parked.push(i);
+  const first = Math.max(0, range.from - TURN_FIND_BAND);
+  const last = Math.min(count, range.to + TURN_FIND_BAND);
+  for (let i = first; i < last; i += 1) {
+    if (i >= range.from && i < range.to) mounted.add(i);
+    else if (!mounted.has(i)) parked.push(i);
   }
-  return { range, mounted, parked };
+  return { range, mounted: [...mounted].sort((a, b) => a - b), parked };
 }
 
 /** A transcript slot: a mounted turn, or a spacer standing for a run of turns. */
@@ -186,7 +192,27 @@ export function useTurnWindow<T extends { id: string }>(
   // Keys rather than turn objects: a full transcript derivation after the
   // log trims rebuilds every turn object with unchanged content, which must
   // not remount every turn to measure it again.
-  const keys = React.useMemo(() => turns.map(renderKey), [turns, renderKey]);
+  const keys = React.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
+  // One lookup shared by the commit and the resize observer. Most tokens
+  // only change the last turn's contents, leaving every index the same.
+  const indexes = React.useRef(new Map<string, number>());
+  const indexById = React.useMemo(() => {
+    const current = indexes.current;
+    if (!enabled) return current;
+    if (current.size === turns.length && turns.every((turn, index) => current.get(turn.id) === index)) return current;
+    const next = new Map<string, number>();
+    turns.forEach((turn, index) => next.set(turn.id, index));
+    return next;
+  }, [enabled, turns]);
+  indexes.current = indexById;
+  React.useLayoutEffect(() => {
+    // When the identity log trims, also release the keys (including rich
+    // content) of the turns it no longer contains.
+    if (!enabled) { measurements.current.clear(); return; }
+    for (const id of measurements.current.keys()) {
+      if (!indexById.has(id)) measurements.current.delete(id);
+    }
+  }, [enabled, indexById]);
   const keysRef = React.useRef(keys);
   keysRef.current = keys;
   const pins = React.useRef({ selection: new Set<number>(), focus: new Set<number>(), jump: new Set<number>() });
@@ -216,6 +242,8 @@ export function useTurnWindow<T extends { id: string }>(
     const previous = planRef.current;
     if (previous && previous.mounted.length === next.mounted.length
       && previous.mounted.every((index, i) => index === next.mounted[i])
+      && previous.parked.length === next.parked.length
+      && previous.parked.every((index, i) => index === next.parked[i])
       && previous.range.from === next.range.from && previous.range.to === next.range.to) return;
     planRef.current = next;
     // Test-only accounting on the render-count sink (console render-counts).
@@ -231,11 +259,14 @@ export function useTurnWindow<T extends { id: string }>(
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
     const indexOf = new Map<Element, string>();
     const observer = new ResizeObserver((entries) => {
+      // Compact splits keep the inactive pane mounted. Its zero-sized
+      // boxes are not measurements and must not replace the saved window.
+      if (!body.clientHeight || !body.clientWidth) return;
       const style = getComputedStyle(body);
       const width = body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       const gap = parseFloat(style.rowGap) || 0;
       geometry.current = { ...geometry.current, width, gap, viewportHeight: body.clientHeight };
-      const indexById = new Map(turnsRef.current.map((turn, index) => [turn.id, index] as const));
+      const indexById = indexes.current;
       for (const entry of entries) {
         const id = indexOf.get(entry.target);
         if (id === undefined) continue;
@@ -258,9 +289,11 @@ export function useTurnWindow<T extends { id: string }>(
         observer.unobserve(element);
         indexOf.delete(element);
       }
-      for (const element of body.querySelectorAll(":scope > [data-conversation-turn-id]")) {
+      for (const element of body.children) {
         if (indexOf.has(element)) continue;
-        indexOf.set(element, (element as HTMLElement).dataset.conversationTurnId!);
+        const id = element.getAttribute("data-conversation-turn-id");
+        if (!id) continue;
+        indexOf.set(element, id);
         observer.observe(element);
       }
     };
@@ -278,7 +311,7 @@ export function useTurnWindow<T extends { id: string }>(
       const element = node instanceof Element ? node : node?.parentElement;
       const turn = element?.closest<HTMLElement>("[data-conversation-turn-id]");
       if (!turn || !body.contains(turn)) return -1;
-      return turnsRef.current.findIndex((candidate) => candidate.id === turn.dataset.conversationTurnId);
+      return indexes.current.get(turn.dataset.conversationTurnId ?? "") ?? -1;
     };
     const onSelection = (event?: Event) => {
       // A caret moving in a text field (every key typed into the composer)
@@ -317,6 +350,13 @@ export function useTurnWindow<T extends { id: string }>(
       pins.current.jump = new Set([index]);
       replan();
     };
+    // One release listener per gesture for the life of the pane. Repeated
+    // search results and rail jumps can pin a new target before any input
+    // reaches the transcript.
+    const releaseJump = () => pins.current.jump.clear();
+    body.addEventListener("wheel", releaseJump, { passive: true });
+    body.addEventListener("pointerdown", releaseJump);
+    body.addEventListener("keydown", releaseJump);
     body.addEventListener("beforematch", onBeforeMatch, true);
     body.ownerDocument.addEventListener("selectionchange", onSelection);
     body.addEventListener("focusin", onFocus);
@@ -326,6 +366,9 @@ export function useTurnWindow<T extends { id: string }>(
       mutation.disconnect();
       if (frame) window.cancelAnimationFrame(frame);
       body.removeEventListener("scroll", onScroll);
+      body.removeEventListener("wheel", releaseJump);
+      body.removeEventListener("pointerdown", releaseJump);
+      body.removeEventListener("keydown", releaseJump);
       body.removeEventListener("beforematch", onBeforeMatch, true);
       body.ownerDocument.removeEventListener("selectionchange", onSelection);
       body.removeEventListener("focusin", onFocus);
@@ -340,16 +383,17 @@ export function useTurnWindow<T extends { id: string }>(
     if (!enabled) return;
     const body = bodyRef.current;
     if (body) {
-      const indexById = new Map(turns.map((turn, index) => [turn.id, index] as const));
-      for (const element of body.querySelectorAll<HTMLElement>(":scope > [data-conversation-turn-id]")) {
-        const index = indexById.get(element.dataset.conversationTurnId!);
+      for (const element of body.children) {
+        const id = element.getAttribute("data-conversation-turn-id");
+        if (!id) continue;
+        const index = indexById.get(id);
         const measurement = index === undefined ? undefined : measurements.current.get(turns[index].id);
         if (index !== undefined && measurement && !element.hasAttribute("hidden")) measurement.key = keys[index];
       }
     }
     // No replan here: reading scrollTop mid-commit forces layout. Changed
     // turns mount (see slots) and the observer replans after layout.
-  }, [turns, keys, enabled, bodyRef]);
+  }, [turns, keys, enabled, bodyRef, indexById]);
 
   // A card that appears inside an unmounted turn changes no mounted element,
   // so nothing else would replan to mount it.
@@ -366,24 +410,14 @@ export function useTurnWindow<T extends { id: string }>(
     // Pinned until the reader scrolls: the window then forms around it.
     pins.current.jump = new Set([index]);
     replan();
-    const body = bodyRef.current;
-    const release = () => {
-      body?.removeEventListener("wheel", release);
-      body?.removeEventListener("pointerdown", release);
-      body?.removeEventListener("keydown", release);
-      pins.current.jump = new Set();
-    };
-    body?.addEventListener("wheel", release, { passive: true });
-    body?.addEventListener("pointerdown", release);
-    body?.addEventListener("keydown", release);
     return true;
-  }, [bodyRef, replan]);
+  }, [replan]);
 
   // Keyboard focus moving to a turn that is not mounted yet lands once it is.
   const pendingFocus = React.useRef<string | null>(null);
   const focusTurn = React.useCallback((id: string) => {
     pendingFocus.current = id;
-    const index = turnsRef.current.findIndex((turn) => turn.id === id);
+    const index = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index >= 0) {
       pins.current.focus = new Set([index]);
       mount(index);
@@ -391,10 +425,28 @@ export function useTurnWindow<T extends { id: string }>(
     // Already mounted: focus now; otherwise the layout effect below does.
     const element = bodyRef.current?.querySelector<HTMLElement>(`:scope > [data-conversation-turn-id="${CSS.escape(id)}"]:not([hidden])`);
     if (element) { pendingFocus.current = null; element.focus(); }
-  }, [bodyRef, mount]);
+  }, [bodyRef, enabled, mount]);
 
+  const committed = React.useRef<{
+    plan: TurnWindowPlan;
+    positions: Map<string, number>;
+    keys: string[];
+    width: number;
+    gap: number;
+    slots: TurnSlot[];
+  } | null>(null);
   const slots = React.useMemo(() => {
     if (!enabled || !plan) return turns.map((_, index): TurnSlot => ({ kind: "turn", index }));
+    const previous = committed.current;
+    // The newest turn is always mounted. If only its content changed,
+    // none of the parked turns or spacer heights need to be rebuilt.
+    const tail = turns.length - 1;
+    if (previous && previous.plan === plan && previous.positions === indexById
+        && previous.width === geometry.current.width && previous.gap === geometry.current.gap
+        && plan.mounted.at(-1) === tail
+        && keys.every((key, index) => index === tail || key === previous.keys[index])) {
+      return previous.slots;
+    }
     // Indexes from a plan for an older turn list are re-derived next replan;
     // anything new is mounted until then.
     const mounted = new Set(plan.mounted.filter((index) => index < turns.length));
@@ -404,7 +456,15 @@ export function useTurnWindow<T extends { id: string }>(
     }
     const parked = plan.parked.filter((index) => index < turns.length && !mounted.has(index));
     return turnSlots(turns, [...mounted].sort((a, b) => a - b), measurements.current, geometry.current.gap, parked);
-  }, [enabled, plan, turns, keys]);
+  }, [enabled, plan, turns, keys, indexById]);
+
+  React.useLayoutEffect(() => {
+    // A changed, previously unmounted turn can be temporarily mounted to
+    // measure it. Only reuse slots after the observer has settled the plan.
+    committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length
+      ? { plan, positions: indexById, keys, width: geometry.current.width, gap: geometry.current.gap, slots }
+      : null;
+  }, [enabled, plan, slots, indexById, keys]);
 
   React.useLayoutEffect(() => {
     const id = pendingFocus.current;

@@ -14,9 +14,11 @@ import type { GraphViewHandle, VizEdge, VizNode } from "./types";
 if (typeof (globalThis as { PointerEvent?: unknown }).PointerEvent === "undefined") {
   class TestPointerEvent extends MouseEvent {
     readonly pointerId: number;
-    constructor(type: string, init: MouseEventInit & { pointerId?: number } = {}) {
+    readonly pointerType: string;
+    constructor(type: string, init: MouseEventInit & { pointerId?: number; pointerType?: string } = {}) {
       super(type, init);
       this.pointerId = init.pointerId ?? 1;
+      this.pointerType = init.pointerType ?? "mouse";
     }
   }
   (globalThis as { PointerEvent?: unknown }).PointerEvent = TestPointerEvent;
@@ -126,6 +128,41 @@ describe("GraphView", () => {
     expect(onSelect).toHaveBeenLastCalledWith(["billing", "router"]);
     press(container.querySelector(".cc-viz-graph__svg")!);
     expect(onSelect).toHaveBeenLastCalledWith([]);
+  });
+
+  it.each([1, 2])("pinches around the fingers and continues panning after releasing pointer %s", (released) => {
+    const { nodes, edges } = team();
+    const onSelect = vi.fn();
+    const ref = React.createRef<GraphViewHandle>();
+    render(<GraphView ref={ref} nodes={nodes} edges={edges} lanes={lanes} layout="lanes" ariaLabel="g" testIdPrefix="t" onSelect={onSelect} />);
+    const root = screen.getByTestId("t-graph");
+    const card = screen.getByTestId("t-node:billing");
+    const finger = (pointerId: number, clientX: number) => ({ pointerType: "touch", pointerId, clientX, clientY: 40 });
+    const first = ref.current!.viewport();
+    fireEvent.pointerDown(card, finger(1, 20));
+    fireEvent.pointerDown(root, finger(2, 120));
+    fireEvent.pointerMove(root, finger(2, 170));
+    const zoomed = ref.current!.viewport();
+    expect(zoomed.scale).toBeCloseTo(first.scale * 1.5);
+    expect((20 - zoomed.tx) / zoomed.scale).toBeCloseTo((20 - first.tx) / first.scale);
+    expect((40 - zoomed.ty) / zoomed.scale).toBeCloseTo((40 - first.ty) / first.scale);
+    fireEvent.pointerUp(root, finger(released, released === 1 ? 20 : 170));
+    const remaining = finger(3 - released, released === 1 ? 180 : 30);
+    fireEvent.pointerMove(root, remaining);
+    expect(ref.current!.viewport().tx).toBeCloseTo(zoomed.tx + 10);
+    fireEvent.pointerUp(root, remaining);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(card, finger(3, 10));
+    fireEvent.pointerMove(root, finger(3, 35));
+    expect(ref.current!.viewport().tx).toBeCloseTo(zoomed.tx + 35);
+    fireEvent.pointerCancel(root, finger(3, 35));
+    fireEvent.pointerUp(root, finger(3, 35));
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.pointerDown(card, finger(4, 10));
+    fireEvent.pointerMove(root, finger(4, 13));
+    fireEvent.pointerUp(root, finger(4, 13));
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(["billing"]);
   });
 
   it("toggles a relation from the legend", () => {
@@ -290,6 +327,36 @@ describe("GraphView", () => {
       expect((x3 + r + 5 + estimateLabelWidth("v3")) * view.scale + view.tx).toBeLessThanOrEqual(420 - 8);
       // Pinned to the top: the first row (24 px) starts 8 px in.
       expect(y1 * view.scale + view.ty).toBeLessThanOrEqual(8 + 12 + 1);
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("folds a short map's legend and fits every lane on request, leaving browser zoom alone", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const [width, height] = this.classList.contains("cc-viz-graph") ? [720, 230] : [0, 0];
+      return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      const { nodes, edges } = team();
+      const ref = React.createRef<GraphViewHandle>();
+      const rows = nodes.map(node => ({ ...node, lane: node.id, retired: false }));
+      const bands = rows.map(({ id, label }) => ({ id, label }));
+      render(<GraphView ref={ref} nodes={rows} edges={edges} lanes={bands} layout="lanes" ariaLabel="g" testIdPrefix="t" />);
+      expect(screen.getByTestId("t-legend")).toHaveClass("is-collapsed");
+      expect(screen.queryByTestId("t-zoom:minimap")).toBeNull();
+      const first = ref.current!.viewport();
+      const node = screen.getByTestId("t-node:router");
+      expect(fireEvent.keyDown(node, { key: "=", ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(node, { key: "0", metaKey: true })).toBe(true);
+      expect(ref.current!.viewport()).toEqual(first);
+      fireEvent.click(screen.getByTestId("t-zoom:fit"));
+      const fitted = ref.current!.viewport();
+      expect(fitted.scale).toBeLessThan(first.scale);
+      fireEvent.keyDown(node, { key: "+" });
+      expect(ref.current!.viewport().scale).toBeGreaterThan(fitted.scale);
+      fireEvent.keyDown(node, { key: "0" });
+      expect(ref.current!.viewport()).toEqual(fitted);
     } finally {
       rect.mockRestore();
     }

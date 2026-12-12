@@ -11,6 +11,7 @@ import { Sparkline } from "../../../packages/console-components/src/viz/charts/s
 import { approvalAudience, type ApprovalViewer, type PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
 import { countedQuestionSets } from "../../../packages/console-core/src/pending-questions";
 import React from "react";
+import { lowerBound } from "../lib/virtual-rows";
 import {
   DEFAULT_CONSOLE_SIDEBAR_VIEW,
   SECTION_COLLAPSE_STORAGE_PREFIX,
@@ -112,6 +113,8 @@ interface SidebarProps {
   selectedMemberId: string;
   recentActivity: ConsoleFrame[];
   collapsed: boolean;
+  onExpand?: () => void;
+  inactive?: boolean;
   visibleControls?: NavKind[];
   customButtons?: ConsoleSidebarButtonConfig[];
   customPanels?: readonly import("@console-core").ConsolePanelDefinition[];
@@ -179,6 +182,8 @@ interface SidebarProps {
   density?: SidebarDensity;
   /** The view the focused pane shows: its nav entry wears the accent rule. */
   activeControl?: NavKind | null;
+  activeCustomPanelId?: string;
+  activeOperatorPanelId?: string;
   /** The views the workspace's panes show now: a shown Logs view counts as a visit. */
   openControls?: readonly NavKind[];
   /** Attention the host counts for a nav entry (WorkGraph, Memory); absent until its data has loaded. */
@@ -2043,17 +2048,6 @@ function renderSidebarDragPreviewRows(rows: SidebarVirtualRow[]): React.JSX.Elem
   });
 }
 
-function lowerBound(values: number[], needle: number): number {
-  let lo = 0;
-  let hi = values.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (values[mid] < needle) lo = mid + 1;
-    else hi = mid;
-  }
-  return lo;
-}
-
 function sidebarVirtualOffsets(
   rows: SidebarVirtualRow[],
   density: SidebarDensity = "comfortable",
@@ -2104,7 +2098,7 @@ function pendingOrderFocusMatchesElement(pending: PendingOrderFocus, element: HT
   return true;
 }
 
-function useMeasuredHeight<T extends HTMLElement>(): [React.RefObject<T>, number] {
+function useMeasuredHeight<T extends HTMLElement>(collapsed: boolean): [React.RefObject<T>, number] {
   const ref = React.useRef<T>(null);
   const [height, setHeight] = React.useState(0);
   React.useLayoutEffect(() => {
@@ -2122,7 +2116,7 @@ function useMeasuredHeight<T extends HTMLElement>(): [React.RefObject<T>, number
     });
     ro.observe(element);
     return () => ro.disconnect();
-  }, []);
+  }, [collapsed]);
   return [ref, height];
 }
 
@@ -2192,6 +2186,7 @@ function renderAgentRow({
         data-child-of-host={childOfHost ? "true" : undefined}
         data-side-chat={agent.side_chat_of ? "true" : undefined}
         data-depth={childOfHost ? String(Math.min(depth, 3)) : undefined}
+        aria-current={agent.member_id === selectedMemberId ? "true" : undefined}
         data-testid={`sidebar-agent:${agent.member_id}`}
         data-sidebar-order-kind={movable ? "agent" : undefined}
         data-sidebar-order-id={movable ? sidebarAgentOrderKey(agent) : undefined}
@@ -2333,6 +2328,36 @@ function agentOpenRun(ledger: ActivityLedgerReader | null, agent: ConsoleAgent):
   return ledger.hasOpenRun(agent.identity || agent.member_id);
 }
 
+function navItemProps(active: boolean) {
+  return {
+    className: active ? "sidebar__navitem is-active" : "sidebar__navitem",
+    "aria-current": active ? "true" as const : undefined,
+  };
+}
+
+/** The Workbench stays a list of ordinary links and buttons. Arrow keys
+ * also move in the direction of the rows (two columns in a phone drawer). */
+function moveWorkbenchFocus(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) return;
+  if (!["Home", "End", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+  const list = event.currentTarget;
+  const items = Array.from(list.querySelectorAll<HTMLElement>(".sidebar__navitem"));
+  const index = items.indexOf(event.target as HTMLElement);
+  if (index < 0) return;
+  const columns = getComputedStyle(list).display === "grid" ? 2 : 1;
+  let next = index;
+  switch (event.key) {
+    case "Home": next = 0; break;
+    case "End": next = items.length - 1; break;
+    case "ArrowUp": next -= columns; break;
+    case "ArrowDown": next = Math.min(index + columns, items.length - 1); break;
+    case "ArrowLeft": if (columns === 1) return; next--; break;
+    case "ArrowRight": if (columns === 1) return; next++; break;
+  }
+  event.preventDefault();
+  items[next]?.focus();
+}
+
 /// Memoised: the app root re-renders on every coalesced frame flush and on
 /// each debounced draft publish, and the props here are stable references
 /// (see ConsoleApp), so unchanged input skips the whole subtree.
@@ -2341,6 +2366,8 @@ export const Sidebar = React.memo(function Sidebar({
   selectedMemberId,
   recentActivity,
   collapsed,
+  onExpand,
+  inactive,
   visibleControls,
   customButtons,
   customPanels = [],
@@ -2370,6 +2397,8 @@ export const Sidebar = React.memo(function Sidebar({
   alertCount = 0,
   density = "comfortable",
   activeControl = null,
+  activeCustomPanelId,
+  activeOperatorPanelId,
   openControls,
   navAttention,
 }: SidebarProps): React.JSX.Element {
@@ -2526,16 +2555,19 @@ export const Sidebar = React.memo(function Sidebar({
   // The activity ledger: each row's 15-minute sparkline and the runs it saw
   // open. Its clock moves every minute, so the sparklines slide while
   // nothing happens.
-  const ledger = useActivityLedger({ tickMs: collapsed ? undefined : 60_000 });
-  const frameTimes = React.useMemo(() => newestFrameTimes(recentActivity), [recentActivity]);
+  const ledger = useActivityLedger({ tickMs: 60_000, paused: collapsed });
+  const frameTimes = React.useMemo(
+    () => collapsed ? EMPTY_ACTIVITY : newestFrameTimes(recentActivity), [collapsed, recentActivity],
+  );
   const liveActivity = React.useMemo(() => {
+    if (collapsed) return EMPTY_ACTIVITY;
     const byMember = new Map<string, number>();
     for (const agent of agents) {
       const at = agentLastActivity(agent, frameTimes);
       if (at !== undefined) byMember.set(agent.member_id, at);
     }
     return byMember;
-  }, [agents, frameTimes]);
+  }, [agents, collapsed, frameTimes]);
   // Sorting by last activity holds still while a drag is in progress.
   const heldActivityRef = React.useRef(liveActivity);
   if (!draggingOrder) heldActivityRef.current = liveActivity;
@@ -2972,8 +3004,19 @@ export const Sidebar = React.memo(function Sidebar({
     return indents;
   }, [virtualRows]);
   const virtualOffsets = React.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
-  const [listRef, listHeight] = useMeasuredHeight<HTMLDivElement>();
+  const [listRef, listHeight] = useMeasuredHeight<HTMLDivElement>(collapsed);
   const [scrollTop, setScrollTop] = React.useState(0);
+  // Collapsing unmounts the list but keeps the virtual window. Restore
+  // its DOM offset before paint so the visible rows line up on reopening.
+  const wasCollapsed = React.useRef(collapsed);
+  React.useLayoutEffect(() => {
+    if (collapsed) setViewMenuOpen(false);
+    else if (wasCollapsed.current && listRef.current) {
+      listRef.current.scrollTop = scrollTop;
+      setScrollTop(listRef.current.scrollTop);
+    }
+    wasCollapsed.current = collapsed;
+  }, [collapsed, listRef, scrollTop]);
   // A search, a filter, a grouping or a sort the person picks, or another
   // mob choice, starts the list at its top. The default grouping settling
   // with the first mob list does not: it is no choice of the person's.
@@ -3075,14 +3118,75 @@ export const Sidebar = React.memo(function Sidebar({
     onSelect(agent);
   }, [onSelect]);
 
+  // Arrow through the displayed roster in its actual order, including group
+  // toggles. Home/End and a search can jump beyond the mounted window.
+  const pendingRow = React.useRef<number | null>(null);
+  const focusRow = React.useCallback((index: number) => {
+    const list = listRef.current;
+    const target = list?.querySelector<HTMLElement>(
+      `[data-roster-index="${index}"] :is(button[aria-expanded], .agent)`,
+    );
+    target?.focus();
+    return !!target;
+  }, [listRef]);
+  React.useLayoutEffect(() => {
+    if (pendingRow.current === null) return;
+    focusRow(pendingRow.current);
+    pendingRow.current = null;
+  }, [visibleRows, focusRow]);
+
+  function handleRosterKeys(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const fromSearch = event.target === searchRef.current;
+    const { key } = event;
+    if (fromSearch && key === "Escape" && q) {
+      event.preventDefault();
+      setQ("");
+      return;
+    }
+    const list = listRef.current;
+    if (!list) return;
+    if (fromSearch && key === "Enter" && q.trim() && filtered.length === 1 && !event.repeat) {
+      event.preventDefault();
+      selectUnlessDropped(filtered[0]!);
+      return;
+    }
+    const edge = key === "Home" || key === "End";
+    if (key !== "ArrowUp" && key !== "ArrowDown" && (!edge || fromSearch)) return;
+    const direction = key === "ArrowDown" || key === "Home" ? 1 : -1;
+    const current = (event.target as HTMLElement).closest<HTMLElement>("[data-roster-index]");
+    if (!fromSearch && !current) return;
+    let index = edge || fromSearch
+      ? direction > 0 ? 0 : virtualRows.length - 1
+      : Number(current?.dataset.rosterIndex) + direction;
+    while (index >= 0 && index < virtualRows.length) {
+      const row = virtualRows[index]!;
+      if (row.kind !== "empty" && (!fromSearch || row.kind === "agent")) break;
+      index += direction;
+    }
+    if (index < 0 || index >= virtualRows.length) {
+      if (!fromSearch && direction < 0) {
+        event.preventDefault();
+        searchRef.current?.focus();
+      }
+      return;
+    }
+    event.preventDefault();
+    if (focusRow(index)) return;
+    pendingRow.current = index;
+    list.scrollTop = virtualOffsets.offsets[index] ?? 0;
+    setScrollTop(list.scrollTop);
+  }
+
   // "/" focuses the roster search, unless the focus is in a text field or a
   // panel took the key for its own search (it prevents the default).
   React.useEffect(() => {
-    if (collapsed || typeof window === "undefined") return undefined;
+    if (collapsed || inactive || typeof window === "undefined") return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing) return;
       const target = event.target as HTMLElement | null;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable]")) return;
+      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=dialog], [role=menu], [aria-modal=true]")) return;
       const input = searchRef.current;
       if (!input) return;
       event.preventDefault();
@@ -3090,7 +3194,7 @@ export const Sidebar = React.memo(function Sidebar({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [collapsed]);
+  }, [collapsed, inactive]);
 
   // The Workbench list folds away; the choice is the user's, kept per user.
   const workbenchStorageKey = React.useMemo(
@@ -3103,6 +3207,27 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
+  const workbenchList = React.useRef<HTMLDivElement>(null);
+  // A pane switch or a shortcut can activate a view below the fold. Move
+  // only this list, leaving keyboard focus and the roster scroll alone.
+  React.useLayoutEffect(() => {
+    const list = workbenchList.current;
+    const active = list?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!list || !active) return;
+    const reveal = () => {
+      if (list.scrollHeight <= list.clientHeight) return;
+      const item = list.contains(document.activeElement) ? document.activeElement! : active;
+      const bounds = list.getBoundingClientRect();
+      const row = item.getBoundingClientRect();
+      if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
+      else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [activeControl, activeCustomPanelId, activeOperatorPanelId, collapsed, workbenchCollapsed, navKinds, customPanels.length, customSidebarButtons.length]);
   const toggleWorkbench = React.useCallback(() => {
     setWorkbenchCollapsed((current) => {
       const next = !current;
@@ -3139,8 +3264,8 @@ export const Sidebar = React.memo(function Sidebar({
     };
   }, [logsShown, logsSeenStorageKey]);
   const logsErrors = React.useMemo(
-    () => (logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs)),
-    [logsSeenAtMs, logsShown, recentActivity],
+    () => (collapsed || logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs)),
+    [collapsed, logsSeenAtMs, logsShown, recentActivity],
   );
 
   // What needs attention behind each view (B14): approvals waiting, agents
@@ -3396,13 +3521,15 @@ export const Sidebar = React.memo(function Sidebar({
         data-collapsed="true"
         data-testid="sidebar-root"
       >
-        <i className="sidebar__grip" aria-hidden="true" />
+        <button type="button" className="shell__expand" aria-label="Show navigation" title="Expand sidebar" onClick={onExpand} disabled={inactive}>
+          <i className="sidebar__grip" aria-hidden="true" />
+        </button>
       </aside>
     );
   }
 
   return (
-    <aside className="sidebar" data-testid="sidebar-root" data-density={density}>
+    <aside className="sidebar" aria-label="Navigation and roster" tabIndex={-1} inert={inactive} data-testid="sidebar-root" data-density={density}>
       <div
         aria-live="polite"
         data-testid="sidebar-reorder-live"
@@ -3455,7 +3582,7 @@ export const Sidebar = React.memo(function Sidebar({
             </span>
           ) : null}
           {workbenchCollapsed ? null : (
-            <div className="sidebar__navlist">
+            <div className="sidebar__navlist" ref={workbenchList} onKeyDown={moveWorkbenchFocus}>
               {navKinds.map((kind) => {
                 const attention = attentionByKind[kind];
                 const descriptionId = `${navDescriptionId}-${kind}`;
@@ -3464,8 +3591,7 @@ export const Sidebar = React.memo(function Sidebar({
                   <React.Fragment key={kind}>
                     <button
                       type="button"
-                      className={`sidebar__navitem ${active ? "is-active" : ""}`}
-                      aria-current={active ? "true" : undefined}
+                      {...navItemProps(active)}
                       aria-describedby={attention ? descriptionId : undefined}
                       onClick={() => onOpenControl(kind)}
                       data-testid={`nav:${kind}`}
@@ -3493,7 +3619,8 @@ export const Sidebar = React.memo(function Sidebar({
                 <button
                   key={panel.id}
                   type="button"
-                  className="sidebar__navitem"
+                  {...navItemProps(activeCustomPanelId === panel.id)}
+                  title={panel.title}
                   data-testid={`nav-custom-panel:${panel.id}`}
                   onClick={() => onOpenCustomPanel?.(panel.id)}
                 >
@@ -3508,7 +3635,7 @@ export const Sidebar = React.memo(function Sidebar({
                     <button
                       key={button.id}
                       type="button"
-                      className="sidebar__navitem"
+                      {...navItemProps(activeOperatorPanelId === button.id)}
                       onClick={() => onOpenOperatorPanel(button.id)}
                       data-testid={`nav-panel:${button.id}`}
                       title={button.label}
@@ -3659,7 +3786,8 @@ export const Sidebar = React.memo(function Sidebar({
             label="Search agents"
             placeholder="Search agents"
             value={q}
-            onChange={(value) => setQ(value)}
+            onChange={setQ}
+            onKeyDown={handleRosterKeys}
             shortcut="/"
             aria-keyshortcuts="/"
             testId="sidebar-search"
@@ -3670,6 +3798,7 @@ export const Sidebar = React.memo(function Sidebar({
       <div
         className="sidebar__virtual-list"
         ref={listRef}
+        onKeyDown={handleRosterKeys}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         data-testid="sidebar-agent-list"
       >
@@ -3720,6 +3849,7 @@ export const Sidebar = React.memo(function Sidebar({
               <div
                 className={`sidebar__virtual-row sidebar__virtual-row--${row.kind}`}
                 key={row.key}
+                data-roster-index={rowIndex}
                 style={{
                   transform: `translateY(${top}px)`,
                   height: `${height}px`,

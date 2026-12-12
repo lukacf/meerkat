@@ -57,6 +57,7 @@ import {
   decidedSince,
   decisionEvents,
   groupByDay,
+  inboxTiming,
   recordOf,
   riskMix,
   startOfDay,
@@ -454,15 +455,21 @@ function DecisionsStrip({
   );
 }
 
+function riskLegend(mix: ReturnType<typeof riskMix>, includeEmpty = false): string[] {
+  const words = RISK_TIERS.filter(tier => includeEmpty || mix[tier] > 0)
+    .map(tier => `${riskTierWord(tier)} ${mix[tier]}`);
+  if (mix.unknown) words.push(`Unknown ${mix.unknown}`);
+  return words;
+}
+
 /** The risk mix of the recorded window as an ordinal ink ramp, R0 lightest
  * to R2 darkest, R3 in the negative tone; the words in the legend. */
 function RiskMix({ mix }: { mix: ReturnType<typeof riskMix> }) {
-  const known = mix.r0 + mix.r1 + mix.r2 + mix.r3;
-  const words = RISK_TIERS.map((tier) => `${riskTierWord(tier)} ${mix[tier]}`).join(", ");
+  const words = riskLegend(mix, true).join(", ");
   return (
     <span className="gating-risk" data-testid="gating-risk-mix">
       <span className="gating-risk__bar" role="img" aria-label={`Risk of the recorded actions: ${words}`}>
-        {known > 0 ? RISK_TIERS.map((tier) => (mix[tier] > 0 ? (
+        {RISK_TIERS.map((tier) => (mix[tier] > 0 ? (
           <span
             key={tier}
             className="gating-risk__seg"
@@ -470,7 +477,15 @@ function RiskMix({ mix }: { mix: ReturnType<typeof riskMix> }) {
             style={{ flexGrow: mix[tier] }}
             title={`${riskTierWord(tier)} risk (${tier.toUpperCase()}): ${plural(mix[tier], "action")}`}
           />
-        ) : null)) : null}
+        ) : null))}
+        {mix.unknown > 0 && (
+          <span
+            className="gating-risk__seg"
+            data-tier="unknown"
+            style={{ flexGrow: mix.unknown }}
+            title={`Unknown risk: ${plural(mix.unknown, "action")}`}
+          />
+        )}
       </span>
     </span>
   );
@@ -511,7 +526,9 @@ export function GatingInboxPanel({
   const [density, setDensity] = usePanelDensity("gating");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("gating");
   const listRef = React.useRef<HTMLDivElement>(null);
-  const pendingRequests = resource?.requests.filter((request) => request.status === "pending" && resource.decisions[request.pendingId]?.phase !== "settled");
+  const pendingRequests = React.useMemo(() => resource?.requests.filter((request) =>
+    request.status === "pending" && resource.decisions[request.pendingId]?.phase !== "settled",
+  ), [resource]);
   const pendingKnown = !resource || resource.status === "ready";
   // A connection without approvals (an aggregate console) says so instead of
   // showing counts that cannot apply to it.
@@ -543,15 +560,19 @@ export function GatingInboxPanel({
     return new Map(titleMemory.current);
   }, [auditEntries, resource?.requests]);
   const decisions = React.useMemo(() => decisionEvents(auditEntries, titles), [auditEntries, titles]);
-  const queue = React.useMemo(() => (pendingRequests ? byDeadline(pendingRequests) : []), [pendingRequests]);
-  const deadlines = queue.map((request) => request.deadlineAtMs).filter((deadline): deadline is number => deadline !== undefined);
-  const now = useApprovalClock(deadlines);
-  const next = queue.find((request) => request.deadlineAtMs !== undefined);
-  const nextWords = next?.deadlineAtMs !== undefined ? deadlineWords(next.deadlineAtMs, now) : null;
+  const openQuestions = countedQuestionSets(questions?.snapshot.status, questions?.snapshot.sets.length ?? 0);
+  const openAlerts = countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0);
+  const waiting = pendingCount + openQuestions + openAlerts;
+  const { oldest, next } = React.useMemo(() => inboxTiming(
+    pendingRequests ?? [],
+    openQuestions && questions ? questions.snapshot.sets : [],
+    openAlerts && alerts ? alerts.snapshot.alerts : [],
+  ), [pendingRequests, openQuestions, questions, openAlerts, alerts]);
+  const now = useApprovalClock([next?.deadlineAtMs]);
+  const nextWords = next ? deadlineWords(next.deadlineAtMs, now) : null;
   const decidedToday = decidedSince(decisions, startOfDay(now));
-  const mix = riskMix(auditEntries);
-  const highRisk = queue.filter((request) => request.riskTier === "r3" || request.riskTier === "r4").length;
-  const oldest = queue.reduce<number | null>((min, request) => (request.createdAtMs !== undefined && (min === null || request.createdAtMs < min) ? request.createdAtMs : min), null);
+  const mix = React.useMemo(() => riskMix(auditEntries), [auditEntries]);
+  const highRisk = pendingRequests?.filter((request) => request.riskTier === "r3" || request.riskTier === "r4").length ?? 0;
 
   const toggle = (key: string) => setExpandedId((current) => (current === key ? null : key));
 
@@ -615,7 +636,6 @@ export function GatingInboxPanel({
   // said there too, with a way to try again. What sits beside the list (the
   // empty inbox, small or large) follows what the list shows, which only
   // the list knows.
-  const openQuestions = countedQuestionSets(questions?.snapshot.status, questions?.snapshot.sets.length ?? 0);
   const [questionListShows, setQuestionListShows] = React.useState(false);
   const questionsShown = questions !== undefined && questionListShows;
   const questionList = questions !== undefined ? (
@@ -625,7 +645,6 @@ export function GatingInboxPanel({
   // the same rules: each is acknowledged on its card; the open ones count
   // once their list was read; an alert the gateway no longer lists leaves
   // one line where its card was.
-  const openAlerts = countedAlerts(alerts?.snapshot.status, alerts?.snapshot.alerts.length ?? 0);
   const [alertListShows, setAlertListShows] = React.useState(false);
   const alertsShown = alerts !== undefined && alertListShows;
   const alertList = alerts !== undefined ? (
@@ -822,12 +841,12 @@ export function GatingInboxPanel({
     <GlanceStrip ariaLabel="Approvals at a glance" testId="gating-glance" className="gating-glance">
       <FigureTile
         label="Waiting"
-        value={pendingKnown ? pendingCount : 0}
+        value={pendingKnown ? waiting : 0}
         loading={!pendingKnown}
-        tone={pendingKnown && pendingCount > 0 ? "warn" : undefined}
+        tone={pendingKnown && waiting > 0 ? "warn" : undefined}
         foot={pendingKnown ? joinMeta(
           highRisk ? `${highRisk} high risk` : null,
-          oldest !== null ? `oldest ${formatDuration(Math.max(0, now - oldest))}` : pendingCount === 0 ? "nothing needs you" : null,
+          oldest !== null ? `oldest ${formatDuration(Math.max(0, now - oldest))}` : waiting === 0 ? "nothing needs you" : null,
         ) : undefined}
         testId="gating-glance:waiting"
       />
@@ -859,9 +878,9 @@ export function GatingInboxPanel({
         label="Risk mix"
         value={mix.total}
         unit={mix.total === 1 ? "action" : "actions"}
-        meter={<RiskMix mix={mix} />}
-        foot={RISK_TIERS.map((tier) => `${riskTierWord(tier)} ${mix[tier]}`).join(" · ")}
-        title={RISK_TIERS.map((tier) => `${riskTierWord(tier)} risk (${tier.toUpperCase()}): ${mix[tier]}`).join(", ")}
+        meter={mix.total ? <RiskMix mix={mix} /> : undefined}
+        foot={mix.total ? riskLegend(mix).join(" · ") : "no actions recorded"}
+        title={riskLegend(mix, true).join(", ")}
         className="gating-glance__risk"
         testId="gating-glance:risk"
       />
@@ -901,7 +920,7 @@ export function GatingInboxPanel({
         active={tab}
         onSelect={setTab}
         tabs={[
-          { id: "pending", label: "Pending", count: pendingKnown ? pendingCount + openQuestions + openAlerts : null, testId: "gating-tab:pending" },
+          { id: "pending", label: "Pending", count: pendingKnown ? waiting : null, testId: "gating-tab:pending" },
           { id: "auto", label: "Auto", count: automaticCount, testId: "gating-tab:auto" },
           { id: "audit", label: "Audit", count: audit.length, testId: "gating-tab:audit" },
           { id: "policies", label: "Policies", testId: "gating-tab:policies" },

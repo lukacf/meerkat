@@ -7,6 +7,14 @@
 import type { Tone } from "../../../packages/console-components/src/panel-kit/tone";
 import type { ConsoleAgent } from "../types";
 
+/** Keep a useful group name, without repeating a role or section in the
+ * singular or plural ("Lead · Leads"). Preserve distinct longer names. */
+export function distinctAgentGroup(role: string, group: string, section?: string): string {
+  const stem = (value: string) => value.trim().toLowerCase().replace(/s$/, "");
+  const key = stem(group);
+  return key && key !== stem(role) && (!section || key !== stem(section)) ? group : "";
+}
+
 /** The agent fields the status rules read. */
 export type AgentStatusFields = Pick<ConsoleAgent, "state" | "response_phase" | "progress" | "labels" | "unobserved">;
 

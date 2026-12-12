@@ -1752,7 +1752,7 @@ export function WorkGraphPanel({
               hero
               label="Open"
               value={liveCount}
-              foot="finished items are not counted"
+              foot="excludes finished items"
               testId="workgraph-glance:done"
             />
           )}
@@ -1763,7 +1763,7 @@ export function WorkGraphPanel({
             value={counts.inProgress}
             foot={counts.inProgressOwners
               ? `${plural(counts.inProgressOwners, "agent")} on them`
-              : counts.inProgress ? "nobody has claimed them" : "nothing moving"}
+              : counts.inProgress ? "unclaimed" : "nothing moving"}
             testId="workgraph-glance:in_progress"
           />
           <FigureTile

@@ -12,6 +12,7 @@ import {
   Button,
   EmptyState,
   FilterBar,
+  KitGlyph,
   LoadingState,
   Notice,
   RowList,
@@ -130,6 +131,9 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
   const nameOf = useNameOf();
   const multiRealm = realms.length > 1;
   const filtered = hasActiveFilter(filter);
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const filtersId = React.useId();
+  const activeFilters = [filter.key, filter.scope, filter.status, filter.realm, sortMode === "utility"].filter(Boolean).length;
   const refined = hasRefinement(refinement);
   const [shown, setShown] = React.useState(REFINED_PAGE);
   React.useEffect(() => setShown(REFINED_PAGE), [refinement, filter, sortMode]);
@@ -199,66 +203,79 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
         <div className="memory-records__row">
           {canQuery ? (
             <Toolbar testId="memory-filter" className="memory-toolbar">
-              <SearchField
-                label="Search by agent"
-                placeholder="Agent or team"
-                value={filter.key || ""}
-                testId="memory-filter-input"
-                className="memory-toolbar__agent"
-                onChange={(value) => props.onFilterEdit({ ...filter, key: value })}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") props.onFilterApply(filter);
-                }}
-                onBlur={() => props.onFilterBlur()}
-              />
-              <SelectField
-                label="Scope"
-                variant="chip"
-                value={filter.scope || ""}
-                options={SCOPE_FILTER_OPTIONS}
-                testId="memory-filter:scope"
-                className="memory-toolbar__select"
-                onChange={(value) =>
-                  props.onFilterApply({ ...filter, scope: (value || undefined) as MemoryRecordsFilter["scope"] })
-                }
-              />
-              <SelectField
-                label="Status"
-                variant="chip"
-                value={filter.status || ""}
-                options={STATUS_FILTER_OPTIONS}
-                testId="memory-filter:status"
-                className="memory-toolbar__select"
-                onChange={(value) =>
-                  props.onFilterApply({ ...filter, status: (value || undefined) as MemoryRecordsFilter["status"] })
-                }
-              />
-              {multiRealm ? (
-                // Realms read as spaces: the stores of state this gateway serves.
-                <SelectField
-                  label="Space"
-                  variant="chip"
-                  value={filter.realm || ""}
-                  options={[{ value: "", label: "All spaces" }, ...realms.map((realm) => ({ value: realm, label: realm }))]}
-                  testId="memory-filter:realm"
-                  className="memory-toolbar__select"
-                  onChange={(value) => props.onFilterApply({ ...filter, realm: value || undefined })}
+              <Button
+                variant="ghost"
+                className="memory-toolbar__toggle"
+                icon={<KitGlyph name="filter" />}
+                aria-controls={filtersId}
+                aria-expanded={filtersOpen}
+                data-testid="memory-filter-toggle"
+                onClick={() => setFiltersOpen(open => !open)}
+              >
+                Filters{activeFilters ? ` (${activeFilters})` : ""}
+              </Button>
+              <div id={filtersId} className="memory-toolbar__fields" data-expanded={filtersOpen}>
+                <SearchField
+                  label="Search by agent"
+                  placeholder="Agent or team"
+                  value={filter.key || ""}
+                  testId="memory-filter-input"
+                  className="memory-toolbar__agent"
+                  onChange={(value) => props.onFilterEdit({ ...filter, key: value })}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229 && !event.repeat) props.onFilterApply(filter);
+                  }}
+                  onBlur={() => props.onFilterBlur()}
                 />
-              ) : null}
-              <SelectField
-                label="Sort"
-                variant="chip"
-                value={sortMode}
-                options={SORT_OPTIONS}
-                testId="memory-sort"
-                className="memory-toolbar__select"
-                onChange={(value) => props.onSortMode(value === "utility" ? "utility" : "recency")}
-              />
-              {filtered ? (
-                <Button variant="ghost" size="sm" data-testid="memory-filter-clear" onClick={() => props.onFilterApply({})}>
-                  Clear filters
-                </Button>
-              ) : null}
+                <SelectField
+                  label="Scope"
+                  variant="chip"
+                  value={filter.scope || ""}
+                  options={SCOPE_FILTER_OPTIONS}
+                  testId="memory-filter:scope"
+                  className="memory-toolbar__select"
+                  onChange={(value) =>
+                    props.onFilterApply({ ...filter, scope: (value || undefined) as MemoryRecordsFilter["scope"] })
+                  }
+                />
+                <SelectField
+                  label="Status"
+                  variant="chip"
+                  value={filter.status || ""}
+                  options={STATUS_FILTER_OPTIONS}
+                  testId="memory-filter:status"
+                  className="memory-toolbar__select"
+                  onChange={(value) =>
+                    props.onFilterApply({ ...filter, status: (value || undefined) as MemoryRecordsFilter["status"] })
+                  }
+                />
+                {multiRealm ? (
+                  // Realms read as spaces: the stores of state this gateway serves.
+                  <SelectField
+                    label="Space"
+                    variant="chip"
+                    value={filter.realm || ""}
+                    options={[{ value: "", label: "All spaces" }, ...realms.map((realm) => ({ value: realm, label: realm }))]}
+                    testId="memory-filter:realm"
+                    className="memory-toolbar__select"
+                    onChange={(value) => props.onFilterApply({ ...filter, realm: value || undefined })}
+                  />
+                ) : null}
+                <SelectField
+                  label="Sort"
+                  variant="chip"
+                  value={sortMode}
+                  options={SORT_OPTIONS}
+                  testId="memory-sort"
+                  className="memory-toolbar__select"
+                  onChange={(value) => props.onSortMode(value === "utility" ? "utility" : "recency")}
+                />
+                {filtered ? (
+                  <Button variant="ghost" size="sm" data-testid="memory-filter-clear" onClick={() => props.onFilterApply({})}>
+                    Clear filters
+                  </Button>
+                ) : null}
+              </div>
               {viewSwitch}
             </Toolbar>
           ) : null}
@@ -303,13 +320,10 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
               }),
             ),
           ]}
-        >
-          {refined ? (
-            <Button variant="ghost" size="sm" data-testid="memory-records-refine-clear" onClick={() => props.onRefinement({ text: "", kinds: [], trust: [] })}>
-              Clear
-            </Button>
-          ) : null}
-        </FilterBar>
+          modified={refined}
+          clearTestId="memory-records-refine-clear"
+          onClear={() => props.onRefinement({ text: "", kinds: [], trust: [] })}
+        />
       </div>
 
       {sortMode === "utility" ? (

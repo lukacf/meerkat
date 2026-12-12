@@ -16,6 +16,7 @@ function fallbackCopyTextToClipboard(text: string): boolean {
     return false;
   }
 
+  const previous = document.activeElement;
   const textarea = document.createElement("textarea");
   textarea.value = text;
   textarea.setAttribute("readonly", "true");
@@ -42,7 +43,11 @@ function fallbackCopyTextToClipboard(text: string): boolean {
     copied = false;
   }
 
+  const restoreFocus = document.activeElement === textarea;
   document.body.removeChild(textarea);
+  if (restoreFocus && previous instanceof HTMLElement && previous.isConnected) {
+    previous.focus({ preventScroll: true });
+  }
 
   if (selection) {
     selection.removeAllRanges();

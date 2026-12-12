@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -84,6 +85,7 @@ const PROBLEMS = "__problems";
 const AXIS_H = 20;
 const HIT_PX = 6;
 const MIN_SPAN_W = 3;
+const NO_ITEMS = [] as const;
 
 interface Placed {
   item: SwimlaneItem;
@@ -137,9 +139,9 @@ function markPath(shape: SwimlaneMarkShape, x: number, y: number, size: number):
  */
 export function Swimlanes({
   lanes,
-  spans = [],
-  links = [],
-  marks = [],
+  spans = NO_ITEMS,
+  links = NO_ITEMS,
+  marks = NO_ITEMS,
   problems,
   problemsLabel = "Problems",
   start,
@@ -204,7 +206,7 @@ export function Swimlanes({
   const height = AXIS_H + rows.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id: string) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
   const plotW = Math.max(120, measured - labelWidth);
-  const scale = createTimeScale({ start, end, range: [8, plotW - 8] });
+  const scale = useMemo(() => createTimeScale({ start, end, range: [8, plotW - 8] }), [start, end, plotW]);
   const nowMs = now ?? end;
   const marker = nowMarker(scale, nowMs);
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 14 && tick.x < plotW - (marker ? 34 : 14));
@@ -244,24 +246,79 @@ export function Swimlanes({
     // The scale and centres follow from these inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spans, links, marks, problems, showProblems, laneIds, rows, start, end, plotW, laneHeight]);
-  const byId = useMemo(() => new Map(placed.map((entry) => [entry.item.id, entry])), [placed]);
+  const { byId, byLane } = useMemo(() => {
+    const byId = new Map<string, Placed>();
+    const byLane = new Map<string, Placed[]>();
+    for (const entry of placed) {
+      byId.set(entry.item.id, entry);
+      const lane = byLane.get(entry.lane);
+      if (lane) lane.push(entry);
+      else byLane.set(entry.lane, [entry]);
+    }
+    return { byId, byLane };
+  }, [placed]);
   const tabStop = focusId && byId.has(focusId) ? focusId : placed[0]?.item.id ?? null;
 
   const spanEnd = (span: SwimlaneSpan) => scale.x(span.end ?? Math.min(nowMs, end));
-  const itemLabel = (item: SwimlaneItem) => (item.kind === "span"
-    ? item.span.label
-    : item.kind === "link"
-      ? (item.count > 1 ? `${item.count} messages. ${item.link.label}` : item.link.label)
-      : item.mark.label);
+  // Many short turns can occupy exactly the same pixels at day scale.
+  // Draw that bar once per state. The full time-ordered set still drives
+  // arrow keys, so a reader can inspect and select every individual turn.
+  const { painted, overlaps } = useMemo(() => {
+    const painted: Placed[] = [];
+    const columns = new Map<string, { count: number }>();
+    const overlaps = new Map<string, { count: number }>();
+    for (const entry of placed) {
+      const { item, x, y } = entry;
+      if (item.kind === "span" && !item.span.ticks?.length) {
+        const right = Math.max(x + MIN_SPAN_W, scale.x(item.span.end ?? Math.min(nowMs, end)));
+        const column = [y, Math.round(x), Math.round(right), item.span.state].join("/");
+        let group = columns.get(column);
+        if (!group) {
+          group = { count: 0 };
+          columns.set(column, group);
+        }
+        group.count++;
+        overlaps.set(item.id, group);
+        if (group.count > 1) continue;
+      }
+      painted.push(entry);
+    }
+    return { painted, overlaps };
+  }, [placed, scale, nowMs, end]);
+  const bars = useMemo(() => {
+    const visible = new Set(painted.map(entry => entry.item.id));
+    const extra: Placed[] = [];
+    for (const id of [selectedId, tabStop]) {
+      const entry = id && byId.get(id);
+      if (entry && !visible.has(entry.item.id)) {
+        visible.add(entry.item.id);
+        extra.push(entry);
+      }
+    }
+    return extra.length ? [...painted, ...extra] : painted;
+  }, [painted, selectedId, tabStop, byId]);
+  const itemLabel = (item: SwimlaneItem) => {
+    if (item.kind === "span") {
+      const count = overlaps.get(item.id)?.count ?? 1;
+      return count > 1 ? `${count} turns here. ${item.span.label}` : item.span.label;
+    }
+    if (item.kind === "link") return item.count > 1 ? `${item.count} messages. ${item.link.label}` : item.link.label;
+    return item.mark.label;
+  };
 
-  const hitTest = (clientX: number, clientY: number): string | null => {
+  const hitTest = (target: EventTarget, clientX: number, clientY: number): string | null => {
+    // Prefer the actual painted mark (or assistive-tech activation) over
+    // nearby marks sharing its coordinates. Keep the larger hit area in
+    // the gaps between narrow bars.
+    const direct = target instanceof Element ? target.closest("[data-item]")?.getAttribute("data-item") : null;
+    if (direct && byId.has(direct)) return direct;
     const box = svgRef.current?.getBoundingClientRect();
     if (!box) return null;
     const x = clientX - box.left;
     const y = clientY - box.top;
     let best: string | null = null;
     let bestDistance = Infinity;
-    for (const entry of placed) {
+    for (const entry of painted) {
       const { item } = entry;
       let distance = Infinity;
       if (item.kind === "span" && !folded.has(entry.lane)) {
@@ -286,19 +343,18 @@ export function Swimlanes({
     return bestDistance <= HIT_PX ? best : null;
   };
 
-  const focusItem = (id: string | null) => {
-    if (!id) return;
-    setFocusId(id);
-    setActive(id);
-    const element = Array.from(svgRef.current?.querySelectorAll<SVGElement>("[data-item]") ?? [])
-      .find((candidate) => candidate.getAttribute("data-item") === id);
-    element?.focus({ preventScroll: true });
-  };
+  const requestedFocus = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    // A turn hidden behind another bar mounts on demand.
+    if (!requestedFocus.current || requestedFocus.current !== tabStop) return;
+    requestedFocus.current = null;
+    svgRef.current?.querySelector<SVGElement>('[data-item][tabindex="0"]')?.focus({ preventScroll: true });
+  }, [tabStop]);
 
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
     if (!placed.length) return;
     const current = byId.get(tabStop ?? "") ?? placed[0];
-    const sameLane = placed.filter((entry) => entry.lane === current.lane);
+    const sameLane = byLane.get(current.lane)!;
     const index = sameLane.indexOf(current);
     let next: Placed | undefined;
     switch (event.key) {
@@ -311,8 +367,8 @@ export function Swimlanes({
         const rowIndex = rows.findIndex((row) => row.id === current.lane);
         const step = event.key === "ArrowDown" ? 1 : -1;
         for (let r = rowIndex + step; r >= 0 && r < rows.length; r += step) {
-          const candidates = placed.filter((entry) => entry.lane === rows[r].id);
-          if (!candidates.length) continue;
+          const candidates = byLane.get(rows[r].id);
+          if (!candidates) continue;
           next = candidates.reduce((best, entry) => (Math.abs(entry.t - current.t) < Math.abs(best.t - current.t) ? entry : best));
           break;
         }
@@ -332,7 +388,11 @@ export function Swimlanes({
         return;
     }
     event.preventDefault();
-    if (next) focusItem(next.item.id);
+    if (next) {
+      if (next.item.id !== tabStop) requestedFocus.current = next.item.id;
+      setFocusId(next.item.id);
+      setActive(next.item.id);
+    }
   };
 
   const common = (item: SwimlaneItem, testKind: string) => ({
@@ -403,11 +463,11 @@ export function Swimlanes({
         viewBox={`0 0 ${plotW} ${height}`}
         role="group"
         aria-label={label}
-        onPointerMove={(event: PointerEvent<SVGSVGElement>) => setActive(hitTest(event.clientX, event.clientY))}
+        onPointerMove={(event: PointerEvent<SVGSVGElement>) => setActive(hitTest(event.target, event.clientX, event.clientY))}
         onPointerLeave={() => setActive(null)}
         onClick={(event) => {
           if (!onSelect) return;
-          const id = hitTest(event.clientX, event.clientY);
+          const id = hitTest(event.target, event.clientX, event.clientY);
           const entry = id ? byId.get(id) : undefined;
           if (entry) {
             setFocusId(entry.item.id);
@@ -443,7 +503,7 @@ export function Swimlanes({
         ) : null}
 
         {/* Messages: a connector from the sender's lane to the recipient's, a chevron at the recipient. */}
-        {placed.map(({ item, x }) => {
+        {painted.map(({ item, x }) => {
           if (item.kind !== "link") return null;
           const y0 = rowCenter(item.link.from);
           const y1 = rowCenter(item.link.to);
@@ -465,7 +525,7 @@ export function Swimlanes({
         })}
 
         {/* Turns. */}
-        {placed.map(({ item, lane, x, y }) => {
+        {bars.map(({ item, lane, x, y }) => {
           if (item.kind !== "span") return null;
           const span = item.span;
           if (folded.has(lane)) {
@@ -488,7 +548,7 @@ export function Swimlanes({
         })}
 
         {/* Approvals, lifecycle events and problems. */}
-        {placed.map(({ item, x, y }) => {
+        {painted.map(({ item, x, y }) => {
           if (item.kind !== "mark" && item.kind !== "problem") return null;
           const mark = item.mark;
           const props = common(item, item.kind);

@@ -11,6 +11,7 @@
 // panel says so ("matched by recipient").
 
 import type { RoutingSectionView } from "@console-core";
+import { formatDuration } from "../../../packages/console-components/src/panel-kit/format";
 
 export type Route = RoutingSectionView["routes"][number];
 export type Delivery = RoutingSectionView["deliveries"][number];
@@ -383,11 +384,8 @@ export function buildRoutingModel(
 /** A delivery's time in words: "4m ago" for an epoch time; "12 min after
  * start" for a time the runtime counts from its own start. */
 export function runtimeOffsetWords(ms: number): string {
-  if (ms < 60_000) return `${Math.max(0, Math.floor(ms / 1000))} s after start`;
-  if (ms < 3_600_000) return `${Math.round(ms / 60_000)} min after start`;
-  const hours = Math.floor(ms / 3_600_000);
-  const minutes = Math.round((ms % 3_600_000) / 60_000);
-  return minutes ? `${hours} h ${minutes} min after start` : `${hours} h after start`;
+  const duration = formatDuration(Math.max(0, ms));
+  return duration ? `${duration} after start` : "";
 }
 
 /** A route in one sentence for its row's accessible name and the drawer:

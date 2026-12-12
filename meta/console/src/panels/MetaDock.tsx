@@ -1,27 +1,28 @@
 import React from "react";
-import { consoleCustomPanelTarget, type ConsolePanelDefinition } from "@console-core";
-import { IconButton, Popover, SearchField, StatusMark, splitTechnicalId } from "@console-components";
+import { collectConsoleDockPanelIds, consoleCustomPanelTarget, type ConsolePanelDefinition } from "@console-core";
+import { Button, EmptyState, IconButton, PanelShell, Popover, ResizeHandle, SearchField, StatusMark, splitTechnicalId, useTabStrip } from "@console-components";
 import type {
   ConsoleDockNode,
   ConsoleDockPanelSplitDirection,
-  ConsoleDockSplitDirection,
   ConsoleDockTabView,
   ConsoleDockViewState,
 } from "@console-core";
-import type { ConsoleAgent } from "../types";
+import type { ConsoleAgent, ConsoleSidebarButtonConfig } from "../types";
 import type { MetaDockTarget } from "../lib/adapters";
-import { buildControlTarget, buildDockTarget } from "../lib/adapters";
+import { buildControlTarget, buildDockTarget, buildOperatorPanelTarget, operatorPanelPath } from "../lib/adapters";
 import { agentDisplayTitle } from "../../../packages/console-core/src/agent-title";
 import { agentHealth, isAgentWorking } from "../lib/agent-status";
 import { Icon } from "../icon";
+import { lowerBound } from "../lib/virtual-rows";
 import { NAV_ICON, NAV_LABEL, normalizeNavKind, workbenchNavKinds, type NavKind } from "./Sidebar";
 
 interface MetaDockProps {
   viewState: ConsoleDockViewState<MetaDockTarget>;
   agents: ConsoleAgent[];
-  renderPanelBody: (panel: { id: string; target?: MetaDockTarget | null }) => React.ReactNode;
+  renderPanelBody: (panel: { id: string; target?: MetaDockTarget | null }, browseAgents: () => void) => React.ReactNode;
   visibleControls?: NavKind[];
   customPanels?: readonly ConsolePanelDefinition[];
+  sidebarButtons?: readonly ConsoleSidebarButtonConfig[];
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCreateTab: () => void;
@@ -32,84 +33,51 @@ interface MetaDockProps {
   onOpenTargetInPanel: (panelId: string, target: MetaDockTarget) => void;
 }
 
+function shortcutHint(label: string, key: string, shift = false) {
+  const apple = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform);
+  const modifier = apple ? (shift ? "⌘⇧" : "⌘") : (shift ? "Ctrl+Shift+" : "Ctrl+");
+  return `${label} (${modifier}${key})`;
+}
+
 function tabPanelCount(node: ConsoleDockNode | null | undefined): number {
   if (!node) return 0;
   if (node.kind === "panel") return 1;
   return tabPanelCount(node.first) + tabPanelCount(node.second);
 }
 
-function findFirstPanelId(node: ConsoleDockNode | null | undefined): string | null {
-  if (!node) return null;
-  if (node.kind === "panel") return node.panelId;
-  return findFirstPanelId(node.first) || findFirstPanelId(node.second);
-}
+function WorkspaceTabs({
+  tabs, activeId, workspaceId, switcher, onSelectTab, onCloseTab, onCreateTab,
+}: Pick<MetaDockProps, "onSelectTab" | "onCloseTab" | "onCreateTab"> & {
+  tabs: ConsoleDockTabView[];
+  activeId?: string;
+  workspaceId: string;
+  switcher?: React.ReactNode;
+}) {
+  const strip = useTabStrip(activeId, tabs.length, true);
+  const restoreFocus = React.useRef(false);
+  React.useLayoutEffect(() => {
+    if (!restoreFocus.current) return;
+    restoreFocus.current = false;
+    strip.ref.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+  }, [activeId, tabs.length, strip.ref]);
 
-export function MetaDock({
-  viewState,
-  agents,
-  renderPanelBody,
-  visibleControls,
-  customPanels,
-  onSelectTab,
-  onCloseTab,
-  onCreateTab,
-  onFocusPanel,
-  onSplitPanel,
-  onClosePanel,
-  onResizeSplit,
-  onOpenTargetInPanel,
-}: MetaDockProps): React.JSX.Element {
-  const activeTab = viewState.tabs.find((t) => t.id === viewState.activeTabId) || viewState.tabs[0];
-
-  // Keyboard shortcuts
-  React.useEffect(() => {
-    function onKey(e: KeyboardEvent) {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const focusedId = viewState.focusedPanelId;
-      if (e.key === "d" && !e.shiftKey) {
-        if (!focusedId) return;
-        e.preventDefault();
-        onSplitPanel(focusedId, "right");
-      } else if (e.key === "D" && e.shiftKey) {
-        if (!focusedId) return;
-        e.preventDefault();
-        onSplitPanel(focusedId, "down");
-      } else if (e.key === "w" && !e.shiftKey) {
-        if (!focusedId) return;
-        e.preventDefault();
-        onClosePanel(focusedId);
-      } else if (e.key === "t" && !e.shiftKey) {
-        e.preventDefault();
-        onCreateTab();
-      } else if (e.key === "]" && e.shiftKey) {
-        e.preventDefault();
-        const idx = viewState.tabs.findIndex((t) => t.id === viewState.activeTabId);
-        const next = viewState.tabs[(idx + 1) % viewState.tabs.length];
-        if (next) onSelectTab(next.id);
-      } else if (e.key === "[" && e.shiftKey) {
-        e.preventDefault();
-        const idx = viewState.tabs.findIndex((t) => t.id === viewState.activeTabId);
-        const prev = viewState.tabs[(idx - 1 + viewState.tabs.length) % viewState.tabs.length];
-        if (prev) onSelectTab(prev.id);
-      }
-    }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [viewState, onSplitPanel, onClosePanel, onCreateTab, onSelectTab]);
+  function close(id: string) {
+    restoreFocus.current = true;
+    onCloseTab(id);
+  }
 
   return (
-    <div className="mkdock" data-testid="mkdock">
-      {/* Workspace tabs (B16): the panel-tab underline, a pane count, close on
-          hover or focus (always on the active tab), and a "+" button. */}
-      <div className="wstabs" role="tablist" aria-label="Workspaces">
-        {viewState.tabs.map((t) => {
-          const isActive = t.id === activeTab?.id;
+    <div className="workspace-bar">
+      <div className="cc-tabs wstabs" {...strip} role="tablist" aria-label="Workspaces">
+        {tabs.map((t) => {
+          const isActive = t.id === activeId;
           const count = tabPanelCount(t.layout);
           const title = t.title || "untitled";
           return (
             <div
               key={t.id}
+              data-tab-item=""
+              role="presentation"
               className={`wstab cc-reveal-host ${isActive ? "is-active is-selected" : ""}`}
               data-testid={`wstab:${t.id}`}
             >
@@ -117,6 +85,13 @@ export function MetaDock({
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                aria-controls={isActive ? workspaceId : undefined}
+                tabIndex={isActive ? 0 : -1}
+                onKeyDown={event => {
+                  if (event.key !== "Delete" || tabs.length === 1 || event.repeat) return;
+                  event.preventDefault();
+                  close(t.id);
+                }}
                 className="wstab__select"
                 onClick={() => onSelectTab(t.id)}
                 title={title}
@@ -130,33 +105,158 @@ export function MetaDock({
                   </span>
                 ) : null}
               </button>
-              {viewState.tabs.length > 1 ? (
+              {tabs.length > 1 ? (
                 <IconButton
                   label={`Close workspace ${title}`}
-                  title="Close workspace"
+                  title="Close workspace (Delete)"
+                  tabIndex={isActive ? 0 : -1}
                   glyph="close"
                   size="sm"
                   reveal
                   className="wstab__close"
                   data-testid={`wstab-close:${t.id}`}
-                  onClick={(e) => { e.stopPropagation(); onCloseTab(t.id); }}
+                  onClick={(e) => { e.stopPropagation(); close(t.id); }}
                 />
               ) : null}
             </div>
           );
         })}
-        <IconButton
-          label="New workspace"
-          title="New workspace (⌘T)"
-          glyph="plus"
-          size="sm"
-          className="wstab__add"
-          data-testid="wstab-add"
-          onClick={onCreateTab}
-        />
       </div>
+      <IconButton
+        label="New workspace"
+        title={shortcutHint("New workspace", "T")}
+        glyph="plus"
+        size="sm"
+        className="wstab__add"
+        data-testid="wstab-add"
+        onClick={() => { restoreFocus.current = true; onCreateTab(); }}
+      />
+      {switcher}
+    </div>
+  );
+}
 
-      <div className="dock">
+function useCompactSplit(dock: React.RefObject<HTMLDivElement | null>, layout?: ConsoleDockNode) {
+  const [compact, setCompact] = React.useState(false);
+  const size = layout?.kind === "split" ? minimumSize(layout) : null;
+  const minWidth = size?.width ?? 0;
+  const minHeight = size?.height ?? 0;
+  React.useLayoutEffect(() => {
+    const host = dock.current;
+    if (!host || !minWidth || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      if (width && height) setCompact(width < minWidth || height < minHeight);
+    });
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [dock, minWidth, minHeight]);
+  return compact && !!minWidth;
+}
+
+function PaneSwitcher({ layout, viewState, onFocusPanel }: Pick<MetaDockProps, "viewState" | "onFocusPanel"> & { layout: ConsoleDockNode }) {
+  const ids = collectConsoleDockPanelIds(layout);
+  const at = Math.max(0, ids.findIndex(id => id === viewState.focusedPanelId));
+  const move = (offset: number) => {
+    const id = ids[(at + offset + ids.length) % ids.length];
+    if (id) onFocusPanel(id);
+  };
+  return (
+    <div className="pane-switcher" role="group" aria-label="Split panes">
+      <IconButton size="sm" label="Previous pane" glyph="chevron" onClick={() => move(-1)} />
+      <span aria-live="polite">Pane {at + 1} of {ids.length}</span>
+      <IconButton size="sm" label="Next pane" glyph="chevron" onClick={() => move(1)} />
+    </div>
+  );
+}
+
+export function MetaDock({
+  viewState,
+  agents,
+  renderPanelBody,
+  visibleControls,
+  customPanels,
+  sidebarButtons,
+  onSelectTab,
+  onCloseTab,
+  onCreateTab,
+  onFocusPanel,
+  onSplitPanel,
+  onClosePanel,
+  onResizeSplit,
+  onOpenTargetInPanel,
+}: MetaDockProps): React.JSX.Element {
+  const workspaceId = React.useId();
+  const dockRef = React.useRef<HTMLDivElement>(null);
+  const tabs = viewState.tabs;
+  const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
+  const focusedId = viewState.focusedPanelId;
+
+  const compact = useCompactSplit(dockRef, activeTab?.layout);
+
+  // Subscribe once. Streaming updates replace the view state and callbacks
+  // frequently, even when the workspace and keyboard routing are unchanged.
+  const keyHandler = React.useRef<(event: KeyboardEvent) => void>(() => {});
+  React.useLayoutEffect(() => {
+    keyHandler.current = (event) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented || event.isComposing || event.repeat) return;
+      const root = dockRef.current;
+      if (!root || root.closest("[inert]")) return;
+      const target = event.target;
+      // Do not take shortcuts from a host page or another embedded console.
+      const doc = root.ownerDocument;
+      const scope = root.closest(".meta-shell") ?? root.parentElement;
+      if (target instanceof Element && target !== doc.body && !scope?.contains(target)) return;
+      if (target === doc.body && doc.querySelectorAll(".mkdock").length > 1) return;
+      if (target instanceof HTMLElement && (
+        target.isContentEditable || target.closest("input, textarea, select, [contenteditable], [role=dialog], [role=menu], .cc-popover")
+      )) return;
+      if (root.ownerDocument.querySelector("[aria-modal=true]")) return;
+      const key = event.key.toLowerCase();
+      if (key === "k" && !event.shiftKey) {
+        const picker = root.querySelector<HTMLButtonElement>(".pane.is-focused .pane__title");
+        if (!picker || picker.getAttribute("aria-expanded") === "true") return;
+        event.preventDefault();
+        picker.click();
+      } else if (key === "d" && focusedId) {
+        event.preventDefault();
+        onSplitPanel(focusedId, event.shiftKey ? "down" : "right");
+      } else if (key === "w" && !event.shiftKey && focusedId) {
+        event.preventDefault();
+        onClosePanel(focusedId);
+      } else if (key === "t" && !event.shiftKey) {
+        event.preventDefault();
+        onCreateTab();
+      } else if (event.shiftKey && tabs.length > 1) {
+        const forward = key === "]" || key === "}";
+        if (!forward && key !== "[" && key !== "{") return;
+        event.preventDefault();
+        const index = tabs.findIndex((tab) => tab.id === activeTab?.id);
+        const next = tabs[(index + (forward ? 1 : -1) + tabs.length) % tabs.length];
+        if (next) onSelectTab(next.id);
+      }
+    };
+  });
+  React.useEffect(() => {
+    const listener = (event: KeyboardEvent) => keyHandler.current(event);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  return (
+    <div className="mkdock" data-testid="mkdock">
+      <WorkspaceTabs
+        tabs={tabs}
+        activeId={activeTab?.id}
+        workspaceId={workspaceId}
+        switcher={compact && activeTab && (
+          <PaneSwitcher layout={activeTab.layout} viewState={viewState} onFocusPanel={onFocusPanel} />
+        )}
+        onSelectTab={onSelectTab}
+        onCloseTab={onCloseTab}
+        onCreateTab={onCreateTab}
+      />
+      <div className="dock" ref={dockRef} data-compact-split={compact || undefined} role="tabpanel" id={workspaceId} aria-label={activeTab?.title || "Workspace"}>
         {activeTab && (
           <DockLayout
             node={activeTab.layout}
@@ -164,6 +264,7 @@ export function MetaDock({
             agents={agents}
             visibleControls={visibleControls}
             customPanels={customPanels}
+            sidebarButtons={sidebarButtons}
             renderPanelBody={renderPanelBody}
             onFocusPanel={onFocusPanel}
             onSplitPanel={onSplitPanel}
@@ -179,7 +280,7 @@ export function MetaDock({
 
 interface DockLayoutProps extends Pick<MetaDockProps,
   "viewState" | "agents" | "renderPanelBody" |
-  "visibleControls" | "customPanels" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onResizeSplit" | "onOpenTargetInPanel"
+  "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onResizeSplit" | "onOpenTargetInPanel"
 > {
   node: ConsoleDockNode;
 }
@@ -192,52 +293,44 @@ function DockLayout(props: DockLayoutProps): React.JSX.Element | null {
   return <SplitView {...props} />;
 }
 
+// A split can outgrow a small screen. Preserve usable panes, scroll the
+// workspace and keep the layout saved for a wider screen intact.
+function minimumSize(node: ConsoleDockNode): { width: number; height: number } {
+  if (node.kind === "panel") return { width: 264, height: 320 };
+  const a = minimumSize(node.first);
+  const b = minimumSize(node.second);
+  return node.direction === "horizontal"
+    ? { width: a.width + b.width + 6, height: Math.max(a.height, b.height) }
+    : { width: Math.max(a.width, b.width), height: a.height + b.height + 6 };
+}
+
 function SplitView(props: DockLayoutProps): React.JSX.Element | null {
   const { node } = props;
-  // Every hook before the first return.
-  const hostRef = React.useRef<HTMLDivElement>(null);
   if (node.kind !== "split") return null;
-  const ratio = typeof node.ratio === "number" ? Math.max(0.1, Math.min(0.9, node.ratio)) : 0.5;
-  const direction: ConsoleDockSplitDirection = node.direction;
-  const style: React.CSSProperties =
-    direction === "horizontal"
-      ? { gridTemplateColumns: `${ratio * 100}% 6px ${(1 - ratio) * 100}%` }
-      : { gridTemplateRows: `${ratio * 100}% 6px ${(1 - ratio) * 100}%` };
-
-  function startDrag(e: React.PointerEvent<HTMLDivElement>) {
-    e.preventDefault();
-    const host = hostRef.current;
-    if (!host || node.kind !== "split") return;
-    const splitId = node.id;
-    const rect = host.getBoundingClientRect();
-    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-    function move(ev: PointerEvent) {
-      const r = direction === "horizontal"
-        ? (ev.clientX - rect.left) / rect.width
-        : (ev.clientY - rect.top) / rect.height;
-      props.onResizeSplit(splitId, Math.max(0.1, Math.min(0.9, r)));
-    }
-    function end() {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", end);
-      window.removeEventListener("pointercancel", end);
-    }
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", end);
-    window.addEventListener("pointercancel", end);
-  }
-
+  const horizontal = node.direction === "horizontal";
+  const size = minimumSize(node);
+  const axis = horizontal ? "width" : "height";
+  const first = minimumSize(node.first)[axis];
+  const second = minimumSize(node.second)[axis];
+  const percent = typeof node.ratio === "number" && Number.isFinite(node.ratio) ? Math.round(Math.max(12, Math.min(88, node.ratio * 100))) : 50;
+  const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
+  const tracks = (value: number) => `minmax(${first}px, ${value}fr) 6px minmax(${second}px, ${100 - value}fr)`;
   return (
     <div
-      ref={hostRef}
-      className={`split split--${direction === "horizontal" ? "h" : "v"}`}
-      style={style}
+      className={horizontal ? "split split--h" : "split split--v"}
+      style={{ [property]: tracks(percent), minWidth: size.width, minHeight: size.height }}
     >
       <DockLayout {...props} node={node.first} />
-      <div
-        className={`split__handle split__handle--${direction === "horizontal" ? "h" : "v"}`}
-        onPointerDown={startDrag}
-        data-testid={`split-handle:${node.id}`}
+      <ResizeHandle
+        className={horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v"}
+        testId={`split-handle:${node.id}`}
+        axis={horizontal ? "x" : "y"} label={horizontal ? "Resize columns" : "Resize rows"}
+        min={12} max={88} unit="%" value={percent} step={2} minimumPixels={[first, second]}
+        onPreview={(handle, next) => {
+          if (handle.parentElement) handle.parentElement.style[property] = tracks(next);
+        }}
+        onCommit={next => props.onResizeSplit(node.id, next / 100)}
+        onReset={() => props.onResizeSplit(node.id, 0.5)}
       />
       <DockLayout {...props} node={node.second} />
     </div>
@@ -246,7 +339,7 @@ function SplitView(props: DockLayoutProps): React.JSX.Element | null {
 
 interface PaneViewProps extends Pick<MetaDockProps,
   "viewState" | "agents" | "renderPanelBody" |
-  "visibleControls" | "customPanels" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onOpenTargetInPanel"
+  "visibleControls" | "customPanels" | "sidebarButtons" | "onFocusPanel" | "onSplitPanel" | "onClosePanel" | "onOpenTargetInPanel"
 > {
   panelId: string;
 }
@@ -264,11 +357,13 @@ function paneTargetIcon(target: MetaDockTarget | null | undefined): string | nul
 }
 
 function PaneView({
-  panelId, viewState, agents, renderPanelBody, visibleControls, customPanels,
+  panelId, viewState, agents, renderPanelBody, visibleControls, customPanels, sidebarButtons,
   onFocusPanel, onSplitPanel, onClosePanel, onOpenTargetInPanel,
 }: PaneViewProps): React.JSX.Element | null {
   // Every hook before the first return.
-  const [menuOpen, setMenuOpen] = React.useState(false);
+  const [menu, setMenu] = React.useState<"all" | "agents" | null>(null);
+  const menuOpen = menu !== null;
+  const browseAgents = React.useCallback(() => setMenu("agents"), []);
   const titleRef = React.useRef<HTMLButtonElement | null>(null);
   const menuId = `${React.useId()}-pane-menu`;
   const panel = viewState.panels.find((p) => p.id === panelId);
@@ -287,7 +382,10 @@ function PaneView({
   return (
     <div
       className={`pane ${isFocused ? "is-focused" : ""}`}
-      onMouseDown={() => onFocusPanel(panelId)}
+      role="region"
+      aria-label={`${title} pane${viewState.panels.length > 1 ? ` ${viewState.panels.indexOf(panel) + 1}` : ""}`}
+      onMouseDown={() => { if (!isFocused) onFocusPanel(panelId); }}
+      onFocus={() => { if (!isFocused) onFocusPanel(panelId); }}
       data-testid={`pane:${panelId}`}
       data-focused={isFocused ? "true" : undefined}
     >
@@ -301,9 +399,10 @@ function PaneView({
           aria-haspopup="dialog"
           aria-expanded={menuOpen}
           aria-controls={menuOpen ? menuId : undefined}
-          onClick={(e) => { e.stopPropagation(); onFocusPanel(panelId); setMenuOpen((v) => !v); }}
+          onClick={(e) => { e.stopPropagation(); setMenu(menuOpen ? null : "all"); }}
           data-testid={`pane-title:${panelId}`}
-          title="Choose what this pane shows"
+          aria-keyshortcuts={isFocused ? "Control+k Meta+k" : undefined}
+          title={shortcutHint("Choose a view or agent", "K")}
         >
           {icon ? <Icon name={icon} className="pane__title-icon" /> : null}
           <span className="pane__title-text" title={subId}>{title}</span>
@@ -317,16 +416,19 @@ function PaneView({
           agents={agents}
           visibleControls={visibleControls}
           customPanels={customPanels}
-          onClose={() => setMenuOpen(false)}
+          sidebarButtons={sidebarButtons}
+          agentsOnly={menu === "agents"}
+          onClose={() => setMenu(null)}
           onPick={(picked) => {
-            setMenuOpen(false);
+            setMenu(null);
+            titleRef.current?.focus({ preventScroll: true });
             onOpenTargetInPanel(panelId, picked);
           }}
         />
         <span className="pane__spacer" />
         <IconButton
           label="Split right"
-          title="Split right (⌘D)"
+          title={shortcutHint("Split right", "D")}
           icon={<Icon name="i-split-right" />}
           size="sm"
           reveal
@@ -336,7 +438,7 @@ function PaneView({
         />
         <IconButton
           label="Split down"
-          title="Split down (⌘⇧D)"
+          title={shortcutHint("Split down", "D", true)}
           icon={<Icon name="i-split-down" />}
           size="sm"
           reveal
@@ -346,7 +448,7 @@ function PaneView({
         />
         <IconButton
           label="Close pane"
-          title="Close pane (⌘W)"
+          title={shortcutHint("Close pane", "W")}
           glyph="close"
           size="sm"
           reveal
@@ -356,7 +458,15 @@ function PaneView({
         />
       </div>
       <div className="pane__body">
-        {renderPanelBody({ id: panelId, target })}
+        {target ? renderPanelBody({ id: panelId, target }, browseAgents) : (
+          <PanelShell>
+            <EmptyState
+              title="Choose a view or agent"
+              body="Open a panel or start a conversation in this pane."
+              action={<Button onClick={() => setMenu("all")}>Browse views and agents</Button>}
+            />
+          </PanelShell>
+        )}
       </div>
     </div>
   );
@@ -383,6 +493,7 @@ type PaneMenuRow =
   | { kind: "label"; key: string; text: string; count?: number }
   | { kind: "view"; key: string; nav: NavKind }
   | { kind: "custom"; key: string; panel: ConsolePanelDefinition }
+  | { kind: "operator"; key: string; button: ConsoleSidebarButtonConfig }
   | { kind: "agent"; key: string; agent: ConsoleAgent; title: string };
 
 type PaneMenuOption = Exclude<PaneMenuRow, { kind: "label" }>;
@@ -393,24 +504,22 @@ const PANE_MENU_LABEL_HEIGHT = 28;
 /** The list's height when it cannot be measured (no layout). */
 const PANE_MENU_FALLBACK_HEIGHT = 440;
 const PANE_MENU_OVERSCAN = 6;
+const NO_PANELS: readonly ConsolePanelDefinition[] = [];
 
 function paneMenuRowHeight(row: PaneMenuRow): number {
   return row.kind === "label" ? PANE_MENU_LABEL_HEIGHT : PANE_MENU_ROW_HEIGHT;
 }
 
-function agentMatches(agent: ConsoleAgent, title: string, needle: string): boolean {
-  return [title, agent.label, agent.identity, agent.member_id, agent.role]
-    .some((value) => value?.toLowerCase().includes(needle));
-}
-
 interface PaneMenuProps {
   open: boolean;
+  agentsOnly: boolean;
   id: string;
   testId: string;
   anchorRef: React.RefObject<HTMLElement | null>;
   agents: ConsoleAgent[];
   visibleControls?: NavKind[];
   customPanels?: readonly ConsolePanelDefinition[];
+  sidebarButtons?: readonly ConsoleSidebarButtonConfig[];
   onClose: () => void;
   onPick: (target: MetaDockTarget) => void;
 }
@@ -428,94 +537,116 @@ function PaneMenu({ open, ...rest }: PaneMenuProps): React.JSX.Element | null {
 }
 
 function PaneMenuBody({
+  agentsOnly,
   id,
   testId,
   anchorRef,
   agents,
   visibleControls,
-  customPanels = [],
+  customPanels = NO_PANELS,
+  sidebarButtons,
   onClose,
   onPick,
 }: Omit<PaneMenuProps, "open">): React.JSX.Element {
   const [query, setQuery] = React.useState("");
-  const [active, setActive] = React.useState(0);
+  // Roster order can change while the picker is open. Keep the chosen
+  // identity selected even if its row moves before Enter.
+  const [activeKey, setActiveKey] = React.useState<string | null>(null);
+  const pointer = React.useRef(false);
   const [scrollTop, setScrollTop] = React.useState(0);
   const [listHeight, setListHeight] = React.useState(0);
   const listRef = React.useRef<HTMLDivElement | null>(null);
   const needle = query.trim().toLowerCase();
-  const navKinds = React.useMemo(() => workbenchNavKinds(visibleControls), [visibleControls]);
-  const titledAgents = React.useMemo(
-    () => agents.map((agent) => ({ agent, title: agentDisplayTitle(agent) })),
-    [agents],
-  );
+  const prompt = agentsOnly ? "Find an agent" : "Find a view or an agent";
+  const navKinds = React.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
+  const operatorPanels = React.useMemo(() => (sidebarButtons ?? []).filter(button =>
+    button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
+  const titledAgents = React.useMemo(() => agents.map(agent => {
+    const title = agentDisplayTitle(agent);
+    const search = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
+    return { agent, title, search };
+  }), [agents]);
   const rows = React.useMemo<PaneMenuRow[]>(() => {
     const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
-    const panels = customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
-    const matching = titledAgents.filter(({ agent, title }) => !needle || agentMatches(agent, title, needle));
+    const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
+    const operators = agentsOnly ? [] : operatorPanels.filter(button => !needle || button.label.toLowerCase().includes(needle));
+    const matching = needle ? titledAgents.filter(entry => entry.search.includes(needle)) : titledAgents;
     const out: PaneMenuRow[] = [];
-    if (views.length > 0 || panels.length > 0) {
+    if (views.length || panels.length || operators.length) {
       out.push({ kind: "label", key: "label:views", text: "Views" });
       for (const nav of views) out.push({ kind: "view", key: `view:${nav}`, nav });
       for (const panel of panels) out.push({ kind: "custom", key: `custom:${panel.id}`, panel });
+      for (const button of operators) out.push({ kind: "operator", key: `operator:${button.id}`, button });
     }
     if (matching.length > 0) {
       out.push({ kind: "label", key: "label:agents", text: "Agents", count: matching.length });
-      for (const { agent, title } of matching) out.push({ kind: "agent", key: `agent:${agent.member_id}`, agent, title });
+      for (const { agent, title } of matching) out.push({ kind: "agent", key: `agent:${agent.identity || agent.member_id}`, agent, title });
     }
     return out;
-  }, [customPanels, navKinds, needle, titledAgents]);
-  const options = React.useMemo(
-    () => rows.flatMap((row, index) => (row.kind === "label" ? [] : [{ row, index }])),
-    [rows],
-  );
-  const offsets = React.useMemo(() => {
+  }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
+  const { options, tops, optionIndexes, byKey, total } = React.useMemo(() => {
+    const options: Array<{ row: PaneMenuOption; index: number }> = [];
+    const optionIndexes: number[] = [];
+    const byKey = new Map<string, number>();
     const tops: number[] = [];
     let total = 0;
-    for (const row of rows) {
+    rows.forEach((row, index) => {
       tops.push(total);
+      optionIndexes.push(options.length);
+      if (row.kind !== "label") {
+        byKey.set(row.key, options.length);
+        options.push({ row, index });
+      }
       total += paneMenuRowHeight(row);
-    }
-    return { tops, total };
+    });
+    return { options, tops, optionIndexes, byKey, total };
   }, [rows]);
-  const activeIndex = Math.min(active, Math.max(0, options.length - 1));
+  const activeIndex = activeKey ? byKey.get(activeKey) ?? 0 : 0;
+  const setActive = (index: number) => setActiveKey(options[index]?.row.key ?? null);
   const activeOption = options[activeIndex];
 
   React.useLayoutEffect(() => {
     const list = listRef.current;
     if (!list) return;
-    setListHeight(list.clientHeight);
-  }, [rows]);
+    const measure = () => setListHeight(list.clientHeight);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, []);
 
-  // Keep the active option in sight as the arrows move it.
+  const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
+  const activeTop = activeOption ? tops[activeOption.index] : undefined;
+  // A change in the live agent list must not undo the operator's own scroll.
+  // Reveal the choice on movement or resize, not on every new snapshot.
   React.useLayoutEffect(() => {
     const list = listRef.current;
-    if (!list || !activeOption) return;
-    const top = offsets.tops[activeOption.index] ?? 0;
-    const bottom = top + paneMenuRowHeight(activeOption.row);
-    const height = list.clientHeight || PANE_MENU_FALLBACK_HEIGHT;
-    if (top < list.scrollTop) list.scrollTop = Math.max(0, top - (activeIndex === 0 ? PANE_MENU_LABEL_HEIGHT : 0));
-    else if (bottom > list.scrollTop + height) list.scrollTop = bottom - height;
+    if (!list || activeTop === undefined || pointer.current) return;
+    const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
+    if (activeTop < list.scrollTop) list.scrollTop = activeIndex === 0 ? 0 : activeTop;
+    else if (bottom > list.scrollTop + viewport) list.scrollTop = bottom - viewport;
     setScrollTop(list.scrollTop);
-  }, [activeIndex, activeOption, offsets]);
+  }, [activeTop, activeIndex, viewport]);
 
-  const viewport = listHeight > 0 ? listHeight : PANE_MENU_FALLBACK_HEIGHT;
-  let start = 0;
-  while (start < rows.length && (offsets.tops[start] ?? 0) + paneMenuRowHeight(rows[start]!) < scrollTop) start += 1;
-  let end = start;
-  while (end < rows.length && (offsets.tops[end] ?? 0) < scrollTop + viewport) end += 1;
-  start = Math.max(0, start - PANE_MENU_OVERSCAN);
-  end = Math.min(rows.length, end + PANE_MENU_OVERSCAN);
-
+  const start = Math.max(0, lowerBound(tops, scrollTop) - 1 - PANE_MENU_OVERSCAN);
+  const end = Math.min(rows.length, lowerBound(tops, scrollTop + viewport) + PANE_MENU_OVERSCAN);
+  const pageSize = Math.max(1, Math.floor(viewport / PANE_MENU_ROW_HEIGHT) - 1);
   const pick = (row: PaneMenuOption) => {
     if (row.kind === "view") onPick(buildControlTarget(row.nav));
     else if (row.kind === "custom") onPick(consoleCustomPanelTarget(row.panel));
+    else if (row.kind === "operator") onPick(buildOperatorPanelTarget(row.button));
     else onPick(buildDockTarget(row.agent));
   };
   const optionId = (index: number) => `${id}-option-${index}`;
 
   const onSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (options.length === 0) return;
-    if (event.key === "ArrowDown") {
+    if (event.nativeEvent.isComposing || event.keyCode === 229 || options.length === 0) return;
+    pointer.current = false;
+    if (!query && (event.key === "Home" || event.key === "End")) {
+      event.preventDefault();
+      setActive(event.key === "Home" ? 0 : options.length - 1);
+    } else if (event.key === "ArrowDown") {
       event.preventDefault();
       setActive((activeIndex + 1) % options.length);
     } else if (event.key === "ArrowUp") {
@@ -523,13 +654,13 @@ function PaneMenuBody({
       setActive((activeIndex - 1 + options.length) % options.length);
     } else if (event.key === "PageDown") {
       event.preventDefault();
-      setActive(Math.min(options.length - 1, activeIndex + 8));
+      setActive(Math.min(options.length - 1, activeIndex + pageSize));
     } else if (event.key === "PageUp") {
       event.preventDefault();
-      setActive(Math.max(0, activeIndex - 8));
+      setActive(Math.max(0, activeIndex - pageSize));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      if (activeOption) pick(activeOption.row as PaneMenuOption);
+      if (activeOption && !event.repeat) pick(activeOption.row);
     }
   };
 
@@ -549,20 +680,22 @@ function PaneMenuBody({
     >
       <div className="pane-menu__search">
         <SearchField
-          label="Find a view or an agent"
-          placeholder="Find a view or an agent"
+          label={prompt}
+          placeholder={prompt}
           value={query}
           onChange={(value) => {
             setQuery(value);
-            setActive(0);
+            pointer.current = false;
+            setActiveKey(null);
             if (listRef.current) listRef.current.scrollTop = 0;
             setScrollTop(0);
           }}
           role="combobox"
-          aria-expanded="true"
-          aria-controls={`${id}-list`}
+          aria-expanded={rows.length > 0}
+          aria-controls={rows.length ? `${id}-list` : undefined}
           aria-autocomplete="list"
-          aria-activedescendant={activeOption ? optionId(activeOption.index) : undefined}
+          aria-activedescendant={activeOption && activeOption.index >= start && activeOption.index < end
+            ? optionId(activeOption.index) : undefined}
           onKeyDown={onSearchKeyDown}
           testId="pane-menu-search"
         />
@@ -571,17 +704,19 @@ function PaneMenuBody({
         ref={listRef}
         id={`${id}-list`}
         className="pane-menu__list"
-        role="listbox"
-        aria-label="Views and agents"
+        role={rows.length ? "listbox" : undefined}
+        aria-label={rows.length ? (agentsOnly ? "Agents" : "Views and agents") : undefined}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
       >
         {rows.length === 0 ? (
-          <div className="pane-menu__empty" role="status">Nothing matches "{query.trim()}".</div>
+          <div className="pane-menu__empty" role="status">
+            {needle ? `Nothing matches "${query.trim()}".` : agentsOnly ? "No agents available." : "No views or agents available."}
+          </div>
         ) : (
-          <div className="pane-menu__space" style={{ height: `${offsets.total}px` }}>
+          <div className="pane-menu__space" style={{ height: `${total}px` }}>
             {rows.slice(start, end).map((row, offset) => {
               const index = start + offset;
-              const top = offsets.tops[index] ?? 0;
+              const top = tops[index] ?? 0;
               const style: React.CSSProperties = { transform: `translateY(${top}px)` };
               if (row.kind === "label") {
                 return (
@@ -591,17 +726,22 @@ function PaneMenuBody({
                   </div>
                 );
               }
+              const optionIndex = optionIndexes[index]!;
               const isActive = activeOption?.index === index;
               const common = {
                 id: optionId(index),
                 role: "option" as const,
                 "aria-selected": isActive,
+                "aria-setsize": options.length,
+                "aria-posinset": optionIndex + 1,
                 className: `pane-menu__item${isActive ? " is-active" : ""}`,
                 style,
                 onMouseDown: (event: React.MouseEvent) => event.preventDefault(),
                 onMouseMove: () => {
-                  const at = options.findIndex((option) => option.index === index);
-                  if (at >= 0 && at !== activeIndex) setActive(at);
+                  if (optionIndex !== activeIndex) {
+                    pointer.current = true;
+                    setActive(optionIndex);
+                  }
                 },
                 onClick: () => pick(row),
               };
@@ -618,6 +758,14 @@ function PaneMenuBody({
                   <div key={row.key} {...common} data-testid={`pane-menu-custom-panel:${row.panel.id}`}>
                     <Icon name="i-cube" className="pane-menu__icon" />
                     <span className="pane-menu__name">{row.panel.title}</span>
+                  </div>
+                );
+              }
+              if (row.kind === "operator") {
+                return (
+                  <div key={row.key} {...common} data-testid={`pane-menu-operator:${row.button.id}`}>
+                    <Icon name="i-open" className="pane-menu__icon" />
+                    <span className="pane-menu__name">{row.button.label}</span>
                   </div>
                 );
               }

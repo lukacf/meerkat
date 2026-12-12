@@ -158,3 +158,67 @@ it("releases a held notice when the older history turns out to be empty", async 
   expect(precedes(cards()[0], asked)).toBe(true);
   expect(screen.queryByRole("button", { name: "Load older history" })).toBeNull();
 });
+
+it("stops prepending at the live log ceiling and browses older pages without reopening a historical run", async () => {
+  const queries: ConsoleTimelineQueryInput[] = [];
+  const padding = Array.from({ length: 4996 }, (_, index) =>
+    frame(`snapshot-${index}`, "assistant_history_snapshot", 903 + index, at(71) + index, {
+      type: "assistant_history_snapshot", assistant_message_ids: [],
+    }, { sourceKind: "session_history" }));
+  const pages = {
+    newest: { ...history.newest, frames: [...history.newest.frames, ...padding] },
+    "console:900": { available: true, exhausted: false, frames: [prompt("edge", 899, at(68), "At the boundary", "boundary")] },
+    "console:899": { available: true, exhausted: false, frames: [
+      prompt("early", 700, at(62), "Page before the live log", "early"),
+      frame("start", "run_started", 701, at(63), {}, { interactionId: "early" }),
+    ] },
+    "console:700": { available: true, exhausted: true, frames: [prompt("first", 1, at(5), "Very first message", "first")] },
+  };
+  render(<ConsoleApp baseUrl="" transport={transport(queries, pages)} />);
+  const live = await transcript();
+  const prepend = await live.findByRole("button", { name: "Load older history" });
+  await loadOlder(queries, "console:900");
+  expect(queries.find(query => query.before === "console:900")?.limit).toBe(1);
+  const browse = await live.findByRole("button", { name: "Browse earlier history" });
+  // The automatic transition at the cap must not redirect an in-flight
+  // click on the inline loader into a modal.
+  expect(prepend.isConnected).toBe(false);
+  expect(browse).toHaveAttribute("aria-haspopup", "dialog");
+  browse.focus();
+  fireEvent.scroll(screen.getByRole("feed"), { target: { scrollTop: 0 } });
+  expect(queries.filter(query => query.before)).toHaveLength(1);
+  fireEvent.click(browse);
+  const dialog = within(await screen.findByRole("dialog", { name: /Earlier history/ }));
+  expect(await dialog.findByText("Page before the live log")).toBeTruthy();
+  expect(live.queryByText("Page before the live log")).toBeNull();
+  expect(screen.getByTestId(`conv-status:${identity}`)).toHaveTextContent("Idle");
+  fireEvent.click(dialog.getByRole("button", { name: "Older" }));
+  expect(await dialog.findByText("Very first message")).toBeTruthy();
+  expect(dialog.getByRole("region", { name: "Earlier messages" })).toHaveFocus();
+  expect(dialog.getByRole("button", { name: "Older" })).toBeDisabled();
+  fireEvent.click(dialog.getByRole("button", { name: "Newer" }));
+  expect(await dialog.findByText("Page before the live log")).toBeTruthy();
+  fireEvent.click(dialog.getByRole("button", { name: "Back to live chat" }));
+  expect(browse).toHaveFocus();
+  expect(live.getByText("At the boundary")).toBeTruthy();
+  expect(queries.filter(query => query.before).map(query => query.before))
+    .toEqual(["console:900", "console:899", "console:700", "console:899"]);
+});
+
+it("pauses automatic history reads after a page makes no progress, then accepts a retry", async () => {
+  const queries: ConsoleTimelineQueryInput[] = [];
+  const pages: Record<string, ConsoleTimelinePage> = {
+    ...history,
+    "console:900": { available: true, exhausted: false, frames: [] },
+  };
+  render(<ConsoleApp baseUrl="" transport={transport(queries, pages)} />);
+  const live = await transcript();
+  await loadOlder(queries, "console:900");
+  const retry = await live.findByRole("button", { name: "Try again" });
+  fireEvent.scroll(screen.getByRole("feed"), { target: { scrollTop: 0 } });
+  expect(queries.filter(query => query.before)).toHaveLength(1);
+  pages["console:900"] = history["console:900"];
+  fireEvent.click(retry);
+  expect(await live.findByText("Any update on the export?")).toBeTruthy();
+  expect(live.queryByRole("button", { name: "Try again" })).toBeNull();
+});

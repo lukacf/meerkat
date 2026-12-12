@@ -597,6 +597,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/audit",
                 "meta/gating/decide",
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
+                ...(options.schedules ? ["list", "create", "pause", "resume", "update", "delete"].map(name => `meta/schedule/${name}`) : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
                 ...(identityFamily ? identityFamily.methods : []),
               ],
@@ -621,6 +622,13 @@ function startMockConsoleServer(options = {}) {
             }));
             return;
           }
+        }
+        if (payload.method === "meta/schedule/list" && options.schedules) {
+          const identity = payload.params.identity;
+          const schedules = options.schedules.filter(row => row.identity === identity);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { identity, schedules } }));
+          return;
         }
         if (payload.method === "meta/topology/query" && topologyControl) {
           res.writeHead(200, { "content-type": "application/json" });
@@ -1152,6 +1160,713 @@ async function runReferenceBrowserProof() {
     }
     await stopBackend(backend);
   }
+}
+
+// Exercise the production CSS and focus behavior at actual pane sizes. These
+// boundaries don't exist in the component suite's simulated document.
+async function withWorkbench(viewport, options, run, pageOptions = {}) {
+  const server = await startMockConsoleServer(options);
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ ...pageOptions, viewport });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await gotoConsole(page, `${server.baseUrl}/console`);
+    await page.getByTestId("mkdock").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await run(page, server);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+}
+
+async function runConsoleRecoveryProof() {
+  await withWorkbench({ width: 1280, height: 800 }, { includeLifecycleActions: true }, async page => {
+    // A failed script download must leave a way to retry even before
+    // React can mount. The next request receives the real app bundle.
+    await page.route("**/console/assets/console-app.js*", route => route.abort(), { times: 1 });
+    await page.reload();
+    const reload = page.getByRole("link", { name: "Reload" });
+    await reload.waitFor();
+    const path = "**/console/experience";
+    await page.route(path, route => route.fulfill({ status: 503, body: "Unavailable" }));
+    await reload.click();
+    const retry = page.getByRole("button", { name: "Try again" });
+    await retry.waitFor();
+    await page.getByText("Technical details", { exact: true }).click();
+    await page.getByTestId("console-error").getByText(/503/).waitFor();
+    await page.unroute(path);
+    await page.route(path, async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const labels = ["All signals", "Needs attention", "Critical", "Watching", "Approvals"];
+      const presets = labels.map((label, index) => ({ id: "p" + index, label }));
+      data.console_config = { ...data.console_config, rail: { filter_presets: presets } };
+      await route.fulfill({ response, json: data });
+    });
+    await retry.press("Enter");
+    await page.getByTestId("mkdock").waitFor();
+    assert.equal(await page.getByTestId("console-error").count(), 0);
+
+    const handle = page.getByRole("separator", { name: "Resize signals rail" });
+    await handle.press("Home");
+    const rail = page.getByTestId("signals-rail");
+    const pulse = rail.getByTestId("signals-pulse").locator("svg");
+    const presets = rail.getByRole("group", { name: "Show signals" });
+    assert.ok(await pulse.evaluate(svg => {
+      const box = svg.getBoundingClientRect();
+      const row = svg.closest(".rail__pulse").getBoundingClientRect();
+      return box.left >= row.left && box.right <= row.right;
+    }));
+    assert.equal(await presets.getAttribute("data-fade-end"), "");
+    await presets.hover();
+    await page.mouse.wheel(0, 1000);
+    await rail.locator(".rail__filters[data-fade-start]:not([data-fade-end])").waitFor();
+    const last = page.getByTestId("signals-filter:p4");
+    await last.click();
+    assert.equal(await last.getAttribute("aria-pressed"), "true");
+    await handle.press("End");
+    await page.waitForFunction(() => {
+      const spark = document.querySelector(".rail__pulse svg");
+      return spark && spark.getBoundingClientRect().width > 320;
+    });
+
+    // A long action error must be readable from its first line to its last,
+    // with the dismiss button in view and focus restored to the caller.
+    await openSidebarAgentChat(page, "Identity Example");
+    await page.route("**/console/rpc", async route => {
+      const { id, method } = route.request().postDataJSON();
+      if (method !== "meta/respawn") return route.continue();
+      await route.fulfill({ json: { jsonrpc: "2.0", id, error: {
+        code: -32010, message: "Cannot restart. " + "Waiting for the previous session. ".repeat(35) + "Please retry.",
+      } } });
+    });
+    const menu = page.getByTestId("conv-menu");
+    await menu.click();
+    await page.getByTestId("conv-action:respawn").click();
+    await page.getByTestId("conv-confirm-accept:respawn").click();
+    const dismiss = page.getByTestId("console-action-error-dismiss");
+    await dismiss.waitFor();
+    await page.setViewportSize({ width: 320, height: 550 });
+    const message = page.getByTestId("console-action-error").locator("span").first();
+    assert.ok(await message.evaluate(node => node.getBoundingClientRect().top >= 0));
+    await message.evaluate(node => node.closest(".meta-notices").scrollTop = 10000);
+    assert.ok(await message.evaluate(node =>
+      node.getBoundingClientRect().bottom <= node.closest(".meta-notices").getBoundingClientRect().bottom + 1));
+    assert.ok(await dismiss.evaluate(node => node.getBoundingClientRect().top >= 0));
+    await menu.focus();
+    await dismiss.press("Enter");
+    assert.ok(await menu.evaluate(node => document.activeElement === node));
+
+    // The automatic retry should recover, too, without a click or a reload.
+    await page.route(path, route => route.fulfill({ status: 503, body: "Unavailable" }), { times: 1 });
+    await page.reload();
+    await retry.waitFor();
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await page.getByTestId("mkdock").waitFor({ timeout: 5000 });
+    assert.equal(await page.getByTestId("console-error").count(), 0);
+  });
+}
+
+async function runCompactSchedulesProof() {
+  const schedules = Array.from({ length: 14 }, (_, i) => {
+    const due = new Date(Date.now() + (i + 1) * 3_600_000).toISOString();
+    return {
+      schedule_id: `schedule-${i}`, identity: "identity:luka", name: `Weekly review ${i + 1}`,
+      content: "Review the outstanding tickets", phase: "active", revision: 1,
+      trigger: { type: "once", due_at_utc: due }, next_due_at_utc: due,
+    };
+  });
+  await withWorkbench({ width: 320, height: 812 }, { schedules }, async page => {
+    await page.getByTestId("sidebar-collapse-toggle").click();
+    await page.getByTestId("nav:schedules").click();
+    const layout = page.getByTestId("schedules-layout");
+    const list = layout.locator(".cc-drawer-layout__main");
+    const week = page.getByTestId("schedules-view:week");
+    const fits = () => list.evaluate(node => node.scrollWidth <= node.clientWidth + 1);
+    await layout.locator(".cc-agenda__row").first().waitFor();
+    assert.ok(await fits());
+    await week.click();
+    const chart = layout.locator(".cc-heat__svg");
+    await chart.waitFor();
+    await page.waitForFunction(() => {
+      const row = document.querySelector(".cc-heat__box");
+      return row && row.scrollWidth <= row.clientWidth + 1;
+    });
+    assert.ok(await fits());
+    await chart.focus();
+    await chart.press("ArrowRight");
+    await chart.press("ArrowDown");
+    const tip = layout.locator(".cc-chart-tip");
+    assert.match(await tip.innerText(), /01:00/);
+    await layout.locator(".cc-heat__cell").last().hover();
+    assert.match(await tip.innerText(), /23:00/);
+
+    await page.getByTestId("schedules-view:list").click();
+    const last = list.locator(".cc-entity__hit").last();
+    await last.scrollIntoViewIfNeeded();
+    assert.ok(await fits());
+    assert.ok((await last.boundingBox()).width > 100);
+    const top = await list.evaluate(node => node.scrollTop);
+    assert.ok(top > 0);
+    for (const close of ["schedules-drawer-back", "schedules-drawer-close", "Escape"]) {
+      await last.press("Enter");
+      await layout.getByRole("heading", { name: "Weekly review 14" }).waitFor();
+      assert.equal(await page.getByTestId("schedules-glance").isVisible(), false);
+      if (close === "Escape") await page.keyboard.press("Escape");
+      else await page.getByTestId(close).click();
+      await last.waitFor();
+      assert.equal(await last.evaluate(node => node === document.activeElement), true);
+      assert.equal(await list.evaluate(node => node.scrollTop), top);
+    }
+  });
+}
+
+async function runCompactWorkbenchProof() {
+  const extraSidebarAgents = Array.from({ length: 60 }, (_, i) => ({
+    member_id: `agent-${i}`, identity: `agent-${i}`, agent_id: `agent-${i}`,
+    kind: "identity", label: `Reviewer ${i}`, state: "active", group: "Team",
+    addressable: true, affordances: { can_send_message: true },
+  }));
+  await withWorkbench({ width: 390, height: 812 }, { extraSidebarAgents }, async page => {
+    const nav = page.getByTestId("sidebar-collapse-toggle");
+    const rail = page.getByTestId("signals-rail-collapse-toggle");
+    const list = page.getByTestId("sidebar-agent-list");
+    const main = page.getByRole("main");
+    assert.ok((await main.boundingBox()).width >= 380);
+    const team = page.getByRole("button", { name: /^Team details,/ });
+    await team.tap();
+    const details = page.getByRole("dialog", { name: "Team details" });
+    assert.ok(await details.evaluate(box =>
+      box.getBoundingClientRect().right <= innerWidth && box.contains(document.activeElement)));
+    await page.keyboard.press("Escape");
+    assert.ok(await team.evaluate(button => button === document.activeElement));
+    // A first visit on a phone keeps navigation closed. The quiet timeline
+    // should still let the operator find and open an agent without a detour.
+    await page.getByTestId("timeline-view:1h").click();
+    await page.getByRole("button", { name: "Show full day" }).click();
+    await page.getByRole("button", { name: "Browse agents" }).click();
+    const finder = page.getByRole("combobox", { name: "Find an agent" });
+    assert.equal(await page.locator('[data-testid^="pane-menu-view:"]').count(), 0);
+    await finder.fill("Identity Example");
+    await finder.press("Enter");
+    await page.getByTestId("chat-composer:identity:luka").waitFor();
+    assert.equal(await nav.getAttribute("aria-expanded"), "false");
+    await nav.click();
+    assert.equal(await nav.getAttribute("aria-expanded"), "true");
+    assert.equal(await page.locator("main").evaluate(node => node.inert), true);
+    const search = page.getByTestId("sidebar-search");
+    assert.ok(await search.evaluate(node => parseFloat(getComputedStyle(node).fontSize) >= 16));
+    assert.ok(await page.locator(".sidebar__navlist").evaluate(node => node.scrollHeight <= node.clientHeight));
+    const views = page.locator(".sidebar__navitem");
+    await views.first().focus();
+    await page.keyboard.press("ArrowRight");
+    assert.ok(await views.nth(1).evaluate(node => document.activeElement === node));
+    await page.keyboard.press("ArrowDown");
+    assert.ok(await views.nth(3).evaluate(node => document.activeElement === node));
+    await page.keyboard.press("Home");
+    assert.ok(await views.first().evaluate(node => document.activeElement === node));
+    const grip = page.locator(".agent__grip").first();
+    assert.ok(await grip.evaluate(node => {
+      const row = node.closest(".agent-row");
+      const pin = row.querySelector(".agent__pin");
+      const mark = row.querySelector(".agent__mark, .agent__dot");
+      return getComputedStyle(pin).opacity === "1" && node.getBoundingClientRect().right <= mark.getBoundingClientRect().left;
+    }));
+    await search.press("ArrowDown");
+    assert.ok(await list.locator(".agent:focus").count());
+    // End must mount and focus a row that was far outside the virtual window.
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const list = document.querySelector(".sidebar__virtual-list");
+      return list.scrollTop > 1000 && document.activeElement === list.querySelector(".sidebar__virtual-row:last-child .agent");
+    });
+    await page.keyboard.press("Home");
+    await page.waitForFunction(() => {
+      const list = document.querySelector(".sidebar__virtual-list");
+      return list.scrollTop === 0 && list.querySelector(".sidebar__virtual-row")?.contains(document.activeElement);
+    });
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const list = document.querySelector(".sidebar__virtual-list");
+      const last = [...list.querySelectorAll(".agent")].at(-1)?.getBoundingClientRect();
+      return last && last.bottom > list.getBoundingClientRect().bottom - 80;
+    });
+    const end = await list.evaluate(node => node.scrollTop);
+    assert.ok(end > 1000);
+    await page.keyboard.press("Escape");
+    assert.equal(await nav.evaluate(node => node === document.activeElement), true);
+    await nav.click();
+    assert.equal(await list.evaluate(node => node.scrollTop), end);
+    await page.getByTestId("nav:routing").click();
+    await main.waitFor();
+    const route = page.getByTestId("routing-route:route-control-1");
+    assert.ok((await route.boundingBox()).width > 0);
+    await rail.click();
+    await page.getByTestId("signal-review:gate-control-1").click();
+    await main.waitFor();
+    assert.equal(await rail.getAttribute("aria-expanded"), "false");
+    await page.setViewportSize({ width: 780, height: 360 });
+    await page.getByTestId("nav:roster").click();
+    const summary = page.getByRole("button", { name: "Show summary" });
+    await summary.waitFor();
+    const rows = page.locator(".roster__layout");
+    assert.ok((await rows.boundingBox()).height >= 160);
+    await summary.click();
+    await page.getByRole("button", { name: "Hide summary" }).click();
+    assert.ok((await rows.boundingBox()).height >= 160);
+
+    const display = page.getByTestId("display-options");
+    const shell = page.getByTestId("meerkat-console");
+    await display.tap();
+    assert.ok(await page.getByTestId("display-options-popover").evaluate(menu =>
+      menu.scrollHeight <= menu.clientHeight + 1 &&
+      menu.getBoundingClientRect().bottom <= innerHeight &&
+      [...menu.querySelectorAll("button")].every(button => button.scrollWidth <= button.clientWidth + 1)));
+    await page.getByTestId("display-motion:reduced").tap();
+    await page.getByTestId("display-style:terminal").tap();
+    assert.equal(await shell.getAttribute("data-cc-variant"), "terminal");
+    assert.ok(await page.getByTestId("meta-topbar").evaluate(bar =>
+      bar.clientHeight <= 42 &&
+      [...bar.querySelectorAll(".meta-topbar__brand span:last-child, .meta-topbar__team-name, .meta-topbar__env .cc-chip, .cc-transport-status__label")]
+        .every(label => label.scrollWidth <= label.clientWidth + 1)));
+    assert.ok(await shell.evaluate(node => node.classList.contains("reduced-motion")));
+    await page.getByTestId("display-reset").tap();
+    await page.waitForFunction(() => document.activeElement?.matches('[data-testid^="display-theme:"]'));
+    assert.equal(await shell.getAttribute("data-cc-variant"), "rams");
+    assert.ok(await shell.evaluate(node => !node.classList.contains("reduced-motion")));
+    await page.keyboard.press("Escape");
+    assert.ok(await display.evaluate(node => node === document.activeElement));
+
+    await page.setViewportSize({ width: 1366, height: 812 });
+    await page.getByTestId("resize:activity").waitFor();
+    assert.equal(await nav.getAttribute("aria-expanded"), "true");
+    assert.equal(await rail.getAttribute("aria-expanded"), "true");
+
+    const title = page.locator(".pane__title").first();
+    await title.tap();
+    const picker = page.getByTestId("pane-menu-search");
+    const results = page.getByRole("listbox", { name: "Views and agents" });
+    await picker.press("End");
+    const selected = results.getByRole("option", { selected: true });
+    assert.equal(await selected.getAttribute("aria-posinset"), await selected.getAttribute("aria-setsize"));
+    assert.ok((await results.getByRole("option").count()) < 36);
+    await page.setViewportSize({ width: 390, height: 480 });
+    await page.waitForFunction(() => {
+      const item = document.querySelector('.pane-menu__item[aria-selected="true"]');
+      const list = document.querySelector(".pane-menu__list");
+      return item && list && item.getBoundingClientRect().bottom <= list.getBoundingClientRect().bottom;
+    });
+    await picker.press("Home");
+    assert.equal(await selected.getAttribute("aria-posinset"), "1");
+    await picker.press("Escape");
+    assert.ok(await title.evaluate(node => node === document.activeElement));
+  }, { isMobile: true, hasTouch: true });
+}
+
+async function runWorkspaceKeyboardProof() {
+  await withWorkbench({ width: 1440, height: 860 }, {}, async page => {
+    const resize = page.getByRole("separator", { name: "Resize sidebar" });
+    const width = () => page.getByTestId("sidebar-root").evaluate(node => node.offsetWidth);
+    await page.keyboard.press("Tab");
+    assert.ok(await page.getByText("Skip to workspace").evaluate(node => node === document.activeElement));
+    await page.keyboard.press("Enter");
+    assert.ok(await page.getByRole("main").evaluate(node => node === document.activeElement));
+
+    const start = await width();
+    await resize.press("ArrowRight");
+    assert.equal(await width(), start + 10);
+    await resize.press("Shift+ArrowLeft");
+    assert.equal(await width(), start - 30);
+    await resize.dblclick();
+    assert.equal(await width(), start);
+    const grip = await resize.boundingBox();
+    const dragFrom = grip.x + grip.width / 2;
+    await page.mouse.move(dragFrom, grip.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(dragFrom + 48, grip.y + 120, { steps: 4 });
+    assert.equal(await width(), start + 48);
+    await page.mouse.up();
+    await page.reload();
+    await resize.waitFor();
+    assert.equal(await width(), start + 48);
+    await resize.dblclick();
+    assert.equal(await width(), start);
+
+    const add = page.getByTestId("wstab-add");
+    await page.setViewportSize({ width: 390, height: 760 });
+    for (let i = 0; i < 6; i++) await add.click();
+    const tabs = page.getByRole("tablist", { name: "Workspaces" }).getByRole("tab");
+    assert.equal(await tabs.count(), 7);
+    await tabs.last().press("Home");
+    assert.equal(await tabs.first().getAttribute("aria-selected"), "true");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Delete");
+    assert.equal(await tabs.count(), 6);
+    assert.ok(await tabs.last().evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return node === document.activeElement && box.left >= 0 && box.right <= innerWidth;
+    }));
+    await page.getByRole("button", { name: "Browse views and agents" }).click();
+    const picker = page.getByTestId("pane-menu-search");
+    await picker.fill("Identity Example");
+    await picker.press("Enter");
+    const input = page.getByTestId("chat-composer:identity:luka").filter({ visible: true });
+    await input.fill("Keep this draft");
+    await input.press("Control+k");
+    assert.equal(await picker.count(), 0, "picker shortcuts leave editable controls alone");
+    await input.fill("Keep this draft");
+    const title = page.locator(".pane.is-focused .pane__title");
+    await title.press("Control+k");
+    await picker.waitFor();
+    await picker.press("Escape");
+    assert.ok(await title.evaluate(node => node === document.activeElement));
+    await page.getByRole("button", { name: "Split right" }).click();
+    await page.getByRole("button", { name: "Previous pane" }).click();
+    assert.equal(await input.inputValue(), "Keep this draft");
+    await page.setViewportSize({ width: 1440, height: 860 });
+    const columns = page.getByRole("separator", { name: "Resize columns" });
+    await columns.press("ArrowRight");
+    assert.ok(Number(await columns.getAttribute("aria-valuenow")) > 50);
+    assert.ok(await page.locator(".dock").evaluate(node => node.scrollWidth === node.clientWidth));
+
+    // Forced colors discard background fills and box shadows. Focus, the
+    // currently selected row, and status shapes must still be distinguishable.
+    await page.emulateMedia({ forcedColors: "active", reducedMotion: "reduce" });
+    await columns.press("ArrowLeft");
+    assert.ok(await columns.evaluate(node => node.matches(":focus-visible") && getComputedStyle(node).outlineStyle !== "none"));
+    await title.press("Control+k");
+    await picker.press("ArrowDown");
+    const option = page.getByRole("option", { selected: true });
+    assert.ok(await option.evaluate(node => getComputedStyle(node).outlineStyle !== "none"));
+    await picker.press("Escape");
+    const currentAgent = page.locator('.agent[aria-current="true"]');
+    assert.ok(await currentAgent.evaluate(node => {
+      const row = getComputedStyle(node);
+      const mark = getComputedStyle(node.querySelector(".cc-mark"));
+      return row.outlineStyle !== "none" && (mark.borderStyle !== "none" || mark.backgroundColor !== row.backgroundColor);
+    }));
+  });
+}
+
+async function runQueueControlsProof() {
+  const identity = "person-worker-alpha";
+  const timeline = ["user_input", "run_started"].map((kind, i) => ({
+    id: "request-" + i, cursor: "console:" + (i + 1), kind, identity,
+    payload: i ? {} : { content: "Review next week's delivery schedule." },
+    timestamp_ms: Date.now() - 3_000 + i, interaction_id: "week", run_id: "friday",
+  }));
+  const options = { includeBusyWorker: true, timelineFramesByIdentity: { [identity]: timeline } };
+  await withWorkbench({ width: 1280, height: 800 }, options, async page => {
+    await openSidebarAgentChat(page, /Person Worker Alpha/i);
+    const input = page.getByTestId("chat-composer:" + identity);
+    const send = page.getByTestId("chat-send:" + identity);
+    const queue = page.getByTestId("pending-stack");
+    const rows = queue.getByRole("listitem");
+    const viewport = { width: 390, height: 840 };
+    await page.setViewportSize(viewport);
+    for (const text of ["First note", "Second note. ".repeat(20), "Final note"]) {
+      await input.fill(text);
+      await send.click();
+      await queue.getByText(text.trim(), { exact: true }).waitFor();
+    }
+    await rows.nth(1).getByRole("button", { name: "Edit message" }).click();
+    const editor = queue.getByRole("textbox");
+    const save = queue.getByRole("button", { name: "Save" });
+    await editor.waitFor();
+    assert.ok(await save.evaluate(node => node.getBoundingClientRect().bottom <= node.closest("ol").getBoundingClientRect().bottom + 1));
+    await editor.fill("Changed note");
+    await editor.press("Enter");
+    const saved = rows.filter({ hasText: "Changed note" });
+    await saved.waitFor();
+    await saved.getByRole("button", { name: "Move message up" }).click();
+    await rows.first().getByText("Changed note").waitFor();
+    await page.keyboard.press("Alt+ArrowDown");
+    await rows.nth(1).getByText("Changed note").waitFor();
+    await input.focus();
+    for (const size of [{ width: 320, height: 550 }, { width: 785, height: 392 }]) {
+      await page.setViewportSize(size);
+      await queue.getByRole("button", { name: "Expand pending queue" }).waitFor();
+      assert.ok(await send.evaluate(node => node.getBoundingClientRect().bottom <= node.closest(".conv").getBoundingClientRect().bottom + 1));
+    }
+    await queue.getByRole("button", { name: "Expand pending queue" }).click();
+    const clear = queue.getByRole("button", { name: "Clear all queued messages" });
+    await clear.click();
+    await page.getByTestId("queue-confirm-cancel").press("Escape");
+    assert.equal(await rows.count(), 3);
+    await clear.click();
+    await page.getByTestId("queue-confirm-apply").click();
+    await queue.waitFor({ state: "detached" });
+    await page.waitForFunction(() => document.activeElement?.matches(".composer textarea"));
+  }, { isMobile: true, hasTouch: true });
+}
+
+async function runActivityWindowProof() {
+  const identity = i => "station-" + i;
+  const extraSidebarAgents = [0, 1, 2].map(i => ({
+    member_id: identity(i), identity: identity(i), agent_id: identity(i), kind: "identity",
+    label: "Station " + i, state: "active", group: "Team", addressable: true, affordances: { can_send_message: true },
+  }));
+  const time = Math.max(Date.now() - 10_000, new Date().setHours(0, 0, 0, 0));
+  const history = Object.fromEntries(extraSidebarAgents.map(({ identity }, agent) => [identity,
+    Array.from({ length: 400 }, (_, i) => {
+      const n = 3 * i + agent;
+      const label = (i % 5 ? "Toronto" : "Oslo") + " shipment " + n + " with delivery instructions and feedback.";
+      return {
+        id: "shipment-" + n, identity, timestamp_ms: time + n, cursor: "console:" + (i + 1),
+        kind: i % 2 ? "interaction_complete" : "user_input", payload: i % 2 ? { result: label } : { content: label },
+        session_id: identity, run_id: "run-" + agent + "-" + Math.floor(i / 2),
+        interaction_id: "turn-" + agent + "-" + Math.floor(i / 2),
+      };
+    }),
+  ]));
+  const wide = { width: 1440, height: 860 };
+  await withWorkbench(wide, { extraSidebarAgents, timelineFramesByIdentity: history }, async (page) => {
+    for (const panel of ["logs", "timeline"]) {
+      await page.getByTestId("nav:" + panel).click();
+      await page.getByTestId(panel + "-summary").getByText(/1,?200 events/).waitFor();
+      const list = page.locator(panel === "logs" ? ".logs__stream" : ".today__story");
+      const search = page.getByTestId(panel + "-search");
+      const scroller = panel === "logs" ? list : page.locator(".today .cc-drawer-layout__main");
+      await page.setViewportSize({ width: 320, height: 550 });
+      await page.waitForFunction(() => document.querySelector(".cc-glance-toggle, .logs__agent"));
+      await scroller.evaluate(node => { node.scrollTop = node.scrollHeight; });
+      await list.getByText(/Oslo shipment 0 /).first().waitFor();
+      await page.waitForFunction(selector => {
+        const node = document.querySelector(selector);
+        return node.scrollTop > 1000 && node.scrollHeight - node.clientHeight - node.scrollTop <= 1;
+      }, panel === "logs" ? ".logs__stream" : ".today .cc-drawer-layout__main");
+      assert.ok(await list.locator("[data-virtual-key]").count() < 90);
+      await search.fill("Oslo");
+      await list.getByText(/Oslo shipment 1187 /).first().waitFor();
+      const visible = await list.getByText(/Oslo shipment 1187 /).first().evaluate(node => {
+        const rect = node.getBoundingClientRect();
+        const header = document.querySelector(".logs__toolbar, .today__filters").getBoundingClientRect();
+        const clear = document.querySelector(".cc-filterbar__clear").getBoundingClientRect();
+        return rect.top >= header.bottom - 1 && rect.top < innerHeight && clear.top >= header.top && clear.bottom <= header.bottom;
+      });
+      assert.ok(visible, panel + " should keep the newest match and Clear visible");
+      await search.fill("No such city");
+      await list.locator(".cc-panel-empty").waitFor();
+      await search.press("Escape");
+      await list.locator("[data-virtual-key]").first().waitFor();
+      await page.setViewportSize(wide);
+    }
+  }, { isMobile: true, hasTouch: true });
+}
+
+async function runToolDisclosureProof() {
+  const identity = "identity:luka";
+  const name = "read_project_schedule_and_upcoming_review_deadlines";
+  const frame = (id, kind, payload, index) => ({
+    id, kind, payload, identity, cursor: `console:${index}`, timestamp_ms: Date.now() - 10_000 + index,
+    session_id: "tools", run_id: "read", interaction_id: "calendar",
+  });
+  const frames = [
+    frame("ask", "user_input", { content: "Check my calendar." }, 1),
+    frame("start", "run_started", {}, 2),
+    frame("call", "tool_call_requested", { id: "check", name, args: { day: "Friday" } }, 3),
+    frame("result", "tool_result_received", { id: "check", name, is_error: false, content: [{ type: "text", text: "Review at noon.\n".repeat(36) }] }, 4),
+    frame("answer", "text_complete", { text: "Your review is at noon." }, 5),
+    frame("complete", "interaction_complete", { result: "Your review is at noon." }, 6),
+  ];
+  await withWorkbench({ width: 1280, height: 800 }, { timelineFramesByIdentity: { [identity]: frames } }, async (page, server) => {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: server.baseUrl });
+    await openSidebarAgentChat(page, "Identity Example");
+    const tool = page.locator(".cc-tool-call").filter({ hasText: name });
+    const header = tool.locator("button.cc-tool-call__header");
+    const copy = tool.locator(".cc-tool-call__copy");
+    await header.waitFor();
+    await page.setViewportSize({ width: 320, height: 550 });
+    await page.evaluate(() => document.fonts.ready);
+    assert.ok(await copy.evaluate(button => {
+      const card = button.closest(".cc-tool-call");
+      return getComputedStyle(button).opacity === "1" &&
+        button.getBoundingClientRect().right <= card.getBoundingClientRect().right &&
+        card.scrollWidth <= card.clientWidth + 1;
+    }));
+    const state = await header.getAttribute("aria-expanded");
+    await header.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await copy.evaluate(button => document.activeElement === button));
+    await page.keyboard.press("Enter");
+    await tool.locator('[data-copy-outcome="copied"]').waitFor();
+    assert.match(await page.evaluate(() => navigator.clipboard.readText()), /Review at noon/);
+    assert.equal(await header.getAttribute("aria-expanded"), state);
+    await header.press("Space");
+    assert.notEqual(await header.getAttribute("aria-expanded"), state);
+    if (state === "true") await header.press("Enter");
+    const result = tool.locator(".cc-tool-call__pre").last();
+    await page.waitForFunction(() => document.querySelector(".cc-tool-call__pre[tabindex='0']"));
+    await copy.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await result.evaluate(node => document.activeElement === node && node.scrollHeight > node.clientHeight));
+    await page.keyboard.press("PageDown");
+    await page.waitForFunction(() => document.querySelector(".cc-tool-call__pre[tabindex='0']").scrollTop > 0);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    assert.equal(await tool.locator(".cc-tool-call__pre").first().getAttribute("tabindex"), null);
+  }, { isMobile: true, hasTouch: true });
+}
+
+async function runQuoteContextProof() {
+  const identity = "identity:luka";
+  const texts = Array.from({ length: 8 }, (_, i) => "Delivery window " + (i + 1));
+  const frame = {
+    id: "shipment", cursor: "console:1", kind: "interaction_complete",
+    identity, interaction_id: "dispatch", timestamp_ms: Date.now() - 15000,
+    payload: { text: texts.join("\n\n") },
+  };
+  await withWorkbench({ width: 1280, height: 810 }, { timelineFramesByIdentity: { [identity]: [frame] } }, async page => {
+    await openSidebarAgentChat(page, /Identity Example/);
+    const composer = page.getByTestId(`chat-composer:${identity}`);
+    await composer.fill("Review these dates");
+    const quotes = page.locator(".cc-context-chip");
+    for (const text of texts) {
+      const row = page.locator("[data-quote-message-id] p").filter({ hasText: text }).first();
+      await row.scrollIntoViewIfNeeded();
+      await row.evaluate(element => {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const selection = document.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      });
+      await page.getByRole("button", { name: "Add to message" }).click();
+      await quotes.last().filter({ hasText: text }).waitFor();
+    }
+    assert.equal(await quotes.count(), texts.length);
+    const fits = async locator => {
+      await page.waitForFunction(element => {
+        const box = element.getBoundingClientRect();
+        const mid = document.elementFromPoint(box.x + box.width / 2, box.bottom - 1);
+        return box.top >= 0 && box.bottom <= innerHeight && element.contains(mid);
+      }, await locator.elementHandle());
+    };
+    await fits(quotes.last());
+    const edit = quotes.first().getByRole("button", { name: /Edit quote/ });
+    await edit.click();
+    const input = page.getByRole("textbox", { name: /^Quote from/ });
+    await input.fill("Correct dates. ".repeat(110));
+    await page.setViewportSize({ width: 320, height: 550 });
+    await fits(page.getByRole("button", { name: "Save quote" }));
+    await input.press("Escape");
+    assert.ok(await edit.evaluate(element => element === document.activeElement));
+    await edit.click();
+    assert.equal(await input.inputValue(), texts[0]);
+    await input.fill("Corrected date");
+    await input.press("Control+Enter");
+    await quotes.first().filter({ hasText: "Corrected date" }).waitFor();
+    await fits(page.locator(".composer__send"));
+    await quotes.first().getByRole("button", { name: /later/ }).click();
+    assert.match(await quotes.nth(1).textContent(), /Corrected date/);
+    assert.ok(await quotes.nth(1).locator("summary").evaluate(element => element === document.activeElement));
+    await page.setViewportSize({ width: 780, height: 360 });
+    await fits(page.locator(".composer__send"));
+    await quotes.nth(1).getByRole("button", { name: /Remove quote/ }).click();
+    assert.equal(await quotes.count(), texts.length - 1);
+    assert.equal(await composer.inputValue(), "Review these dates");
+  }, { isMobile: true, hasTouch: true });
+}
+
+async function runComposerInteractionProof() {
+  const identity = "identity:luka";
+  const timelineFramesByIdentity = {
+    [identity]: [1, 2].map(n => ({
+      id: `step-${n}`, cursor: `console:${n}`, kind: "interaction_complete",
+      identity, interaction_id: `turn-${n}`, timestamp_ms: Date.now() - (3 - n) * 1000,
+      payload: { text: n === 1 ? "Delivery 1 confirmed" : [
+        "Delivery 2 confirmed",
+        ...Array.from({ length: 10 }, (_, index) => "Order " + index + " was accepted."),
+        [
+          "| Team | Location | State | Notes | Receipt |",
+          "| --- | --- | --- | --- | --- |",
+          "| International | Bergen | Complete | Collected | NorthernLights |",
+        ].join("\n"),
+        ["```json", '{"delivered":true}', "```"].join("\n"),
+      ].join("\n\n") },
+    })),
+  };
+  await withWorkbench({ width: 1280, height: 810 }, { includeImageAgent: true, timelineFramesByIdentity }, async (page, server) => {
+    await openSidebarAgentChat(page, /Identity Example/);
+    const composer = page.getByTestId(`chat-composer:${identity}`);
+    const value = "編集中";
+    await composer.fill(value);
+    for (const flags of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+      await composer.dispatchEvent("keydown", { key: "Enter", code: "Enter", ...flags });
+    }
+    await composer.press("Shift+Enter");
+    assert.equal(await composer.inputValue(), value + "\n");
+    await page.setViewportSize({ width: 390, height: 730 });
+    const trigger = page.getByTestId(`chat-find-open:${identity}`);
+    await trigger.click();
+    const find = page.getByTestId(`chat-find:${identity}`);
+    await find.fill("delivery");
+    const count = page.getByTestId(`chat-find-count:${identity}`);
+    await count.filter({ hasText: /of 2/ }).waitFor();
+    const first = await count.textContent();
+    await find.press("Enter");
+    assert.notEqual(await count.textContent(), first);
+    await find.fill("NorthernLights");
+    await count.filter({ hasText: /1 of 1/ }).waitFor();
+    // The first line of the matching message is well above the hit.
+    // The last table column also needs a horizontal scroll on this phone.
+    await page.waitForFunction(() => {
+      const match = CSS.highlights.get("transcript-find")?.values().next().value;
+      const body = document.querySelector(".conv__body");
+      const table = match?.startContainer.parentElement?.closest(".cc-rich-table-wrap");
+      if (!match || !body || !table) return false;
+      const rect = match.getBoundingClientRect();
+      const bounds = body.getBoundingClientRect();
+      const frame = table.getBoundingClientRect();
+      return rect.width && rect.top >= bounds.top && rect.bottom <= bounds.bottom
+        && rect.left >= frame.left && rect.right <= frame.right;
+    }, null, { timeout: 5000 });
+    await page.getByRole("button", { name: "Copy code" }).waitFor();
+    await find.press("Escape");
+    assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
+    assert.equal(rpcMethodsFromRequests(server.requests).includes("meta/console/send"), false);
+    for (const viewport of [{ width: 780, height: 344 }, { width: 390, height: 420 }]) {
+      await page.setViewportSize(viewport);
+      await composer.focus();
+      const send = page.locator(".composer__send");
+      await send.click({ trial: true });
+      const box = await send.boundingBox();
+      assert.ok(box.y + box.height <= viewport.height);
+      assert.equal(await page.locator(".dock").evaluate(node => node.scrollTop), 0);
+      assert.equal(await composer.inputValue(), value + "\n");
+    }
+    await page.setViewportSize({ width: 320, height: 558 });
+    await page.getByTestId("sidebar-collapse-toggle").click();
+    await page.locator(".shell[data-drawer=sidebar]").waitFor();
+    // Inert suppresses hit testing even for content painted over the drawer.
+    // Probe the actual stacking order at both sticky layers of the chat.
+    assert.ok(await page.locator("main").evaluate(main => {
+      main.inert = false;
+      try {
+        return [".conv__head", ".composer"].every(selector => {
+          const box = main.querySelector(selector).getBoundingClientRect();
+          return document.elementFromPoint(box.left + 20, box.top + 10)?.closest(".sidebar");
+        });
+      } finally {
+        main.inert = true;
+      }
+    }));
+    await openSidebarAgentChat(page, /Image Agent/);
+    const [chooser] = await Promise.all([
+      page.waitForEvent("filechooser"),
+      page.getByRole("button", { name: "Attach images" }).click(),
+    ]);
+    await chooser.setFiles({
+      name: "preview.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+    });
+    await page.getByAltText("preview.png").waitFor();
+    await page.getByRole("button", { name: "Remove attachment" }).click();
+    assert.equal(await page.getByAltText("preview.png").count(), 0);
+  });
 }
 
 async function runCanonicalSendBrowserProof() {
@@ -2337,6 +3052,7 @@ async function runChatPaneTurnRailProof() {
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 520, height: 540 } });
     await gotoConsole(page, `${server.baseUrl}/console`);
+    await page.getByRole("button", { name: "Expand sidebar" }).click();
     await page.waitForSelector('.agent[role="button"], .cc-sidebar-row', { timeout: 30_000 });
     await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: "Person Worker Alpha" }).click();
 
@@ -4051,6 +4767,44 @@ async function runQuestionSetAnsweredPlacementProof() {
     if (browser) await browser.close();
     await server.close();
   }
+}
+
+async function runTopologyViewportProof() {
+  const extraSidebarAgents = Array.from({ length: 16 }, (_, i) => ({
+    member_id: `agent-${i}`, identity: `agent-${i}`, agent_id: `agent-${i}`,
+    kind: "identity", label: `Reviewer ${i}`, state: "active", group: ["Research", "Review", "Support"][i % 3],
+    addressable: true, affordances: { can_send_message: true },
+  }));
+  await withWorkbench({ width: 1280, height: 720 }, { extraSidebarAgents }, async page => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.getByTestId("nav:topology").click();
+    const map = page.getByTestId("topology-dense-map");
+    const waitForClearNodes = () => page.waitForFunction(() => {
+      const element = document.querySelector('[data-testid="topology-dense-map"]');
+      if (!element) return false;
+      const area = element.getBoundingClientRect();
+      const bounds = selector => Array.from(element.querySelectorAll(selector), el => el.getBoundingClientRect());
+      const tools = bounds(".cc-viz-legend, .cc-viz-controls, .cc-viz-minimap");
+      const marks = bounds("[data-node-id] .cc-viz-glyph");
+      return marks.length >= 16 && marks.every(box => {
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        return x > area.left && x < area.right && y > area.top && y < area.bottom &&
+          tools.every(rect => x < rect.left || x > rect.right || y < rect.top || y > rect.bottom);
+      });
+    }, null, { timeout: 5000 });
+    await map.waitFor();
+    await waitForClearNodes();
+    await page.setViewportSize({ width: 560, height: 460 });
+    await page.locator('[data-testid="topology-view:list"][aria-pressed="true"]').waitFor({ timeout: 5000 });
+    await page.getByTestId("topology-view:graph").click();
+    await page.getByTestId("topology-zoom:fit").press("Enter");
+    await waitForClearNodes();
+    assert.equal(await page.getByTestId("topology-zoom:minimap").count(), 0);
+    const legend = page.getByTestId("topology-legend");
+    await legend.getByRole("button", { name: "Legend" }).click();
+    await legend.getByRole("button", { name: /collapse legend/i }).click();
+  });
 }
 
 async function runTopologyUnavailableBrowserProof() {
@@ -6041,6 +6795,7 @@ async function runSidebarMobsProof() {
     // controls reserve no width, and the name has room.
     for (const width of [760, 480]) {
       await page.setViewportSize({ width, height: 900 });
+      if (width === 480) await page.getByRole("button", { name: "Expand sidebar", exact: true }).click();
       await page.getByTestId("sidebar-agent-list").waitFor({ timeout: 10_000 });
       await scrollToMob("claims-index-east-vault");
       const rootBox = await sidebar.boundingBox();
@@ -6093,6 +6848,7 @@ const scenarios = [
   ...[760, 560].map(width => ({ id: `workgraph-header-click-across-refresh-${width}`, family: "console", backend: "mock", run: () => runWorkGraphHeaderClickAcrossRefreshProof(width) })),
   { id: "authorization-feedback", family: "console", backend: "mock", run: runAuthorizationFeedbackProof },
   { id: "reference", family: "runtime", backend: "real", run: runReferenceBrowserProof },
+  { id: "topology-viewport", family: "topology", backend: "mock", run: runTopologyViewportProof },
   { id: "topology-unavailable", family: "topology", backend: "mock", run: runTopologyUnavailableBrowserProof },
   { id: "topology-denied-pair", family: "topology", backend: "mock", run: runTopologyDeniedPairBrowserProof },
   { id: "topology-ambiguous-commit", family: "topology", backend: "mock", run: runTopologyAmbiguousCommitBrowserProof },
@@ -6177,6 +6933,13 @@ async function runIdentityChangesStoryProof() {
       await page.getByTestId("identity-field-error:name").textContent(),
       "This name is taken. Choose another; a removed agent's name is never free again.",
     );
+    assert.ok(await form.getByTestId("identity-field:name").evaluate(input => {
+      const field = input.closest("[data-field]");
+      const error = field.querySelector('[role="alert"]');
+      const box = field.closest(".cc-drawer__body").getBoundingClientRect();
+      return document.activeElement === input && input.getBoundingClientRect().top >= box.top
+        && error.getBoundingClientRect().bottom <= box.bottom;
+    }), "a refused field and its error are visible even when the form was submitted from the bottom");
     const gatewayWords = form.getByTestId("identity-refusal-details");
     assert.equal(await gatewayWords.locator(".identity-refusal__gateway").isVisible(), false);
     await gatewayWords.locator("summary").click();
@@ -6394,6 +7157,15 @@ const allScenarios = [
     { id: "sidebar-mobs-and-mob-choice", family: "console", backend: "mock", run: runSidebarMobsProof },
     ...require("./scenarios/hosted-mobs.cjs").scenarios,
     { id: "question-set-answered-placement", family: "console", backend: "mock", run: runQuestionSetAnsweredPlacementProof },
+    { id: "compact-schedules", family: "console", backend: "mock", run: runCompactSchedulesProof },
+    { id: "console-recovery", family: "console", backend: "mock", run: runConsoleRecoveryProof },
+    { id: "compact-workbench", family: "console", backend: "mock", run: runCompactWorkbenchProof },
+    { id: "workspace-keyboard", family: "console", backend: "mock", run: runWorkspaceKeyboardProof },
+    { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
+    { id: "activity-window", family: "console", backend: "mock", run: runActivityWindowProof },
+    { id: "tool-disclosure", family: "console", backend: "mock", run: runToolDisclosureProof },
+    { id: "quote-context", family: "console", backend: "mock", run: runQuoteContextProof },
+    { id: "composer-interaction", family: "console", backend: "mock", run: runComposerInteractionProof },
   ];
 
 module.exports = { scenarios: allScenarios };

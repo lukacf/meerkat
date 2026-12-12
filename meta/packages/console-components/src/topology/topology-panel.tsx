@@ -551,21 +551,22 @@ export function TopologyPanel({
   const busyCount = model.counts.working;
   const liveCount = Object.values(liveActivity.active).filter((at) => at >= Date.now() - 8_000).length;
   const narrowRef = React.useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = React.useState(1024);
+  const [{ width, height }, setSize] = React.useState({ width: 1024, height: 768 });
   React.useEffect(() => {
     const element = narrowRef.current;
     if (!element || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
-      const next = entries[0]?.contentRect.width;
-      if (next) setWidth(next);
+      const rect = entries[0]?.contentRect;
+      if (rect?.width) setSize({ width: rect.width, height: rect.height });
     });
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  // In a pane too narrow for the map the default view is the list (the
+  // In a pane too small for the map the default view is the list (the
   // switch keeps Lanes); a view the person picked stays.
   const [pickedThisSession, setPickedThisSession] = React.useState(false);
-  const shownView: TopologyPanelView = width < 400 && view === "graph" && !pickedThisSession && controlledView == null ? "list" : view;
+  const preferList = width < 400 || (height > 0 && height < 460);
+  const shownView: TopologyPanelView = preferList && view === "graph" && !pickedThisSession && controlledView == null ? "list" : view;
   const chooseView = (next: TopologyPanelView) => {
     setPickedThisSession(true);
     pickView(next);

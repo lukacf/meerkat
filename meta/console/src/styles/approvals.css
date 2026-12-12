@@ -73,13 +73,6 @@
 .gating-glance__deadline .cc-figure__value { font-variant-numeric: tabular-nums; }
 .gating-glance__deadline[data-tone="crit"] .cc-figure__value,
 .gating-glance__deadline[data-tone="warn"] .cc-figure__value { color: var(--_cc-tone-ink); }
-.gating-glance .cc-figure__foot-text {
-  display: block;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 /* The risk mix: an ordinal ink ramp, R0 lightest to R2 darkest, R3 in the
    negative tone; segments 2 px apart. */
 .gating-risk { display: inline-flex; align-items: center; min-width: 0; }
@@ -97,6 +90,9 @@
 .gating-risk__seg[data-tier="r1"] { background: var(--_cc-viz-seq-4); }
 .gating-risk__seg[data-tier="r2"] { background: var(--_cc-viz-seq-6); }
 .gating-risk__seg[data-tier="r3"] { background: var(--_cc-negative); }
+.gating-risk__seg[data-tier="unknown"] {
+  background: repeating-linear-gradient(120deg, var(--_cc-foreground-meta) 0 1px, transparent 1px 4px);
+}
 
 /* Pending cards: a little more air between them. */
 .gating-inbox__cards { gap: 12px; padding-top: 12px; }

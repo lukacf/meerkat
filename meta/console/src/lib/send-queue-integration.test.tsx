@@ -1502,6 +1502,33 @@ describe("durable queued quote editing", () => {
     fake.queryTimeline = async () => ({ available: true, frames: [{ id: "busy", event: "interaction_started", identity, interactionId: "busy", timestampMs: 1, data: { content: "existing work" } }] });
     return { scope, attempt, send, fake, read: () => JSON.parse(window.localStorage.getItem(consoleSendStorageKey(scope, identity))!).attempts[0] };
   }
+  it.each(["save", "cancel"])("waits for a quoted draft editor to %s before draining an idle queue", async action => {
+    const fixture = prepared();
+    let receive: ((frame: never) => void) | undefined;
+    fixture.fake.subscribeTimeline = (_input, next) => { receive = next; return () => {}; };
+    render(<ConsoleApp baseUrl="" storageNamespace={fixture.scope} transport={fixture.fake} />);
+    await screen.findByTestId("pending-item:quote-edit-draft");
+    fireEvent.click(screen.getByText("Compare quoted evidence"));
+    fireEvent.click((await screen.findAllByRole("button", { name: "Edit quote from Review source" }))[0]);
+    const editor = screen.getByRole("textbox", { name: "Quote from Review source" });
+    fireEvent.change(editor, { target: { value: "revised" } });
+    expect(receive).toBeTypeOf("function");
+    await act(async () => {
+      receive?.({ identity, id: "finished", event: "interaction_complete", interactionId: "busy", timestampMs: 2, data: {} } as never);
+    });
+    await waitFor(() => expect(within(screen.getByTestId("pending-stack")).queryByText("Agent busy")).toBeNull());
+    expect(fixture.send).not.toHaveBeenCalled();
+    expect(fixture.read().state).toBe("draft");
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, isComposing: true });
+    fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
+    expect(editor).toHaveFocus();
+    fireEvent.keyDown(editor, action === "save" ? { key: "Enter", ctrlKey: true } : { key: "Escape" });
+    await waitFor(() => expect(fixture.read().state).toBe("outcome-unknown"));
+    const frozen = JSON.parse(fixture.read().envelopeJson);
+    expect(JSON.parse(frozen.content[1].text.split("\n")[2]).quote).toBe(action === "save" ? "revised" : "original");
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+  });
+
   it("persists an exact quote edit under the queue lock, then freezes those bytes for the attempted send", async () => {
     const fixture = prepared();
     render(<ConsoleApp baseUrl="" storageNamespace={fixture.scope} transport={fixture.fake} />);
@@ -1641,7 +1668,10 @@ describe("access async scope isolation", () => {
       fireEvent.click(screen.getByTestId("access-tab:preview"));
       fireEvent.change(screen.getByTestId("access-preview-subject"), { target: { value: "reader" } });
       fireEvent.click(screen.getByTestId("access-preview-run"));
-    } else fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    } else {
+      fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+      fireEvent.click(screen.getByTestId("access-confirm-apply"));
+    }
     await waitFor(() => expect(started).toHaveBeenCalledOnce());
     subject = "second-admin";
     await act(async () => { receive?.({ id: "scope-update", event: "interaction_started", identity, interactionId: "scope-update", timestampMs: 2, data: {} } as never); });
@@ -1944,14 +1974,14 @@ describe("checked access saves", () => {
       state.applied += 1; state.revision += 1;
       return reply({ result: { config: state.config, revision: state.revision, owner_instance: state.ownerInstance, conditional_mutations: "checked_v1" } });
     }));
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     await openAccess(fake);
 
     fireEvent.click(screen.getByTestId("access-edit-admins"));
     fireEvent.change(screen.getByTestId("access-admins-input"), { target: { value: draftText } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-save-admins")); });
     await waitFor(() => expect(screen.queryByTestId("access-admins-input")).toBeNull());
-    await act(async () => { fireEvent.click(screen.getByTestId("access-toggle-enabled")); });
+    fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await screen.findByRole("button", { name: "Enable enforcement", exact: true });
 
     fireEvent.click(screen.getByTestId("access-tab:rules"));
@@ -1959,7 +1989,8 @@ describe("checked access saves", () => {
     fireEvent.change(screen.getByTestId("access-rule-id"), { target: { value: "checked-rule" } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
     await screen.findByTestId("access-rule-delete:checked-rule");
-    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-delete:checked-rule")); });
+    fireEvent.click(screen.getByTestId("access-rule-delete:checked-rule"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await waitFor(() => expect(screen.queryByTestId("access-rule:checked-rule")).toBeNull());
     await screen.findByTestId("access-rule-new");
 
@@ -1968,7 +1999,8 @@ describe("checked access saves", () => {
     fireEvent.change(screen.getByTestId("access-group-members"), { target: { value: "alice@example.test" } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-group-save")); });
     await screen.findByTestId("access-group-delete:checked-group");
-    await act(async () => { fireEvent.click(screen.getByTestId("access-group-delete:checked-group")); });
+    fireEvent.click(screen.getByTestId("access-group-delete:checked-group"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await waitFor(() => expect(screen.queryByTestId("access-group:checked-group")).toBeNull());
     expect(screen.queryByTestId("access-error")).toBeNull();
 
@@ -1987,7 +2019,7 @@ describe("checked access saves", () => {
     expect(state.applied).toBe(6);
     expect(state.revision).toBe(16);
     expect(state.config).toEqual({ ...originalConfig, enabled: false, admins: editedAdmins });
-    expect(window.confirm).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("reapplies only the intended group members onto the reviewed description", async () => {

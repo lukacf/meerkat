@@ -70,6 +70,24 @@ export function sortedEvents(log: IdentityLogCore): ConsoleFrame[] {
   return view;
 }
 
+/** `sorted` is mutable, so its reference alone cannot validate a cached
+ * projection. Every change bumps the version. If each change added one
+ * frame, and the arrivals are exactly the sorted suffix, no earlier frame
+ * was inserted, updated or discarded. Checking costs only the new frames.
+ */
+export function hasSortedPrefix(
+  log: IdentityLogCore,
+  prior: { sortedFrames: ConsoleFrame[]; length: number; version: number },
+): boolean {
+  const { sorted, events, version } = log;
+  if (sorted !== prior.sortedFrames || !sorted || prior.length > sorted.length
+    || version - prior.version !== sorted.length - prior.length) return false;
+  for (let i = prior.length; i < sorted.length; i++) {
+    if (events[i] !== sorted[i]) return false;
+  }
+  return true;
+}
+
 /// Append a new frame under `key`. Returns false when the key is already
 /// present (RPC and SSE deliver the same logical event).
 export function pushFrame(log: IdentityLogCore, key: string, frame: ConsoleFrame): boolean {

@@ -19,6 +19,11 @@
   font-weight: 600;
   color: var(--_cc-foreground);
 }
+.identity-form__required {
+  font-weight: 400;
+  margin-inline-start: 6px;
+  color: var(--_cc-foreground-meta);
+}
 .identity-form__hint {
   font-size: var(--_cc-panel-fs-meta);
   line-height: 1.4;

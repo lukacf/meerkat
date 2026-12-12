@@ -1,5 +1,6 @@
 import { useId, type ChangeEvent, type ComponentPropsWithRef, type ReactNode } from "react";
 
+import { useOverflowStrip } from "./overflow-strip";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 
@@ -154,10 +155,13 @@ export function SegmentedControl<Id extends string>({
   value,
   onChange,
   ariaLabel,
+  scrollable,
   className,
   testId,
 }: {
   options: ReadonlyArray<SegmentOption<Id>>;
+  /** Keep full labels and allow a long set of segments to scroll horizontally. */
+  scrollable?: boolean;
   value: Id;
   // NoInfer: the id type comes from value and options, so a state setter
   // (which also accepts an updater function) can be passed directly.
@@ -166,8 +170,9 @@ export function SegmentedControl<Id extends string>({
   className?: string;
   testId?: string;
 }) {
+  const strip = useOverflowStrip<HTMLDivElement>(scrollable ? options.length : 0, value, '[aria-pressed="true"]');
   return (
-    <div className={cx("cc-seg", className)} role="group" aria-label={ariaLabel} data-testid={testId}>
+    <div className={cx("cc-seg", scrollable && "cc-seg--scroll", className)} {...(scrollable ? strip : {})} role="group" aria-label={ariaLabel} data-testid={testId}>
       {options.map((option) => {
         const pressed = option.id === value;
         return (

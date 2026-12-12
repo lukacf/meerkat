@@ -4,8 +4,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type KeyboardEvent,
-  type PointerEvent,
   type ReactNode,
 } from "react";
 
@@ -13,6 +11,7 @@ import { IconButton } from "./button";
 import { Count } from "./chip";
 import { cx } from "./cx";
 import { usePanelPreference } from "./preferences";
+import { ResizeHandle } from "./resize-handle";
 import { TechnicalDetails, type TechnicalDetail } from "./technical-details";
 
 /**
@@ -62,61 +61,75 @@ export function DrawerLayout({
     if (Number.isFinite(persisted)) setWidth(clamp(persisted));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [persisted]);
-  const drag = useRef<{ x: number; width: number } | null>(null);
   const commit = (next: number) => {
     const value = clamp(next);
     setWidth(value);
     if (persistKey) setStored(String(value));
   };
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    drag.current = { x: event.clientX, width };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    event.preventDefault();
-  };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    setWidth(clamp(drag.current.width + drag.current.x - event.clientX));
-  };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    const start = drag.current;
-    drag.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-    commit(start.width + start.x - event.clientX);
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const steps: Record<string, number> = { ArrowLeft: 16, ArrowRight: -16 };
-    if (event.key in steps) {
-      event.preventDefault();
-      commit(width + steps[event.key]);
-    } else if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      commit(event.key === "Home" ? minWidth : maxWidth);
-    }
-  };
   const style = { "--_cc-drawer-w": `${width}px` } as CSSProperties;
-  const showDrawer = open && drawer;
+  const showDrawer = Boolean(open && drawer);
+  const opener = useRef<HTMLElement | SVGElement | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const listTop = useRef(0);
+  const replacedList = useRef(false);
+  useLayoutEffect(() => {
+    // At narrow widths the list is hidden until React commits the close.
+    // Back bypasses DetailDrawer.close, and an earlier focus() on a hidden
+    // opener has no effect. Respect any explicit focus move by the caller.
+    const main = list.current;
+    if (showDrawer) {
+      replacedList.current = !!main && getComputedStyle(main).visibility === "hidden";
+      return;
+    }
+    // A taller, hidden list can have its scrollTop clamped by the browser.
+    if (replacedList.current && main) main.scrollTop = listTop.current;
+    replacedList.current = false;
+    const target = opener.current;
+    opener.current = null;
+    if (target?.isConnected && target.ownerDocument.activeElement === target.ownerDocument.body) {
+      target.focus({ preventScroll: true });
+    }
+  }, [showDrawer]);
   return (
     <div className={cx("cc-drawer-layout", showDrawer && "has-drawer", className)} data-testid={testId} style={style}>
       <div className="cc-drawer-layout__inner">
-        <div className="cc-drawer-layout__main">{main}</div>
+        <div
+          className="cc-drawer-layout__main"
+          ref={list}
+          onScroll={event => {
+            if (!showDrawer || getComputedStyle(event.currentTarget).visibility !== "hidden") {
+              listTop.current = event.currentTarget.scrollTop;
+            }
+          }}
+          onClickCapture={event => { listTop.current = event.currentTarget.scrollTop; }}
+        >
+          {main}
+        </div>
         {showDrawer ? (
           <>
-            <div
+            <ResizeHandle
               className="cc-drawer-layout__handle"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize details"
-              aria-valuemin={minWidth}
-              aria-valuemax={maxWidth}
-              aria-valuenow={width}
-              tabIndex={0}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onKeyDown={onKeyDown}
+              label="Resize details"
+              axis="x"
+              unit="px"
+              reverse
+              min={minWidth}
+              max={maxWidth}
+              value={width}
+              step={16}
+              onPreview={(handle, next) => handle.closest<HTMLElement>(".cc-drawer-layout")?.style.setProperty("--_cc-drawer-w", `${next}px`)}
+              onCommit={commit}
+              onReset={() => commit(defaultWidth)}
             />
-            <div className="cc-drawer-layout__drawer">
+            <div
+              className="cc-drawer-layout__drawer"
+              onFocusCapture={event => {
+                const from = event.relatedTarget;
+                if ((from instanceof HTMLElement || from instanceof SVGElement) && !event.currentTarget.contains(from)) {
+                  opener.current = from;
+                }
+              }}
+            >
               {onClose ? (
                 <button type="button" className="cc-drawer-layout__back" onClick={onClose} data-testid={backTestId}>
                   <span className="cc-split__back-mark" aria-hidden="true" />
@@ -239,7 +252,7 @@ export function DetailDrawer({
       aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)}
       data-testid={testId}
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || !onClose) return;
+        if (event.key !== "Escape" || !onClose || event.defaultPrevented || event.nativeEvent.isComposing) return;
         event.preventDefault();
         event.stopPropagation();
         close();

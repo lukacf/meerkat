@@ -7,7 +7,7 @@
 import type { FrameFamily, FrameSeverity } from "../../lib/frame-classifier";
 import type { LedgerRunSpan, LedgerToolSpan } from "../../lib/activity-ledger";
 import type { Tone } from "../../../../packages/console-components/src/panel-kit/tone";
-import { entryMatches, isProblem, severityTone, strongerSeverity, type ActivityEntry } from "./activity-model";
+import { createEntrySearch, isProblem, severityTone, strongerSeverity, type ActivityEntry } from "./activity-model";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -229,6 +229,7 @@ export function startOfLocalHour(atMs: number): number {
 export interface StoryOptions {
   filter?: StoryFilter;
   query?: string;
+  search?: ReturnType<typeof createEntrySearch>;
   nameOf?: (agent: string) => string;
 }
 
@@ -242,8 +243,9 @@ export interface StoryOptions {
 export function buildStory(entries: readonly ActivityEntry[], options: StoryOptions = {}): StoryHour[] {
   const filter = options.filter ?? "all";
   const nameOf = options.nameOf ?? ((agent: string) => agent);
-  const kept = entries.filter((entry) => entryPassesFilter(entry, filter)
-    && (!options.query || entryMatches(entry, options.query, nameOf)));
+  const needle = options.query?.trim().toLowerCase();
+  const search = options.search ?? createEntrySearch(nameOf);
+  const kept = entries.filter((entry) => entryPassesFilter(entry, filter) && (!needle || search(entry, needle)));
   const turns = new Map<string, { actor: string; interactionId: string; entries: ActivityEntry[] }>();
   const rows: Array<StoryEvent | StoryTurn> = [];
   for (const entry of kept) {

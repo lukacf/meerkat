@@ -669,6 +669,29 @@ const openAccessFlows = [
         "unverifiable tiles must say UNVERIFIABLE",
       );
 
+      // In a narrow pane the check names can wrap. A badge must stay
+      // between its own label and description even with the wider font.
+      const desktop = page.viewportSize();
+      await page.setViewportSize({ width: 320, height: 640 });
+      await page.getByTestId("display-options").click();
+      await page.getByTestId("display-style:terminal").click();
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => document.fonts.ready);
+      const positions = await page.getByTestId(T.VERDICT_STRIP).evaluate(strip =>
+        Array.from(strip.querySelectorAll(".memory-check"), tile => {
+          const label = tile.querySelector(".cc-tile__label").getBoundingClientRect();
+          const badge = tile.querySelector(".cc-chip");
+          const status = badge.getBoundingClientRect();
+          const summary = tile.querySelector(".cc-tile__summary").getBoundingClientRect();
+          return label.bottom <= status.top && status.bottom <= summary.top && badge.scrollWidth <= badge.clientWidth + 1;
+        }));
+      assert.equal(positions.length, 6);
+      assert(positions.every(Boolean), "each check shows its name, full verdict and summary without overlap");
+      await page.getByTestId("display-options").click();
+      await page.getByTestId("display-reset").click();
+      await page.keyboard.press("Escape");
+      await page.setViewportSize(desktop);
+
       // Tiles are doors: dreams tile → Dreams tab; recall tile → Records in
       // utility mode.
       await page.getByTestId(T.verdictTile("dreams")).click();

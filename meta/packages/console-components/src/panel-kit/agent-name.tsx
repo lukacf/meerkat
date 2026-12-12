@@ -66,6 +66,7 @@ export function AgentName({
   avatar,
   live,
   link,
+  onNavigate,
   directory,
   fallback,
   className,
@@ -77,6 +78,8 @@ export function AgentName({
   live?: boolean;
   /** A link to the agent when the host can open agents. */
   link?: boolean;
+  /** Called only when a link opens the agent, e.g. to dismiss a navigation drawer. */
+  onNavigate?: () => void;
   /** Overrides the provided directory (for hosts without the provider). */
   directory?: AgentDirectory;
   /** Shown when the key is empty. */
@@ -104,7 +107,10 @@ export function AgentName({
         className={cx("cc-agent", "cc-agent--link", className)}
         title={raw}
         data-testid={testId}
-        onClick={(event) => openAgent.call(navigation, opened, wantsAlternate(event) ? "chat" : "details")}
+        onClick={(event) => {
+          onNavigate?.();
+          openAgent.call(navigation, opened, wantsAlternate(event) ? "chat" : "details");
+        }}
       >
         {avatar ? <AgentAvatar name={resolved} size={avatar} live={live} /> : null}
         <span className="cc-agent__name">{resolved}</span>

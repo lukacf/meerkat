@@ -1101,6 +1101,8 @@ export interface ActivityLedgerView extends ActivityLedgerReader {
 }
 
 export interface UseActivityLedgerOptions {
+  /** A hidden view reads the empty ledger without a timer or live subscription. */
+  paused?: boolean;
   /** Re-read on this interval too, so series slide with time (ms). */
   tickMs?: number;
 }
@@ -1111,10 +1113,11 @@ export interface UseActivityLedgerOptions {
  * that clock. Without a provider it reads an empty ledger.
  */
 export function useActivityLedger(options: UseActivityLedgerOptions = {}): ActivityLedgerView {
-  const ledger = React.useContext(ActivityLedgerContext);
+  const source = React.useContext(ActivityLedgerContext);
+  const ledger = options.paused ? EMPTY_LEDGER : source;
   const version = React.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
-  const tickMs = options.tickMs;
+  const tickMs = options.paused ? undefined : options.tickMs;
   React.useEffect(() => {
     if (!tickMs || tickMs <= 0) return undefined;
     const timer = setInterval(() => setNowMs(Date.now()), tickMs);

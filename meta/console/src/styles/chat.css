@@ -65,7 +65,7 @@
   display: flex; flex-direction: column; height: 100%;
   min-width: 0; min-height: 0;
   position: relative;
-  overflow: hidden;
+  overflow: auto;
   background: var(--bg-elev-1);
 }
 /* The header's compact-action query container. It must not be .conv itself:
@@ -222,7 +222,7 @@
 .conv__notice-action { flex: none; }
 
 .conv__body {
-  flex: 1; overflow-y: auto; overflow-x: hidden;
+  flex: 1 0 84px; overflow-y: auto; overflow-x: hidden;
   padding: 18px 24px 12px 46px;
   display: flex; flex-direction: column; gap: 14px;
   min-height: 0;
@@ -230,6 +230,21 @@
   z-index: 0;
   scroll-padding-block: 26px 36px;
   scroll-snap-type: y proximity;
+}
+
+/* An empty conversation has no turn rail to leave room for. */
+.pane__body .conv__body:has(> .conv__empty) { padding-inline: 16px; }
+.conv__body > .conv__empty {
+  margin-block: auto;
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.conv__empty .cc-panel-empty__body { max-width: 32ch; text-wrap: balance; }
+@container cc-pane (max-height: 449px) {
+  .conv__empty .cc-panel-empty__art { display: none; }
+}
+@container cc-pane (max-height: 330px) {
+  .conv__empty .cc-panel-empty__body { display: none; }
 }
 
 .conv-turn {
@@ -351,6 +366,7 @@
   display: grid;
   gap: 6px;
   opacity: 0;
+  visibility: hidden;
   transform: translateY(-50%) translateX(-6px);
   pointer-events: none;
   transition: opacity var(--motion-hover), transform var(--motion-hover);
@@ -373,6 +389,7 @@
 .conv-turn-rail__item:hover .conv-turn-preview,
 .conv-turn-rail__button:focus-visible + .conv-turn-preview {
   opacity: 1;
+  visibility: visible;
   transform: translateY(-50%) translateX(0);
 }
 
@@ -420,6 +437,15 @@
   }
 }
 
+.conv__updates {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+.conv__updates:empty { display: none; }
+
 .conv__history {
   align-self: center;
   padding: 4px 10px;
@@ -433,6 +459,74 @@
 }
 .conv__history:hover:not(:disabled) { color: var(--ink); border-color: var(--line-strong); }
 .conv__history:disabled { opacity: 0.55; cursor: default; }
+.conv__history-error { align-self: center; color: var(--_cc-negative); font-size: 12px; }
+
+.conv-history {
+  width: min(760px, 100% - 24px);
+  height: min(800px, 100dvh - 24px);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-elev-1);
+  color: var(--ink);
+  overflow: hidden;
+  font: inherit;
+}
+.conv-history[open] { display: flex; flex-direction: column; }
+.conv-history::backdrop { background: rgb(0 0 0 / 22%); }
+.conv-history__header,
+.conv-history__nav,
+.conv-history__footer {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--_cc-foreground-meta);
+}
+.conv-history__header h2 {
+  margin: 0;
+  min-width: 0;
+  font: 600 14px/1.35 var(--disp);
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.conv-history__nav { background: var(--bg-elev-2); font-variant-numeric: tabular-nums; }
+.conv-history__body {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.conv-history__body > * { flex: none; }
+.conv-history__body:focus-visible { outline-offset: -2px; }
+.conv-history__footer { border-bottom: 0; border-top: 1px solid var(--line); }
+.conv-history__message {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: auto;
+  gap: 8px;
+  font-size: 13px;
+}
+@media (pointer: coarse) {
+  .conv-history .cc-btn, .conv__history { min-height: 34px; min-width: 34px; }
+}
+@media (max-height: 460px) {
+  .conv-history__header, .conv-history__nav, .conv-history__footer { padding-block: 4px; }
+}
 
 .msg {
   display: flex;
@@ -451,7 +545,7 @@
   min-height: 22px;
   font-family: var(--disp);
   font-size: 11.5px;
-  color: var(--ink-dim);
+  color: var(--ink-meta);
 }
 .msg__source {
   color: var(--ink-muted);
@@ -460,7 +554,7 @@
 }
 .msg--user .msg__source { color: var(--ink); }
 .msg__source-detail {
-  color: var(--ink-dim);
+  color: var(--ink-meta);
   overflow-wrap: anywhere;
 }
 .msg__source-detail::before {
@@ -470,8 +564,8 @@
 }
 .msg__time {
   font-family: var(--mono);
-  font-size: 10.5px;
-  color: var(--ink-faint);
+  font-size: 11px;
+  color: var(--ink-meta);
   font-variant-numeric: tabular-nums;
 }
 .msg__badge {
@@ -519,7 +613,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  color: var(--ink-dim);
+  color: var(--ink-meta);
   font-family: var(--disp);
   font-size: 11px;
   font-weight: 600;
@@ -555,7 +649,7 @@
   max-width: min(100%, 320px);
 }
 .msg__who {
-  font-size: 11px; color: var(--ink-dim);
+  font-size: 11px; color: var(--ink-meta);
   display: flex; align-items: center; gap: 6px;
   font-family: var(--disp);
 }
@@ -582,7 +676,7 @@
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   background: color-mix(in oklch, var(--bg-elev-1) 92%, transparent);
-  color: var(--ink-dim);
+  color: var(--ink-meta);
   font-family: var(--mono);
   font-size: 11px;
   line-height: 1;
@@ -594,8 +688,7 @@
 }
 .msg:hover .msg__copy,
 .msg:focus-within .msg__copy,
-.conv__body:hover > .conv__tools > .msg__copy,
-.conv__body:focus-within > .conv__tools > .msg__copy {
+.msg__copy[data-copy-outcome] {
   opacity: 1;
 }
 .msg__copy:hover:not(:disabled),
@@ -609,36 +702,53 @@
   color: var(--ok);
   border-color: color-mix(in oklch, var(--ok) 38%, var(--line));
 }
-/* Transcript tools (find, copy): pinned to the top-right, taking no space. */
-.conv__tools {
-  position: sticky;
-  top: 2px;
-  z-index: 2;
-  align-self: flex-end;
-  display: flex;
-  gap: 4px;
-  margin-bottom: -32px;
+/* Transcript actions belong to the header. A sticky button over the
+   first visible line would cover text and intercept clicks on links. */
+.conv__tools { display: flex; align-items: center; gap: 2px; }
+.conv__tools > .msg__copy {
+  position: static;
+  opacity: 1;
+  width: 28px;
+  height: 28px;
+  background: transparent;
+  border: none;
+  color: var(--_cc-foreground-muted);
 }
-.conv__tools > .msg__copy { position: static; }
-/* In-app Find in transcript. */
+.conv__tools > .msg__copy:hover { background: var(--_cc-surface-hover); }
+.conv__tools > .msg__copy[data-copied] { color: var(--_cc-positive-ink); }
+.msg__copy[data-copy-outcome="failed"] { color: var(--_cc-negative-ink); }
+
+/* Find takes a row while open, keeping both the target and results clear. */
 .conv__find {
-  position: absolute;
-  top: 8px;
-  right: 16px;
-  z-index: 120;
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
-  background: var(--bg-elev-1);
-  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+  gap: 4px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-surface-canvas);
 }
-.conv__find input { width: 220px; font: inherit; border: 0; background: transparent; color: var(--ink); outline: none; }
-.conv__find-count { min-width: 64px; font-size: 12px; color: var(--ink-dim); }
-.conv__find button { border: 0; background: transparent; color: var(--ink-muted); cursor: pointer; padding: 2px 6px; }
-.conv__find button:disabled { opacity: 0.4; cursor: default; }
+.conv__find input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  font: inherit;
+  padding: 0 8px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  background: var(--_cc-surface-card);
+  color: var(--ink);
+}
+.conv__find input:focus { outline: 2px solid var(--_cc-focus-ring); outline-offset: 1px; }
+.conv__find-count {
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--ink-meta);
+  font-variant-numeric: tabular-nums;
+}
+.conv__find button { border-radius: var(--r-sm); color: var(--ink-muted); width: 28px; height: 28px; }
+.conv__find button:hover:not(:disabled) { color: var(--ink); background: var(--_cc-surface-hover); }
+.conv__find button:disabled { opacity: 0.4; }
 ::highlight(transcript-find) { background-color: color-mix(in oklch, var(--warn, #f5c542) 55%, transparent); color: inherit; }
 .msg__copy--head {
   position: static;
@@ -664,7 +774,7 @@
   align-items: center;
   gap: 6px;
   align-self: flex-start;
-  color: var(--ink-faint);
+  color: var(--ink-meta);
   font-family: var(--disp);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -680,7 +790,7 @@
   align-items: baseline;
   flex-wrap: wrap;
   gap: 4px 8px;
-  color: var(--ink-dim);
+  color: var(--ink-meta);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -703,7 +813,7 @@
 .msg__event-details {
   margin-left: 14px;
   font-size: 11px;
-  color: var(--ink-dim);
+  color: var(--ink-meta);
 }
 .msg__event-details > summary {
   cursor: pointer;
@@ -731,7 +841,7 @@
 .msg--user .msg__bubble {
   background: var(--bg-elev-1);
   border: 1px solid var(--line);
-  border-left-color: var(--ink-dim);
+  border-left-color: var(--ink-meta);
   border-left-width: 3px;
   padding: 10px 12px;
   border-radius: var(--r-md);
@@ -754,7 +864,7 @@
   gap: 2px;
 }
 .msg--tool .msg__bubble::before {
-  content: "TOOL  "; color: var(--ink-dim); letter-spacing: 0.1em;
+  content: "TOOL  "; color: var(--ink-meta); letter-spacing: 0.1em;
   font-size: 10px; font-weight: 600;
 }
 
@@ -836,7 +946,7 @@
 .msg__typing-label {
   font-family: var(--mono);
   font-size: 10.5px;
-  color: var(--ink-dim);
+  color: var(--ink-meta);
   letter-spacing: 0.02em;
 }
 .msg__typing-label::after { content: "…"; opacity: 0.6; margin-left: 1px; }
@@ -860,6 +970,8 @@
   border-top: 1px solid var(--line);
   background: var(--bg-elev-1);
   flex: none;
+  max-height: 65%;
+  overflow-y: auto;
   position: relative;
   z-index: 30;
   /* For the one frame in which the input has changed height and the
@@ -869,8 +981,27 @@
   margin-top: calc(var(--composer-rows-owed, 0) * -1.5em);
 }
 
+/* The list, including any expanded quote, scrolls independently so the
+   message and its Send control stay in view. */
+.composer .cc-context-chips ul {
+  max-height: clamp(48px, 22cqh, 176px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+@container cc-pane (max-height: 440px) {
+  .composer .cc-context-chips ul { max-height: 48px; }
+  .composer .cc-context-chips { padding-bottom: 3px; }
+  .composer .cc-context-chips__destination { min-height: 28px; }
+  .composer:has(.cc-context-chips) .composer__footer:not(:has([role="alert"])) { display: none; }
+  .conv:has(.cc-context-chips) .conv__body { flex-basis: 54px; }
+}
+@container cc-pane (max-height: 292px) {
+  .composer .cc-context-chips { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
+  .composer .cc-context-chips__recipient { display: none; }
+}
+
 .composer > [role="alert"] { margin: 0 0 8px; color: var(--danger, #b64339); font-size: 12px; }
-.conv > small[role="status"] { display: block; padding: 4px 16px; color: var(--ink-dim); font-size: 10px; }
+.conv > small[role="status"] { display: block; padding: 4px 16px; color: var(--ink-meta); font-size: 10px; }
 /* Block layout, not flex: .composer__input must not be a flex item. */
 .composer__shell {
   border: 1px solid var(--line);
@@ -911,7 +1042,10 @@
   text-rendering: auto;
 }
 .composer__measure::after { content: attr(data-value) " "; }
-.composer__shell:focus-within { border-color: var(--line-strong); }
+.composer__shell:focus-within {
+  border-color: var(--_cc-member-accent);
+  box-shadow: 0 0 0 2px color-mix(in oklch, var(--_cc-member-accent) 12%, transparent);
+}
 .composer__shell.is-drag-active { border-color: var(--accent); }
 .composer__attachments {
   display: flex;
@@ -938,8 +1072,8 @@
   position: absolute;
   top: 2px;
   right: 2px;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   border: 0;
   border-radius: 999px;
   background: color-mix(in oklab, var(--ink) 84%, transparent);
@@ -961,15 +1095,23 @@
   outline: none;
   line-height: 1.5;
 }
-.composer textarea::placeholder { color: var(--ink-faint); }
+.composer textarea::placeholder { color: var(--_cc-foreground-meta); }
 /* A draft that fits is all in view, so its textarea has no scrollbar. One
    would take width from the text, wrap it into more lines than the measure
    found, and stay, with lines out of view, until the draft fits beside it.
    The mark is the measuring observer's: where nothing measures the draft the
    textarea scrolls as it always did. */
-.composer__input[data-fits] textarea { overflow-y: hidden; }
+/* Keep scrolling enabled during a width change, even before the next
+   measurement arrives. Only the scrollbar needs to surrender its space. */
+.composer__input[data-fits] textarea { overflow-y: auto; scrollbar-width: none; }
+.composer__input[data-fits] textarea::-webkit-scrollbar { display: none; }
 .composer__row { display: flex; align-items: center; gap: 6px; }
+.composer__attach { flex: none; }
 .composer__chip {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 3px 8px;
   font-size: 11px;
   color: var(--ink-muted);
@@ -977,7 +1119,7 @@
   border: 1px solid var(--line);
   border-radius: var(--r-sm);
   font-family: var(--disp);
-  display: flex; align-items: center; gap: 4px;
+  display: block;
   line-height: 1.3;
 }
 .composer__chip--button {
@@ -985,9 +1127,11 @@
   justify-content: center;
   cursor: pointer;
 }
-.composer__chip .k { color: var(--ink-dim); font-family: var(--mono); }
+.composer__chip .k { color: var(--ink-meta); font-family: var(--mono); }
 .composer__spacer { flex: 1; }
 .composer__send {
+  flex: none;
+  min-height: 28px;
   padding: 5px 12px;
   font-size: 11.5px;
   font-weight: 600;
@@ -1000,7 +1144,9 @@
   cursor: pointer;
 }
 [data-cc-variant="terminal"] .composer__send { border-radius: 0; }
-.composer__send:disabled { background: var(--line-strong); color: var(--ink-faint); cursor: default; }
+.composer__send:disabled { background: var(--line); color: var(--ink-muted); cursor: default; }
+.composer__send:hover:not(:disabled) { background: color-mix(in oklch, var(--accent) 87%, var(--ink)); }
+.composer__send:active:not(:disabled) { background: color-mix(in oklch, var(--accent) 76%, var(--ink)); }
 
 /* The composer footer (spec B17): facts about the destination in meta ink,
    a status fact led by its mark ("To: Billing · Specialist · ● active ·
@@ -1016,6 +1162,8 @@
   font-variant-numeric: tabular-nums;
 }
 .composer__fact {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1023,11 +1171,12 @@
 }
 /* The footer's marks hold still: the header's live line is the one that
    pulses, and a pulse here would repaint beside the composer every frame. */
-.composer__fact > .cc-mark { flex: none; animation: none; }
+.composer__fact > .cc-mark { flex: none; }
+.composer__fact > .cc-mark::after { display: none; }
 .composer__fact > .cc-mark[data-tone="live"] {
   box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live);
 }
-.composer__to b { font-weight: 600; color: var(--_cc-foreground-muted); }
+.composer__to b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--_cc-foreground-muted); }
 .composer__sep { color: var(--_cc-foreground-meta); }
 .composer__fact[data-tone="crit"] { color: var(--_cc-negative-ink); }
 
@@ -1045,7 +1194,7 @@
 .pane__body .conv__head { padding: 10px 16px 9px; }
 .pane__body .conv__notice,
 .pane__body .conv__confirm { padding-inline: 16px; }
-.pane__body .composer { padding: 10px 16px 12px; }
+.pane__body .composer { padding: 10px clamp(10px, 2.5%, 16px) 12px; }
 
 .conv__history-status { flex: none; padding: 4px 16px; color: var(--ink-muted); font-size: 12px; }
 
@@ -1070,6 +1219,59 @@
   .conv__confirm, .pane__body .conv__confirm { padding-inline: 10px; }
   .conv__action.cc-btn { border-color: transparent; }
   .conv__action.cc-btn:hover:not(:disabled) { background: var(--_cc-surface-hover); }
+}
+
+@container (max-width: 372px) {
+  .conv__actions, .conv__tools { gap: 0; }
+  .conv__head .conv__avatar { display: none; }
+}
+@container (max-width: 315px) {
+  .conv__head, .pane__body .conv__head { flex-wrap: wrap; row-gap: 2px; }
+  .conv__target { flex-basis: 100%; }
+  .conv__actions { margin-left: 0; gap: 4px; }
+}
+@media (max-width: 540px), (pointer: coarse) {
+  .msg .msg__copy { opacity: 1; min-height: 26px; min-width: 26px; }
+  .conv__find input { font-size: 16px; height: 34px; }
+  .conv__find button { width: 32px; height: 34px; }
+  .composer__attachment button { width: 28px; height: 28px; font-size: 18px; }
+  .conv-turn-rail { left: 6px; }
+  .pane__body .conv__body { padding-inline: 42px 10px; }
+  .composer { font-size: 16px; }
+  .composer__send { min-height: 34px; }
+}
+@media (max-height: 570px) {
+  .pane__body .composer { padding-block: 6px; }
+  .composer__shell { padding: 6px 8px; }
+  .composer__shell > * + *, .composer__footer { margin-top: 4px; }
+  .pane__body .conv__head { padding-block: 6px; }
+}
+
+/* When a keyboard, landscape phone or split leaves very little height,
+   place Send beside the input. Keep the two-line draft, message status
+   and any attachment and voice actions in reach. */
+@container cc-pane (max-height: 292px) {
+  .conv__body { flex-basis: 54px; }
+  .pane__body .conv__body { padding-block: 6px; }
+  .pane__body .conv__head { padding-block: 4px; }
+  .pane__body .composer { padding-block: 4px; }
+  .composer__shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 4px;
+    padding: 4px 6px;
+  }
+  .composer__attachments { grid-column: 1 / -1; }
+  .composer__shell > * + * { margin-top: 0; }
+  .composer__row { align-self: center; gap: 4px; }
+  .composer__chip, .composer__spacer { display: none; }
+  .composer__footer { margin-top: 3px; }
+}
+@container cc-pane (max-height: 268px) and (max-width: 315px) {
+  .pane__body .conv__head { flex-wrap: nowrap; gap: 4px; }
+  .conv__target { flex: 1; }
+  .conv__actions { gap: 0; }
 }
 
 /* Where the queue is kept: a caption under the queue, in meta ink. */

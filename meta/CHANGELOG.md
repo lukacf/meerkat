@@ -768,14 +768,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   named, each with `operation` `reconcile`, and under no edge when it named
   none: `meta/reconcile_edges` then answered a report with every list empty,
   which reads complete, and an interrupted topology operation whose rollback
-  unwires an edge was settled as rolled back. The roster's reconcile
-  (`meta/reconcile_identity`) answered `-32603` for the same refusal, and a
-  gateway whose mob held such an edge did not start (`identity-first
-  bootstrap failed`). In this release the one such refusal a gateway's
-  reconcile is known to meet is of a wire between a placed agent and an
-  agent of the gateway. Now `meta/reconcile_edges` lists a refused unwire as
-  that edge's own failure, with `operation` `unwire` and the mob's error,
-  for every edge: the edge stays wired and is in neither `unwired_edges` nor
+  unwires an edge was settled as rolled back. In the default bootstrap mode
+  the roster's reconcile (`meta/reconcile_identity`) answered `-32603` for
+  the same refusal, and a gateway whose mob held such an edge did not start
+  (`identity-first bootstrap failed`). In this release the one such refusal
+  a gateway's reconcile is known to meet is of a wire between a placed agent
+  and an agent of the gateway. Now `meta/reconcile_edges` lists a refused
+  unwire as that edge's own failure, with `operation` `unwire` and the mob's
+  error, for every edge: the edge stays wired and is in neither
+  `unwired_edges` nor
   `skipped_missing_members`, the other edges of the reconcile are wired,
   unwired and reported as they are, the report is not complete, and an
   interrupted operation stays pending until a reconcile in which the mob

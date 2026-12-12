@@ -592,3 +592,143 @@ async fn a_refresh_whose_acknowledgement_the_machine_refuses_leaves_no_row() {
         "nor a private mark for the supervisor"
     );
 }
+
+/// A first publish the machine does not acknowledge leaves no row behind: the
+/// row its add created is taken out again.
+#[tokio::test]
+async fn a_first_publish_whose_acknowledgement_the_machine_refuses_leaves_no_row() {
+    let fixture = bound_member_on_a_real_store("tcp://127.0.0.1:4801").await;
+    assert!(
+        fixture.store_row().is_none(),
+        "the store holds no row before the first publish"
+    );
+
+    // Behind the publish's add, the machine is told that the publish failed.
+    // That closes the pending publish, so the acknowledgement finds none open.
+    let adapter = Arc::clone(&fixture.adapter);
+    let session_id = fixture.session_id.clone();
+    let supervisor_peer_id = fixture.supervisor.peer_id.as_str();
+    fixture.observed.run_behind_the_next_add(Box::new(move || {
+        Box::pin(async move {
+            adapter
+                .stage_supervisor_trust_publish_failed(
+                    &session_id,
+                    supervisor_peer_id,
+                    1,
+                    "row: the publish is reported failed".to_string(),
+                )
+                .await
+                .expect("the machine takes the failure report");
+        })
+    }));
+
+    let refreshed = fixture.refresh(&fixture.supervisor).await;
+
+    assert!(
+        refreshed.is_err(),
+        "the machine refuses the acknowledgement: {refreshed:?}"
+    );
+    assert_eq!(
+        fixture.observed.mutations(),
+        [
+            SeenTrustMutation {
+                removal: false,
+                row_before: false,
+                answer: Some(true),
+                row_after: true,
+            },
+            SeenTrustMutation {
+                removal: true,
+                row_before: true,
+                answer: Some(true),
+                row_after: false,
+            },
+        ],
+        "the add creates the row and the cleanup takes it out again"
+    );
+    assert!(
+        fixture.store_row().is_none(),
+        "a publish the machine did not acknowledge leaves no row behind"
+    );
+    assert!(
+        !fixture.row_is_private(),
+        "nor a private mark for the supervisor"
+    );
+}
+
+/// A replacement the machine does not acknowledge leaves no row behind: not
+/// the row at the new address, and not the one it replaced.
+#[tokio::test]
+async fn a_replacement_whose_acknowledgement_the_machine_refuses_leaves_no_row() {
+    let fixture = bound_member_on_a_real_store("tcp://127.0.0.1:4801").await;
+    fixture
+        .refresh(&fixture.supervisor)
+        .await
+        .expect("the first refresh publishes the route");
+    let moved = supervisor_at("tcp://127.0.0.1:4802");
+    let mutations_at_first = fixture.observed.mutations().len();
+
+    // The hook runs behind the next add the store takes. The first add of an
+    // address change is refused, so that is the replacement's add.
+    let adapter = Arc::clone(&fixture.adapter);
+    let session_id = fixture.session_id.clone();
+    let supervisor_peer_id = fixture.supervisor.peer_id.as_str();
+    fixture.observed.run_behind_the_next_add(Box::new(move || {
+        Box::pin(async move {
+            adapter
+                .stage_supervisor_trust_publish_failed(
+                    &session_id,
+                    supervisor_peer_id,
+                    1,
+                    "row: the publish is reported failed".to_string(),
+                )
+                .await
+                .expect("the machine takes the failure report");
+        })
+    }));
+
+    let refreshed = fixture.refresh(&moved).await;
+
+    assert!(
+        refreshed.is_err(),
+        "the machine refuses the acknowledgement: {refreshed:?}"
+    );
+    assert_eq!(
+        fixture.observed.mutations()[mutations_at_first..],
+        [
+            SeenTrustMutation {
+                removal: false,
+                row_before: true,
+                answer: None,
+                row_after: true,
+            },
+            SeenTrustMutation {
+                removal: true,
+                row_before: true,
+                answer: Some(true),
+                row_after: false,
+            },
+            SeenTrustMutation {
+                removal: false,
+                row_before: false,
+                answer: Some(true),
+                row_after: true,
+            },
+            SeenTrustMutation {
+                removal: true,
+                row_before: true,
+                answer: Some(true),
+                row_after: false,
+            },
+        ],
+        "a refused add, the replacement's removal and add, then the cleanup"
+    );
+    assert!(
+        fixture.store_row().is_none(),
+        "a replacement the machine did not acknowledge leaves no row behind"
+    );
+    assert!(
+        !fixture.row_is_private(),
+        "nor a private mark for the supervisor"
+    );
+}

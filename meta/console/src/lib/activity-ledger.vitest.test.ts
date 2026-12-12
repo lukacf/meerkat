@@ -97,6 +97,66 @@ describe("per agent per minute", () => {
 });
 
 describe("run spans", () => {
+  it("rolls a busy agent forward at the run and tool limits without losing its live edge", () => {
+    const ledger = ledgerAt();
+    const identity = "domain:billing";
+    const start = NOW - 10 * MIN;
+    for (let i = 0; i < 540; i++) {
+      const t = start + i * 1_000;
+      const runId = "r" + i;
+      ledger.ingest(frame("run_started", t, {}, { runId, interactionId: "i" + i }));
+      for (let j = 0; j < 2; j++) {
+        const tool = { id: "t" + (2 * i + j), name: "check" };
+        ledger.ingest(frame("tool_call_requested", t + 10 + j * 100, tool));
+        ledger.ingest(frame("tool_execution_started", t + 20 + j * 100, tool));
+        ledger.ingest(frame("tool_execution_completed", t + 90 + j * 100, tool));
+      }
+      ledger.ingest(frame("interaction_complete", t + 900, {}, { interactionId: "i" + i }));
+    }
+    const runs = ledger.runSpans(identity);
+    const tools = ledger.toolSpans(identity);
+    expect(runs).toHaveLength(500);
+    expect(tools).toHaveLength(1_000);
+    expect([runs[0]?.runId, runs.at(-1)?.runId]).toEqual(["r40", "r539"]);
+    expect(runs.at(-1)).toMatchObject({ outcome: "ok", toolCalls: 2 });
+    expect(tools[0]?.key).toBe("tool:domain:billing:t80");
+    expect(tools.at(-1)?.key).toBe("tool:domain:billing:t1079");
+    expect(ledger.totals(identity)).toMatchObject({ turnsStarted: 540, turnsFinished: 540, toolCalls: 1_080 });
+    ledger.ingest(frame("run_started", NOW - 40, {}, { runId: "live" }));
+    ledger.ingest(frame("tool_execution_started", NOW - 30, { id: "live", name: "check" }));
+    ledger.ingest(frame("interaction_complete", NOW - 100 * MIN, {}, { runId: "old" }));
+    ledger.ingest(frame("tool_execution_completed", NOW - 100 * MIN, { id: "old", name: "check" }));
+    expect(ledger.liveState(identity)).toMatchObject({ openRun: { runId: "live" }, openTool: { key: "tool:domain:billing:live" } });
+    expect(ledger.runSpans(identity)[0]?.runId).toBe("r41");
+    expect(ledger.toolSpans(identity)[0]?.key).toBe("tool:domain:billing:t81");
+  });
+
+  it("evicts the oldest open run only when no closed span can leave", () => {
+    const ledger = ledgerAt();
+    ledger.ingestMany(Array.from({ length: 510 }, (_, i) =>
+      frame("run_started", NOW - 10_000 + i, {}, { runId: String(i) })));
+    expect(ledger.runSpans(null)[0]?.runId).toBe("10");
+    ledger.ingest(frame("interaction_complete", NOW - 500, {}, { runId: "509" }));
+    ledger.ingest(frame("run_started", NOW - 100, {}, { runId: "current" }));
+    expect(ledger.runSpans(null)[0]?.runId).toBe("10");
+    expect(ledger.runSpans(null).some(run => run.runId === "509")).toBe(false);
+    expect(ledger.liveState("domain:billing").openRun?.runId).toBe("current");
+  });
+
+  it("ends stale tools on a lifecycle change even if history arrives out of order", () => {
+    for (const late of [false, true]) {
+      const ledger = ledgerAt();
+      const tool = frame("tool_execution_started", NOW - 4 * MIN, { id: "before", name: "check" });
+      const reset = frame("identity_reset", NOW - 3 * MIN);
+      const live = frame("tool_execution_started", NOW - 2 * MIN, { id: "after", name: "check" });
+      ledger.ingestMany(late ? [live, reset, tool] : [tool, reset, live]);
+      expect(ledger.toolSpans(null)[0]).toMatchObject({ endMs: NOW - 3 * MIN, outcome: "cancelled" });
+      expect(ledger.liveState("domain:billing").openTool?.key).toBe("tool:domain:billing:after");
+      ledger.ingest(frame("identity_respawned", NOW - MIN));
+      expect(ledger.liveState("domain:billing").openTool).toBeNull();
+    }
+  });
+
   it("pairs a run's start and end by run id, or by interaction when the end names only that", () => {
     const ledger = ledgerAt();
     ledger.ingest(frame("run_started", NOW - 5 * MIN, {}, { runId: "r1", interactionId: "i1" }));
@@ -149,6 +209,24 @@ describe("run spans", () => {
     // One that started after it stays open.
     later.ingest(frame("run_started", NOW - 10 * MIN, {}, { runId: "run-new" }));
     expect(later.liveState("domain:billing").openRun?.runId).toBe("run-new");
+  });
+
+  it("keeps a late history page from opening or ending the newest model call", () => {
+    const ledger = ledgerAt();
+    const live = () => ledger.liveState("domain:billing").callingModel;
+    const run = { runId: "run", interactionId: "interaction" };
+    ledger.ingest(frame("run_started", NOW - 6 * MIN, {}, run));
+    ledger.ingest(frame("turn_completed", NOW - 4 * MIN, {}, run));
+    ledger.ingest(frame("turn_started", NOW - 5 * MIN, {}, run));
+    expect(live()).toBe(false);
+    ledger.ingest(frame("turn_started", NOW - 2 * MIN, {}, run));
+    ledger.ingest(frame("turn_started", NOW - 5 * MIN, {}, run));
+    ledger.ingest(frame("turn_completed", NOW - 3 * MIN, {}, run));
+    expect(live()).toBe(true);
+    ledger.ingest(frame("interaction_complete", NOW - MIN, {}, { interactionId: "interaction" }));
+    expect(live()).toBe(false);
+    ledger.ingest(frame("turn_started", NOW - 2 * MIN, {}, run));
+    expect(live()).toBe(false);
   });
 
   it("keeps tool executions with their duration, and model calls while open", () => {

@@ -948,6 +948,11 @@ per agent. Choosing another agent checks that agent’s history too.
 Refresh checks the initial group and the selected agent again. Paused
 Logs keeps the snapshot you were reading until you resume.
 
+The activity ledger keeps up to 500 run spans and 1,000 tool spans per
+agent for 24 hours. As new work arrives it drops the oldest closed spans
+first. An agent’s totals can therefore cover more work than the timeline
+can draw individually.
+
 ### Dock — Chat panels
 
 A workspace can hold several panes. Choose **New workspace** (`+`) for a

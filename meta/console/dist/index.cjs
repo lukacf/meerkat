@@ -74684,7 +74684,16 @@ var Ledger = class {
     let record15 = this.identityRecords.get(identity);
     if (!record15) {
       if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
-      record15 = { buckets: /* @__PURE__ */ new Map(), lastMs: atMs, runs: /* @__PURE__ */ new Map(), runByInteraction: /* @__PURE__ */ new Map(), tools: /* @__PURE__ */ new Map(), openModelCalls: /* @__PURE__ */ new Map(), lifecycleEnds: [] };
+      record15 = {
+        buckets: /* @__PURE__ */ new Map(),
+        lastMs: atMs,
+        runs: /* @__PURE__ */ new Map(),
+        runByInteraction: /* @__PURE__ */ new Map(),
+        tools: /* @__PURE__ */ new Map(),
+        openModelCalls: /* @__PURE__ */ new Map(),
+        endedModelCalls: /* @__PURE__ */ new Map(),
+        lifecycleEnds: []
+      };
       this.identityRecords.set(identity, record15);
       this.recordsByName = null;
     }
@@ -74785,6 +74794,12 @@ var Ledger = class {
         run.outcome = "cancelled";
         changed = true;
       }
+      for (const tool of record16.tools.values()) {
+        if (tool.endMs !== void 0 || tool.startMs === void 0 || tool.startMs >= atMs) continue;
+        tool.endMs = atMs;
+        tool.outcome = "cancelled";
+        changed = true;
+      }
       for (const [key, startMs] of record16.openModelCalls) {
         if (startMs >= atMs) continue;
         record16.openModelCalls.delete(key);
@@ -74802,7 +74817,6 @@ var Ledger = class {
       if (!run) {
         run = { key, identity, toolCalls: 0 };
         record15.runs.set(key, run);
-        if (record15.runs.size > MAX_RUNS_PER_IDENTITY) this.trimSpans(record15.runs, MAX_RUNS_PER_IDENTITY);
       }
       if (span2.runId) run.runId = span2.runId;
       if (span2.interactionId) {
@@ -74822,8 +74836,10 @@ var Ledger = class {
         if (run.endMs === atMs && run.outcome === outcome) return false;
         run.endMs = atMs;
         run.outcome = outcome;
-        record15.openModelCalls.delete("turn:".concat(identity, ":").concat(span2.runId ?? ""));
+        this.endModelCall(record15, run.runId ?? run.interactionId ?? "", atMs);
+        if (run.runId && run.interactionId) this.endModelCall(record15, run.interactionId, atMs);
       }
+      if (record15.runs.size > MAX_RUNS_PER_IDENTITY) this.dropRun(record15, this.oldestSpan(record15.runs));
       return true;
     }
     if (span2.kind === "tool") {
@@ -74831,11 +74847,15 @@ var Ledger = class {
       if (!tool) {
         tool = { key: span2.key, identity };
         record15.tools.set(span2.key, tool);
-        if (record15.tools.size > MAX_TOOLS_PER_IDENTITY) this.trimSpans(record15.tools, MAX_TOOLS_PER_IDENTITY);
       }
       const before = "".concat(tool.startMs, ":").concat(tool.endMs, ":").concat(tool.outcome, ":").concat(tool.durationMs);
       if (span2.edge === "start") {
         tool.startMs = tool.startMs === void 0 ? atMs : Math.min(tool.startMs, atMs);
+        const ended = tool.endMs === void 0 ? this.lifecycleEndAfter(record15, tool.startMs) : void 0;
+        if (ended !== void 0) {
+          tool.endMs = ended;
+          tool.outcome = "cancelled";
+        }
       } else {
         tool.endMs = atMs;
         tool.outcome = span2.outcome;
@@ -74844,32 +74864,52 @@ var Ledger = class {
           tool.startMs ?? (tool.startMs = atMs - classified.durationMs);
         }
       }
+      if (record15.tools.size > MAX_TOOLS_PER_IDENTITY) record15.tools.delete(this.oldestSpan(record15.tools).key);
       return before !== "".concat(tool.startMs, ":").concat(tool.endMs, ":").concat(tool.outcome, ":").concat(tool.durationMs);
     }
+    const call = span2.runId ?? "";
     if (span2.edge === "start") {
-      if (record15.openModelCalls.get(span2.key) === atMs) return false;
-      if (this.lifecycleEndAfter(record15, atMs) !== void 0) return false;
-      record15.openModelCalls.set(span2.key, atMs);
+      if ((record15.openModelCalls.get(call) ?? -Infinity) >= atMs || (record15.endedModelCalls.get(call) ?? -Infinity) >= atMs || this.lifecycleEndAfter(record15, atMs) !== void 0) return false;
+      record15.openModelCalls.set(call, atMs);
       return true;
     }
-    return record15.openModelCalls.delete(span2.key);
+    return this.endModelCall(record15, call, atMs);
+  }
+  endModelCall(record15, call, atMs) {
+    const started = record15.openModelCalls.get(call);
+    if (started !== void 0 && started > atMs || (record15.endedModelCalls.get(call) ?? -Infinity) >= atMs) return false;
+    record15.endedModelCalls.delete(call);
+    record15.endedModelCalls.set(call, atMs);
+    if (record15.endedModelCalls.size > 2 * MAX_RUNS_PER_IDENTITY) {
+      record15.endedModelCalls.delete(record15.endedModelCalls.keys().next().value);
+    }
+    return record15.openModelCalls.delete(call);
   }
   /** The first retire, respawn, reset or delete of the agent after `startMs`. */
   lifecycleEndAfter(record15, startMs) {
     return record15.lifecycleEnds.find((endMs) => endMs > startMs);
   }
-  /** Drop the oldest spans past `max`: ended ones first, then the oldest open ones. */
-  trimSpans(spans, max) {
-    const ordered = [...spans.entries()].sort(([, a2], [, b2]) => (a2.endMs ?? a2.startMs ?? 0) - (b2.endMs ?? b2.startMs ?? 0));
-    for (const [key, span2] of ordered) {
-      if (spans.size <= max) return;
-      if (span2.endMs === void 0 && span2.startMs !== void 0) continue;
-      spans.delete(key);
+  /** Each edge can exceed the limit by one. Select one victim in a
+   * single pass, preferring closed work to an older, still-live span. */
+  oldestSpan(spans) {
+    let ended;
+    let open;
+    for (const span2 of spans.values()) {
+      if (span2.endMs !== void 0) {
+        if (!ended || span2.endMs < ended.endMs) ended = span2;
+      } else if (!open || span2.startMs < open.startMs) {
+        open = span2;
+      }
     }
-    for (const [key] of ordered) {
-      if (spans.size <= max) return;
-      spans.delete(key);
+    return ended ?? open;
+  }
+  dropRun(record15, run) {
+    record15.runs.delete(run.key);
+    if (run.interactionId && record15.runByInteraction.get(run.interactionId) === run.key) {
+      record15.runByInteraction.delete(run.interactionId);
+      record15.openModelCalls.delete(run.interactionId);
     }
+    if (run.runId) record15.openModelCalls.delete(run.runId);
   }
   /** The ends of messages this frame shows: a send call, a send's receipt
    * (which ties the call to its envelope id, or says the send was refused),
@@ -75091,8 +75131,17 @@ var Ledger = class {
     const oldestMinute = minuteOf(nowMs - LEDGER_WINDOW_MS);
     for (const [identity, record15] of this.identityRecords) {
       for (const minute of record15.buckets.keys()) if (minute < oldestMinute) record15.buckets.delete(minute);
-      for (const [key, run] of record15.runs) {
-        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record15.runs.delete(key);
+      for (const run of record15.runs.values()) {
+        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropRun(record15, run);
+      }
+      for (const [interaction, key] of record15.runByInteraction) {
+        if (!record15.runs.has(key)) record15.runByInteraction.delete(interaction);
+      }
+      for (const [key, startMs] of record15.openModelCalls) {
+        if (startMs < nowMs - LEDGER_WINDOW_MS) record15.openModelCalls.delete(key);
+      }
+      for (const [key, endMs] of record15.endedModelCalls) {
+        if (endMs < nowMs - LEDGER_WINDOW_MS) record15.endedModelCalls.delete(key);
       }
       for (const [key, tool] of record15.tools) {
         if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record15.tools.delete(key);
@@ -112994,7 +113043,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1d3342adbdde".trim() : "";
+  const named = true ? "073989cd69e3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

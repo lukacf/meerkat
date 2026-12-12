@@ -155,6 +155,8 @@ interface IdentityRecord {
   runByInteraction: Map<string, string>;
   tools: Map<string, LedgerToolSpan>;
   openModelCalls: Map<string, number>;
+  /** Latest model completion per run, including ends received before starts. */
+  endedModelCalls: Map<string, number>;
   /** When the agent was retired, respawned, reset or deleted, oldest first. */
   lifecycleEnds: number[];
 }
@@ -479,7 +481,10 @@ class Ledger implements ActivityLedger {
     let record = this.identityRecords.get(identity);
     if (!record) {
       if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
-      record = { buckets: new Map(), lastMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(), openModelCalls: new Map(), lifecycleEnds: [] };
+      record = {
+        buckets: new Map(), lastMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(),
+        openModelCalls: new Map(), endedModelCalls: new Map(), lifecycleEnds: [],
+      };
       this.identityRecords.set(identity, record);
       this.recordsByName = null;
     }
@@ -570,7 +575,7 @@ class Ledger implements ActivityLedger {
   private applySpan(classified: ClassifiedFrame, identity: string, atMs: number, event: string): boolean {
     if (!identity) return false;
     if (LIFECYCLE_ENDS.has(event)) {
-      // A retire, respawn, reset or delete ends the runs and model calls that
+      // A retire, respawn, reset or delete ends the runs, tools and calls that
       // started before it and are still open. What started after it belongs
       // to what came next: history can land after live frames, so an old
       // lifecycle change never ends a live run.
@@ -586,6 +591,12 @@ class Ledger implements ActivityLedger {
         if (run.endMs !== undefined || run.startMs === undefined || run.startMs >= atMs) continue;
         run.endMs = atMs;
         run.outcome = "cancelled";
+        changed = true;
+      }
+      for (const tool of record.tools.values()) {
+        if (tool.endMs !== undefined || tool.startMs === undefined || tool.startMs >= atMs) continue;
+        tool.endMs = atMs;
+        tool.outcome = "cancelled";
         changed = true;
       }
       for (const [key, startMs] of record.openModelCalls) {
@@ -605,7 +616,6 @@ class Ledger implements ActivityLedger {
       if (!run) {
         run = { key, identity, toolCalls: 0 };
         record.runs.set(key, run);
-        if (record.runs.size > MAX_RUNS_PER_IDENTITY) this.trimSpans(record.runs, MAX_RUNS_PER_IDENTITY);
       }
       if (span.runId) run.runId = span.runId;
       if (span.interactionId) {
@@ -626,8 +636,12 @@ class Ledger implements ActivityLedger {
         if (run.endMs === atMs && run.outcome === outcome) return false;
         run.endMs = atMs;
         run.outcome = outcome;
-        record.openModelCalls.delete(`turn:${identity}:${span.runId ?? ""}`);
+        this.endModelCall(record, run.runId ?? run.interactionId ?? "", atMs);
+        if (run.runId && run.interactionId) this.endModelCall(record, run.interactionId, atMs);
       }
+      // A new span has no timestamp until the edge above is applied.
+      // Evicting earlier would always discard the new run as the oldest.
+      if (record.runs.size > MAX_RUNS_PER_IDENTITY) this.dropRun(record, this.oldestSpan(record.runs));
       return true;
     }
     if (span.kind === "tool") {
@@ -635,11 +649,15 @@ class Ledger implements ActivityLedger {
       if (!tool) {
         tool = { key: span.key, identity };
         record.tools.set(span.key, tool);
-        if (record.tools.size > MAX_TOOLS_PER_IDENTITY) this.trimSpans(record.tools, MAX_TOOLS_PER_IDENTITY);
       }
       const before = `${tool.startMs}:${tool.endMs}:${tool.outcome}:${tool.durationMs}`;
       if (span.edge === "start") {
         tool.startMs = tool.startMs === undefined ? atMs : Math.min(tool.startMs, atMs);
+        const ended = tool.endMs === undefined ? this.lifecycleEndAfter(record, tool.startMs) : undefined;
+        if (ended !== undefined) {
+          tool.endMs = ended;
+          tool.outcome = "cancelled";
+        }
       } else {
         tool.endMs = atMs;
         tool.outcome = span.outcome;
@@ -648,16 +666,32 @@ class Ledger implements ActivityLedger {
           tool.startMs ??= atMs - classified.durationMs;
         }
       }
+      if (record.tools.size > MAX_TOOLS_PER_IDENTITY) record.tools.delete(this.oldestSpan(record.tools).key);
       return before !== `${tool.startMs}:${tool.endMs}:${tool.outcome}:${tool.durationMs}`;
     }
-    // A model call: open until its end, or a lifecycle change after its start.
+    // A late history frame can precede a completed call, a later turn
+    // of the same run or a reset. Keep the newest live call in each run.
+    const call = span.runId ?? "";
     if (span.edge === "start") {
-      if (record.openModelCalls.get(span.key) === atMs) return false;
-      if (this.lifecycleEndAfter(record, atMs) !== undefined) return false;
-      record.openModelCalls.set(span.key, atMs);
+      if ((record.openModelCalls.get(call) ?? -Infinity) >= atMs
+        || (record.endedModelCalls.get(call) ?? -Infinity) >= atMs
+        || this.lifecycleEndAfter(record, atMs) !== undefined) return false;
+      record.openModelCalls.set(call, atMs);
       return true;
     }
-    return record.openModelCalls.delete(span.key);
+    return this.endModelCall(record, call, atMs);
+  }
+
+  private endModelCall(record: IdentityRecord, call: string, atMs: number): boolean {
+    const started = record.openModelCalls.get(call);
+    if ((started !== undefined && started > atMs) || (record.endedModelCalls.get(call) ?? -Infinity) >= atMs) return false;
+    record.endedModelCalls.delete(call);
+    record.endedModelCalls.set(call, atMs);
+    // A run can be named by both its run ID and its interaction ID.
+    if (record.endedModelCalls.size > 2 * MAX_RUNS_PER_IDENTITY) {
+      record.endedModelCalls.delete(record.endedModelCalls.keys().next().value!);
+    }
+    return record.openModelCalls.delete(call);
   }
 
   /** The first retire, respawn, reset or delete of the agent after `startMs`. */
@@ -665,18 +699,28 @@ class Ledger implements ActivityLedger {
     return record.lifecycleEnds.find((endMs) => endMs > startMs);
   }
 
-  /** Drop the oldest spans past `max`: ended ones first, then the oldest open ones. */
-  private trimSpans<T extends { startMs?: number; endMs?: number }>(spans: Map<string, T>, max: number): void {
-    const ordered = [...spans.entries()].sort(([, a], [, b]) => (a.endMs ?? a.startMs ?? 0) - (b.endMs ?? b.startMs ?? 0));
-    for (const [key, span] of ordered) {
-      if (spans.size <= max) return;
-      if (span.endMs === undefined && span.startMs !== undefined) continue;
-      spans.delete(key);
+  /** Each edge can exceed the limit by one. Select one victim in a
+   * single pass, preferring closed work to an older, still-live span. */
+  private oldestSpan<T extends LedgerRunSpan | LedgerToolSpan>(spans: Map<string, T>): T {
+    let ended: T | undefined;
+    let open: T | undefined;
+    for (const span of spans.values()) {
+      if (span.endMs !== undefined) {
+        if (!ended || span.endMs < ended.endMs!) ended = span;
+      } else if (!open || span.startMs! < open.startMs!) {
+        open = span;
+      }
     }
-    for (const [key] of ordered) {
-      if (spans.size <= max) return;
-      spans.delete(key);
+    return ended ?? open!;
+  }
+
+  private dropRun(record: IdentityRecord, run: LedgerRunSpan): void {
+    record.runs.delete(run.key);
+    if (run.interactionId && record.runByInteraction.get(run.interactionId) === run.key) {
+      record.runByInteraction.delete(run.interactionId);
+      record.openModelCalls.delete(run.interactionId);
     }
+    if (run.runId) record.openModelCalls.delete(run.runId);
   }
 
   /** The ends of messages this frame shows: a send call, a send's receipt
@@ -902,8 +946,17 @@ class Ledger implements ActivityLedger {
     const oldestMinute = minuteOf(nowMs - LEDGER_WINDOW_MS);
     for (const [identity, record] of this.identityRecords) {
       for (const minute of record.buckets.keys()) if (minute < oldestMinute) record.buckets.delete(minute);
-      for (const [key, run] of record.runs) {
-        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record.runs.delete(key);
+      for (const run of record.runs.values()) {
+        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) this.dropRun(record, run);
+      }
+      for (const [interaction, key] of record.runByInteraction) {
+        if (!record.runs.has(key)) record.runByInteraction.delete(interaction);
+      }
+      for (const [key, startMs] of record.openModelCalls) {
+        if (startMs < nowMs - LEDGER_WINDOW_MS) record.openModelCalls.delete(key);
+      }
+      for (const [key, endMs] of record.endedModelCalls) {
+        if (endMs < nowMs - LEDGER_WINDOW_MS) record.endedModelCalls.delete(key);
       }
       for (const [key, tool] of record.tools) {
         if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record.tools.delete(key);

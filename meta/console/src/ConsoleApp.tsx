@@ -270,6 +270,8 @@ import {
   memoryNotSetUp,
   memoryScopeParam,
   memorySectionOutcome,
+  quarantinedCount,
+  visibleOverviewScopes,
   teamName,
   type MemoryRecordDetail,
 } from "./panels/MemoryPanel";
@@ -409,6 +411,7 @@ type MemoryPanelData = {
   records: MemoryPanelRecord[];
   realms: string[];
   quarantineRecords: MemoryPanelRecord[];
+  quarantineDenied: boolean;
   pendingPromotions: MemoryPendingPromotion[];
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
@@ -1000,6 +1003,7 @@ function emptyMemoryPanelData(): MemoryPanelData {
     records: [],
     realms: [],
     quarantineRecords: [],
+    quarantineDenied: false,
     pendingPromotions: [],
     dreams: [],
     detail: null,
@@ -4928,6 +4932,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
 
       let quarantineRecords: MemoryPanelRecord[] = [];
+      let quarantineDenied = false;
       let pendingPromotions: MemoryPendingPromotion[] = [];
       // The removal of a shared record, the purge of a retired record's
       // content and the quarantine decision are offered only where the
@@ -4959,10 +4964,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           quarantineRecords = quarantineResult?.records || [];
           pendingPromotions = quarantineResult?.pending_promotions || [];
         } catch (err) {
-          // Access denied to the quarantine queue (a -32030, or the method
-          // intersected away for this principal) leaves it empty rather than
-          // failing the whole panel, as the other sections do.
+          // A denied queue cannot be reported as empty, even when the
+          // experience advertised the reviewer grant before this read.
           if (memorySectionOutcome(err) !== "denied") throw err;
+          quarantineDenied = true;
+          canDecideQuarantine = false;
         }
       }
 
@@ -5042,6 +5048,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         records,
         realms,
         quarantineRecords,
+        quarantineDenied,
         pendingPromotions,
         dreams,
         nextCursor,
@@ -7507,6 +7514,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const sidebarActiveControl = normalizeNavKind(dock.focusedTarget?.kind);
   // What WorkGraph and Memory count for their nav entries, once their data
   // has loaded (no count before: no zero, no spinner).
+  const canReviewMemory = experience?.memory?.can_review_quarantine === true && !memoryData.quarantineDenied;
   const sidebarNavAttention = React.useMemo(() => {
     const attention: Partial<Record<NavKind, SidebarNavAttention>> = {};
     if (!workGraphData.unavailable && !workGraphData.denied) {
@@ -7515,14 +7523,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         attention.workgraph = { count: blocked, tone: "warn", description: `${blocked} blocked work ${blocked === 1 ? "item" : "items"}` };
       }
     }
-    if (memoryData.loaded && !memoryData.unavailable) {
-      const review = memoryData.quarantineRecords.length + memoryData.pendingPromotions.length;
+    if (canReviewMemory && memoryData.loaded && !memoryData.unavailable) {
+      const scopes = memoryData.overview && !memoryData.recordsDenied
+        ? visibleOverviewScopes(memoryData.overview.scopes || [], memoryData) : null;
+      const review = quarantinedCount(memoryData.quarantineRecords.length, scopes) + memoryData.pendingPromotions.length;
       if (review > 0) {
         attention.memory = { count: review, tone: "warn", description: `${review} memory ${review === 1 ? "record waits" : "records wait"} for review` };
       }
     }
     return attention;
-  }, [memoryData, workGraphData]);
+  }, [memoryData, workGraphData, canReviewMemory]);
   // The rail's presets: the console config's, else the experience's
   // activity feed presets (spec B6), else the rail's own.
   const activityFeedPresets = experience?.activity_feed?.filter_presets;
@@ -8425,7 +8435,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           dreams={memoryData.dreams}
           detail={memoryData.detail}
           detailLoading={memoryData.detailLoading}
-          canReviewQuarantine={experience?.memory?.can_review_quarantine === true}
+          canReviewQuarantine={canReviewMemory}
           unavailable={memoryData.unavailable}
           error={memoryData.error}
           loaded={memoryData.loaded}
@@ -8464,7 +8474,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onQueryRecords={queryMemoryRecords}
           onLoadEvidence={loadMemoryEvidence}
           onDecideQuarantine={
-            memoryData.canDecideQuarantine &&
+            canReviewMemory && memoryData.canDecideQuarantine &&
             approvalsDecidable === true &&
             !frontendReadOnly &&
             experience?.console_policy?.read_only !== true

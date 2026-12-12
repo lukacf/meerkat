@@ -19,6 +19,7 @@ const NOW = Date.now();
 interface MemoryExperience {
   available?: boolean;
   can_read?: boolean;
+  can_review_quarantine?: boolean;
 }
 
 type Reply = (command: string, params: Record<string, unknown> | undefined) => unknown;
@@ -139,6 +140,65 @@ describe("Memory in the console", () => {
       await waitFor(() => expect((view.getByTestId("memory-panel").textContent ?? "").includes("Records: no access.")).toBe(true));
       expect(view.queryByTestId("memory-not-set-up")).toBeNull();
       expect(view.queryByTestId("memory-unavailable")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("uses visible store totals throughout the review path and opens the complete filtered listing", async () => {
+    const queries: Array<Record<string, unknown> | undefined> = [];
+    const quarantine = Array.from({ length: 50 }, (_, i) => ({
+      ...record(`mem-${i}`, `Delivery ${i}`), status: { status: "quarantined" },
+    }));
+    const { transport } = scripted({ available: true, can_read: true, can_review_quarantine: true }, (command, params) => {
+      if (command === "listMemoryRecords") {
+        if (params?.scope === "operator") throw refused();
+        queries.push(params);
+        return { records: quarantine, realms: ["ops"] };
+      }
+      if (command === "listMemoryQuarantine") return { records: quarantine };
+      if (command === "getMemoryOverview") return { scopes: [
+        { realm: "ops", scope_kind: "identity", scope_key: AGENT, quarantined: 520 },
+        { realm: "ops", scope_kind: "operator", scope_key: "hidden", quarantined: 39 },
+      ] };
+      return {};
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      await waitFor(() => expect(view.getByTestId("memory-glance:review").textContent).toContain("520 quarantined"));
+      expect(view.getByTestId("nav:memory").textContent).toContain("520");
+      expect(view.getByTestId("memory-tab:pipeline").textContent).toContain("520");
+      fireEvent.click(view.getByTestId("memory-glance:review"));
+      expect(view.getByTestId("memory-quarantine-coverage").textContent).toContain("50 recent records of 520");
+      expect(view.queryByTestId("memory-quarantine-record:mem-49")).toBeNull();
+      fireEvent.change(view.getByTestId("memory-quarantine-search"), { target: { value: "Delivery 49" } });
+      expect(view.queryByTestId("memory-quarantine-record:mem-49")).not.toBeNull();
+      await act(async () => { fireEvent.click(view.getByTestId("memory-browse-quarantine")); });
+      expect(queries.at(-1)?.status).toBe("quarantined");
+      expect(view.getByTestId("memory-tab:records").getAttribute("aria-selected")).toBe("true");
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("keeps a denied review queue out of the badge even if the overview answered", async () => {
+    const { transport } = scripted({ available: true, can_read: true, can_review_quarantine: true }, command => {
+      if (command === "listMemoryQuarantine") throw refused();
+      if (command === "getMemoryOverview") return {
+        scopes: [{ realm: "ops", scope_kind: "identity", scope_key: AGENT, quarantined: 23 }],
+      };
+      return {};
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      await view.findByTestId(`memory-holdings-scope:identity:ops:${AGENT}`);
+      expect(view.getByTestId("nav:memory").textContent).not.toContain("23");
+      expect(view.getByTestId("memory-glance:review").textContent).toContain("No access");
+      fireEvent.click(view.getByTestId("memory-tab:pipeline"));
+      expect(view.queryByTestId("memory-pipeline-no-grant")).not.toBeNull();
+      expect(view.queryByText("Nothing is quarantined.")).toBeNull();
     } finally {
       view.unmount();
     }

@@ -5,12 +5,15 @@
 import React from "react";
 
 import type { MemoryPanelRecord, MemoryRecordKind } from "../../types";
+import { useRecordPages } from "../record-pages";
 import {
   AgentName,
   Chip,
+  EmptyState,
   EntityRow,
   KitGlyph,
   RelativeTime,
+  RowList,
   Sparkline,
   StatusPill,
   TechnicalId,
@@ -78,6 +81,26 @@ export function FluidSparkline({
 export function useNameOf(): NameOf {
   const directory = useAgentDirectory();
   return React.useCallback((key: string) => agentDisplayName(key, directory), [directory]);
+}
+
+/** Page each list locally. Searching the queue should leave the proposal
+ * list above it and the audit trail below it exactly as they were. */
+export function MemoryRows<T>({ items, label, testId, describe, children }: {
+  items: readonly T[];
+  label: string;
+  testId: string;
+  describe: (item: T) => string;
+  children: (item: T, index: number) => React.ReactNode;
+}) {
+  const pages = useRecordPages(items, describe, { size: 12, label, testId });
+  return (
+    <div className="record-pages" ref={pages.section}>
+      {pages.filters}
+      {!pages.visible.length
+        ? <EmptyState inline title={`No matching ${label}.`} />
+        : <RowList>{pages.visible.map(children)}</RowList>}
+    </div>
+  );
 }
 
 /// Parts of a meta line joined with the middle dot, skipping empty ones.

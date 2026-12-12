@@ -1102,6 +1102,12 @@ export function filterForOverviewScope(scope: MemoryScopeOverview): MemoryRecord
   return {};
 }
 
+/** The quarantine method returns a limited page. Match the visible
+ * overview when available, while allowing a newer queue to be ahead of it. */
+export function quarantinedCount(loaded: number, scopes: readonly MemoryScopeOverview[] | null): number {
+  return Math.max(loaded, scopes?.reduce((sum, scope) => sum + (scope.quarantined ?? 0), 0) ?? 0);
+}
+
 /// Drop overview rows for scope kinds whose one-row probe was denied: a
 /// denied scope renders the access-denied-tone row, never its counts (the
 /// listing row-filters them; the aggregate must not leak what the rows hide).

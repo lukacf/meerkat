@@ -73,6 +73,7 @@ import {
   sortOverviewScopes,
   visibleForScopeKinds,
   visibleOverviewScopes,
+  quarantinedCount,
   type LatticeWalkResult,
   type MemoryPagedState,
   type MemoryRecordDetail,
@@ -266,6 +267,26 @@ export function MemoryPanel({
   const pendingPromotions = visibleForScopeKinds(allPendingPromotions, deniedKinds);
   const [tab, setTab] = React.useState<MemoryTab>("holdings");
   const tabIds = React.useId();
+  // The review shortcut should take a person straight to the first
+  // actionable queue, even with many pages of proposals above it.
+  const reviewRef = React.useRef<HTMLElement>(null);
+  const reviewRequested = React.useRef(false);
+  function revealReview(): void {
+    reviewRequested.current = false;
+    const queue = reviewRef.current;
+    queue?.focus({ preventScroll: true });
+    queue?.scrollIntoView?.({ block: "start" });
+  }
+  React.useLayoutEffect(() => {
+    if (tab === "pipeline" && reviewRequested.current) revealReview();
+  }, [tab]);
+  function openReview(): void {
+    if (tab === "pipeline") revealReview();
+    else {
+      reviewRequested.current = true;
+      setTab("pipeline");
+    }
+  }
   const [density, setDensity] = usePanelDensity("memory");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("memory");
   // The outcome of the last quarantine decision, shown on the Biography it
@@ -458,6 +479,9 @@ export function MemoryPanel({
     [overviewScopes, records],
   );
   const multiRealm = realms.length > 1;
+  const quarantined = React.useMemo(() => canReviewQuarantine
+    ? quarantinedCount(quarantineRecords.length, recordsDenied ? null : overviewScopes)
+    : 0, [canReviewQuarantine, quarantineRecords.length, recordsDenied, overviewScopes]);
 
   function applyFilter(next: MemoryRecordsFilter): void {
     setFilter(next);
@@ -497,7 +521,9 @@ export function MemoryPanel({
   if (unavailable) return <MemoryNotSetUp runtimeControl={runtimeControl} />;
 
   const listView = buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode });
-  const quarantineCount = quarantineRecords.length + pendingPromotions.length;
+  const quarantineCount = canReviewQuarantine ? quarantined + pendingPromotions.length : 0;
+  const browseQuarantine = canReviewQuarantine && onQueryRecords && !recordsDenied
+    ? () => openRecordsFiltered({ status: "quarantined" }) : undefined;
   const tabs: Array<PanelTab<MemoryTab>> = MEMORY_TABS.map((candidate) => ({
     id: candidate,
     label: memoryTabLabel(candidate),
@@ -518,7 +544,7 @@ export function MemoryPanel({
     multiRealm,
     realmCount: realms.length,
     canReviewQuarantine,
-    quarantined: quarantineRecords.length,
+    quarantined,
     waiting: pendingPromotions.length,
     injections,
     injectionsDenied,
@@ -558,7 +584,7 @@ export function MemoryPanel({
           dreamsDenied={dreamsDenied}
           dreamsWithheld={dreamsWithheld}
           canReviewQuarantine={canReviewQuarantine}
-          quarantineRecords={quarantineRecords}
+          quarantined={quarantined}
           pendingPromotions={pendingPromotions}
           proposals={proposals}
           proposalsDenied={proposalsDenied}
@@ -606,7 +632,7 @@ export function MemoryPanel({
         label: "Quarantine",
         split: true,
         stages: [
-          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantineRecords.length) },
+          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantined), onOpen: browseQuarantine },
           { key: "released", mark: "released", label: "Released", value: recordsDenied ? "no access" : released },
           { key: "discarded", mark: "discarded", label: "Discarded", value: recordsDenied ? "no access" : totals.tombstoned },
         ],
@@ -676,6 +702,9 @@ export function MemoryPanel({
           proposalsDenied={proposalsDenied}
           pendingPromotions={pendingPromotions}
           quarantineRecords={quarantineRecords}
+          quarantined={quarantined}
+          onBrowseQuarantine={browseQuarantine}
+          reviewRef={reviewRef}
           canReviewQuarantine={canReviewQuarantine}
           canDecideQuarantine={Boolean(onDecideQuarantine)}
           auditVerdicts={dedupedVerdicts}
@@ -750,7 +779,7 @@ export function MemoryPanel({
       <MemoryGlance
         inputs={glanceInputs}
         onOpenRecords={() => setTab("records")}
-        onOpenReview={() => setTab("pipeline")}
+        onOpenReview={openReview}
         onOpenGiven={() => setTab("knowledge")}
         onOpenChecks={() => setTab("holdings")}
       />

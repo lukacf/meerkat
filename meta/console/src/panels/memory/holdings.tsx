@@ -27,7 +27,6 @@ import {
   MiniBar,
   Notice,
   RelativeTime,
-  RowList,
   SectionHeader,
   StatTile,
   StatusMark,
@@ -52,7 +51,7 @@ import {
   type ScopeOverviewRow,
   type VerdictTile,
 } from "./model";
-import { MetaLine, RecordLink, useMeasuredWidth, useNameOf } from "./parts";
+import { MemoryRows, MetaLine, RecordLink, useMeasuredWidth, useNameOf } from "./parts";
 import { DAY_MS, landscapeLanes, landscapeWindow, type LandscapeLane } from "./viz-model";
 import {
   formatSize,
@@ -564,7 +563,7 @@ export function InProgress({
   dreamsDenied,
   dreamsWithheld,
   canReviewQuarantine,
-  quarantineRecords,
+  quarantined,
   pendingPromotions,
   proposals,
   proposalsDenied,
@@ -575,7 +574,7 @@ export function InProgress({
   dreamsDenied: boolean;
   dreamsWithheld?: boolean;
   canReviewQuarantine: boolean;
-  quarantineRecords: MemoryPanelRecord[];
+  quarantined: number;
   pendingPromotions: MemoryPendingPromotion[];
   proposals: MemoryProposalEntry[];
   proposalsDenied: boolean;
@@ -585,7 +584,7 @@ export function InProgress({
   const tainted = proposals.filter((proposal) => proposal.tainted).length;
   const lastDream = dreams[0];
   const lastDreamAt = lastDream ? lastDream.last_op_at_ms || lastDream.first_op_at_ms : undefined;
-  const waiting = quarantineRecords.length + pendingPromotions.length;
+  const waiting = quarantined + pendingPromotions.length;
   return (
     <section className="memory-block" aria-labelledby="memory-progress-head">
       <SectionHeader id="memory-progress-head" label="In progress" />
@@ -618,7 +617,7 @@ export function InProgress({
           <span className="memory-progress__label">Quarantine</span>
           {canReviewQuarantine ? (
             <span className="memory-progress__value memory-progress__value--action">
-              <span>{`${plural(quarantineRecords.length, "record")}, ${pendingPromotions.length} waiting for approval`}</span>
+              <span>{`${plural(quarantined, "record")}, ${pendingPromotions.length} waiting for approval`}</span>
               <Button size="sm" onClick={onOpenPipeline}>
                 Open pipeline
               </Button>
@@ -679,7 +678,6 @@ export function Harvests({ harvests, denied }: { harvests: MemoryHarvestEntry[];
   const nameOf = useNameOf();
   const describe = React.useCallback((item: MemoryHarvestEntry) =>
     [nameOf(item.identity), item.identity, humanizeEnum(item.cause ?? "")].join(" "), [nameOf]);
-  const pages = useRecordPages(harvests, describe, { size: 12, label: "retired agents", testId: "memory-retired-search" });
   return (
     <section className="memory-block" data-testid="memory-harvests" aria-labelledby="memory-harvests-head">
       <SectionHeader
@@ -692,16 +690,11 @@ export function Harvests({ harvests, denied }: { harvests: MemoryHarvestEntry[];
       ) : harvests.length === 0 ? (
         <EmptyState inline title="No retired agent is waiting." />
       ) : (
-        <div className="record-pages" ref={pages.section}>
-          {pages.filters}
-          {!pages.visible.length ? <EmptyState inline title="No retired agents match." /> : (
-            <RowList>
-              {pages.visible.map((harvest, index) => (
-                <HarvestRow key={`${harvest.realm}:${harvest.identity}:${index}`} harvest={harvest} />
-              ))}
-            </RowList>
+        <MemoryRows items={harvests} describe={describe} label="retired agents" testId="memory-retired-search">
+          {(harvest, index) => (
+            <HarvestRow key={`${harvest.realm}:${harvest.identity}:${index}`} harvest={harvest} />
           )}
-        </div>
+        </MemoryRows>
       )}
     </section>
   );

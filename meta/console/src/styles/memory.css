@@ -1074,15 +1074,17 @@
   color: var(--_cc-foreground-meta);
 }
 .memory-flow__lane-stages {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(30px, 5cqi, 60px) minmax(0, 1.15fr) clamp(30px, 5cqi, 60px) minmax(0, 1fr);
+  align-items: start;
   gap: 0;
   min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.memory-flow__stage { position: relative; display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 0 1 auto; }
+:where(.memory-flow__lane[data-lane="team"]) .memory-flow__lane-stages { grid-template-columns: minmax(0, 1fr) clamp(30px, 5cqi, 60px) minmax(0, 1.5fr); }
+.memory-flow__stage { position: relative; display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
 .memory-flow__mark { flex: none; width: 12px; height: 12px; margin-top: 3px; box-sizing: border-box; }
 .memory-flow__mark[data-mark="proposed"],
 .memory-flow__square[data-mark="proposed"] { border: 1.3px solid var(--_cc-viz-mid); border-radius: 2px; background: var(--_cc-surface-card); }
@@ -1112,7 +1114,7 @@
 .memory-flow__square[data-mark="team"] { border-radius: 2px; background: var(--_cc-viz-ink); box-shadow: inset 0 0 0 2px var(--_cc-surface-raised), 0 0 0 1px var(--_cc-viz-ink); }
 .memory-flow__hit {
   display: grid;
-  grid-template-columns: auto auto;
+  grid-template-columns: minmax(0, auto) auto;
   grid-template-areas: "label count" "squares squares" "note note";
   align-items: baseline;
   column-gap: 8px;
@@ -1129,7 +1131,7 @@
 button.memory-flow__hit { cursor: pointer; }
 button.memory-flow__hit:hover .memory-flow__label { text-decoration: underline; text-underline-offset: 2px; }
 button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 3px; border-radius: var(--_cc-radius-xs); }
-.memory-flow__label { grid-area: label; font-size: 12.5px; font-weight: 600; color: var(--_cc-foreground); white-space: nowrap; }
+.memory-flow__label { grid-area: label; font-size: 12.5px; font-weight: 600; color: var(--_cc-foreground); overflow-wrap: anywhere; }
 .memory-flow__count {
   grid-area: count;
   font-size: 15px;
@@ -1140,9 +1142,9 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
 .memory-flow__squares { grid-area: squares; display: inline-flex; align-items: center; gap: 2px; min-height: 8px; }
 .memory-flow__square { display: inline-block; flex: none; width: 7px; height: 7px; box-sizing: border-box; }
 .memory-flow__more { margin-left: 3px; font-family: var(--_cc-font-mono); font-size: var(--_cc-fs-tick); color: var(--_cc-foreground-meta); }
-.memory-flow__note { grid-area: note; font-size: var(--_cc-panel-fs-meta); color: var(--_cc-foreground-meta); white-space: nowrap; }
+.memory-flow__note { grid-area: note; font-size: var(--_cc-panel-fs-meta); color: var(--_cc-foreground-meta); overflow-wrap: anywhere; }
 .memory-flow__stage.is-attention .memory-flow__label { color: var(--_cc-warning-ink); }
-.memory-flow__link { flex: 1 1 28px; min-width: 20px; max-width: 120px; padding: 0 12px; align-self: flex-start; margin-top: 8px; }
+.memory-flow__link { padding: 0 8px; align-self: flex-start; margin-top: 8px; }
 .memory-flow__arrow {
   position: relative;
   display: block;
@@ -1164,12 +1166,34 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
 .memory-flow__or {
   align-self: flex-start;
   margin-top: 1px;
-  padding: 0 14px;
+  text-align: center;
   font-size: var(--_cc-panel-fs-meta);
   font-style: italic;
   color: var(--_cc-foreground-meta);
 }
+.memory-pipeline > section:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
 .memory-review-row__flags { font-size: 11px; color: var(--_cc-foreground-meta); }
+
+/* Keep each connector between its stages, even when the drawer leaves
+   less than a phone width. Put the number beside the label on a single
+   column and leave the small decorative squares out of this layout. */
+@container memory-main (max-width: 870px) {
+  .memory-flow__hit { grid-template-columns: minmax(0, 1fr); grid-template-areas: "label" "count" "squares" "note"; }
+  .memory-flow__squares { flex-wrap: nowrap; gap: 1.5px; }
+  .memory-flow__count:empty { display: none; }
+}
+@container memory-main (max-width: 479px) {
+  .memory-flow__lane .memory-flow__lane-stages { grid-template-columns: minmax(0, 1fr); }
+  .memory-flow__hit {
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "label count" "note note";
+  }
+  .memory-flow__squares { display: none; }
+  .memory-flow__link { margin: 0; padding: 5px 0 7px; width: 12px; }
+  .memory-flow__arrow { width: 10px; margin: auto; transform: rotate(90deg); }
+  .memory-flow__or { justify-self: start; margin: 0; line-height: 14px; }
+}
 
 /* The decision is the row's one action: always shown. */
 .memory-pending-row .cc-row__actions { opacity: 1; }
@@ -1341,7 +1365,6 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
   .memory-landscape__size .cc-minibar__track { display: none; }
   .memory-progress { grid-template-columns: minmax(0, 1fr); }
   .memory-flow__lane { grid-template-columns: minmax(0, 1fr); row-gap: 6px; padding: 10px 14px; }
-  .memory-flow__lane-stages { flex-wrap: wrap; row-gap: 10px; }
   /* The search takes the row; the chips keep one scrolling line under it. */
   .memory-refine .cc-filterbar__search { flex: 1 1 100%; }
   .memory-refine .cc-filterbar__chips {

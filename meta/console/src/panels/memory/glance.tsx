@@ -44,7 +44,7 @@ export function memorySummaryFacts(inputs: GlanceInputs): SummaryFact[] {
   if (!inputs.loaded) return [{ key: "loading", text: "Loading records", announce: false }];
   if (inputs.recordsDenied) return [{ key: "denied", text: "No access to records", tone: "locked" }];
   const facts: SummaryFact[] = [];
-  const count = inputs.totalsFromStore ? inputs.totals.total : inputs.totals.total;
+  const count = inputs.totals.total;
   facts.push({
     key: "records",
     text: !inputs.totalsFromStore && inputs.morePages ? `${count}+ records` : plural(count, "record"),
@@ -161,7 +161,7 @@ export function MemoryGlance({
               : "Nothing waits for you"
             : "No access to the quarantine queue"
         }
-        title="Open the pipeline"
+        title="Open the review queue"
         onActivate={onOpenReview}
       />
       <FigureTile

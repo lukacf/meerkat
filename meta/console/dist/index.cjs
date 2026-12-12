@@ -81094,6 +81094,9 @@ function filterForOverviewScope(scope) {
   }
   return {};
 }
+function quarantinedCount(loaded2, scopes2) {
+  return Math.max(loaded2, scopes2?.reduce((sum, scope) => sum + (scope.quarantined ?? 0), 0) ?? 0);
+}
 function visibleOverviewScopes(scopes2, denied) {
   return scopes2.filter((scope) => {
     if (scope.scope_kind === "operator" && denied.operatorScopeDenied) return false;
@@ -81835,6 +81838,13 @@ function FluidSparkline({
 function useNameOf() {
   const directory = useAgentDirectory();
   return import_react79.default.useCallback((key) => agentDisplayName(key, directory), [directory]);
+}
+function MemoryRows({ items, label: label2, testId, describe: describe3, children }) {
+  const pages = useRecordPages(items, describe3, { size: 12, label: label2, testId });
+  return /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
+    pages.filters,
+    !pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(EmptyState, { inline: true, title: "No matching ".concat(label2, ".") }) : /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(RowList, { children: pages.visible.map(children) })
+  ] });
 }
 function MetaLine({ parts }) {
   const shown = parts.filter(
@@ -82944,7 +82954,7 @@ function memorySummaryFacts(inputs) {
   if (!inputs.loaded) return [{ key: "loading", text: "Loading records", announce: false }];
   if (inputs.recordsDenied) return [{ key: "denied", text: "No access to records", tone: "locked" }];
   const facts = [];
-  const count3 = inputs.totalsFromStore ? inputs.totals.total : inputs.totals.total;
+  const count3 = inputs.totals.total;
   facts.push({
     key: "records",
     text: !inputs.totalsFromStore && inputs.morePages ? "".concat(count3, "+ records") : plural(count3, "record")
@@ -83032,7 +83042,7 @@ function MemoryGlance({
         loading: !inputs.loaded,
         value: inputs.canReviewQuarantine ? review : "-",
         foot: inputs.canReviewQuarantine ? review > 0 ? "".concat(inputs.quarantined, " quarantined \xB7 ").concat(inputs.waiting, " waiting") : "Nothing waits for you" : "No access to the quarantine queue",
-        title: "Open the pipeline",
+        title: "Open the review queue",
         onActivate: onOpenReview
       }
     ),
@@ -83450,7 +83460,7 @@ function InProgress({
   dreamsDenied,
   dreamsWithheld,
   canReviewQuarantine,
-  quarantineRecords,
+  quarantined,
   pendingPromotions,
   proposals,
   proposalsDenied,
@@ -83460,7 +83470,7 @@ function InProgress({
   const tainted = proposals.filter((proposal) => proposal.tainted).length;
   const lastDream = dreams[0];
   const lastDreamAt = lastDream ? lastDream.last_op_at_ms || lastDream.first_op_at_ms : void 0;
-  const waiting = quarantineRecords.length + pendingPromotions.length;
+  const waiting = quarantined + pendingPromotions.length;
   return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("section", { className: "memory-block", "aria-labelledby": "memory-progress-head", children: [
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(SectionHeader, { id: "memory-progress-head", label: "In progress" }),
     /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "memory-progress", children: [
@@ -83480,7 +83490,7 @@ function InProgress({
       /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: cx("memory-progress__card", canReviewQuarantine && waiting > 0 && "is-attention"), children: [
         /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-progress__label", children: "Quarantine" }),
         canReviewQuarantine ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("span", { className: "memory-progress__value memory-progress__value--action", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { children: "".concat(plural(quarantineRecords.length, "record"), ", ").concat(pendingPromotions.length, " waiting for approval") }),
+          /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { children: "".concat(plural(quarantined, "record"), ", ").concat(pendingPromotions.length, " waiting for approval") }),
           /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(Button, { size: "sm", onClick: onOpenPipeline, children: "Open pipeline" })
         ] }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "memory-progress__value", title: grantTitle("memory.quarantine.review"), children: needsGrantText("memory.quarantine.review") })
       ] }),
@@ -83519,7 +83529,6 @@ function HarvestRow({ harvest }) {
 function Harvests({ harvests, denied }) {
   const nameOf = useNameOf();
   const describe3 = import_react84.default.useCallback((item) => [nameOf(item.identity), item.identity, humanizeEnum(item.cause ?? "")].join(" "), [nameOf]);
-  const pages = useRecordPages(harvests, describe3, { size: 12, label: "retired agents", testId: "memory-retired-search" });
   return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("section", { className: "memory-block", "data-testid": "memory-harvests", "aria-labelledby": "memory-harvests-head", children: [
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
       SectionHeader,
@@ -83529,10 +83538,7 @@ function Harvests({ harvests, denied }) {
         count: !denied && harvests.length > 0 ? harvests.length : null
       }
     ),
-    denied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Retired agents: no access." }) : harvests.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agent is waiting." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
-      pages.filters,
-      !pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agents match." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(RowList, { children: pages.visible.map((harvest, index3) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(HarvestRow, { harvest }, "".concat(harvest.realm, ":").concat(harvest.identity, ":").concat(index3))) })
-    ] })
+    denied ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Retired agents: no access." }) : harvests.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(EmptyState, { inline: true, title: "No retired agent is waiting." }) : /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(MemoryRows, { items: harvests, describe: describe3, label: "retired agents", testId: "memory-retired-search", children: (harvest, index3) => /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(HarvestRow, { harvest }, "".concat(harvest.realm, ":").concat(harvest.identity, ":").concat(index3)) })
   ] });
 }
 function holdingsRows(overviewScopes, records) {
@@ -83853,7 +83859,7 @@ function StageSquares({ mark: mark2, count: count3 }) {
   const shown = Math.min(8, Math.max(0, count3));
   return /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("span", { className: "memory-flow__squares", "aria-hidden": "true", children: [
     Array.from({ length: shown }, (_2, index3) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": mark2 }, index3)),
-    count3 > shown ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__more", children: "+".concat(count3 - shown) }) : null
+    count3 > shown ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__more", children: "+" }) : null
   ] });
 }
 function Stage({ stage }) {
@@ -83861,8 +83867,8 @@ function Stage({ stage }) {
   const body = /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__label", children: stage.label }),
     " ",
-    /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__count", children: stage.value === null ? "" : stage.value }),
-    typeof stage.value === "number" && stage.mark !== "dream" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(StageSquares, { mark: stage.mark, count: count3 }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__count", children: stage.value?.toLocaleString() }),
+    count3 > 0 && stage.mark !== "dream" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(StageSquares, { mark: stage.mark, count: count3 }) : null,
     stage.note ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__note", children: stage.note }) : null
   ] });
   return /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("li", { className: cx("memory-flow__stage", count3 > 0 && stage.mark === "quarantined" && "is-attention"), "data-stage": stage.key, "data-mark": stage.mark, children: [
@@ -83899,6 +83905,9 @@ function PipelineTab({
   proposalsDenied,
   pendingPromotions,
   quarantineRecords,
+  quarantined,
+  onBrowseQuarantine,
+  reviewRef,
   canReviewQuarantine,
   canDecideQuarantine,
   auditVerdicts,
@@ -83908,6 +83917,8 @@ function PipelineTab({
   onSelectRecord,
   onOpenGating
 }) {
+  const nameOf = useNameOf();
+  const target = (item) => "".concat(scopeOwnerName(item.scope_kind, item.scope_key, nameOf), " ").concat(item.scope_key);
   return /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("div", { className: "memory-tab memory-pipeline", "data-testid": "memory-pipeline", children: [
     /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(PipelineFlow, { lanes: flow3 }),
     /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Notice, { testId: "memory-quarantine-note", children: canDecideQuarantine ? "Open a quarantined record to release or discard it. Records waiting to move to team memory are decided in Approvals; the memory steward's dream decides the rest." : "Read only. Decisions come from the memory steward's dream, from Approvals, and from reviewers who can review quarantine and write memory." }),
@@ -83920,97 +83931,163 @@ function PipelineTab({
           count: !proposalsDenied && proposals.length > 0 ? proposals.length : null
         }
       ),
-      proposalsDenied ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Proposals: no access." }) : proposals.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "No proposal is waiting for a dream." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RowList, { children: proposals.map((proposal) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-        ListRow,
+      proposalsDenied ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Proposals: no access." }) : proposals.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "No proposal is waiting for a dream." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+        MemoryRows,
         {
-          className: "memory-proposal-row",
-          testId: "memory-proposal:".concat(proposal.proposal_id),
-          lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "proposed", "aria-hidden": "true" }),
-          title: proposal.title || "Untitled proposal",
-          titleAttr: joinMeta(proposal.title, "proposal ".concat(proposal.proposal_id)),
-          subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-            "".concat(kindLabel(proposal.kind), " for "),
-            /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ScopeTarget, { kind: proposal.scope_kind, scopeKey: proposal.scope_key }),
-            /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ProposalAuthor, { value: proposal.author })
-          ] }),
-          meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-            proposal.tainted ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-              Chip,
-              {
-                tone: "warn",
-                testId: "memory-proposal-taint:".concat(proposal.proposal_id),
-                title: "Tainted: proposed in a session that read untrusted input.",
-                children: "Untrusted source"
-              }
-            ) : null,
-            proposal.status && proposal.status !== "pending" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { tone: proposal.status === "held" ? "warn" : "neutral", children: humanizeEnum(proposal.status) }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: proposal.created_at_ms })
-          ] })
-        },
-        "".concat(proposal.realm, ":").concat(proposal.proposal_id)
-      )) })
-    ] }),
-    canReviewQuarantine ? /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("section", { className: "memory-block", "aria-labelledby": "memory-waiting-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-          SectionHeader,
-          {
-            id: "memory-waiting-head",
-            label: "Waiting for approval",
-            count: pendingPromotions.length > 0 ? pendingPromotions.length : null
-          }
-        ),
-        pendingPromotions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "No record is waiting to move." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RowList, { children: pendingPromotions.map((pending) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-          ListRow,
-          {
-            className: "memory-pending-row",
-            testId: "memory-pending:".concat(pending.pending_id),
-            onActivate: () => onSelectRecord(pending.realm, pending.record_id),
-            lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "waiting", "aria-hidden": "true" }),
-            titleAttr: "Promotion ".concat(pending.pending_id),
-            title: recordTitles.get(pending.record_id) ?? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(TechnicalId, { value: pending.record_id, copy: false }),
-            subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-              "To ",
-              /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ScopeTarget, { kind: pending.scope_kind, scopeKey: pending.scope_key })
-            ] }),
-            meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-              pending.status && pending.status !== "pending" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { children: humanizeEnum(pending.status) }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: pending.created_at_ms })
-            ] }),
-            actions: onOpenGating ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Button, { size: "sm", "data-testid": "memory-pipeline-decide:".concat(pending.pending_id), onClick: onOpenGating, children: "Decide in Approvals" }) : void 0,
-            children: pending.rationale ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-row-note", title: pending.rationale, children: pending.rationale }) : null
-          },
-          pending.pending_id
-        )) })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("section", { className: "memory-block", "aria-labelledby": "memory-quarantined-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-          SectionHeader,
-          {
-            id: "memory-quarantined-head",
-            label: "Quarantined",
-            count: quarantineRecords.length > 0 ? quarantineRecords.length : null
-          }
-        ),
-        quarantineRecords.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "Nothing is quarantined." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RowList, { children: quarantineRecords.map((record15) => {
-          const reason = record15.status.status === "quarantined" ? record15.status.reason : void 0;
-          return /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+          items: proposals,
+          label: "proposals",
+          testId: "memory-proposal-search",
+          describe: (proposal) => [
+            proposal.title,
+            target(proposal),
+            kindLabel(proposal.kind),
+            proposal.status,
+            proposal.proposal_id,
+            proposal.tainted ? "untrusted source" : ""
+          ].join(" "),
+          children: (proposal) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
             ListRow,
             {
-              className: "memory-quarantine-row",
-              testId: "memory-quarantine-record:".concat(record15.id),
-              onActivate: () => onSelectRecord(realmOfRecord(record15), record15.id),
-              lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "quarantined", "aria-hidden": "true" }),
-              title: record15.title || "Untitled record",
-              titleAttr: record15.title || void 0,
-              subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RecordFacts, { record: record15, hideStatus: true }),
-              meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: record15.created_at_ms }),
-              children: reason ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-row-note", title: reason, children: reason }) : null
+              className: "memory-proposal-row",
+              testId: "memory-proposal:".concat(proposal.proposal_id),
+              lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "proposed", "aria-hidden": "true" }),
+              title: proposal.title || "Untitled proposal",
+              titleAttr: joinMeta(proposal.title, "proposal ".concat(proposal.proposal_id)),
+              subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+                "".concat(kindLabel(proposal.kind), " for "),
+                /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ScopeTarget, { kind: proposal.scope_kind, scopeKey: proposal.scope_key }),
+                /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ProposalAuthor, { value: proposal.author })
+              ] }),
+              meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+                proposal.tainted ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+                  Chip,
+                  {
+                    tone: "warn",
+                    testId: "memory-proposal-taint:".concat(proposal.proposal_id),
+                    title: "Tainted: proposed in a session that read untrusted input.",
+                    children: "Untrusted source"
+                  }
+                ) : null,
+                proposal.status && proposal.status !== "pending" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { tone: proposal.status === "held" ? "warn" : "neutral", children: humanizeEnum(proposal.status) }) : null,
+                /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: proposal.created_at_ms })
+              ] })
             },
-            record15.id
-          );
-        }) })
-      ] })
+            "".concat(proposal.realm, ":").concat(proposal.proposal_id)
+          )
+        }
+      )
+    ] }),
+    canReviewQuarantine ? /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(
+        "section",
+        {
+          className: "memory-block",
+          "aria-labelledby": "memory-waiting-head",
+          tabIndex: -1,
+          ref: pendingPromotions.length ? reviewRef : void 0,
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+              SectionHeader,
+              {
+                id: "memory-waiting-head",
+                label: "Waiting for approval",
+                count: pendingPromotions.length > 0 ? pendingPromotions.length : null
+              }
+            ),
+            pendingPromotions.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "No record is waiting to move." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+              MemoryRows,
+              {
+                items: pendingPromotions,
+                label: "promotions",
+                testId: "memory-pending-search",
+                describe: (pending) => [
+                  recordTitles.get(pending.record_id),
+                  target(pending),
+                  pending.rationale,
+                  pending.record_id,
+                  pending.pending_id
+                ].join(" "),
+                children: (pending) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+                  ListRow,
+                  {
+                    className: "memory-pending-row",
+                    testId: "memory-pending:".concat(pending.pending_id),
+                    onActivate: () => onSelectRecord(pending.realm, pending.record_id),
+                    lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "waiting", "aria-hidden": "true" }),
+                    titleAttr: "Promotion ".concat(pending.pending_id),
+                    title: recordTitles.get(pending.record_id) ?? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(TechnicalId, { value: pending.record_id, copy: false }),
+                    subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+                      "To ",
+                      /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(ScopeTarget, { kind: pending.scope_kind, scopeKey: pending.scope_key })
+                    ] }),
+                    meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+                      pending.status && pending.status !== "pending" ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { children: humanizeEnum(pending.status) }) : null,
+                      /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: pending.created_at_ms })
+                    ] }),
+                    actions: onOpenGating ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Button, { size: "sm", "data-testid": "memory-pipeline-decide:".concat(pending.pending_id), onClick: onOpenGating, children: "Decide in Approvals" }) : void 0,
+                    children: pending.rationale ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-row-note", title: pending.rationale, children: pending.rationale }) : null
+                  },
+                  "".concat(pending.realm, ":").concat(pending.pending_id)
+                )
+              }
+            )
+          ]
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(
+        "section",
+        {
+          className: "memory-block",
+          "aria-labelledby": "memory-quarantined-head",
+          tabIndex: -1,
+          ref: !pendingPromotions.length ? reviewRef : void 0,
+          children: [
+            /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+              SectionHeader,
+              {
+                id: "memory-quarantined-head",
+                label: "Quarantined",
+                count: quarantined || null,
+                action: onBrowseQuarantine && quarantined > 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Button, { size: "sm", onClick: onBrowseQuarantine, "data-testid": "memory-browse-quarantine", children: "Browse all in Records" }) : null
+              }
+            ),
+            quarantined > quarantineRecords.length ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("p", { className: "memory-caption", "data-testid": "memory-quarantine-coverage", children: quarantineRecords.length ? "Showing ".concat(plural(quarantineRecords.length, "recent record"), " of ").concat(quarantined.toLocaleString(), " quarantined.") : "No quarantined records were returned in the recent page." }) : null,
+            quarantined === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "Nothing is quarantined." }) : quarantineRecords.length ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+              MemoryRows,
+              {
+                items: quarantineRecords,
+                label: "quarantined records",
+                testId: "memory-quarantine-search",
+                describe: (record15) => [
+                  record15.title,
+                  record15.id,
+                  kindLabel(record15.kind),
+                  scopeOwnerName(record15.scope.scope, scopeKeyOf(record15.scope), nameOf),
+                  record15.status.status === "quarantined" ? record15.status.reason : ""
+                ].join(" "),
+                children: (record15) => {
+                  const reason = record15.status.status === "quarantined" ? record15.status.reason : void 0;
+                  return /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+                    ListRow,
+                    {
+                      className: "memory-quarantine-row",
+                      testId: "memory-quarantine-record:".concat(record15.id),
+                      onActivate: () => onSelectRecord(realmOfRecord(record15), record15.id),
+                      lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-flow__square", "data-mark": "quarantined", "aria-hidden": "true" }),
+                      title: record15.title || "Untitled record",
+                      titleAttr: record15.title || void 0,
+                      subtitle: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RecordFacts, { record: record15, hideStatus: true }),
+                      meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RelativeTime, { value: record15.created_at_ms }),
+                      children: reason ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-row-note", title: reason, children: reason }) : null
+                    },
+                    "".concat(realmOfRecord(record15), ":").concat(record15.id)
+                  );
+                }
+              }
+            ) : null
+          ]
+        }
+      )
     ] }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Notice, { tone: "locked", testId: "memory-pipeline-no-grant", children: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { title: grantTitle("memory.quarantine.review"), children: "Quarantine: no access. ".concat(needsGrantText("memory.quarantine.review"), " to see the queue.") }) }),
     /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("section", { className: "memory-block", "data-testid": "memory-review-queue", "aria-labelledby": "memory-review-head", children: [
       /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
@@ -84023,38 +84100,52 @@ function PipelineTab({
       ),
       auditVerdictsDenied ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Review queue: no access." }) : auditVerdicts.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(EmptyState, { inline: true, title: "Nothing is flagged for a closer look." }) : /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("p", { className: "memory-caption", children: "Records a dream flagged for a closer look, once each." }),
-        /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(RowList, { children: auditVerdicts.map(({ verdict, flags }) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-          ListRow,
+        /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+          MemoryRows,
           {
-            className: "memory-review-row",
-            testId: "memory-review:".concat(verdict.run_id, ":").concat(verdict.record_id),
-            lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-review-mark", "data-tone": "warn", "aria-hidden": "true" }),
-            title: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-              RecordLink,
+            items: auditVerdicts,
+            label: "flagged records",
+            testId: "memory-review-search",
+            describe: ({ verdict }) => [
+              recordTitles.get(verdict.record_id),
+              verdict.record_id,
+              verdict.rationale,
+              verdict.verdict && reviewVerdictLabel(verdict.verdict)
+            ].join(" "),
+            children: ({ verdict, flags }) => /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+              ListRow,
               {
-                id: verdict.record_id,
-                realm: verdict.realm,
-                titles: recordTitles,
-                testId: "memory-review-record:".concat(verdict.run_id, ":").concat(verdict.record_id),
-                onOpen: onSelectRecord
-              }
-            ),
-            subtitle: verdict.rationale,
-            meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
-              verdict.verdict ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { tone: "warn", children: reviewVerdictLabel(verdict.verdict) }) : null,
-              flags > 1 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-review-row__flags", children: "flagged ".concat(plural(flags, "time")) }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
-                RelativeTime,
-                {
-                  value: verdict.created_at_ms,
-                  prefix: "Flagged",
-                  title: joinMeta(formatAbsoluteTime(verdict.created_at_ms), "dream run ".concat(verdict.run_id))
-                }
-              )
-            ] })
-          },
-          "".concat(verdict.realm, ":").concat(verdict.run_id, ":").concat(verdict.record_id)
-        )) })
+                className: "memory-review-row",
+                testId: "memory-review:".concat(verdict.run_id, ":").concat(verdict.record_id),
+                lead: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-review-mark", "data-tone": "warn", "aria-hidden": "true" }),
+                title: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+                  RecordLink,
+                  {
+                    id: verdict.record_id,
+                    realm: verdict.realm,
+                    titles: recordTitles,
+                    testId: "memory-review-record:".concat(verdict.run_id, ":").concat(verdict.record_id),
+                    onOpen: onSelectRecord
+                  }
+                ),
+                subtitle: verdict.rationale,
+                meta: /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)(import_jsx_runtime114.Fragment, { children: [
+                  verdict.verdict ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Chip, { tone: "warn", children: reviewVerdictLabel(verdict.verdict) }) : null,
+                  flags > 1 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("span", { className: "memory-review-row__flags", children: "flagged ".concat(plural(flags, "time")) }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
+                    RelativeTime,
+                    {
+                      value: verdict.created_at_ms,
+                      prefix: "Flagged",
+                      title: joinMeta(formatAbsoluteTime(verdict.created_at_ms), "dream run ".concat(verdict.run_id))
+                    }
+                  )
+                ] })
+              },
+              "".concat(verdict.realm, ":").concat(verdict.run_id, ":").concat(verdict.record_id)
+            )
+          }
+        )
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
@@ -84658,6 +84749,24 @@ function MemoryPanel({
   const pendingPromotions = visibleForScopeKinds(allPendingPromotions, deniedKinds);
   const [tab2, setTab] = import_react91.default.useState("holdings");
   const tabIds = import_react91.default.useId();
+  const reviewRef = import_react91.default.useRef(null);
+  const reviewRequested = import_react91.default.useRef(false);
+  function revealReview() {
+    reviewRequested.current = false;
+    const queue = reviewRef.current;
+    queue?.focus({ preventScroll: true });
+    queue?.scrollIntoView?.({ block: "start" });
+  }
+  import_react91.default.useLayoutEffect(() => {
+    if (tab2 === "pipeline" && reviewRequested.current) revealReview();
+  }, [tab2]);
+  function openReview() {
+    if (tab2 === "pipeline") revealReview();
+    else {
+      reviewRequested.current = true;
+      setTab("pipeline");
+    }
+  }
   const [density, setDensity] = usePanelDensity("memory");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("memory");
   const [decisionNotice, setDecisionNotice] = import_react91.default.useState(null);
@@ -84795,6 +84904,7 @@ function MemoryPanel({
     [overviewScopes, records]
   );
   const multiRealm = realms.length > 1;
+  const quarantined = import_react91.default.useMemo(() => canReviewQuarantine ? quarantinedCount(quarantineRecords.length, recordsDenied ? null : overviewScopes) : 0, [canReviewQuarantine, quarantineRecords.length, recordsDenied, overviewScopes]);
   function applyFilter(next) {
     setFilter(next);
     if (!onQueryRecords) return;
@@ -84824,7 +84934,8 @@ function MemoryPanel({
   }
   if (unavailable) return /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(MemoryNotSetUp, { runtimeControl });
   const listView = buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode });
-  const quarantineCount = quarantineRecords.length + pendingPromotions.length;
+  const quarantineCount = canReviewQuarantine ? quarantined + pendingPromotions.length : 0;
+  const browseQuarantine = canReviewQuarantine && onQueryRecords && !recordsDenied ? () => openRecordsFiltered({ status: "quarantined" }) : void 0;
   const tabs = MEMORY_TABS.map((candidate) => ({
     id: candidate,
     label: memoryTabLabel(candidate),
@@ -84840,7 +84951,7 @@ function MemoryPanel({
     multiRealm,
     realmCount: realms.length,
     canReviewQuarantine,
-    quarantined: quarantineRecords.length,
+    quarantined,
     waiting: pendingPromotions.length,
     injections,
     injectionsDenied,
@@ -84876,7 +84987,7 @@ function MemoryPanel({
           dreamsDenied,
           dreamsWithheld,
           canReviewQuarantine,
-          quarantineRecords,
+          quarantined,
           pendingPromotions,
           proposals,
           proposalsDenied,
@@ -84915,7 +85026,7 @@ function MemoryPanel({
         label: "Quarantine",
         split: true,
         stages: [
-          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantineRecords.length) },
+          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantined), onOpen: browseQuarantine },
           { key: "released", mark: "released", label: "Released", value: recordsDenied ? "no access" : released },
           { key: "discarded", mark: "discarded", label: "Discarded", value: recordsDenied ? "no access" : totals.tombstoned }
         ]
@@ -84984,6 +85095,9 @@ function MemoryPanel({
         proposalsDenied,
         pendingPromotions,
         quarantineRecords,
+        quarantined,
+        onBrowseQuarantine: browseQuarantine,
+        reviewRef,
         canReviewQuarantine,
         canDecideQuarantine: Boolean(onDecideQuarantine),
         auditVerdicts: dedupedVerdicts,
@@ -85057,7 +85171,7 @@ function MemoryPanel({
       {
         inputs: glanceInputs,
         onOpenRecords: () => setTab("records"),
-        onOpenReview: () => setTab("pipeline"),
+        onOpenReview: openReview,
         onOpenGiven: () => setTab("knowledge"),
         onOpenChecks: () => setTab("holdings")
       }
@@ -109679,7 +109793,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "14c5741d9a6b".trim() : "";
+  const named = true ? "fa315c58598d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -111978,6 +112092,7 @@ function emptyMemoryPanelData() {
     records: [],
     realms: [],
     quarantineRecords: [],
+    quarantineDenied: false,
     pendingPromotions: [],
     dreams: [],
     detail: null,
@@ -114802,6 +114917,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         ]);
       }
       let quarantineRecords = [];
+      let quarantineDenied = false;
       let pendingPromotions = [];
       let advertisedMethods = [];
       try {
@@ -114829,6 +114945,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           pendingPromotions = quarantineResult?.pending_promotions || [];
         } catch (err) {
           if (memorySectionOutcome(err) !== "denied") throw err;
+          quarantineDenied = true;
+          canDecideQuarantine = false;
         }
       }
       let dreams = [];
@@ -114896,6 +115014,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         records,
         realms,
         quarantineRecords,
+        quarantineDenied,
         pendingPromotions,
         dreams,
         nextCursor,
@@ -116728,6 +116847,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [visiblePanelTargets]
   );
   const sidebarActiveControl = normalizeNavKind(dock.focusedTarget?.kind);
+  const canReviewMemory = experience?.memory?.can_review_quarantine === true && !memoryData.quarantineDenied;
   const sidebarNavAttention = import_react127.default.useMemo(() => {
     const attention2 = {};
     if (!workGraphData.unavailable && !workGraphData.denied) {
@@ -116736,14 +116856,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         attention2.workgraph = { count: blocked, tone: "warn", description: "".concat(blocked, " blocked work ").concat(blocked === 1 ? "item" : "items") };
       }
     }
-    if (memoryData.loaded && !memoryData.unavailable) {
-      const review = memoryData.quarantineRecords.length + memoryData.pendingPromotions.length;
+    if (canReviewMemory && memoryData.loaded && !memoryData.unavailable) {
+      const scopes2 = memoryData.overview && !memoryData.recordsDenied ? visibleOverviewScopes(memoryData.overview.scopes || [], memoryData) : null;
+      const review = quarantinedCount(memoryData.quarantineRecords.length, scopes2) + memoryData.pendingPromotions.length;
       if (review > 0) {
         attention2.memory = { count: review, tone: "warn", description: "".concat(review, " memory ").concat(review === 1 ? "record waits" : "records wait", " for review") };
       }
     }
     return attention2;
-  }, [memoryData, workGraphData]);
+  }, [memoryData, workGraphData, canReviewMemory]);
   const activityFeedPresets = experience?.activity_feed?.filter_presets;
   const railFilterPresets = import_react127.default.useMemo(
     () => experience?.console_config?.rail?.filter_presets?.length ? experience.console_config.rail.filter_presets : railPresetsFromActivityFeed(activityFeedPresets),
@@ -117471,7 +117592,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dreams: memoryData.dreams,
             detail: memoryData.detail,
             detailLoading: memoryData.detailLoading,
-            canReviewQuarantine: experience?.memory?.can_review_quarantine === true,
+            canReviewQuarantine: canReviewMemory,
             unavailable: memoryData.unavailable,
             error: memoryData.error,
             loaded: memoryData.loaded,
@@ -117509,7 +117630,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             },
             onQueryRecords: queryMemoryRecords,
             onLoadEvidence: loadMemoryEvidence,
-            onDecideQuarantine: memoryData.canDecideQuarantine && approvalsDecidable === true && !frontendReadOnly && experience?.console_policy?.read_only !== true ? decideMemoryQuarantine : void 0,
+            onDecideQuarantine: canReviewMemory && memoryData.canDecideQuarantine && approvalsDecidable === true && !frontendReadOnly && experience?.console_policy?.read_only !== true ? decideMemoryQuarantine : void 0,
             onRemoveSharedRecord: memoryData.canRemoveSharedMemory && !frontendReadOnly && experience?.console_policy?.read_only !== true ? removeSharedMemoryRecord : void 0,
             onPurgeRecord: memoryData.canPurgeMemory && !frontendReadOnly && experience?.console_policy?.read_only !== true ? purgeMemoryRecord : void 0,
             onOpenGating: (

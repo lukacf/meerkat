@@ -85,17 +85,24 @@ export function listedGatewaysOf(experience: unknown, pageOrigin: string | null)
   return gateways;
 }
 
-// The origins of the listed gateways, as the page was last told them. One
-// set for the page: both transports' fetch layers ask it.
-let listedOrigins: ReadonlySet<string> = new Set<string>();
+// The origins of the listed gateways, as each console on the page was last
+// told them by its own gateway. Both transports' fetch layers ask all of
+// them: a request takes the credentials mode when any console's list names
+// its origin. A caller that names no console speaks for the page.
+const PAGE_LIST = {};
+const listedOrigins = new Map<object, ReadonlySet<string>>();
 
 /**
- * The page was told its host's list. From here on a console request to one
+ * A console was told its host's list. From here on a console request to one
  * of these origins carries the browser's credentials for that origin; a
- * request to any other origin is sent as before.
+ * request to any other origin is sent as before. `owner` names the console
+ * whose list it is: a console's new list replaces its earlier one, and its
+ * empty list ends it, and neither touches the list of another console on
+ * the same page. Without `owner` the list is the page's.
  */
-export function noteListedGateways(gateways: readonly ListedGateway[]): void {
-  listedOrigins = new Set(gateways.map((gateway) => gateway.baseUrl));
+export function noteListedGateways(gateways: readonly ListedGateway[], owner: object = PAGE_LIST): void {
+  if (gateways.length === 0) listedOrigins.delete(owner);
+  else listedOrigins.set(owner, new Set(gateways.map((gateway) => gateway.baseUrl)));
 }
 
 /**
@@ -113,7 +120,11 @@ export function consoleRequestCredentials(requestUrl: string, pageOrigin: string
   } catch {
     return undefined;
   }
-  return origin !== pageOrigin && listedOrigins.has(origin) ? "include" : undefined;
+  if (origin === pageOrigin) return undefined;
+  for (const origins of listedOrigins.values()) {
+    if (origins.has(origin)) return "include";
+  }
+  return undefined;
 }
 
 /** The URL of a fetch input, for {@link consoleRequestCredentials}. */

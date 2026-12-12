@@ -1087,10 +1087,13 @@ function ConsoleAppPage(props: ConsoleAppProps): React.JSX.Element {
   const [shownId, setShownId] = React.useState<string | null>(null);
   // A gateway that left the list is no longer shown: the page is its own gateway's again.
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
+  // This console's own note of the origins that take the browser's
+  // credentials: another console on the same browser page keeps its own.
+  const [listOwner] = React.useState<object>(() => ({}));
   const onListed = React.useCallback((gateways: readonly ListedGateway[], homeName: string) => {
     // From here on a request to one of these gateways carries the browser's
     // own credentials for it (see listed-gateways).
-    noteListedGateways(gateways);
+    noteListedGateways(gateways, listOwner);
     setListing((current) => (
       current.homeName === homeName
       && current.gateways.length === gateways.length
@@ -1098,10 +1101,10 @@ function ConsoleAppPage(props: ConsoleAppProps): React.JSX.Element {
         ? current
         : { gateways, homeName }
     ));
-  }, []);
+  }, [listOwner]);
   // That note is this page's, and ends with it: a page that follows starts
   // as one that was told no list, and asks its own gateway as before.
-  React.useLayoutEffect(() => () => noteListedGateways([]), []);
+  React.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
   // The look of the page (theme, style, density, motion) is the page's own
   // gateway's: a listed gateway is shown in it, so the look does not change

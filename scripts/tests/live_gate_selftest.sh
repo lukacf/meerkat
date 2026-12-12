@@ -1226,6 +1226,12 @@ refused "leaves a masked key in the row log" \
   in_step catalog-row-requests "$request" 'sub(/[|]\[[*]\]\[[*]\]\[[*]\]/, "")'
 refused "drops the lane's own lines from the row log" \
   in_step catalog-row-requests "$request" 'sub(/secret-env[|]/, "secret-env|SENT|")'
+refused "drops from the row log the lane's line for a row that was sent" \
+  in_step catalog-row-requests "$request" 'sub(/secret-env[|]/, "secret-env|result=|")'
+refused "drops from the row log the lane's line for a row that was not sent" \
+  in_step catalog-row-requests "$request" 'sub(/secret-env[|]/, "secret-env|reason=|")'
+refused "drops from the row log the lane's count of rows" \
+  in_step catalog-row-requests "$request" 'sub(/secret-env[|]/, "secret-env|ROWS named|")'
 
 # The keyless step and the verdict step.
 refused "runs other rows than the lane's rows on its row list" \

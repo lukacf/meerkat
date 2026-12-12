@@ -15,6 +15,10 @@ What holds for such a wire:
 - The wire goes with the placed agent: once the roster names the placed
   agent no longer and is reconciled, the placed agent is retired, the wire
   is gone, and a retire of the gateway's agent is taken again.
+- A wire the topology names no longer is not taken away by a gateway that
+  names no address for its own agents: the wiring call reports the failed
+  unwire on that edge and is not complete, and a gateway that is started
+  again in that state comes up, with the wire and the same report.
 - The wire is committed and delivers in neither direction: the gateway
   names no address at which a member host reaches the gateway's own agents.
   The wiring call answers, and the mob lists the wire on both agents. The
@@ -28,8 +32,7 @@ provider: both processes run their agents on the local chat-completions
 stand-in of the cross-mob rows, over the self-hosted route with no
 credential.
 
-What these rows do not show: a gateway that starts again on its state, and a
-second mob of the same gateway.
+What these rows do not show: a second mob of the same gateway.
 
 Run, as the rows of ``test_mob_hosts_real_gateway.py``:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -148,18 +151,56 @@ class _TheWire:
         return [ManagedPeerEdge(a=rows._LOCAL, b=rows._PLACED)]
 
 
+async def _a_gateway(scratch: Path, fake, roster, wire: _TheWire):  # noqa: F811
+    """Start a gateway on the scene's state: the first start writes the
+    scene's files, a later start finds them."""
+    scratch.mkdir(parents=True, exist_ok=True)
+    mob_toml = scratch / "mob.toml"
+    if not mob_toml.exists():
+        mob_toml.write_text(rows._placed_mob_toml(skill=True))
+    config = scratch / "config.toml"
+    if not config.exists():
+        config.write_text(rows._config_toml(fake.base_url))
+    state_dir = scratch / "state"
+    state_dir.mkdir(exist_ok=True)
+    return await (
+        Meta.builder()
+        .gateway(rows._GATEWAY_BIN)
+        .mob(str(mob_toml))
+        .meerkat_config(config)
+        .persistent_state(str(state_dir))
+        .roster(roster)
+        .topology_provider(wire)
+        .build()
+    )
+
+
 class _Scene:
     """The gateway and its mob, the bound member host with the id the mob
     knows it by, the roster the host declares, and the wire the host's
     topology names."""
 
-    def __init__(self, runtime, mob, host, host_id: str, wire: _TheWire, roster) -> None:
+    def __init__(self, scratch: Path, fake, runtime, host, wire: _TheWire, roster) -> None:  # noqa: F811
+        self.scratch = scratch
+        self.fake = fake
         self.runtime = runtime
-        self.mob = mob
+        self.mob = None
         self.host = host
-        self.host_id = host_id
+        self.host_id = ""
         self.wire = wire
         self.roster = roster
+        # Whether the gateway is down: between a shutdown and the start that
+        # follows it.
+        self.down = False
+
+    async def started_again(self) -> None:
+        """Shut the gateway down and start it again on its state."""
+        await self.runtime.shutdown()
+        self.down = True
+        self.runtime = await _a_gateway(self.scratch, self.fake, self.roster, self.wire)
+        self.down = False
+        await self.runtime.wait_identity_bootstrap(timeout=120)
+        self.mob = self.runtime.mob_handle()
 
     async def wired(self) -> dict[str, list[str]]:
         """Whom the mob lists each agent as wired to."""
@@ -194,35 +235,24 @@ async def _a_gateway_and_a_placed_agent(scratch: Path, fake: _ModelThatReadsPeer
         descriptor = await host.descriptor()
         roster = rows.PlacedRoster()
         wire = _TheWire()
-        scratch.mkdir(parents=True, exist_ok=True)
-        mob_toml = scratch / "mob.toml"
-        mob_toml.write_text(rows._placed_mob_toml(skill=True))
-        config = scratch / "config.toml"
-        config.write_text(rows._config_toml(fake.base_url))
-        state_dir = scratch / "state"
-        state_dir.mkdir(exist_ok=True)
-        runtime = await (
-            Meta.builder()
-            .gateway(rows._GATEWAY_BIN)
-            .mob(str(mob_toml))
-            .meerkat_config(config)
-            .persistent_state(str(state_dir))
-            .roster(roster)
-            .topology_provider(wire)
-            .build()
+        scene = _Scene(
+            scratch, fake, await _a_gateway(scratch, fake, roster, wire), host, wire, roster
         )
         try:
+            runtime = scene.runtime
             await runtime.wait_identity_bootstrap(timeout=120)
-            mob = runtime.mob_handle()
-            bound = await mob.bind_host(descriptor)
+            scene.mob = runtime.mob_handle()
+            bound = await scene.mob.bind_host(descriptor)
+            scene.host_id = bound.host_id
             roster.placement = bound.host_id
             outcomes = (await runtime.reconcile())["outcomes"]
             assert outcomes[rows._PLACED].get("error") is None, outcomes[rows._PLACED]
             await runtime.send(rows._PLACED, f"Report {rows._PLACED_TOKEN} in one word.")
             await rows._the_turn_that_reports(fake, rows._PLACED_TOKEN, host.log)
-            yield _Scene(runtime, mob, host, bound.host_id, wire, roster)
+            yield scene
         finally:
-            await runtime.shutdown()
+            if not scene.down:
+                await scene.runtime.shutdown()
     finally:
         host.stop()
 
@@ -359,6 +389,71 @@ async def test_a_wire_to_a_placed_agent_goes_when_the_roster_names_the_placed_ag
             retired = await _the_retire_of(scene.runtime, rows._LOCAL)
             assert retired == _RETIRED, retired
             await _a_turn_of_the_local_agent(scene, fake, "clerk-after-the-wire-9f02")
+
+
+def _the_failed_unwire_of_the_wire(report) -> None:
+    """The wiring call's report of a wire the topology names no longer and
+    the gateway could not take away: one failed operation, the unwire of
+    that edge, and a report that is not complete. The wire is listed neither
+    as taken away nor as waiting for a member."""
+    assert not report.is_complete, report
+    assert [(failure["edge"], failure["operation"]) for failure in report.failures] == [
+        ({"a": rows._LOCAL, "b": rows._PLACED}, "unwire")
+    ], report
+    assert report.failures[0]["error"], report
+    assert report.unwired_edges == [], report
+    assert report.skipped_missing_members == [], report
+
+
+@rows.needs_a_member_host
+async def test_a_wire_to_a_placed_agent_that_is_not_taken_away_is_reported_on_its_edge(
+    scratch,  # noqa: F811
+):
+    with contextlib.closing(_ModelThatReadsPeers()) as fake:
+        async with _a_gateway_and_a_placed_agent(scratch, fake) as scene:
+            await _a_turn_of_the_local_agent(scene, fake, rows._LOCAL_TOKEN)
+            await scene.make_the_wire()
+
+            # The host's topology names the wire no longer. A gateway that
+            # names no address for its own agents does not take such a wire
+            # away, and the wiring call says so.
+            scene.wire.on = False
+            _the_failed_unwire_of_the_wire(await scene.mob.reconcile_edges())
+            assert await scene.wired() == {
+                rows._LOCAL: [rows._PLACED],
+                rows._PLACED: [rows._LOCAL],
+            }
+            # A second call reports the same: the wire is asked for again.
+            _the_failed_unwire_of_the_wire(await scene.mob.reconcile_edges())
+
+
+@rows.needs_a_member_host
+async def test_a_gateway_starts_again_while_its_topology_does_not_name_a_wire_to_a_placed_agent(
+    scratch,  # noqa: F811
+):
+    with contextlib.closing(_ModelThatReadsPeers()) as fake:
+        async with _a_gateway_and_a_placed_agent(scratch, fake) as scene:
+            await _a_turn_of_the_local_agent(scene, fake, rows._LOCAL_TOKEN)
+            await scene.make_the_wire()
+
+            # The topology stops naming the wire, and nothing is asked of
+            # the gateway before it goes down: the start is the first to
+            # meet the wire it cannot take away.
+            scene.wire.on = False
+            await scene.started_again()
+
+            # The gateway is up, and the wire stands. The start itself said
+            # which operation failed, in the gateway's log (no wiring call
+            # was made since the topology changed); the wiring call reports
+            # it, and the local agent takes a message.
+            assert await scene.wired() == {
+                rows._LOCAL: [rows._PLACED],
+                rows._PLACED: [rows._LOCAL],
+            }
+            log = (scratch / "gateway.log").read_text(errors="replace")
+            assert "edge reconcile operation failed" in log
+            _the_failed_unwire_of_the_wire(await scene.mob.reconcile_edges())
+            await _a_turn_of_the_local_agent(scene, fake, "clerk-after-the-start-5e1a")
 
 
 @rows.needs_a_member_host

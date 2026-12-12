@@ -22045,6 +22045,8 @@ mod admission_first_topology_tests {
         admissions: StdTestMutex<Vec<(String, HandlingMode)>>,
         wire_calls: StdTestMutex<Vec<Vec<(AgentRuntimeId, AgentRuntimeId)>>>,
         unwire_calls: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// The wires Core refuses to take away ([`Self::refuse_unwire`]).
+        refused_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
         /// The physical wires the inspection reports (a late-landing wire is
         /// simulated by adding to it).
         live_wires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
@@ -22080,6 +22082,7 @@ mod admission_first_topology_tests {
                 admissions: StdTestMutex::new(Vec::new()),
                 wire_calls: StdTestMutex::new(Vec::new()),
                 unwire_calls: StdTestMutex::new(Vec::new()),
+                refused_unwires: StdTestMutex::new(Vec::new()),
                 live_wires: StdTestMutex::new(Vec::new()),
                 events: StdTestMutex::new(Vec::new()),
                 inspection_entered: Notify::new(),
@@ -22131,6 +22134,15 @@ mod admission_first_topology_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             live.push((a.clone(), b.clone()));
             live.push((b.clone(), a.clone()));
+        }
+
+        /// From now on, Core refuses to take the wire between `a` and `b`
+        /// away.
+        fn refuse_unwire(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) {
+            self.refused_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((a.clone(), b.clone()));
         }
 
         fn bind_session(&self, runtime_id: &AgentRuntimeId, session_id: &SessionId) {
@@ -22331,6 +22343,15 @@ mod admission_first_topology_tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((a.clone(), b.clone()));
+            if self
+                .refused_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                return Err(BridgeError::Mob("the unwire is refused".to_string()));
+            }
             self.live_wires
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -22975,6 +22996,128 @@ mod admission_first_topology_tests {
             "the desired edge stays wired: {live:?}"
         );
         assert!(!live.contains(&stale), "the stale edge is gone: {live:?}");
+        Ok(())
+    }
+
+    /// A host's topology that names the edges it holds.
+    struct NamedEdges(Vec<ManagedPeerEdge>);
+
+    #[async_trait::async_trait]
+    impl crate::identity_first::contracts::TopologyProvider for NamedEdges {
+        async fn compute_edges(
+            &self,
+            _target_identities: &[AgentIdentity],
+            _context: &crate::identity_first::contracts::TopologyContext,
+        ) -> Result<Vec<ManagedPeerEdge>, crate::identity_first::contracts::TopologyError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// An error hook that keeps every event it is handed.
+    fn keeping_reported(
+        reported: &Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>>,
+    ) -> crate::unified_runtime::ErrorHook {
+        let reported = Arc::clone(reported);
+        Arc::new(move |event| {
+            reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+            Box::pin(async {})
+        })
+    }
+
+    /// A restore pass goes on when Core refuses the unwire of an edge the
+    /// topology no longer names: the pass answers, the edge the topology
+    /// names is wired, the refused edge stays wired, and the refusal is
+    /// reported on the runtime's error hook as that edge's failed unwire.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_core_refuses_the_unwire_of_a_withdrawn_edge()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-past-a-refused-unwire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // A previous process wired this edge and the mob replayed it; Core
+        // refuses to take it away.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The topology keeps the members together and away from the lead.
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept.clone()]);
+        let roster = [spec(&lead), spec(&member), spec(&peer_member)];
+        let restored =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await?;
+        assert_eq!(restored.managed_edges, vec![kept.clone()]);
+
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&kept), "the named edge is wired: {live:?}");
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+
+        // The refusal reaches the host as that edge's failed unwire.
+        let stale_edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            lead.to_string(),
+            member.to_string(),
+        )?;
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let failed = loop {
+            let failed = reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(|event| match event {
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete {
+                        failed,
+                        ..
+                    } => Some(failed.clone()),
+                    _ => None,
+                });
+            if let Some(failed) = failed {
+                break failed;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the refused unwire was not reported on the error hook".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].edge, stale_edge, "{failed:?}");
+        assert_eq!(failed[0].operation, "unwire", "{failed:?}");
+        assert!(
+            failed[0].error.contains("the unwire is refused"),
+            "{failed:?}"
+        );
+
+        // The next pass asks Core again, and takes the edge away once Core
+        // takes the unwire.
+        bridge
+            .refused_unwires
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None).await?;
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&kept), "the named edge stays wired: {live:?}");
+        assert!(
+            !live.contains(&stale),
+            "the withdrawn edge is gone: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 2, "Core was asked again");
         Ok(())
     }
 

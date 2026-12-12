@@ -4435,6 +4435,11 @@ carries `member_id`, Core's mob member id of the identity's last binding, as
 on `meta/status_identity`; it is absent when unknown and on a raw
 runtime-alias record.
 
+In this release an agent placed on a member host is listed twice: once by
+its member's row, a record with no `member_id` and no `session_id`, and once
+by its registration, a record that carries both. A local agent is listed
+once. See [An agent placed on a member host](#an-agent-placed-on-a-member-host).
+
 ### `meta/console/inspect_identity`
 
 Return `{identity: ConsoleIdentityRecord, peers: string[]}` for one console identity. From 0.9.15 an agent for which no member is seated is decided on its own record (its profile as its role, and its labels), as a seated agent is decided on its member. The record includes health and addressability; affordances are projected by `/console/experience`, not this response. An identity whose last wake Core held for the audited-endpoint repair (a `session_repair_required` hold) reports `health: "needs_repair"`, and the console status and inspect payloads carry the hold as `session_repair` (the same object as `meta/member_health.session_repair_required`), which the console renders as the **needs repair** state with the two repair commands. Older servers may only support the legacy `meta/inspect_identity`; the headless console controller keeps that as a compatibility fallback.
@@ -7801,8 +7806,7 @@ other members, `list` counts it in the host's `materialized_member_count`,
 `meta/status_identity` answers for it. The launch's member account
 (`runtime_options.member_auth_binding`) is not filled in for a placed agent:
 it runs on the account its member host's configuration resolves. Its
-session is kept by its member host: its row in the Console's member list
-carries no `session_id`.
+session is kept by its member host.
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
@@ -7832,8 +7836,13 @@ can: the "not yet" entries below are limits of this release, not the design.
 - **Not yet: the Console.** The Console lists a placed agent, and its
   timeline holds the frames of the agent's turns. It does not show that
   the agent is placed, it does not load the agent's earlier conversation,
-  it shows no inline app of the agent's tools (MCP Apps), and its session
-  is mapped to no agent there. A person's chat message to it is refused at
+  and it shows no inline app of the agent's tools (MCP Apps). The agent's
+  timeline begins with one frame of kind `replay_unavailable`, which says
+  that its earlier conversation could not be replayed. The identity
+  listing ([`meta/console/list_identities`](#meta/console/list_identities))
+  holds a placed agent twice in this release, once by its member's row and
+  once by its registration; the Console's own page shows it once. A
+  person's chat message to it is refused at
   the door as an invalid request, before anything is recorded (see
   [`meta/console/send`](#meta/console/send)). A governed send is not judged
   at that door: it goes to the host's binder. A schedule defined from the

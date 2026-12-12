@@ -37,7 +37,7 @@ const EVERY_OPENAI_LEVEL: [ReasoningEffort; 6] = [
     ReasoningEffort::Max,
 ];
 
-fn responses_client(backend: OpenAiBackendKind) -> OpenAiClient {
+pub(super) fn responses_client(backend: OpenAiBackendKind) -> OpenAiClient {
     let client = OpenAiClient::new("test-key".to_string());
     match backend {
         OpenAiBackendKind::OpenAiApi => client,

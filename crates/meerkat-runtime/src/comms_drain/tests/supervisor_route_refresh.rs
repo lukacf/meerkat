@@ -1,6 +1,7 @@
 //! Rows of the supervisor route refresh.
 //!
-//! Every supervisor command a member's drain takes restates the bound
+//! Every supervisor command a member's drain takes, the revoke and the
+//! observation of a supervisor rotation alone excepted, restates the bound
 //! supervisor's route and publishes it to the member's trust store. A refresh
 //! whose route is the one already published must leave the supervisor's row
 //! in place throughout: while the row is away, a send from the member to its
@@ -407,7 +408,8 @@ async fn bound_member_on_a_real_store(address: &str) -> RealStoreFixture {
 }
 
 impl RealStoreFixture {
-    /// One route refresh, as every supervisor command's arm runs it.
+    /// One route refresh, as the arm of a command that restates the bound
+    /// supervisor's route runs it.
     async fn refresh(&self, supervisor: &TrustedPeerDescriptor) -> Result<(), String> {
         refresh_and_publish_bound_supervisor_route(
             self.adapter.as_ref(),

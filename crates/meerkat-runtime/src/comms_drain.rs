@@ -2970,10 +2970,10 @@ async fn publish_supervisor_trust_from_generated_obligation(
     // this source already holds, with the same key, address and privacy, as
     // `created: false` and touches nothing. So a publish whose route is the
     // published one never takes the supervisor's row out of the store, and
-    // every supervisor command a member's drain takes publishes one. A
-    // removal before the add left the member without a row for its
-    // supervisor until the add: a send to that peer in between ended as an
-    // unknown peer.
+    // every supervisor command a member's drain takes, except the revoke and
+    // the observation of a rotation, publishes one. A removal before the add
+    // left the member without a row for its supervisor until the add: a send
+    // to that peer in between ended as an unknown peer.
     //
     // A same-peer/key authorize or route refresh may legitimately carry
     // another address, and the store deliberately refuses a divergent add

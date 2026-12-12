@@ -50,6 +50,22 @@ export function inWindow(atMs: number, window: TimeWindow): boolean {
   return atMs >= window.start && atMs <= window.end;
 }
 
+/** Activity entries arrive newest first. Moving the clock without
+ * crossing an event should leave the story and its filters alone. */
+export function createActivityWindow() {
+  let held: { source: ActivityEntry[]; start: number; end: number; slice: ActivityEntry[] } | undefined;
+  return (entries: ActivityEntry[], window: TimeWindow) => {
+    let start = 0;
+    let end = entries.length;
+    while (start < end && entries[start].atMs > window.end) start++;
+    while (end > start && entries[end - 1].atMs < window.start) end--;
+    if (held?.source === entries && held.start === start && held.end === end) return held.slice;
+    const slice = start === 0 && end === entries.length ? entries : entries.slice(start, end);
+    held = { source: entries, start, end, slice };
+    return slice;
+  };
+}
+
 // ── Filters ───────────────────────────────────────────────────────────
 
 export type StoryFilter = "all" | "problems" | "approvals" | "messages" | "memory" | "lifecycle";
@@ -63,9 +79,9 @@ export const STORY_FILTERS: ReadonlyArray<{ id: StoryFilter; label: string }> = 
   { id: "lifecycle", label: "Lifecycle" },
 ];
 
-const FILTER_FAMILY: Partial<Record<StoryFilter, FrameFamily>> = {
-  approvals: "approval",
-  messages: "message",
+const FAMILY_FILTER: Partial<Record<FrameFamily, StoryFilter>> = {
+  approval: "approvals",
+  message: "messages",
   memory: "memory",
   lifecycle: "lifecycle",
 };
@@ -73,17 +89,16 @@ const FILTER_FAMILY: Partial<Record<StoryFilter, FrameFamily>> = {
 export function entryPassesFilter(entry: ActivityEntry, filter: StoryFilter): boolean {
   if (filter === "all") return true;
   if (filter === "problems") return isProblem(entry);
-  return entry.family === FILTER_FAMILY[filter];
+  return FAMILY_FILTER[entry.family] === filter;
 }
 
 /** How many entries each filter keeps. */
 export function filterCounts(entries: readonly ActivityEntry[]): Record<StoryFilter, number> {
-  const counts: Record<StoryFilter, number> = { all: 0, problems: 0, approvals: 0, messages: 0, memory: 0, lifecycle: 0 };
+  const counts: Record<StoryFilter, number> = { all: entries.length, problems: 0, approvals: 0, messages: 0, memory: 0, lifecycle: 0 };
   for (const entry of entries) {
-    counts.all += 1;
-    for (const filter of ["problems", "approvals", "messages", "memory", "lifecycle"] as const) {
-      if (entryPassesFilter(entry, filter)) counts[filter] += 1;
-    }
+    if (isProblem(entry)) counts.problems += 1;
+    const filter = FAMILY_FILTER[entry.family];
+    if (filter) counts[filter] += 1;
   }
   return counts;
 }
@@ -200,19 +215,21 @@ function foldRuns(rows: Array<StoryEvent | StoryTurn>): StoryRow[] {
     }
     let end = index + 1;
     while (end < rows.length && foldable(rows[end]) && rowActor(rows[end]) === actor) end += 1;
-    const run = rows.slice(index, end);
-    if (run.length >= FOLD_MIN) {
+    if (end - index >= FOLD_MIN) {
+      const run = rows.slice(index, end);
+      let startMs = Infinity;
+      for (const item of run) startMs = Math.min(startMs, item.kind === "turn" ? item.startMs : item.atMs);
       out.push({
         kind: "fold",
         key: `fold:${actor}:${run[run.length - 1].key}`,
         actor,
         rows: run,
-        startMs: Math.min(...run.map((item) => (item.kind === "turn" ? item.startMs : item.atMs))),
-        atMs: Math.max(...run.map((item) => item.atMs)),
+        startMs,
+        atMs: row.atMs,
         severity: "info",
       });
     } else {
-      out.push(...run);
+      for (let i = index; i < end; i++) out.push(rows[i]);
     }
     index = end;
   }
@@ -241,26 +258,104 @@ export interface StoryOptions {
  * fold away.
  */
 export function buildStory(entries: readonly ActivityEntry[], options: StoryOptions = {}): StoryHour[] {
+  return groupStory(matchingEntries(entries, options));
+}
+
+function matchingEntries(entries: readonly ActivityEntry[], options: StoryOptions) {
   const filter = options.filter ?? "all";
-  const nameOf = options.nameOf ?? ((agent: string) => agent);
   const needle = options.query?.trim().toLowerCase();
-  const search = options.search ?? createEntrySearch(nameOf);
-  const kept = entries.filter((entry) => entryPassesFilter(entry, filter) && (!needle || search(entry, needle)));
-  const turns = new Map<string, { actor: string; interactionId: string; entries: ActivityEntry[] }>();
-  const rows: Array<StoryEvent | StoryTurn> = [];
+  if (filter === "all" && !needle) return entries;
+  const search = options.search ?? createEntrySearch(options.nameOf ?? (agent => agent));
+  return entries.filter(entry => entryPassesFilter(entry, filter) && (!needle || search(entry, needle)));
+}
+
+type Unfolded = StoryEvent | StoryTurn;
+interface TurnGroup {
+  members: ActivityEntry[];
+  count: number;
+  row?: Unfolded;
+}
+
+interface StoryCache {
+  keys: WeakMap<ActivityEntry, string>;
+  events: WeakMap<ActivityEntry, StoryEvent>;
+  turns: Map<string, TurnGroup>;
+}
+
+function sameEntries(a: readonly ActivityEntry[], b: readonly ActivityEntry[]) {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** One story per Today panel. A moving time window can contain exactly
+ * the same events. On a change, reuse a turn only when its whole ordered
+ * membership still matches, including under a different search/filter. */
+export function createStoryProjection() {
+  const cache: StoryCache = { keys: new WeakMap(), events: new WeakMap(), turns: new Map() };
+  let previous: readonly ActivityEntry[] = [];
+  let hours: StoryHour[] = [];
+  return (entries: readonly ActivityEntry[], options: StoryOptions = {}) => {
+    const kept = matchingEntries(entries, options);
+    if (!sameEntries(previous, kept)) {
+      hours = groupStory(kept, cache);
+      previous = kept;
+    }
+    return hours;
+  };
+}
+
+function groupStory(kept: readonly ActivityEntry[], cache?: StoryCache): StoryHour[] {
+  const turns = cache?.turns ?? new Map<string, TurnGroup>();
+  const ordered: TurnGroup[] = [];
+  const rows: Unfolded[] = [];
   for (const entry of kept) {
     if (entry.actor && entry.interactionId && TURN_FAMILIES.has(entry.family)) {
-      const key = `${entry.actor}\u0000${entry.interactionId}`;
-      const turn = turns.get(key);
-      if (turn) turn.entries.push(entry);
-      else turns.set(key, { actor: entry.actor, interactionId: entry.interactionId, entries: [entry] });
+      let key = cache?.keys.get(entry);
+      if (key === undefined) {
+        key = `${entry.actor}\u0000${entry.interactionId}`;
+        cache?.keys.set(entry, key);
+      }
+      let turn = turns.get(key);
+      if (!turn) {
+        turn = { members: [], count: 0 };
+        turns.set(key, turn);
+      }
+      if (!turn.count) ordered.push(turn);
+      // The public row owns a separate, chronological copy. Only change
+      // the private input sequence, starting at its first difference.
+      if (turn.members[turn.count] !== entry) {
+        turn.members.length = turn.count;
+        turn.members.push(entry);
+        turn.row = undefined;
+      }
+      turn.count++;
       continue;
     }
-    rows.push(eventRow(entry));
+    let event = cache?.events.get(entry);
+    if (!event) {
+      event = eventRow(entry);
+      cache?.events.set(entry, event);
+    }
+    rows.push(event);
   }
-  for (const turn of turns.values()) rows.push(turnRow(turn.actor, turn.interactionId, turn.entries));
+  if (turns.size !== ordered.length) {
+    for (const [key, turn] of turns) if (!turn.count) turns.delete(key);
+  }
+  for (const turn of ordered) {
+    const { members, count } = turn;
+    const head = members[0];
+    if (members.length !== count) {
+      members.length = count;
+      turn.row = undefined;
+    }
+    turn.row ??= turnRow(head.actor!, head.interactionId!, members);
+    rows.push(turn.row);
+    turn.count = 0;
+  }
   rows.sort((a, b) => b.atMs - a.atMs || (a.key < b.key ? -1 : 1));
-  const hours = new Map<number, Array<StoryEvent | StoryTurn>>();
+  const hours = new Map<number, Unfolded[]>();
   for (const row of rows) {
     const hour = startOfLocalHour(row.atMs);
     const list = hours.get(hour);

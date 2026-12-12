@@ -49,9 +49,10 @@ import {
   STORY_FILTERS,
   buildLaneModel,
   buildStory,
+  createActivityWindow,
+  createStoryProjection,
   filterCounts,
   foldFacts,
-  inWindow,
   rowEntries,
   todayBins,
   todayWindow,
@@ -229,7 +230,8 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     }
     return base;
   }, [view, nowMs, newestMs]);
-  const entries = React.useMemo(() => allEntries.filter((entry) => inWindow(entry.atMs, range)), [allEntries, range]);
+  const selectWindow = React.useMemo(createActivityWindow, []);
+  const entries = React.useMemo(() => selectWindow(allEntries, range), [selectWindow, allEntries, range]);
   const updatedAt = React.useRef<{ entries: ActivityEntry[]; at: number } | null>(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
 
@@ -323,7 +325,8 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   }, [entries]);
 
   const search = React.useMemo(() => createEntrySearch(nameOf), [nameOf]);
-  const story = React.useMemo(() => buildStory(entries, { filter, query, nameOf, search }), [entries, filter, query, nameOf, search]);
+  const projectStory = React.useMemo(createStoryProjection, []);
+  const story = React.useMemo(() => projectStory(entries, { filter, query, nameOf, search }), [projectStory, entries, filter, query, nameOf, search]);
   const items = React.useMemo<StoryItem[]>(() => {
     const list: StoryItem[] = [];
     for (const hour of story) {
@@ -403,7 +406,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     ...(lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent!), activateLabel: `Open ${lane.label}'s details` } : {}),
   })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
 
-  const selectedRow: StoryRow | undefined = (() => {
+  const selectedRow = React.useMemo<StoryRow | undefined>(() => {
     if (!selection) return undefined;
     if (selection.kind === "row") {
       for (const hour of story) {
@@ -426,7 +429,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     }
     const entry = allEntries.find(item => item.key === selection.key);
     return entry ? { kind: "event", key: `event:${entry.key}`, entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : undefined;
-  })();
+  }, [selection, story, entries, allEntries, nameOf]);
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span) => span.id === selection.id) : undefined;
   // The lane mark of what the drawer shows: a span, or an event's mark.
   const selectedLaneId = (() => {

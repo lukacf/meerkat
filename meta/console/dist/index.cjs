@@ -76181,6 +76181,19 @@ function todayBins(view, window2) {
 function inWindow(atMs, window2) {
   return atMs >= window2.start && atMs <= window2.end;
 }
+function createActivityWindow() {
+  let held;
+  return (entries, window2) => {
+    let start2 = 0;
+    let end = entries.length;
+    while (start2 < end && entries[start2].atMs > window2.end) start2++;
+    while (end > start2 && entries[end - 1].atMs < window2.start) end--;
+    if (held?.source === entries && held.start === start2 && held.end === end) return held.slice;
+    const slice = start2 === 0 && end === entries.length ? entries : entries.slice(start2, end);
+    held = { source: entries, start: start2, end, slice };
+    return slice;
+  };
+}
 var STORY_FILTERS = [
   { id: "all", label: "All" },
   { id: "problems", label: "Problems" },
@@ -76189,24 +76202,23 @@ var STORY_FILTERS = [
   { id: "memory", label: "Memory" },
   { id: "lifecycle", label: "Lifecycle" }
 ];
-var FILTER_FAMILY = {
-  approvals: "approval",
-  messages: "message",
+var FAMILY_FILTER = {
+  approval: "approvals",
+  message: "messages",
   memory: "memory",
   lifecycle: "lifecycle"
 };
 function entryPassesFilter(entry, filter) {
   if (filter === "all") return true;
   if (filter === "problems") return isProblem(entry);
-  return entry.family === FILTER_FAMILY[filter];
+  return FAMILY_FILTER[entry.family] === filter;
 }
 function filterCounts(entries) {
-  const counts = { all: 0, problems: 0, approvals: 0, messages: 0, memory: 0, lifecycle: 0 };
+  const counts = { all: entries.length, problems: 0, approvals: 0, messages: 0, memory: 0, lifecycle: 0 };
   for (const entry of entries) {
-    counts.all += 1;
-    for (const filter of ["problems", "approvals", "messages", "memory", "lifecycle"]) {
-      if (entryPassesFilter(entry, filter)) counts[filter] += 1;
-    }
+    if (isProblem(entry)) counts.problems += 1;
+    const filter = FAMILY_FILTER[entry.family];
+    if (filter) counts[filter] += 1;
   }
   return counts;
 }
@@ -76261,19 +76273,21 @@ function foldRuns(rows2) {
     }
     let end = index3 + 1;
     while (end < rows2.length && foldable(rows2[end]) && rowActor(rows2[end]) === actor) end += 1;
-    const run = rows2.slice(index3, end);
-    if (run.length >= FOLD_MIN) {
+    if (end - index3 >= FOLD_MIN) {
+      const run = rows2.slice(index3, end);
+      let startMs = Infinity;
+      for (const item of run) startMs = Math.min(startMs, item.kind === "turn" ? item.startMs : item.atMs);
       out.push({
         kind: "fold",
         key: "fold:".concat(actor, ":").concat(run[run.length - 1].key),
         actor,
         rows: run,
-        startMs: Math.min(...run.map((item) => item.kind === "turn" ? item.startMs : item.atMs)),
-        atMs: Math.max(...run.map((item) => item.atMs)),
+        startMs,
+        atMs: row.atMs,
         severity: "info"
       });
     } else {
-      out.push(...run);
+      for (let i2 = index3; i2 < end; i2++) out.push(rows2[i2]);
     }
     index3 = end;
   }
@@ -76285,24 +76299,80 @@ function startOfLocalHour(atMs) {
   return hour.getTime();
 }
 function buildStory(entries, options = {}) {
+  return groupStory(matchingEntries(entries, options));
+}
+function matchingEntries(entries, options) {
   const filter = options.filter ?? "all";
-  const nameOf = options.nameOf ?? ((agent) => agent);
   const needle = options.query?.trim().toLowerCase();
-  const search2 = options.search ?? createEntrySearch(nameOf);
-  const kept = entries.filter((entry) => entryPassesFilter(entry, filter) && (!needle || search2(entry, needle)));
-  const turns = /* @__PURE__ */ new Map();
+  if (filter === "all" && !needle) return entries;
+  const search2 = options.search ?? createEntrySearch(options.nameOf ?? ((agent) => agent));
+  return entries.filter((entry) => entryPassesFilter(entry, filter) && (!needle || search2(entry, needle)));
+}
+function sameEntries(a2, b2) {
+  if (a2 === b2) return true;
+  if (a2.length !== b2.length) return false;
+  for (let i2 = 0; i2 < a2.length; i2++) if (a2[i2] !== b2[i2]) return false;
+  return true;
+}
+function createStoryProjection() {
+  const cache2 = { keys: /* @__PURE__ */ new WeakMap(), events: /* @__PURE__ */ new WeakMap(), turns: /* @__PURE__ */ new Map() };
+  let previous3 = [];
+  let hours = [];
+  return (entries, options = {}) => {
+    const kept = matchingEntries(entries, options);
+    if (!sameEntries(previous3, kept)) {
+      hours = groupStory(kept, cache2);
+      previous3 = kept;
+    }
+    return hours;
+  };
+}
+function groupStory(kept, cache2) {
+  const turns = cache2?.turns ?? /* @__PURE__ */ new Map();
+  const ordered = [];
   const rows2 = [];
   for (const entry of kept) {
     if (entry.actor && entry.interactionId && TURN_FAMILIES.has(entry.family)) {
-      const key = "".concat(entry.actor, "\0").concat(entry.interactionId);
-      const turn = turns.get(key);
-      if (turn) turn.entries.push(entry);
-      else turns.set(key, { actor: entry.actor, interactionId: entry.interactionId, entries: [entry] });
+      let key = cache2?.keys.get(entry);
+      if (key === void 0) {
+        key = "".concat(entry.actor, "\0").concat(entry.interactionId);
+        cache2?.keys.set(entry, key);
+      }
+      let turn = turns.get(key);
+      if (!turn) {
+        turn = { members: [], count: 0 };
+        turns.set(key, turn);
+      }
+      if (!turn.count) ordered.push(turn);
+      if (turn.members[turn.count] !== entry) {
+        turn.members.length = turn.count;
+        turn.members.push(entry);
+        turn.row = void 0;
+      }
+      turn.count++;
       continue;
     }
-    rows2.push(eventRow(entry));
+    let event = cache2?.events.get(entry);
+    if (!event) {
+      event = eventRow(entry);
+      cache2?.events.set(entry, event);
+    }
+    rows2.push(event);
   }
-  for (const turn of turns.values()) rows2.push(turnRow(turn.actor, turn.interactionId, turn.entries));
+  if (turns.size !== ordered.length) {
+    for (const [key, turn] of turns) if (!turn.count) turns.delete(key);
+  }
+  for (const turn of ordered) {
+    const { members, count: count3 } = turn;
+    const head = members[0];
+    if (members.length !== count3) {
+      members.length = count3;
+      turn.row = void 0;
+    }
+    turn.row ?? (turn.row = turnRow(head.actor, head.interactionId, members));
+    rows2.push(turn.row);
+    turn.count = 0;
+  }
   rows2.sort((a2, b2) => b2.atMs - a2.atMs || (a2.key < b2.key ? -1 : 1));
   const hours = /* @__PURE__ */ new Map();
   for (const row of rows2) {
@@ -77018,7 +77088,8 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     }
     return base;
   }, [view, nowMs, newestMs]);
-  const entries = import_react73.default.useMemo(() => allEntries.filter((entry) => inWindow(entry.atMs, range)), [allEntries, range]);
+  const selectWindow = import_react73.default.useMemo(createActivityWindow, []);
+  const entries = import_react73.default.useMemo(() => selectWindow(allEntries, range), [selectWindow, allEntries, range]);
   const updatedAt = import_react73.default.useRef(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
   const runs = import_react73.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
@@ -77114,7 +77185,8 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     return { crit: crit2, warn: warn2, failedTurns: failedTurns2, toolProblems: toolProblems2, counts: filterCounts(entries) };
   }, [entries]);
   const search2 = import_react73.default.useMemo(() => createEntrySearch(nameOf), [nameOf]);
-  const story = import_react73.default.useMemo(() => buildStory(entries, { filter, query, nameOf, search: search2 }), [entries, filter, query, nameOf, search2]);
+  const projectStory = import_react73.default.useMemo(createStoryProjection, []);
+  const story = import_react73.default.useMemo(() => projectStory(entries, { filter, query, nameOf, search: search2 }), [projectStory, entries, filter, query, nameOf, search2]);
   const items = import_react73.default.useMemo(() => {
     const list5 = [];
     for (const hour of story) {
@@ -77182,7 +77254,7 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     folded: Boolean(lane.agents),
     ...lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent), activateLabel: "Open ".concat(lane.label, "'s details") } : {}
   })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
-  const selectedRow = (() => {
+  const selectedRow = import_react73.default.useMemo(() => {
     if (!selection) return void 0;
     if (selection.kind === "row") {
       for (const hour of story) {
@@ -77202,7 +77274,7 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     }
     const entry = allEntries.find((item) => item.key === selection.key);
     return entry ? { kind: "event", key: "event:".concat(entry.key), entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : void 0;
-  })();
+  }, [selection, story, entries, allEntries, nameOf]);
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span2) => span2.id === selection.id) : void 0;
   const selectedLaneId = (() => {
     if (!selection) return null;
@@ -112339,7 +112411,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e936ca4b52f0".trim() : "";
+  const named = true ? "b9e87a973248".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -7,7 +7,12 @@ import {
   PROBLEMS_LANE,
   QUIETER_LANE,
   buildLaneModel,
+  STORY_FILTERS,
   buildStory,
+  createActivityWindow,
+  createStoryProjection,
+  entryPassesFilter,
+  filterCounts,
   foldFacts,
   storyRows,
   todayBins,
@@ -190,5 +195,54 @@ describe("the story", () => {
     const found = storyRows(buildStory(entries, { query: "billing", nameOf }));
     expect(found.length).toBe(1);
     expect(found[0].kind === "turn" && found[0].actor).toBe("billing");
+  });
+});
+
+describe("Today's live story", () => {
+  it("keeps an inclusive newest-first window stable until an event crosses either edge", () => {
+    const select = createActivityWindow();
+    const entries = buildActivityEntries([0, 1, 1, 2, 5].map((ago, index) => frame("agent" + index, "member_ready", ago)));
+    const range = { start: NOW - 120_000, end: NOW - 60_000 };
+    const middle = select(entries, range);
+    expect(middle).toEqual(entries.slice(1, 4));
+    expect(select(entries, { start: range.start - 5, end: range.end + 1 })).toBe(middle);
+    expect(select(entries, { start: range.start + 1, end: range.end })).toEqual(entries.slice(1, 3));
+    expect(select(entries, { start: NOW + 1, end: NOW + 4 })).toEqual([]);
+    expect(select(entries, todayWindow("3h", NOW))).toBe(entries);
+  });
+
+  it("reconciles partial turns, reordered ties and a late failure without changing the prior snapshot", () => {
+    const story = createStoryProjection();
+    const before = buildActivityEntries([
+      ...turn("orders", "complete", 75, 58),
+      ...turn("billing", "late", 55, null),
+      frame("billing", "tool_call_requested", 42, { name: "check", id: "c1" }, { interactionId: "turn-late" }),
+      frame("billing", "tool_call_requested", 42, { name: "verify", id: "c2" }, { interactionId: "turn-late" }),
+      frame("intake", "member_ready", 10),
+    ]);
+    const first = story(before);
+    const original = buildStory(before);
+    const orderRow = (hours: typeof first) => storyRows(hours).find(row => row.actor === "orders");
+    expect(story(before.slice())).toBe(first);
+    const failed = buildActivityEntries([frame("billing", "interaction_failed", 1, {
+      error_report: { class: "llm", message: "Timed out." },
+    }, { runId: "late", interactionId: "turn-late" })]);
+    const after = [...failed, ...before];
+    const next = story(after);
+    expect(next).toEqual(buildStory(after));
+    expect(orderRow(next)).toBe(orderRow(first));
+    expect(storyRows(next)[0].severity).toBe("crit");
+    for (const events of [after, [...after].reverse(), after.slice(1, 5), before, [], after]) {
+      const counts = filterCounts(events);
+      for (const { id } of STORY_FILTERS) {
+        expect(counts[id]).toBe(events.filter(entry => entryPassesFilter(entry, id)).length);
+        const options = { filter: id };
+        expect(story(events, options)).toEqual(buildStory(events, options));
+      }
+      for (const query of ["check", "billing", "verify", "absent", ""]) {
+        expect(story(events, { query })).toEqual(buildStory(events, { query }));
+      }
+    }
+    expect(first).toEqual(original);
   });
 });

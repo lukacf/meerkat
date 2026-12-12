@@ -27514,9 +27514,11 @@ function listedGatewaysOf(experience, pageOrigin) {
   }
   return gateways;
 }
-var listedOrigins = /* @__PURE__ */ new Set();
-function noteListedGateways(gateways) {
-  listedOrigins = new Set(gateways.map((gateway) => gateway.baseUrl));
+var PAGE_LIST = {};
+var listedOrigins = /* @__PURE__ */ new Map();
+function noteListedGateways(gateways, owner = PAGE_LIST) {
+  if (gateways.length === 0) listedOrigins.delete(owner);
+  else listedOrigins.set(owner, new Set(gateways.map((gateway) => gateway.baseUrl)));
 }
 function consoleRequestCredentials(requestUrl, pageOrigin) {
   if (listedOrigins.size === 0) return void 0;
@@ -27526,7 +27528,11 @@ function consoleRequestCredentials(requestUrl, pageOrigin) {
   } catch {
     return void 0;
   }
-  return origin !== pageOrigin && listedOrigins.has(origin) ? "include" : void 0;
+  if (origin === pageOrigin) return void 0;
+  for (const origins of listedOrigins.values()) {
+    if (origins.has(origin)) return "include";
+  }
+  return void 0;
 }
 function consoleRequestUrl(input) {
   if (typeof input === "string") return input;
@@ -103025,7 +103031,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1b5ef922f2b7".trim() : "";
+  const named = true ? "9492db2c2766".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -105382,11 +105388,12 @@ function ConsoleAppPage(props) {
   const [listing, setListing] = import_react112.default.useState({ gateways: [], homeName: "" });
   const [shownId, setShownId] = import_react112.default.useState(null);
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
+  const [listOwner] = import_react112.default.useState(() => ({}));
   const onListed = import_react112.default.useCallback((gateways, homeName) => {
-    noteListedGateways(gateways);
+    noteListedGateways(gateways, listOwner);
     setListing((current) => current.homeName === homeName && current.gateways.length === gateways.length && current.gateways.every((gateway, index3) => gateway.id === gateways[index3].id && gateway.name === gateways[index3].name && gateway.baseUrl === gateways[index3].baseUrl) ? current : { gateways, homeName });
-  }, []);
-  import_react112.default.useLayoutEffect(() => () => noteListedGateways([]), []);
+  }, [listOwner]);
+  import_react112.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
   const [pageDisplay, setPageDisplay] = import_react112.default.useState(null);
   const onDisplay = import_react112.default.useCallback((next) => {

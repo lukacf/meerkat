@@ -53339,6 +53339,17 @@ function firstAfter(offsets, y4) {
 function listOffset(scroller, list5) {
   return list5 ? list5.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop : 0;
 }
+function anchorShift(before, after, top) {
+  const start2 = firstAfter(before.offsets, top);
+  const shifts = [];
+  for (let i2 = start2; i2 < Math.min(before.items.length, start2 + 3); i2++) {
+    const key = before.items[i2].key;
+    const j2 = after.items[i2]?.key === key ? i2 : after.items.findIndex((item) => item.key === key);
+    if (j2 >= 0) shifts.push(after.offsets[j2] - before.offsets[i2]);
+  }
+  shifts.sort((a2, b2) => a2 - b2);
+  return shifts[Math.floor(shifts.length / 2)] ?? 0;
+}
 function VirtualRows({
   items,
   estimate: estimate2,
@@ -53346,6 +53357,7 @@ function VirtualRows({
   scrollRef,
   listRef,
   overscanPx = 600,
+  preserveAnchor = false,
   apiRef,
   initialRows = INITIAL_ROWS,
   children
@@ -53354,7 +53366,8 @@ function VirtualRows({
   const observer = import_react49.default.useRef(null);
   const callbacks = import_react49.default.useRef(/* @__PURE__ */ new Map());
   const [version2, setVersion] = import_react49.default.useState(0);
-  const [viewport, setViewport] = import_react49.default.useState({ top: 0, height: 0, width: 0 });
+  const layout = import_react49.default.useRef(null);
+  const [viewport, setViewport] = import_react49.default.useState({ top: 0, height: 0, width: 0, anchor: null });
   const atEnd = import_react49.default.useRef(false);
   const jump = import_react49.default.useRef(null);
   import_react49.default.useEffect(() => {
@@ -53368,11 +53381,13 @@ function VirtualRows({
       const width = scroller.clientWidth;
       if (!height || !width) return;
       const top2 = scroller.scrollTop - listOffset(scroller, listRef?.current);
-      if (width === lastWidth && height === lastHeight && Math.abs(top2 - lastTop) < overscanPx / 3) return;
+      const liveEdge = preserveAnchor && lastTop > 0 !== top2 > 0;
+      if (!liveEdge && width === lastWidth && height === lastHeight && Math.abs(top2 - lastTop) < overscanPx / 3) return;
       lastTop = top2;
       lastHeight = height;
       lastWidth = width;
-      setViewport({ top: top2, height, width });
+      const anchor = preserveAnchor && top2 > 0 && !atEnd.current ? layout.current : null;
+      setViewport({ top: top2, height, width, anchor });
     };
     const onScroll = () => {
       if (jump.current && Math.abs(scroller.scrollTop - jump.current.top) > 1) jump.current = null;
@@ -53388,7 +53403,7 @@ function VirtualRows({
       scroller.removeEventListener("scroll", onScroll);
       resize2?.disconnect();
     };
-  }, [scrollRef, listRef, overscanPx]);
+  }, [scrollRef, listRef, overscanPx, preserveAnchor]);
   const heights = import_react49.default.useMemo(() => /* @__PURE__ */ new Map(), [viewport.width, density]);
   import_react49.default.useEffect(() => {
     if (typeof ResizeObserver !== "function" || !viewport.width) return;
@@ -53445,6 +53460,16 @@ function VirtualRows({
   }, [items, heights, estimate2, version2]);
   const count3 = items.length;
   const total = offsets[count3];
+  const shift = viewport.anchor ? anchorShift(viewport.anchor, { items, offsets }, viewport.top) : 0;
+  const applied = import_react49.default.useRef({ viewport, shift: 0 });
+  import_react49.default.useLayoutEffect(() => {
+    if (!preserveAnchor) return;
+    layout.current = { items, offsets };
+    const delta = shift - (applied.current.viewport === viewport ? applied.current.shift : 0);
+    applied.current = { viewport, shift };
+    const node2 = scrollRef.current;
+    if (delta && !jump.current && !atEnd.current && node2 && node2.scrollTop > 0) node2.scrollTop += delta;
+  }, [items, offsets, preserveAnchor, viewport, shift, scrollRef]);
   const scrollToIndex = import_react49.default.useCallback((index3, align = "start") => {
     const scroller = scrollRef.current;
     if (!scroller || !count3) return;
@@ -53473,7 +53498,7 @@ function VirtualRows({
     indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
     scrollToIndex
   }), [offsets, scrollToIndex]);
-  const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
+  const top = Math.min(viewport.top + shift, Math.max(0, total - viewport.height));
   const start2 = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
   const end = viewport.height > 0 ? Math.min(count3, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1) : Math.min(count3, initialRows);
   return children({ start: start2, end, padTop: offsets[start2], padBottom: Math.max(0, total - offsets[end]), measureRef });
@@ -71564,10 +71589,17 @@ function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
     const toggle = drawer === "sidebar" ? ".meta-topbar__toggle--left" : ".meta-topbar__toggle--right";
     shell.current?.parentElement?.querySelector(toggle)?.focus({ preventScroll: true });
   }, [drawer]);
+  const moveToWorkspace = import_react67.default.useRef(false);
   const navigate = import_react67.default.useCallback(() => {
     if (!drawer) return;
+    moveToWorkspace.current = true;
     setDrawer(null);
-    requestAnimationFrame(() => shell.current?.querySelector(".main")?.focus({ preventScroll: true }));
+  }, [drawer]);
+  import_react67.default.useLayoutEffect(() => {
+    if (drawer || !moveToWorkspace.current) return;
+    moveToWorkspace.current = false;
+    const main = shell.current?.querySelector(".main");
+    if (main && !main.contains(main.ownerDocument.activeElement)) main.focus({ preventScroll: true });
   }, [drawer]);
   import_react67.default.useLayoutEffect(() => {
     if (!drawer) return;
@@ -71578,8 +71610,9 @@ function useWorkbenchLayout(scope, sidebarDefault, railDefault, railVisible) {
       if (shell.current?.parentElement?.querySelector(".cc-popover, [aria-modal=true]")) return;
       dismiss();
     }
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    const view = pane?.ownerDocument.defaultView;
+    view?.addEventListener("keydown", escape);
+    return () => view?.removeEventListener("keydown", escape);
   }, [drawer, dismiss]);
   return { attach, layout, drawer, sidebarCollapsed, railCollapsed, toggleSidebar, toggleRail, dismiss, navigate };
 }
@@ -102730,9 +102763,8 @@ function chatTarget(frame2) {
   if (!identity || identity === "_system") return void 0;
   return { kind: "chat", identity, ...frame2.interactionId ? { interactionId: frame2.interactionId } : {} };
 }
-function signalFromFrame(frame2, displayName, directory, turnLabels) {
+function signalFromFrame(frame2, displayName, classified, turnLabels) {
   const data = recordOf10(frame2.data);
-  const classified = classifyFrame(frame2, directory);
   const severity = classified.severity === "crit" ? "critical" : classified.severity === "warn" ? "warning" : "info";
   const base = {
     id: frame2.id || "".concat(frame2.event, ":").concat(frame2.timestampMs || 0),
@@ -102920,6 +102952,7 @@ function approvalSignal(approval, nowMs = Date.now()) {
   if (approval.status && approval.status !== "pending") return null;
   if (approval.deadlineAtMs !== void 0 && approval.deadlineAtMs < nowMs) return null;
   const actor = approval.actorId?.trim() || approval.origin?.identity?.trim() || "_system";
+  const label2 = approval.action === approval.actionId ? humanizeEnum(approval.action) : approval.action;
   const raw = {
     id: "approval:".concat(approval.pendingId),
     event: "approval_pending",
@@ -102932,7 +102965,7 @@ function approvalSignal(approval, nowMs = Date.now()) {
     id: "approval:".concat(approval.pendingId),
     severity: "warning",
     label: "Approval requested",
-    detail: truncate(approval.action || approval.rationale || "Waiting for a decision"),
+    detail: truncate(label2 || approval.rationale || "Waiting for a decision"),
     agent: actor,
     atMs: approval.createdAtMs ?? nowMs,
     raw,
@@ -102976,8 +103009,11 @@ function detailForGroup(items) {
   return newestReply?.detail || userRequest?.detail || items[0]?.detail || "";
 }
 function targetForGroup(items) {
-  const ranked = items.slice().sort((a2, b2) => rank(b2.severity) - rank(a2.severity));
-  return ranked.find((item) => item.target)?.target;
+  let best;
+  for (const item of items) {
+    if (item.target && (!best || rank(item.severity) > rank(best.severity))) best = item;
+  }
+  return best?.target;
 }
 function rank(severity) {
   return severity === "critical" ? 2 : severity === "warning" ? 1 : 0;
@@ -102988,6 +103024,7 @@ function groupSignals(signals) {
   const byId = /* @__PURE__ */ new Map();
   const bursts = /* @__PURE__ */ new Map();
   const burstGroups = /* @__PURE__ */ new Set();
+  const itemKeys = /* @__PURE__ */ new Map();
   for (const signal of signals) {
     let key = groupKeyFor(signal);
     if (key.startsWith("single:") && !signal.approval) {
@@ -103001,23 +103038,21 @@ function groupSignals(signals) {
     }
     const existing = byId.get(key);
     if (existing) {
-      const seenItemKeys = new Set(existing.items.map(semanticSignalKey));
-      if (!seenItemKeys.has(semanticSignalKey(signal))) {
+      const seen = itemKeys.get(key) ?? /* @__PURE__ */ new Set([semanticSignalKey(existing.items[0])]);
+      itemKeys.set(key, seen);
+      const itemKey = semanticSignalKey(signal);
+      if (!seen.has(itemKey)) {
+        seen.add(itemKey);
         existing.items.push(signal);
       }
       existing.severity = strongerSeverity2(existing.severity, signal.severity);
-      existing.title = titleForGroup(existing.items);
-      existing.detail = detailForGroup(existing.items);
-      existing.agent = existing.items[0]?.agent || signal.agent;
-      existing.atMs = existing.items[0]?.atMs || signal.atMs;
-      existing.target = targetForGroup(existing.items);
       continue;
     }
     const group = {
       id: key,
       severity: signal.severity,
-      title: titleForGroup([signal]),
-      detail: detailForGroup([signal]),
+      title: signal.label,
+      detail: signal.detail,
       agent: signal.agent,
       atMs: signal.atMs,
       items: [signal],
@@ -103026,6 +103061,12 @@ function groupSignals(signals) {
     byId.set(key, group);
     groups.push(group);
     if (key.startsWith("single:") && !signal.approval) bursts.set("".concat(signal.agent, "\0").concat(signal.label), group);
+  }
+  for (const group of groups) {
+    if (group.items.length < 2) continue;
+    group.title = titleForGroup(group.items);
+    group.detail = detailForGroup(group.items);
+    group.target = targetForGroup(group.items);
   }
   for (const group of burstGroups) group.id = "burst:".concat(group.items[group.items.length - 1].id);
   return groups;
@@ -103044,21 +103085,25 @@ function buildSignalGroups(frames, directory = EMPTY_AGENT_DIRECTORY, options = 
   const seenSemantic = /* @__PURE__ */ new Set();
   const next = [];
   const window2 = frames.slice(0, 260);
-  const copyRank2 = (frame2) => (classifyFrame(frame2, directory).secondHand ? 1 : 0) + (frame2.sourceKind === "session_history" ? 2 : 0);
+  const candidates = window2.map((frame2) => {
+    const classified = classifyFrame(frame2, directory);
+    const rank2 = (classified.secondHand ? 1 : 0) + (frame2.sourceKind === "session_history" ? 2 : 0);
+    return { frame: frame2, classified, rank: rank2 };
+  });
   const shown = /* @__PURE__ */ new Map();
-  for (const frame2 of window2) {
-    const key = classifyFrame(frame2, directory).eventKey;
-    const held = shown.get(key);
-    if (!held || copyRank2(frame2) < copyRank2(held)) shown.set(key, frame2);
+  for (const entry of candidates) {
+    const held = shown.get(entry.classified.eventKey);
+    if (!held || entry.rank < held.rank) shown.set(entry.classified.eventKey, entry);
   }
   const turnLabels = /* @__PURE__ */ new Map();
   for (const frame2 of window2) {
     if (frame2.event !== "user_input" || !frame2.interactionId) continue;
     turnLabels.set(frame2.interactionId, turnSenderLine(recordOf10(frame2.data), displayName(agentFor(frame2))));
   }
-  for (const frame2 of window2) {
-    if (shown.get(classifyFrame(frame2, directory).eventKey) !== frame2) continue;
-    const signal = signalFromFrame(frame2, displayName, directory, turnLabels);
+  for (const entry of candidates) {
+    const { frame: frame2, classified } = entry;
+    if (shown.get(classified.eventKey) !== entry) continue;
+    const signal = signalFromFrame(frame2, displayName, classified, turnLabels);
     if (!signal) continue;
     if (seen.has(signal.id)) continue;
     seen.add(signal.id);
@@ -103097,6 +103142,13 @@ var SEVERITY_TONE = {
   info: "neutral"
 };
 var PULSE_BINS = 15;
+var estimateSignalHeight = () => 96;
+function SignalFocus({ restore }) {
+  import_react115.default.useLayoutEffect(() => {
+    restore();
+  });
+  return null;
+}
 function signalTone(group) {
   if (group.severity !== "info") return SEVERITY_TONE[group.severity];
   const lead = group.items.find((item) => item.raw.event === "interaction_complete");
@@ -103116,7 +103168,7 @@ function openLabel(target) {
       return "Open Routing";
   }
 }
-function SignalPulse({ groups, list: list5 }) {
+function SignalPulse({ groups, list: list5, latest }) {
   const ledger = useActivityLedger({ tickMs: 6e4 });
   const [away, setAway] = import_react115.default.useState(false);
   import_react115.default.useEffect(() => {
@@ -103126,12 +103178,6 @@ function SignalPulse({ groups, list: list5 }) {
     node2.addEventListener("scroll", onScroll, { passive: true });
     return () => node2.removeEventListener("scroll", onScroll);
   }, [list5]);
-  function latest() {
-    const node2 = list5.current;
-    if (!node2) return;
-    node2.scrollTop = 0;
-    node2.querySelector("button, a[href]")?.focus({ preventScroll: true });
-  }
   const nowMs = ledger.nowMs;
   const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1e3).length;
   const pulse = import_react115.default.useMemo(
@@ -103203,23 +103249,88 @@ var SignalsRail = import_react115.default.memo(function SignalsRail2({
     [collapsed, frames, agentDirectory, approvals]
   );
   const nameOf = import_react115.default.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
+  const [query, setQuery] = import_react115.default.useState("");
+  const [searchFocused, setSearchFocused] = import_react115.default.useState(false);
+  const api = import_react115.default.useRef(null);
+  const focusKey = import_react115.default.useRef(null);
+  const matches = import_react115.default.useMemo(() => filterWords(groups, query, (group) => [
+    group.severity,
+    group.title,
+    group.detail,
+    nameOf(group.agent),
+    group.agent,
+    ...group.items.map((item) => [
+      item.label,
+      item.detail,
+      item.agent,
+      nameOf(item.agent),
+      item.approval?.pendingId,
+      item.approval?.action,
+      item.approval?.riskTier,
+      riskTierWord(item.approval?.riskTier)
+    ].join(" "))
+  ].join(" ")), [groups, nameOf, query]);
   const activePreset = presets.find((preset) => preset.id === filter) || presets[0] || DEFAULT_FILTER_PRESETS[0];
   const counts = import_react115.default.useMemo(() => new Map(presets.map((preset) => [
     preset.id,
-    groups.filter((group) => groupMatchesPreset(group, preset, watchedIdentities)).length
-  ])), [groups, presets, watchedIdentities]);
+    matches.filter((group) => groupMatchesPreset(group, preset, watchedIdentities)).length
+  ])), [matches, presets, watchedIdentities]);
   const shown = import_react115.default.useMemo(
-    () => groups.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities)),
-    [groups, activePreset, watchedIdentities]
+    () => matches.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities)).map((group) => ({ key: group.id, group })),
+    [matches, activePreset, watchedIdentities]
   );
-  const fallback = presets.find((preset) => counts.get(preset.id) === groups.length);
+  const fallback = presets.find((preset) => counts.get(preset.id) === matches.length);
   const selectPreset = (id) => {
     setFilter(id);
     onPresetChange?.(id);
   };
   import_react115.default.useLayoutEffect(() => {
+    focusKey.current = null;
     if (list5.current) list5.current.scrollTop = 0;
-  }, [activePreset.id]);
+  }, [activePreset.id, query]);
+  const focusMounted = () => {
+    if (!focusKey.current || !list5.current) return false;
+    const row = Array.from(list5.current.querySelectorAll(".signal")).find((node2) => node2.dataset.virtualKey === focusKey.current);
+    if (!row) return false;
+    focusKey.current = null;
+    const target = row.querySelector(".signal__hit") ?? row;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView?.({ block: "nearest" });
+    return true;
+  };
+  function focusSignal(index3) {
+    if (!shown[index3]) return;
+    focusKey.current = shown[index3].key;
+    if (index3 === 0 && list5.current) list5.current.scrollTop = 0;
+    if (!focusMounted()) {
+      list5.current?.focus({ preventScroll: true });
+      api.current?.scrollToIndex(index3, index3 === 0 ? "start" : "center");
+    }
+  }
+  function moveBetweenSignals(event) {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !shown.length) return;
+    const row = event.target.closest(".signal");
+    const index3 = Number(row?.getAttribute("aria-posinset") ?? 0) - 1;
+    let next;
+    switch (event.key) {
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = shown.length - 1;
+        break;
+      case "ArrowUp":
+        next = Math.max(0, index3 - 1);
+        break;
+      case "ArrowDown":
+        next = Math.min(shown.length - 1, index3 + 1);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    focusSignal(next);
+  }
   const openMemory = onOpenMemory ?? onSelect;
   const canOpen = (target) => {
     if (!target) return false;
@@ -103268,7 +103379,8 @@ var SignalsRail = import_react115.default.memo(function SignalsRail2({
       return;
     }
     setExpandedGroups((prev) => {
-      const next = new Set(prev);
+      const present4 = new Set(groups.map((item) => item.id));
+      const next = new Set([...prev].filter((id) => present4.has(id)));
       if (next.has(group.id)) next.delete(group.id);
       else next.add(group.id);
       return next;
@@ -103286,7 +103398,7 @@ var SignalsRail = import_react115.default.memo(function SignalsRail2({
     );
   }
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(SignalPulse, { groups, list: list5 }),
+    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(SignalPulse, { groups, list: list5, latest: () => focusSignal(0) }),
     /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       SegmentedControl,
       {
@@ -103298,145 +103410,200 @@ var SignalsRail = import_react115.default.memo(function SignalsRail2({
         options: presets.map((preset) => ({
           id: preset.id,
           label: preset.label,
+          title: preset.label,
           count: counts.get(preset.id) || 0,
           testId: "signals-filter:".concat(preset.id)
         }))
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "rail__list", ref: list5, children: [
-      shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "rail__empty", children: [
+    groups.length > 10 || query || searchFocused ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+      SearchField,
+      {
+        className: "rail__search",
+        label: "Search signals",
+        testId: "signals-search",
+        value: query,
+        onChange: setQuery,
+        placeholder: "Search signals or agents",
+        onFocus: () => setSearchFocused(true),
+        onBlur: () => setSearchFocused(false),
+        onKeyDown: (event) => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          if (event.key === "Escape" && query) {
+            event.preventDefault();
+            event.stopPropagation();
+            setQuery("");
+          } else if (event.key === "ArrowDown" && shown.length) {
+            event.preventDefault();
+            focusSignal(0);
+          }
+        }
+      }
+    ) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("ol", { className: "rail__list", ref: list5, tabIndex: -1, role: "list", "aria-label": "Recent signals", onKeyDown: moveBetweenSignals, children: [
+      shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("li", { className: "rail__empty", children: [
         /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
-        groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: "Show all signals" })
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
+        query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
       ] }),
-      shown.map((s, index3) => {
-        const expanded = expandedGroups.has(s.id);
-        const detailId = "".concat(detailIdPrefix, "detail-").concat(index3);
-        const grouped = s.items.length > 1;
-        const agentKey2 = s.agent && s.agent !== "_system" ? s.agent : "";
-        const single = grouped ? void 0 : s.items[0];
-        const approval = single?.approval;
-        const target = s.target;
-        const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && openMemory);
-        const actionable = grouped || canOpen(target) || Boolean(onSelect);
-        const Label = actionable ? "button" : "span";
-        const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
-        const tone = signalTone(s);
-        return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
-          "div",
-          {
-            className: "signal cc-reveal-host",
-            "data-sev": s.severity,
-            "data-tone": tone,
-            "data-testid": "signal:".concat(s.id),
-            "data-expanded": expanded ? "true" : "false",
-            "data-static": !actionable || void 0,
-            onClick: (event) => {
-              if (!actionable) return;
-              const clicked = event.target;
-              if (clicked?.closest?.("a, button, input, select, textarea, summary")) return;
-              toggleGroup(s);
-            },
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__bar" }),
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__body", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(StatusMark, { tone, className: "signal__mark" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-                    Label,
-                    {
-                      type: actionable ? "button" : void 0,
-                      className: "signal__hit",
-                      "aria-expanded": grouped ? expanded : void 0,
-                      "aria-describedby": detailId,
-                      onClick: actionable ? () => toggleGroup(s) : void 0,
-                      children: /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__label", children: [
-                        grouped && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
-                        s.title,
-                        grouped && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__count", children: s.items.length })
-                      ] })
-                    }
-                  ),
-                  s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__detail", id: detailId, children: s.detail }),
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__foot", children: [
-                  agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__actions", children: [
-                    approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-                      Button,
-                      {
-                        size: "sm",
-                        className: "signal__review",
-                        "data-testid": "signal-review:".concat(approval.pendingId),
-                        onClick: (event) => {
-                          event.stopPropagation();
-                          open(target);
-                        },
-                        children: "Review"
-                      }
-                    ) : null,
-                    memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-                      "button",
-                      {
-                        type: "button",
-                        className: "signal__memory-pivot",
-                        "data-testid": "signal-memory-pivot",
-                        onClick: (event) => {
-                          event.stopPropagation();
-                          onNavigate?.();
-                          openMemory?.(s.items[0].raw);
-                        },
-                        children: "Open in Memory"
-                      }
-                    ) : null,
-                    showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-                      IconButton,
-                      {
-                        reveal: true,
-                        quiet: true,
-                        size: "sm",
-                        glyph: "arrow-right",
-                        label: openLabel(target),
-                        className: "signal__open",
-                        "data-testid": "signal-open:".concat(s.id),
-                        onClick: (event) => {
-                          event.stopPropagation();
-                          open(target);
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+        VirtualRows,
+        {
+          items: shown,
+          estimate: estimateSignalHeight,
+          density: "signals",
+          scrollRef: list5,
+          apiRef: api,
+          initialRows: 14,
+          overscanPx: 340,
+          preserveAnchor: true,
+          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
+            shown.slice(start2, end).map(({ key, group: s }, offset) => {
+              const index3 = start2 + offset;
+              const expanded = expandedGroups.has(s.id);
+              const detailId = "".concat(detailIdPrefix, "detail-").concat(index3);
+              const grouped = s.items.length > 1;
+              const agentKey2 = s.agent && s.agent !== "_system" ? s.agent : "";
+              const single = grouped ? void 0 : s.items[0];
+              const approval = single?.approval;
+              const risk = riskTierWord(approval?.riskTier);
+              const target = s.target;
+              const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && openMemory);
+              const actionable = grouped || canOpen(target) || Boolean(onSelect);
+              const Label = actionable ? "button" : "span";
+              const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
+              const tone = signalTone(s);
+              return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+                "li",
+                {
+                  ref: measureRef(key),
+                  "aria-setsize": shown.length,
+                  "aria-posinset": index3 + 1,
+                  className: "signal cc-reveal-host",
+                  "data-sev": s.severity,
+                  "data-tone": tone,
+                  "data-testid": "signal:".concat(s.id),
+                  "data-expanded": expanded ? "true" : "false",
+                  "data-static": !actionable || void 0,
+                  onClick: (event) => {
+                    if (!actionable) return;
+                    const clicked = event.target;
+                    if (clicked?.closest?.("a, button, input, select, textarea, summary")) return;
+                    toggleGroup(s);
+                  },
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__bar" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__body", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__head", children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(StatusMark, { tone, className: "signal__mark" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+                          Label,
+                          {
+                            type: actionable ? "button" : void 0,
+                            className: "signal__hit",
+                            tabIndex: actionable ? void 0 : -1,
+                            "aria-expanded": grouped ? expanded : void 0,
+                            "aria-describedby": detailId,
+                            onClick: actionable ? () => toggleGroup(s) : void 0,
+                            children: /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__label", children: [
+                              grouped && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
+                              s.title,
+                              grouped && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__count", children: s.items.length })
+                            ] })
+                          }
+                        ),
+                        s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
+                      ] }),
+                      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
+                        risk && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
+                        s.detail,
+                        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
+                      ] }),
+                      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__foot", children: [
+                        agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
+                        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "signal__actions", children: [
+                          approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+                            Button,
+                            {
+                              size: "sm",
+                              className: "signal__review",
+                              "aria-describedby": detailId,
+                              "data-testid": "signal-review:".concat(approval.pendingId),
+                              onClick: (event) => {
+                                event.stopPropagation();
+                                open(target);
+                              },
+                              children: "Review"
+                            }
+                          ) : null,
+                          memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+                            "button",
+                            {
+                              type: "button",
+                              className: "signal__memory-pivot",
+                              "data-testid": "signal-memory-pivot",
+                              onClick: (event) => {
+                                event.stopPropagation();
+                                onNavigate?.();
+                                openMemory?.(s.items[0].raw);
+                              },
+                              children: "Open in Memory"
+                            }
+                          ) : null,
+                          showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+                            IconButton,
+                            {
+                              reveal: true,
+                              quiet: true,
+                              size: "sm",
+                              glyph: "arrow-right",
+                              label: openLabel(target),
+                              className: "signal__open",
+                              "data-testid": "signal-open:".concat(s.id),
+                              onClick: (event) => {
+                                event.stopPropagation();
+                                open(target);
+                              }
+                            }
+                          ) : null
+                        ] })
+                      ] }),
+                      s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
+                        const content3 = /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event-label", children: item.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event-detail", children: item.detail })
+                        ] });
+                        if (!canOpen(item.target) && !onSelect) {
+                          return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event", children: content3 }, item.id);
                         }
-                      }
-                    ) : null
-                  ] })
-                ] }),
-                s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
-                  const content3 = /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event-label", children: item.label }),
-                    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event-detail", children: item.detail })
-                  ] });
-                  if (!canOpen(item.target) && !onSelect) {
-                    return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "signal__event", children: content3 }, item.id);
-                  }
-                  return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-                    "button",
-                    {
-                      className: "signal__event",
-                      type: "button",
-                      onClick: (event) => {
-                        event.stopPropagation();
-                        if (canOpen(item.target)) open(item.target);
-                        else onSelect?.(item.raw);
-                      },
-                      children: content3
-                    },
-                    item.id
-                  );
-                }) })
-              ] })
-            ]
-          },
-          s.id
-        );
-      })
+                        return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+                          "button",
+                          {
+                            className: "signal__event",
+                            type: "button",
+                            onClick: (event) => {
+                              event.stopPropagation();
+                              if (canOpen(item.target)) open(item.target);
+                              else onSelect?.(item.raw);
+                            },
+                            children: content3
+                          },
+                          item.id
+                        );
+                      }) })
+                    ] })
+                  ]
+                },
+                key
+              );
+            }),
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(SignalFocus, { restore: focusMounted })
+          ] })
+        },
+        JSON.stringify([activePreset.id, query])
+      )
     ] })
   ] });
 });
@@ -108397,7 +108564,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "36cb6879dc90".trim() : "";
+  const named = true ? "0fd09419606b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

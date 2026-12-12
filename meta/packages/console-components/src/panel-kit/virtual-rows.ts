@@ -13,6 +13,10 @@ interface VirtualRowsInput<T extends { key: string }> {
   /** The list inside the scroller when content sits above it. */
   listRef?: React.RefObject<HTMLElement | null>;
   overscanPx?: number;
+  /** A newest-first feed can insert many rows above the reader in one
+   * frame. Keep the same rows visible, except at the live edge. Requires
+   * overflow-anchor: none on the scroll container. */
+  preserveAnchor?: boolean;
   initialRows?: number;
   apiRef?: React.Ref<VirtualRowsApi>;
   children: (window: RowWindow) => React.ReactNode;
@@ -47,14 +51,34 @@ function listOffset(scroller: HTMLElement, list?: HTMLElement | null) {
   return list ? list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop : 0;
 }
 
+interface RowLayout {
+  items: readonly { key: string }[];
+  offsets: readonly number[];
+}
+
+/** Follow a surviving neighbour too: a row may move to the front of a
+ * live feed or disappear as a request is decided elsewhere. */
+function anchorShift(before: RowLayout, after: RowLayout, top: number): number {
+  const start = firstAfter(before.offsets, top);
+  const shifts: number[] = [];
+  for (let i = start; i < Math.min(before.items.length, start + 3); i++) {
+    const key = before.items[i].key;
+    const j = after.items[i]?.key === key ? i : after.items.findIndex(item => item.key === key);
+    if (j >= 0) shifts.push(after.offsets[j] - before.offsets[i]);
+  }
+  shifts.sort((a, b) => a - b);
+  return shifts[Math.floor(shifts.length / 2)] ?? 0;
+}
+
 export function VirtualRows<T extends { key: string }>({
-  items, estimate, density, scrollRef, listRef, overscanPx = 600, apiRef, initialRows = INITIAL_ROWS, children,
+  items, estimate, density, scrollRef, listRef, overscanPx = 600, preserveAnchor = false, apiRef, initialRows = INITIAL_ROWS, children,
 }: VirtualRowsInput<T>) {
   const elements = React.useRef(new Map<string, HTMLElement>());
   const observer = React.useRef<ResizeObserver | null>(null);
   const callbacks = React.useRef(new Map<string, React.RefCallback<HTMLElement>>());
   const [version, setVersion] = React.useState(0);
-  const [viewport, setViewport] = React.useState({ top: 0, height: 0, width: 0 });
+  const layout = React.useRef<RowLayout | null>(null);
+  const [viewport, setViewport] = React.useState({ top: 0, height: 0, width: 0, anchor: null as RowLayout | null });
   const atEnd = React.useRef(false);
   const jump = React.useRef<{ index: number; key: string; top: number; align: "start" | "center" } | null>(null);
 
@@ -71,11 +95,13 @@ export function VirtualRows<T extends { key: string }>({
       const top = scroller.scrollTop - listOffset(scroller, listRef?.current);
       // Use some of the overscan before moving the window. Native scrolling
       // between these points doesn't need a React update at all.
-      if (width === lastWidth && height === lastHeight && Math.abs(top - lastTop) < overscanPx / 3) return;
+      const liveEdge = preserveAnchor && (lastTop > 0) !== (top > 0);
+      if (!liveEdge && width === lastWidth && height === lastHeight && Math.abs(top - lastTop) < overscanPx / 3) return;
       lastTop = top;
       lastHeight = height;
       lastWidth = width;
-      setViewport({ top, height, width });
+      const anchor = preserveAnchor && top > 0 && !atEnd.current ? layout.current : null;
+      setViewport({ top, height, width, anchor });
     };
     const onScroll = () => {
       // ResizeObserver also fires while the estimates settle. Only a
@@ -93,7 +119,7 @@ export function VirtualRows<T extends { key: string }>({
       scroller.removeEventListener("scroll", onScroll);
       resize?.disconnect();
     };
-  }, [scrollRef, listRef, overscanPx]);
+  }, [scrollRef, listRef, overscanPx, preserveAnchor]);
 
   // A different line length or density invalidates off-screen heights too.
   const heights = React.useMemo(() => new Map<string, number>(), [viewport.width, density]);
@@ -157,6 +183,20 @@ export function VirtualRows<T extends { key: string }>({
   const count = items.length;
   const total = offsets[count];
 
+  // Shift the rendered window before the commit, so even a burst longer
+  // than the overscan does not unmount the focused row. The next viewport
+  // reading takes a fresh snapshot, including any measured row heights.
+  const shift = viewport.anchor ? anchorShift(viewport.anchor, { items, offsets }, viewport.top) : 0;
+  const applied = React.useRef({ viewport, shift: 0 });
+  React.useLayoutEffect(() => {
+    if (!preserveAnchor) return;
+    layout.current = { items, offsets };
+    const delta = shift - (applied.current.viewport === viewport ? applied.current.shift : 0);
+    applied.current = { viewport, shift };
+    const node = scrollRef.current;
+    if (delta && !jump.current && !atEnd.current && node && node.scrollTop > 0) node.scrollTop += delta;
+  }, [items, offsets, preserveAnchor, viewport, shift, scrollRef]);
+
   // Jumping into unmeasured, wrapped rows first uses estimated offsets. Keep
   // the chosen row aligned as those estimates settle, until the reader
   // scrolls or a different item takes its place.
@@ -191,7 +231,7 @@ export function VirtualRows<T extends { key: string }>({
     scrollToIndex,
   }), [offsets, scrollToIndex]);
 
-  const top = Math.min(viewport.top, Math.max(0, total - viewport.height));
+  const top = Math.min(viewport.top + shift, Math.max(0, total - viewport.height));
   const start = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
   const end = viewport.height > 0
     ? Math.min(count, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1)

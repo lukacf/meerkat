@@ -119,6 +119,34 @@ describe("Signals lead somewhere", () => {
     expect(view.container.querySelectorAll(NESTED_CONTROLS).length).toBe(0);
   });
 
+  it("searches unmounted requests by agent, risk tier and action without searching private fields", () => {
+    const approvals = Array.from({ length: 174 }, (_, i) => ({
+      pendingId: "id-" + i, action: "publish-preview", actionId: "publish-preview",
+      actorId: "identity:transfer-worker-" + i, riskTier: i === 167 ? "r3" : "r1",
+      createdAtMs: now - 1000 * i, secret: "excluded",
+    }));
+    const onOpenApproval = vi.fn();
+    const view = render(<SignalsRail frames={[]} collapsed={false} approvals={approvals} onOpenApproval={onOpenApproval} />);
+    const search = view.getByRole("searchbox", { name: "Search signals" });
+    expect(view.container.querySelectorAll(".signal").length).toBeLessThan(30);
+    expect(view.queryByTestId("signal-review:id-167")).toBeNull();
+    fireEvent.change(search, { target: { value: "Transfer High preview 167" } });
+    const row = view.getByTestId("signal:single:approval:id-167");
+    expect(row.getAttribute("aria-setsize")).toBe("1");
+    expect(row.textContent).toContain("High risk · Publish preview");
+    expect(view.getByTestId("signals-filter:warning").textContent).toMatch(/Attention\s*1/);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row.querySelector(".signal__hit"));
+    fireEvent.click(view.getByTestId("signal-review:id-167"));
+    expect(onOpenApproval).toHaveBeenCalledWith("id-167");
+    fireEvent.change(search, { target: { value: "excluded" } });
+    expect(view.getByText("No signals match this search.")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(view.getByText("No signals match this search.")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(view.queryByText("No signals match this search.")).toBeNull();
+  });
+
   it("opens a turn's chat through the console's navigation", () => {
     const openAgent = vi.fn();
     const view = render(

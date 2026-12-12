@@ -17155,9 +17155,21 @@ svg[data-svg=fit],
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.rail__search {
+  flex: none;
+  min-width: 0;
+  margin: 0 12px 9px;
+}
+.rail__search :is(.cc-search__box, .cc-search__input) {
+  width: 100%;
+}
 .rail__list {
   flex: 1;
+  list-style: none;
+  margin: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
   padding: 0 0 12px;
   min-height: 0;
   border-top: 1px solid var(--_cc-border-soft);
@@ -17309,6 +17321,15 @@ span.signal__event {
   color: var(--_cc-foreground-muted);
   overflow-wrap: anywhere;
 }
+.signal__risk {
+  font-weight: 550;
+}
+.signal__risk[data-tone=crit] {
+  color: var(--_cc-negative-ink);
+}
+.signal__risk[data-tone=warn] {
+  color: var(--_cc-warning-ink);
+}
 .signal__foot {
   display: flex;
   align-items: center;
@@ -17335,7 +17356,13 @@ span.signal__event {
   flex: none;
 }
 .signal__review {
-  height: 22px;
+  height: 24px;
+}
+@media (pointer: coarse) {
+  .rail .signal__actions > button,
+  .rail .signal__agent.cc-agent--link {
+    min-height: 32px;
+  }
 }
 .signal__memory-pivot {
   height: 22px;

@@ -63,11 +63,19 @@ export function useWorkbenchLayout(
     const toggle = drawer === "sidebar" ? ".meta-topbar__toggle--left" : ".meta-topbar__toggle--right";
     shell.current?.parentElement?.querySelector<HTMLElement>(toggle)?.focus({ preventScroll: true });
   }, [drawer]);
+  const moveToWorkspace = React.useRef(false);
   const navigate = React.useCallback(() => {
     if (!drawer) return;
+    moveToWorkspace.current = true;
     setDrawer(null);
-    // The main pane is inert until the drawer is closed.
-    requestAnimationFrame(() => shell.current?.querySelector<HTMLElement>(".main")?.focus({ preventScroll: true }));
+  }, [drawer]);
+  React.useLayoutEffect(() => {
+    if (drawer || !moveToWorkspace.current) return;
+    moveToWorkspace.current = false;
+    // The workspace was inert while the drawer was open. A specific
+    // destination such as an approval card takes precedence over the pane.
+    const main = shell.current?.querySelector<HTMLElement>(".main");
+    if (main && !main.contains(main.ownerDocument.activeElement)) main.focus({ preventScroll: true });
   }, [drawer]);
 
   React.useLayoutEffect(() => {
@@ -79,8 +87,9 @@ export function useWorkbenchLayout(
       if (shell.current?.parentElement?.querySelector(".cc-popover, [aria-modal=true]")) return;
       dismiss();
     }
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
+    const view = pane?.ownerDocument.defaultView;
+    view?.addEventListener("keydown", escape);
+    return () => view?.removeEventListener("keydown", escape);
   }, [drawer, dismiss]);
 
   return { attach, layout, drawer, sidebarCollapsed, railCollapsed, toggleSidebar, toggleRail, dismiss, navigate };

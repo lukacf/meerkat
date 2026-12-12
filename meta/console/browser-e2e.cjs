@@ -784,7 +784,7 @@ function startMockConsoleServer(options = {}) {
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              pending: [{
+              pending: options.pendingApprovals ?? [{
                 pending_id: "gate-control-1",
                 action_id: "deploy-preview",
                 identity: "identity:luka",
@@ -1770,6 +1770,11 @@ async function runLargeColonyProof() {
   await withWorkbench({ width: 1440, height: 900 }, {
     sidebarAgents: agents, timelineFramesByIdentity, holdTimelineStream: true,
     topologySnapshot: { nodes: agents, node_count: agents.length, mob_id: "operations" },
+    pendingApprovals: agents.filter((_, i) => i % 3 === 0).map((agent, i) => ({
+      pending_id: "review-" + (i * 3 + 1), action_id: "approve-transfer-preview",
+      action: "Approve transfer preview", actor_id: agent.identity,
+      risk_tier: i % 4 === 0 ? "r3" : "r1", created_at_ms: now - (174 - i) * 5000,
+    })),
     healthSnapshot: {
       running: true,
       identities: agents.map(agent => ({
@@ -1944,7 +1949,37 @@ async function runLargeColonyProof() {
     await page.locator(".pane.is-focused .pane__close").click();
     assert.equal(await id("health-search").inputValue(), "transfer 520");
     assert.ok(await worker.evaluate(node => document.activeElement === node));
-  });
+    // Review must reveal the exact request, including if filtering hid it
+    // and it is far outside the first page. Navigation closes a phone drawer
+    // without stealing focus from the destination.
+    await id("signals-rail-collapse-toggle").click();
+    const search = id("signals-search");
+    await search.waitFor();
+    assert.ok(await page.locator(".signal").count() < 30);
+    await search.press("ArrowDown");
+    await page.keyboard.press("End");
+    await page.waitForFunction(() => {
+      const row = document.activeElement?.closest(".signal");
+      return row && row.getAttribute("aria-posinset") === row.getAttribute("aria-setsize");
+    });
+    await page.getByRole("button", { name: "Back to latest" }).click();
+    await page.waitForFunction(() => document.activeElement?.closest(".signal")?.getAttribute("aria-posinset") === "1");
+    await search.fill("transfer 520");
+    await id("signal-review:review-520").tap();
+    const waitForCard = async () => {
+      await page.waitForFunction(() => document.activeElement?.dataset.approvalId === "review-520");
+      assert.ok(await page.locator("[data-approval-id]").count() <= 12);
+      assert.equal(await id("gating-search").inputValue(), "");
+    };
+    await waitForCard();
+    await id("gating-search").fill("reviewer 1");
+    assert.equal(await id("gating-pending:review-520").count(), 0);
+    await id("signals-rail-collapse-toggle").click();
+    await search.fill("transfer 520");
+    await search.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await waitForCard();
+  }, { hasTouch: true });
 }
 
 async function runQuoteContextProof() {

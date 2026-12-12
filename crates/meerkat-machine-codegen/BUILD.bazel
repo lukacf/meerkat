@@ -74,7 +74,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
     proc_macro_deps = all_crate_deps(
@@ -108,7 +108,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
     proc_macro_deps = all_crate_deps(
@@ -146,7 +146,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
     tags = [
@@ -209,7 +209,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "artifacts_semantic_model",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -270,7 +270,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "external_catalog",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -331,7 +331,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "len_lowering",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -392,7 +392,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "model_routing_handoff_domains",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -453,7 +453,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "named_type_binding_respected",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -515,7 +515,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "operation_source_domains",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -576,7 +576,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "redacted_field_debug",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -637,7 +637,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "render_contracts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -704,7 +704,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "routed_effect_module_shape",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -767,7 +767,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "runtime_alphabet_parity",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -832,7 +832,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "runtime_schema_parity",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -899,7 +899,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "structural_enum_domains",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },
@@ -960,7 +960,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "typed_record_artifacts",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-machine-codegen",
     },

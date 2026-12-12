@@ -61,7 +61,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     proc_macro_deps = all_crate_deps(
@@ -96,7 +96,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     proc_macro_deps = all_crate_deps(
@@ -135,7 +135,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
     tags = [
@@ -195,7 +195,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "filesystem_source",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -254,7 +254,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "git_https_token",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -315,7 +315,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "resolver_precedence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -376,7 +376,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "resolver_resources",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },
@@ -437,7 +437,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.22",
+        "CARGO_PKG_VERSION": "0.9.23",
         "CARGO_BIN_NAME": "transport_sources",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-skills",
     },

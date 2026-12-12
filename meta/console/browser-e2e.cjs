@@ -1694,8 +1694,32 @@ async function runActivityWindowProof() {
       const list = page.locator(panel === "logs" ? ".logs__stream" : ".today__story");
       const search = page.getByTestId(panel + "-search");
       const scroller = panel === "logs" ? list : page.locator(".today .cc-drawer-layout__main");
+      if (panel === "logs") {
+        // With the sidebar open this leaves a 340 px wide, very short pane.
+        // Keep the first events and the rightmost severity count on screen.
+        await page.setViewportSize({ width: 560, height: 320 });
+        const visibleFeed = () => list.evaluate(node => {
+          const panel = node.closest(".logs").getBoundingClientRect();
+          return Math.min(innerHeight, panel.bottom) - node.getBoundingClientRect().top;
+        });
+        const chart = page.getByTestId("logs-severity-strip");
+        await page.getByRole("button", { name: "Show chart" }).click();
+        const plot = chart.locator("svg").first();
+        await plot.press("Home");
+        await plot.press("Space");
+        await page.getByTestId("logs-range").waitFor();
+        assert.ok(await visibleFeed() >= 28, "include a matching row below the chart");
+        await page.getByRole("button", { name: "Hide chart" }).click();
+        await chart.waitFor({ state: "hidden" });
+        assert.ok(await visibleFeed() >= 60, "show the filtered stream beneath the controls");
+        await page.getByRole("button", { name: /Clear the time range/ }).click();
+        await page.getByTestId("logs-range").waitFor({ state: "detached" });
+      }
       await page.setViewportSize({ width: 320, height: 550 });
-      await page.waitForFunction(() => document.querySelector(".cc-glance-toggle, .logs__agent"));
+      if (panel === "logs") {
+        const chips = page.locator(".logs__toolbar .cc-filterbar__chips");
+        assert.ok(await chips.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      }
       await scroller.evaluate(node => { node.scrollTop = node.scrollHeight; });
       await list.getByText(/Oslo shipment 0 /).first().waitFor();
       await page.waitForFunction(selector => {

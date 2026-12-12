@@ -56,6 +56,8 @@ describe("Logs v2", () => {
     const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
     fireEvent.click(view.getByTestId("logs-level:error"));
     expect(rows(view.container).map((row) => row.getAttribute("data-testid"))).toEqual(["log-line:failed"]);
+    expect(view.getByTestId("logs-severity-strip").querySelector("svg")?.getAttribute("aria-label"))
+      .toMatch(/1 event over .*0 warnings, 1 error/);
     fireEvent.click(view.getByTestId("logs-level:all"));
     const agent = view.getByTestId("logs-agent-filter");
     expect(agent.tagName).toBe("SELECT");
@@ -64,16 +66,43 @@ describe("Logs v2", () => {
     expect(view.getByTestId("logs-summary").textContent).toContain("2 of 4 events");
     expect(view.getByTestId("logs-summary").textContent).not.toMatch(/warning|error/);
     fireEvent.change(agent, { target: { value: "" } });
+    const toggle = view.getByRole("button", { name: "Show chart" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     // Keyboard on the strip: Space picks the focused bin as the range.
     const strip = view.getByTestId("logs-severity-strip").querySelector("svg")!;
     fireEvent.focus(strip);
     fireEvent.keyDown(strip, { key: "Home" });
     fireEvent.keyDown(strip, { key: " " });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(view.getByTestId("logs-range")).toBeTruthy();
     expect(rows(view.container).length).toBe(1);
-    fireEvent.click(within(view.getByTestId("logs-range")).getByRole("button", { name: "Clear the time range" }));
+    fireEvent.click(view.getByRole("button", { name: /Clear the time range/ }));
     expect(view.queryByTestId("logs-range")).toBeNull();
     expect(rows(view.container).length).toBe(4);
+  });
+
+  it("matches the selected bin at internal boundaries and includes the end of the last bin", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const events = [0, 1, 59, 60].map((second): ConsoleFrame => ({
+      id: String(second), identity: "billing", event: "interaction_complete",
+      timestampMs: at(60 - second), data: { result: String(second) },
+    })).reverse();
+    try {
+      const view = render(<LogsPanel frames={events} agentDirectory={directory} />);
+      const strip = view.getByTestId("logs-severity-strip").querySelector("svg")!;
+      const selected = () => rows(view.container).map(row => row.getAttribute("data-testid"));
+      fireEvent.keyDown(strip, { key: "Home" });
+      fireEvent.keyDown(strip, { key: " " });
+      expect(selected()).toEqual(["log-line:0"]);
+      expect(view.getByTestId("logs-range").textContent).toMatch(/\d\d:\d\d:\d\d-\d\d:\d\d:\d\d/);
+      fireEvent.keyDown(strip, { key: "End" });
+      fireEvent.keyDown(strip, { key: " " });
+      expect(selected()).toEqual(["log-line:60", "log-line:59"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("keeps the complete snapshot at pause time when the internal filter changes", () => {
@@ -84,13 +113,13 @@ describe("Logs v2", () => {
     const historyFrames = (include: boolean) => include ? detailed : frames;
     const view = render(<LogsPanel frames={[]} historyFrames={historyFrames} agentDirectory={directory} />);
     expect(view.queryByTestId("log-line:before")).toBeNull();
-    fireEvent.click(view.getByTestId("logs-follow"));
+    fireEvent.click(view.getByRole("button", { name: "Pause live updates" }));
     detailed = [...detailed, token("after")];
     fireEvent.click(view.getByTestId("logs-menu"));
     fireEvent.click(view.getByTestId("logs-menu:internal"));
     expect(view.getByTestId("log-line:before")).toBeTruthy();
     expect(view.queryByTestId("log-line:after")).toBeNull();
-    fireEvent.click(view.getByTestId("logs-follow"));
+    fireEvent.click(view.getByRole("button", { name: "Resume live updates" }));
     expect(view.getByTestId("log-line:after")).toBeTruthy();
     window.localStorage.removeItem("meta-console-logs-internal:default");
   });

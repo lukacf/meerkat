@@ -266,6 +266,16 @@ describe("SeverityStrip", () => {
     svg.getBoundingClientRect = box(600, 40);
     expect(view.getByTestId("s-strip-bin:0").getAttribute("data-crit")).toBe("1");
 
+    // A touch scroll cancels the gesture. A second pointer cannot commit it.
+    fireEvent.pointerDown(svg, { clientX: 60, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(svg, { clientX: 260, pointerId: 1 });
+    fireEvent.pointerUp(svg, { clientX: 280, pointerId: 2 });
+    expect(svg.querySelector(".cc-sevstrip__band")).toBeTruthy();
+    fireEvent.pointerCancel(svg, { pointerId: 1 });
+    expect(svg.querySelector(".cc-sevstrip__band")).toBeNull();
+    expect(onRange).not.toHaveBeenCalled();
+    expect(onBin).not.toHaveBeenCalled();
+
     // A drag from 60 px to 300 px: a tenth to a half of the window.
     fireEvent.pointerDown(svg, { clientX: 60, button: 0, pointerId: 1 });
     fireEvent.pointerMove(svg, { clientX: 300, pointerId: 1 });

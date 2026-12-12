@@ -33840,6 +33840,7 @@ var import_react25 = require("react");
 var import_jsx_runtime42 = require("react/jsx-runtime");
 function GlanceStrip({
   ariaLabel,
+  disclosureLabel = "summary",
   className,
   testId,
   children
@@ -33847,7 +33848,7 @@ function GlanceStrip({
   const id = (0, import_react25.useId)();
   const [expanded, setExpanded] = (0, import_react25.useState)(false);
   return /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(import_jsx_runtime42.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)(
       "button",
       {
         type: "button",
@@ -33855,7 +33856,10 @@ function GlanceStrip({
         "aria-controls": id,
         "aria-expanded": expanded,
         onClick: () => setExpanded((value) => !value),
-        children: expanded ? "Hide summary" : "Show summary"
+        children: [
+          expanded ? "Hide " : "Show ",
+          disclosureLabel
+        ]
       }
     ),
     /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("div", { id, className: cx("cc-glance", className), role: ariaLabel ? "group" : void 0, "aria-label": ariaLabel, "data-testid": testId, children })
@@ -34154,8 +34158,12 @@ function brushRange(scale, xa, xb) {
 }
 function formatTimeRange(range) {
   const same = new Date(range.start).toDateString() === new Date(range.end).toDateString();
-  const from = formatTimeTick(range.start, "clock");
-  const to = formatTimeTick(range.end, "clock");
+  const clock3 = (ms) => {
+    const time4 = formatTimeTick(ms, "clock");
+    return range.end - range.start < MINUTE3 ? "".concat(time4, ":").concat(pad(new Date(ms).getSeconds())) : time4;
+  };
+  const from = clock3(range.start);
+  const to = clock3(range.end);
   return same ? "".concat(from, "-").concat(to) : "".concat(formatTimeTick(range.start, "day"), " ").concat(from, "-").concat(formatTimeTick(range.end, "day"), " ").concat(to);
 }
 
@@ -101243,7 +101251,7 @@ function severityBins(items, start2, end, count3 = 60) {
   }));
   for (const item of items) {
     if (item.t < start2 || item.t > end) continue;
-    const index3 = Math.min(n2 - 1, Math.floor((item.t - start2) / span2 * n2));
+    const index3 = Math.min(n2 - 1, Math.floor((item.t - start2) * n2 / span2));
     bins[index3][item.severity] += 1;
   }
   return bins;
@@ -101288,19 +101296,21 @@ function SeverityStrip({
     return { start: lo.start, end: hi.end };
   };
   const onPointerDown = (event) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || drag) return;
     const x3 = toX(event.clientX);
-    setDrag({ x0: x3, x1: x3 });
+    setDrag({ x0: x3, x1: x3, id: event.pointerId });
+    setAnchor(null);
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event) => {
     const x3 = toX(event.clientX);
-    if (drag) setDrag({ x0: drag.x0, x1: x3 });
+    if (drag && drag.id !== event.pointerId) return;
+    if (drag) setDrag({ ...drag, x1: x3 });
     setActive(bins.length ? binAt(x3) : null);
   };
   const onPointerUp = (event) => {
-    if (!drag) return;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    if (!drag || drag.id !== event.pointerId) return;
+    setActive(null);
     const x3 = toX(event.clientX);
     const moved = Math.abs(x3 - drag.x0) > DRAG_PX;
     setDrag(null);
@@ -101326,7 +101336,7 @@ function SeverityStrip({
       event.preventDefault();
       const next = focusBin(event.key === "Home" ? 0 : event.key === "End" ? bins.length - 1 : current + (event.key === "ArrowLeft" ? -1 : 1));
       if (event.shiftKey && onRange) {
-        const from = anchor ?? current;
+        const from = Math.min(anchor ?? current, bins.length - 1);
         setAnchor(from);
         onRange(rangeOfBins(from, next));
       } else {
@@ -101337,10 +101347,12 @@ function SeverityStrip({
       onBinActivate?.(current, bins[current]);
     } else if (event.key === " " && onRange) {
       event.preventDefault();
+      setActive(null);
       setAnchor(current);
       onRange(rangeOfBins(current, current));
     } else if (event.key === "Escape" && range && onRange) {
       event.preventDefault();
+      setActive(null);
       setAnchor(null);
       onRange(null);
     }
@@ -101365,6 +101377,11 @@ function SeverityStrip({
         onPointerDown,
         onPointerMove,
         onPointerUp,
+        onPointerCancel: (event) => {
+          if (drag?.id !== event.pointerId) return;
+          setDrag(null);
+          setActive(null);
+        },
         onPointerLeave: () => {
           if (!drag) setActive(null);
         },
@@ -101598,6 +101615,9 @@ function formatLogDuration(ms) {
 
 // src/panels/LogsPanel.tsx
 var import_jsx_runtime139 = require("react/jsx-runtime");
+function inLogRange(ms, range) {
+  return ms >= range.start && (ms < range.end || range.includeEnd && ms === range.end);
+}
 var LEVEL_TONE = { info: "neutral", warn: "warn", error: "crit" };
 var STRIP_BINS = 60;
 var ROW_HEIGHT = { comfortable: 30, compact: 24 };
@@ -101701,7 +101721,7 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
     return !needle || search2(entry, needle);
   }), [entries, agent, needle, search2]);
   const inRange = import_react117.default.useMemo(
-    () => range ? scoped.filter((entry) => entry.atMs >= range.start && entry.atMs <= range.end) : scoped,
+    () => range ? scoped.filter((entry) => inLogRange(entry.atMs, range)) : scoped,
     [scoped, range]
   );
   const counts = import_react117.default.useMemo(() => levelCounts(inRange), [inRange]);
@@ -101710,8 +101730,12 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
     [inRange, level]
   );
   const totals = import_react117.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
-  const stripCounts = import_react117.default.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
   const bins = import_react117.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
+  const stripCounts = import_react117.default.useMemo(() => bins.reduce((counts2, bin) => ({
+    events: counts2.events + bin.info + bin.warn + bin.crit,
+    warn: counts2.warn + bin.warn,
+    error: counts2.error + bin.crit
+  }), { events: 0, warn: 0, error: 0 }), [bins]);
   const items = import_react117.default.useMemo(() => {
     if (grouped !== "on") return rows2.map((entry) => ({ kind: "row", key: entry.rowKey, entry }));
     const list5 = [];
@@ -101759,10 +101783,8 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
   const showBin = (index3) => {
     const bin = bins[index3];
     if (!bin) return;
-    const position3 = items.findIndex((item) => {
-      const entry = item.kind === "row" ? item.entry : item.group.entries[0];
-      return entry.atMs >= bin.start && entry.atMs < bin.end + 1;
-    });
+    const times = { ...bin, includeEnd: index3 === bins.length - 1 };
+    const position3 = items.findIndex((item) => item.kind === "row" ? inLogRange(item.entry.atMs, times) : !openGroups.has(item.group.key) && item.group.entries.some((entry) => inLogRange(entry.atMs, times)));
     if (position3 < 0) return;
     setTarget(items[position3].key);
     apiRef.current?.scrollToIndex(position3, "center");
@@ -101947,26 +101969,48 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
         summary: summaryFacts,
         summaryTestId: "logs-summary",
         refreshing: history.loading,
-        actions: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
-          Button,
-          {
-            size: "sm",
-            className: "logs__follow",
-            "aria-pressed": follow,
-            onClick: () => {
-              setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
-            },
-            "data-testid": "logs-follow",
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
-              "Follow live"
-            ]
-          }
-        ),
+        actions: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+          range ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+            Button,
+            {
+              size: "sm",
+              className: "logs__range",
+              "data-testid": "logs-range",
+              title: "Clear the time range",
+              "aria-label": "Clear the time range ".concat(formatTimeRange(range)),
+              onClick: () => setRange(null),
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: formatTimeRange(range) }),
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "close" })
+              ]
+            }
+          ) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+            Button,
+            {
+              size: "sm",
+              className: "logs__follow",
+              title: follow ? "Pause here while new events arrive" : "Resume following new events",
+              "aria-label": follow ? "Pause live updates" : "Resume live updates",
+              onClick: () => {
+                setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
+              },
+              "data-testid": "logs-follow",
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
+                follow ? "Pause" : "Resume",
+                !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "cc-count", children: [
+                  newWhilePaused,
+                  " new"
+                ] }) : null
+              ]
+            }
+          )
+        ] }),
         menu: { label: "More actions for Logs", items: menuItems, triggerTestId: "logs-menu" }
       }
     ),
-    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "logs__strip", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(GlanceStrip, { className: "logs__strip", ariaLabel: "Activity by time", disclosureLabel: "chart", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
       SeverityStrip,
       {
         bins,
@@ -101974,18 +102018,46 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
         end: loaded2.end,
         now: follow ? loaded2.end : void 0,
         range,
-        onRange: setRange,
+        onRange: (next) => setRange(next && { ...next, includeEnd: next.end === loaded2.end }),
         onBinActivate: (index3) => showBin(index3),
-        label: "".concat(plural(scoped.length, "event"), " over ").concat(formatTimeRange(loaded2), ", ").concat(plural(stripCounts.warn, "warning"), ", ").concat(plural(stripCounts.error, "error"), ". Drag to pick a time range."),
+        label: "".concat(plural(stripCounts.events, "event"), " over ").concat(formatTimeRange(loaded2), ", ").concat(plural(stripCounts.warn, "warning"), ", ").concat(plural(stripCounts.error, "error"), ". Drag to pick a time range."),
         testIdPrefix: "logs"
       }
     ) }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
       FilterBar,
       {
         className: "logs__toolbar",
         ariaLabel: "Filter logs",
         search: { label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" },
+        afterSearch: Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+          ActivityAgentPicker,
+          {
+            agents,
+            identities: activityKeys,
+            counts: activityCounts,
+            nameOf,
+            value: agent,
+            mode: "logs",
+            onChange: setAgent,
+            paused: Boolean(paused)
+          }
+        ) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+          SelectField,
+          {
+            label: "Agent",
+            showLabel: false,
+            variant: "chip",
+            className: "logs__agent",
+            value: agent,
+            onChange: (value) => setAgent(value),
+            testId: "logs-agent-filter",
+            options: [
+              { value: "", label: "All agents" },
+              ...agentOptions.map(([key, count3]) => ({ value: key, label: "".concat(nameOf(key), " (").concat(count3, ")") }))
+            ]
+          }
+        ),
         chips: [
           { label: "All", count: inRange.length, pressed: level === "all", onToggle: () => setLevel("all"), testId: "logs-level:all" },
           { label: "Info", count: counts.info, pressed: level === "info", onToggle: (on) => setLevel(on ? "info" : "all"), testId: "logs-level:info" },
@@ -101993,41 +102065,7 @@ var LogEvents = import_react117.default.memo(function LogEvents2({
           { label: "Errors", count: counts.error, tone: "crit", pressed: level === "error", onToggle: (on) => setLevel(on ? "error" : "all"), testId: "logs-level:error" }
         ],
         modified: filtered,
-        onClear: clearFilters,
-        children: [
-          range ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "logs__range", "data-testid": "logs-range", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusPill, { tone: "live", variant: "outline", children: formatTimeRange(range) }),
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(IconButton, { size: "sm", glyph: "close", label: "Clear the time range", onClick: () => setRange(null) })
-          ] }) : null,
-          Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
-            ActivityAgentPicker,
-            {
-              agents,
-              identities: activityKeys,
-              counts: activityCounts,
-              nameOf,
-              value: agent,
-              mode: "logs",
-              onChange: setAgent,
-              paused: Boolean(paused)
-            }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
-            SelectField,
-            {
-              label: "Agent",
-              showLabel: false,
-              variant: "chip",
-              className: "logs__agent",
-              value: agent,
-              onChange: (value) => setAgent(value),
-              testId: "logs-agent-filter",
-              options: [
-                { value: "", label: "All agents" },
-                ...agentOptions.map(([key, count3]) => ({ value: key, label: "".concat(nameOf(key), " (").concat(count3, ")") }))
-              ]
-            }
-          )
-        ]
+        onClear: clearFilters
       }
     ),
     /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "logs__body", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
@@ -111494,7 +111532,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b0aa8f571b67".trim() : "";
+  const named = true ? "f1849177155d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

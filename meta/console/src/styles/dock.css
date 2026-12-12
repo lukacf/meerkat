@@ -455,14 +455,15 @@
   .pane__body .cc-panel { position: relative; }
   .pane__body .cc-panel > .cc-panel-head--v2:is(:first-child, .roster__measure + *):not(:has(.cc-panel-head__lead, .cc-panel-head__scope)):has(+ .cc-glance-toggle) {
     display: grid;
-    grid-template-columns: 102px minmax(0, 1fr);
+    grid-template-columns: var(--_cc-glance-width, 102px) minmax(0, 1fr);
     gap: 4px 6px;
     min-height: 40px;
     padding-block: 5px;
     align-items: center;
     & .cc-panel-head__text { display: contents; }
     & .cc-panel-head__title,
-    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub {
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub,
+    .logs > & .cc-panel-head__sub {
       position: absolute;
       clip-path: inset(50%);
       width: 1px;
@@ -483,7 +484,7 @@
       position: absolute;
       inset: 5px auto auto var(--_cc-panel-pad-x);
       height: 28px;
-      width: 102px;
+      width: var(--_cc-glance-width, 102px);
       padding: 0 2px;
       border: none;
       border-radius: var(--_cc-radius-sm);

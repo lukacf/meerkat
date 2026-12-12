@@ -234,7 +234,11 @@ export function brushRange(scale: TimeScale, xa: number, xb: number): { start: n
 /** "17:02-17:09" for a brushed range (the filter chip's words). */
 export function formatTimeRange(range: { start: number; end: number }): string {
   const same = new Date(range.start).toDateString() === new Date(range.end).toDateString();
-  const from = formatTimeTick(range.start, "clock");
-  const to = formatTimeTick(range.end, "clock");
+  const clock = (ms: number) => {
+    const time = formatTimeTick(ms, "clock");
+    return range.end - range.start < MINUTE ? `${time}:${pad(new Date(ms).getSeconds())}` : time;
+  };
+  const from = clock(range.start);
+  const to = clock(range.end);
   return same ? `${from}-${to}` : `${formatTimeTick(range.start, "day")} ${from}-${formatTimeTick(range.end, "day")} ${to}`;
 }

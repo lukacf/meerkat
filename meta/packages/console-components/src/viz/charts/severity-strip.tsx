@@ -87,7 +87,7 @@ export function severityBins(
   }));
   for (const item of items) {
     if (item.t < start || item.t > end) continue;
-    const index = Math.min(n - 1, Math.floor(((item.t - start) / span) * n));
+    const index = Math.min(n - 1, Math.floor(((item.t - start) * n) / span));
     bins[index][item.severity] += 1;
   }
   return bins;
@@ -132,7 +132,7 @@ export function SeverityStrip({
   const [active, setActive] = useState<number | null>(null);
   const [focus, setFocus] = useState(Math.max(0, bins.length - 1));
   const [anchor, setAnchor] = useState<number | null>(null);
-  const [drag, setDrag] = useState<{ x0: number; x1: number } | null>(null);
+  const [drag, setDrag] = useState<{ x0: number; x1: number; id: number } | null>(null);
   const tid = (part: string, id?: string | number) => (testIdPrefix ? `${testIdPrefix}-${part}${id === undefined ? "" : `:${id}`}` : undefined);
   const plotH = height - AXIS_H;
   const scale = createTimeScale({ start, end, range: [0, width] });
@@ -153,19 +153,21 @@ export function SeverityStrip({
   };
 
   const onPointerDown = (event: PointerEvent<SVGSVGElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || drag) return;
     const x = toX(event.clientX);
-    setDrag({ x0: x, x1: x });
+    setDrag({ x0: x, x1: x, id: event.pointerId });
+    setAnchor(null);
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
   const onPointerMove = (event: PointerEvent<SVGSVGElement>) => {
     const x = toX(event.clientX);
-    if (drag) setDrag({ x0: drag.x0, x1: x });
+    if (drag && drag.id !== event.pointerId) return;
+    if (drag) setDrag({ ...drag, x1: x });
     setActive(bins.length ? binAt(x) : null);
   };
   const onPointerUp = (event: PointerEvent<SVGSVGElement>) => {
-    if (!drag) return;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    if (!drag || drag.id !== event.pointerId) return;
+    setActive(null);
     const x = toX(event.clientX);
     const moved = Math.abs(x - drag.x0) > DRAG_PX;
     setDrag(null);
@@ -191,7 +193,7 @@ export function SeverityStrip({
       event.preventDefault();
       const next = focusBin(event.key === "Home" ? 0 : event.key === "End" ? bins.length - 1 : current + (event.key === "ArrowLeft" ? -1 : 1));
       if (event.shiftKey && onRange) {
-        const from = anchor ?? current;
+        const from = Math.min(anchor ?? current, bins.length - 1);
         setAnchor(from);
         onRange(rangeOfBins(from, next));
       } else {
@@ -202,10 +204,12 @@ export function SeverityStrip({
       onBinActivate?.(current, bins[current]);
     } else if (event.key === " " && onRange) {
       event.preventDefault();
+      setActive(null);
       setAnchor(current);
       onRange(rangeOfBins(current, current));
     } else if (event.key === "Escape" && range && onRange) {
       event.preventDefault();
+      setActive(null);
       setAnchor(null);
       onRange(null);
     }
@@ -234,6 +238,13 @@ export function SeverityStrip({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
+        onPointerCancel={event => {
+          // A vertical pan belongs to the surrounding pane. Never leave a
+          // ghost brush that the next tap could commit as a time filter.
+          if (drag?.id !== event.pointerId) return;
+          setDrag(null);
+          setActive(null);
+        }}
         onPointerLeave={() => {
           if (!drag) setActive(null);
         }}

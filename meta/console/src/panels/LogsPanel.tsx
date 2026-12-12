@@ -6,14 +6,13 @@ import {
   Button,
   EmptyState,
   FilterBar,
-  IconButton,
+  GlanceStrip,
   KitGlyph,
   NewItemsPill,
   PanelHeader,
   PanelShell,
   SelectField,
   StatusMark,
-  StatusPill,
   TechnicalDetails,
   TechnicalId,
   agentDisplayName,
@@ -79,6 +78,14 @@ interface LogsPanelProps {
 }
 
 type LevelFilter = "all" | LogLevel;
+
+// Internal boundaries belong to the following bar. Only the end of the
+// last bar is inclusive. Remember that end even while live time advances.
+type LogRange = TimeRange & { includeEnd: boolean };
+
+function inLogRange(ms: number, range: LogRange): boolean {
+  return ms >= range.start && (ms < range.end || (range.includeEnd && ms === range.end));
+}
 
 const LEVEL_TONE: Readonly<Record<LogLevel, Tone>> = { info: "neutral", warn: "warn", error: "crit" };
 const STRIP_BINS = 60;
@@ -160,7 +167,7 @@ const LogEvents = React.memo(function LogEvents({
   const [query, setQuery] = React.useState("");
   const [level, setLevel] = React.useState<LevelFilter>("all");
   const [agent, setAgent] = React.useState("");
-  const [range, setRange] = React.useState<TimeRange | null>(null);
+  const [range, setRange] = React.useState<LogRange | null>(null);
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
   const [openGroups, setOpenGroups] = React.useState<Set<string>>(() => new Set());
   const [target, setTarget] = React.useState<string | null>(null);
@@ -221,7 +228,7 @@ const LogEvents = React.memo(function LogEvents({
     return !needle || search(entry, needle);
   }), [entries, agent, needle, search]);
   const inRange = React.useMemo(
-    () => (range ? scoped.filter((entry) => entry.atMs >= range.start && entry.atMs <= range.end) : scoped),
+    () => (range ? scoped.filter((entry) => inLogRange(entry.atMs, range)) : scoped),
     [scoped, range],
   );
   const counts = React.useMemo(() => levelCounts(inRange), [inRange]);
@@ -230,11 +237,15 @@ const LogEvents = React.memo(function LogEvents({
     [inRange, level],
   );
   const totals = React.useMemo(() => level === "all" ? counts : levelCounts(rows), [counts, rows, level]);
-  const stripCounts = React.useMemo(() => range ? levelCounts(scoped) : counts, [range, scoped, counts]);
   const bins = React.useMemo(() => (loaded
     ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level)
       .map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded.start, loaded.end, STRIP_BINS)
     : []), [scoped, loaded, level]);
+  const stripCounts = React.useMemo(() => bins.reduce((counts, bin) => ({
+    events: counts.events + bin.info + bin.warn + bin.crit,
+    warn: counts.warn + bin.warn,
+    error: counts.error + bin.crit,
+  }), { events: 0, warn: 0, error: 0 }), [bins]);
 
   const items = React.useMemo<ListItem[]>(() => {
     if (grouped !== "on") return rows.map((entry) => ({ kind: "row" as const, key: entry.rowKey, entry }));
@@ -290,10 +301,10 @@ const LogEvents = React.memo(function LogEvents({
   const showBin = (index: number) => {
     const bin = bins[index];
     if (!bin) return;
-    const position = items.findIndex((item) => {
-      const entry = item.kind === "row" ? item.entry : item.group.entries[0];
-      return entry.atMs >= bin.start && entry.atMs < bin.end + 1;
-    });
+    const times = { ...bin, includeEnd: index === bins.length - 1 };
+    const position = items.findIndex((item) => item.kind === "row"
+      ? inLogRange(item.entry.atMs, times)
+      : !openGroups.has(item.group.key) && item.group.entries.some(entry => inLogRange(entry.atMs, times)));
     if (position < 0) return;
     setTarget(items[position].key);
     apiRef.current?.scrollToIndex(position, "center");
@@ -480,42 +491,77 @@ const LogEvents = React.memo(function LogEvents({
         summaryTestId="logs-summary"
         refreshing={history.loading}
         actions={(
-          <Button
-            size="sm"
-            className="logs__follow"
-            aria-pressed={follow}
-            onClick={() => {
-              // Capture both views so showing internal events while paused
-              // never pulls in anything that happened after the pause.
-              setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
-            }}
-            data-testid="logs-follow"
-          >
-            <StatusMark tone={follow ? "live" : "neutral"} />
-            Follow live
-          </Button>
+          <>
+            {range ? (
+              <Button
+                size="sm"
+                className="logs__range"
+                data-testid="logs-range"
+                title="Clear the time range"
+                aria-label={`Clear the time range ${formatTimeRange(range)}`}
+                onClick={() => setRange(null)}
+              >
+                <span>{formatTimeRange(range)}</span>
+                <KitGlyph name="close" />
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              className="logs__follow"
+              title={follow ? "Pause here while new events arrive" : "Resume following new events"}
+              aria-label={follow ? "Pause live updates" : "Resume live updates"}
+              onClick={() => {
+                // Capture both views so showing internal events while paused
+                // never pulls in anything that happened after the pause.
+                setPaused(paused ? null : { frames, history: typeof source === "function" ? source(true) : source });
+              }}
+              data-testid="logs-follow"
+            >
+              <StatusMark tone={follow ? "live" : "neutral"} />
+              {follow ? "Pause" : "Resume"}
+              {!follow && newWhilePaused ? <span className="cc-count">{newWhilePaused} new</span> : null}
+            </Button>
+          </>
         )}
         menu={{ label: "More actions for Logs", items: menuItems, triggerTestId: "logs-menu" }}
       />
       {loaded ? (
-        <div className="logs__strip">
+        <GlanceStrip className="logs__strip" ariaLabel="Activity by time" disclosureLabel="chart">
           <SeverityStrip
             bins={bins}
             start={loaded.start}
             end={loaded.end}
             now={follow ? loaded.end : undefined}
             range={range}
-            onRange={setRange}
+            onRange={next => setRange(next && { ...next, includeEnd: next.end === loaded.end })}
             onBinActivate={(index) => showBin(index)}
-            label={`${plural(scoped.length, "event")} over ${formatTimeRange(loaded)}, ${plural(stripCounts.warn, "warning")}, ${plural(stripCounts.error, "error")}. Drag to pick a time range.`}
+            label={`${plural(stripCounts.events, "event")} over ${formatTimeRange(loaded)}, ${plural(stripCounts.warn, "warning")}, ${plural(stripCounts.error, "error")}. Drag to pick a time range.`}
             testIdPrefix="logs"
           />
-        </div>
+        </GlanceStrip>
       ) : null}
       <FilterBar
         className="logs__toolbar"
         ariaLabel="Filter logs"
         search={{ label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" }}
+        afterSearch={Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? (
+          <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
+            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)} />
+        ) : (
+          <SelectField
+            label="Agent"
+            showLabel={false}
+            variant="chip"
+            className="logs__agent"
+            value={agent}
+            onChange={(value) => setAgent(value)}
+            testId="logs-agent-filter"
+            options={[
+              { value: "", label: "All agents" },
+              ...agentOptions.map(([key, count]) => ({ value: key, label: `${nameOf(key)} (${count})` })),
+            ]}
+          />
+        )}
         chips={[
           { label: "All", count: inRange.length, pressed: level === "all", onToggle: () => setLevel("all"), testId: "logs-level:all" },
           { label: "Info", count: counts.info, pressed: level === "info", onToggle: (on) => setLevel(on ? "info" : "all"), testId: "logs-level:info" },
@@ -524,32 +570,7 @@ const LogEvents = React.memo(function LogEvents({
         ]}
         modified={filtered}
         onClear={clearFilters}
-      >
-        {range ? (
-          <span className="logs__range" data-testid="logs-range">
-            <StatusPill tone="live" variant="outline">{formatTimeRange(range)}</StatusPill>
-            <IconButton size="sm" glyph="close" label="Clear the time range" onClick={() => setRange(null)} />
-          </span>
-        ) : null}
-        {Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? (
-          <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
-            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)} />
-        ) : (
-        <SelectField
-          label="Agent"
-          showLabel={false}
-          variant="chip"
-          className="logs__agent"
-          value={agent}
-          onChange={(value) => setAgent(value)}
-          testId="logs-agent-filter"
-          options={[
-            { value: "", label: "All agents" },
-            ...agentOptions.map(([key, count]) => ({ value: key, label: `${nameOf(key)} (${count})` })),
-          ]}
-        />
-        )}
-      </FilterBar>
+      />
       <div className="logs__body">
         <div className="logs__stream" ref={streamRef}
           onScroll={event => { scrolled.current = event.currentTarget.scrollTop > 0; }}>

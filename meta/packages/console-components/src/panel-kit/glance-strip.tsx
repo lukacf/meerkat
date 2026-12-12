@@ -10,12 +10,15 @@ import { cx } from "./cx";
  */
 export function GlanceStrip({
   ariaLabel,
+  disclosureLabel = "summary",
   className,
   testId,
   children,
 }: {
   /** "Topology at a glance". */
   ariaLabel?: string;
+  /** What the button shows or hides in a short pane. */
+  disclosureLabel?: string;
   className?: string;
   testId?: string;
   children?: ReactNode;
@@ -31,7 +34,7 @@ export function GlanceStrip({
         aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}
       >
-        {expanded ? "Hide summary" : "Show summary"}
+        {expanded ? "Hide " : "Show "}{disclosureLabel}
       </button>
       <div id={id} className={cx("cc-glance", className)} role={ariaLabel ? "group" : undefined} aria-label={ariaLabel} data-testid={testId}>
         {children}

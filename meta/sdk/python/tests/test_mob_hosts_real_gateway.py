@@ -66,6 +66,7 @@ import socket
 import stat
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,7 @@ from meerkat_meta.errors import MetaError, RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
 from .gateway_lookup import find_gateway, report
+from .test_asgi_auth import _make_hs256_token
 from .test_wire_cross_mob_real_gateways import _MODEL, _FakeModel, _config_toml
 
 # The gateway `META_GATEWAY_BIN` names, or else the one this tree built.
@@ -1196,15 +1198,17 @@ async def gateway_with_a_model(
     operator: bool = False,
     order_tools: bool | None = None,
     workgraph: bool = True,
+    console=None,
 ):
     """A gateway on the state directory under ``scratch`` whose agents run on
     the stand-in model at ``base_url``: with the host's agent customizer when
     one is given, with ``memory`` with agent memory on, for a profile whose
-    memory switch is on, and with ``operator`` with the mob's ``operator``
-    profile. With ``order_tools`` stated, the gateway's mob is the one of
-    the work order rows, whose ``keeper`` profile gives its placed agents the
-    order tools when ``order_tools`` is true, and the gateway keeps a
-    WorkGraph unless ``workgraph`` is false."""
+    memory switch is on, with ``operator`` with the mob's ``operator``
+    profile, and with ``console`` with what that function adds to the
+    builder for the row's Console. With ``order_tools`` stated, the gateway's
+    mob is the one of the work order rows, whose ``keeper`` profile gives its
+    placed agents the order tools when ``order_tools`` is true, and the
+    gateway keeps a WorkGraph unless ``workgraph`` is false."""
     scratch.mkdir(parents=True, exist_ok=True)
     mob_toml = scratch / "mob.toml"
     if order_tools is None:
@@ -1229,6 +1233,8 @@ async def gateway_with_a_model(
         builder = builder.agent_memory(True)
     if order_tools is not None:
         builder = builder.workgraph(workgraph)
+    if console is not None:
+        builder = console(builder)
     runtime = await builder.build()
     try:
         await runtime.wait_identity_bootstrap(timeout=120)
@@ -1381,6 +1387,180 @@ async def test_an_agent_placed_under_agent_memory_is_built_without_the_memory_su
         skill=True,
         memory=True,
         check=the_memory_surface_is_the_local_agents_alone,
+    )
+
+
+# -- who is served a placed agent's frames ------------------------------------
+#
+# The Console keeps a member's frames with the member's own attributes, and
+# serves a frame to the callers who may view that member. A frame stored
+# without them is served to an administrator only on a Console that tells
+# its people apart. These rows read the frames of a placed agent's turn as
+# each caller of a Console is served them, with the local agent beside it.
+
+_CONSOLE_SECRET = "mob-hosts-python-console-signing-secret-of-the-frame-rows"
+_CONSOLE_ISSUER = "http://127.0.0.1/meta-gateway"
+_CONSOLE_AUDIENCE = "persistent-gateway"
+_ADMINISTRATOR = "administrator@example.com"
+_PERSON = "person@example.com"
+
+
+def _signed_in(email: str, subject: str) -> str:
+    """The bearer of a person signed in to the rows' Console."""
+    return _make_hs256_token(
+        _CONSOLE_SECRET,
+        {
+            "iss": _CONSOLE_ISSUER,
+            "aud": _CONSOLE_AUDIENCE,
+            "sub": subject,
+            "email": email,
+            "exp": int(time.time()) + 3600,
+        },
+    )
+
+
+def _console_call(base: str, method: str, params: dict, bearer: str | None) -> dict:
+    """One call on the Console's RPC door, as the person ``bearer`` signs in
+    as, or as the operator of a Console without sign-in: its result."""
+    headers = {"Content-Type": "application/json"}
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    request = urllib.request.Request(
+        base + "/console/rpc",
+        data=json.dumps(
+            {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+        ).encode(),
+        method="POST",
+        headers=headers,
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        answer = json.loads(response.read().decode("utf-8", "replace"))
+    assert answer.get("error") is None, answer
+    return answer["result"]
+
+
+async def _frames_served(base: str, identity: str, bearer: str | None) -> list[tuple[str, str]]:
+    """The id and kind of every frame of ``identity`` the Console serves the
+    caller, in the order it serves them."""
+    result = await asyncio.to_thread(
+        _console_call, base, "meta/console/query_timeline", {"identity": identity}, bearer
+    )
+    return [(frame["id"], frame["kind"]) for frame in result["frames"]]
+
+
+async def _every_reader_is_served_the_finished_turn(
+    base: str, identity: str, readers: dict[str, str | None]
+) -> None:
+    """Every reader is served the same frames of ``identity``, and the end
+    of its turn is among them. The frames of a turn arrive over a moment, so
+    the readers are asked until they agree, for a bounded time."""
+    deadline = time.monotonic() + 60
+    while True:
+        served = {
+            reader: await _frames_served(base, identity, bearer)
+            for reader, bearer in readers.items()
+        }
+        pages = list(served.values())
+        ended = any(kind == "interaction_complete" for _id, kind in pages[0])
+        if ended and all(page == pages[0] for page in pages):
+            return
+        assert time.monotonic() < deadline, (
+            f"the readers are not served the same frames of {identity}'s finished turn: "
+            + json.dumps({reader: [kind for _id, kind in page] for reader, page in served.items()})
+        )
+        await asyncio.sleep(0.5)
+
+
+async def _a_placed_agents_frames_are_served_to(scratch: Path, *, console, readers) -> None:
+    """Bind a member host, place an agent on it, run one turn of the placed
+    agent and one of the local agent, and read each agent's frames as each of
+    ``readers`` on the Console ``console`` configures. ``readers`` is given
+    the Console's address and answers each reader's bearer by name."""
+    with contextlib.closing(_ModelThatKeepsTools()) as fake:
+        host = MemberHost(scratch / "member-host")
+        host.set_config(_config_toml(fake.base_url))
+        host.start()
+        try:
+            descriptor = await host.descriptor()
+            roster = PlacedRoster()
+            async with gateway_with_a_model(
+                scratch, fake.base_url, roster, skill=True, console=console
+            ) as runtime:
+                bound = await runtime.mob_handle().bind_host(descriptor)
+                roster.placement = bound.host_id
+                outcomes = (await runtime.reconcile())["outcomes"]
+                assert outcomes[_PLACED].get("error") is None, outcomes[_PLACED]
+
+                await runtime.send(_PLACED, f"Report {_PLACED_TOKEN} in one word.")
+                await _the_turn_that_reports(fake, _PLACED_TOKEN, host.log)
+                await runtime.send(_LOCAL, f"Report {_LOCAL_TOKEN} in one word.")
+                await _the_turn_that_reports(fake, _LOCAL_TOKEN)
+
+                base = (runtime.rust_http_base_url or "").rstrip("/")
+                assert base, "the gateway serves no Console address"
+                bearers = await readers(base)
+                for identity in (_LOCAL, _PLACED):
+                    await _every_reader_is_served_the_finished_turn(base, identity, bearers)
+        finally:
+            host.stop()
+
+
+@needs_a_member_host
+async def test_a_placed_agents_frames_are_served_to_a_signed_in_person_who_may_view_it(scratch):
+    """On a Console with sign-in, a person who is no administrator is served
+    the frames of a placed agent's turn exactly as an administrator is, as
+    both are served the local agent's: the Console keeps a placed agent's
+    frames with the attributes of the agent its mob binds to the session the
+    frames name, and decides by them who may view each frame."""
+
+    def with_sign_in(builder):
+        access = scratch / "access.toml"
+        access.write_text(f'enabled = false\nadmins = ["{_ADMINISTRATOR}"]\n')
+        return builder.access_control(str(access)).auth(
+            {
+                "provider": "jwt",
+                "shared_secret": _CONSOLE_SECRET,
+                "email_allowlist": [_ADMINISTRATOR, _PERSON],
+            }
+        )
+
+    async def an_administrator_and_another_person(base: str) -> dict[str, str | None]:
+        bearers = {
+            "an administrator": _signed_in(_ADMINISTRATOR, "administrator-1"),
+            "another signed-in person": _signed_in(_PERSON, "person-1"),
+        }
+        administers = {
+            reader: (
+                await asyncio.to_thread(_console_call, base, "meta/console/whoami", {}, bearer)
+            )["can_administer"]
+            for reader, bearer in bearers.items()
+        }
+        assert administers == {
+            "an administrator": True,
+            "another signed-in person": False,
+        }, administers
+        return bearers
+
+    await _a_placed_agents_frames_are_served_to(
+        scratch, console=with_sign_in, readers=an_administrator_and_another_person
+    )
+
+
+@needs_a_member_host
+async def test_a_placed_agents_frames_are_served_to_the_operator_of_a_console_without_sign_in(
+    scratch,
+):
+    """A Console without sign-in has one caller, its operator, who is served
+    the frames of a placed agent's turn as those of the local agent's."""
+
+    async def the_operator(base: str) -> dict[str, str | None]:
+        del base
+        return {"the operator": None}
+
+    await _a_placed_agents_frames_are_served_to(
+        scratch,
+        console=lambda builder: builder.console_auth_required(False),
+        readers=the_operator,
     )
 
 

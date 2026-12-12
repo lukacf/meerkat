@@ -90,6 +90,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`activate_without_identity_context()`, or the identity bootstrap); a
   runtime from `UnifiedRuntime::builder().build()` is already activated.
 
+- **A work order offered to an agent key that holds a name alone names the
+  member of that name, and is refused where no member holds the name
+  (behavior change):** Core's own designation of an acceptor
+  (`{kind: "local", key}`) takes any owner key, and an agent key with no mob
+  before its id (`{"kind": "agent", "id": "team:alice"}`) is the key a
+  member writes as the `owner` of an item it claims as itself. As the
+  acceptor of an order such a key named nobody. 0.9.21 and 0.9.22 answered
+  the offer `committed`, whatever the name, and stored the order under that
+  key with no seat, and no caller can act as that party: a member the name
+  names found nothing pending, read `order_not_found` for the order's id,
+  and could neither accept nor decline it. Only the offerer and an operator
+  could read the order, and nothing ended it but its offerer (a withdrawal,
+  or a later offer that replaced it) or the time limit the offer stated.
+  The order door (`meta/workgraph/orders/offer`) and a member's own
+  `workgraph_order_offer` now read such a key as the member of their mob
+  that its id names, before the offer is decided: a name by the name rule,
+  and a string that begins with `mk--` as a member id. A member's tool
+  reads the key in the member's own mob. Where the name names a member, the
+  order is stored under the member's own key, with its seat, and the member
+  finds it pending and can accept it. Where no member of the mob holds the
+  name, the offer is refused `authority_not_live`, as an offer that names
+  nobody in any other spelling is, where it was answered `committed`. A
+  member with no seat is answered the same, and a member private to a
+  person is refused as by its own key. Two keys are stored as written, as
+  before: an agent key whose id holds a slash and has not the form
+  `mob/<mob_id>/agent/<member_id>`, which names no member, and a key of any
+  other kind (a person's key of kind `principal` is still an acceptor with
+  no seat). An order that 0.9.21 or 0.9.22 stored under an agent key that
+  holds a name alone stays `offered` until its offerer withdraws or
+  replaces it; past a time limit the offer stated, a read shows it
+  `offered` with the standing `offer_expired_unobserved`. `orders/list`
+  with `all: true` shows it to an operator, as an order whose acceptor has
+  no `seat` and whose key is no member's. See Upgrade notes.
+
 ### Added
 
 - A held identity request shows it when a profile gives its placed agents
@@ -1028,7 +1062,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   agent customizer set a compaction curator (Meerkat refuses one on a
   placed spawn). Held by a row of the gateway's own suite and five rows in
   each SDK's member host suite, against a real gateway and a real
-  `rkat mob host`.
+  `rkat mob host`. A placed agent lacks more than these for now, and the
+  RPC page lists it all under "An agent placed on a member host": a member
+  status read of it carries no preview and a token count of 0 (its session
+  is not read), the gateway's
+  gating does not see its tool calls, the Console neither shows that it is
+  placed nor delivers a person's message to it (the send is refused) nor
+  loads its earlier conversation, a placed agent and a local agent that are
+  wired to each other cannot message each other (the wiring succeeds and
+  shows as wired), and it cannot use the announcement tools.
+- The Console serves the frames of an agent placed on a member host to the
+  people who may view that agent. No earlier gateway placed an agent (the
+  entry above), so in a released build this concerned a Rust host that placed
+  agents on a member host itself. The Console keeps each frame of an agent
+  with the agent's own attributes (its role, its labels, who spawned it, the
+  person it is private to) and decides by them who is served the frame; a
+  frame kept without them is served to an administrator only on a Console with
+  sign-in, whatever the access configuration says. It found the agent a frame
+  belongs to by the session the frame names, and read each agent's session
+  from the mob roster's member entry alone, which holds none for an agent
+  whose session lives on another host (the guard of the entry above read the
+  same entry). So every frame of a placed agent was kept without the agent's
+  attributes, and on a Console with sign-in only an administrator was served a
+  placed agent's conversation: no other person who may view the agent, also
+  with access control off, and not the person the agent is private to. The
+  Console now reads the session the mob binds an agent to where the agent's
+  roster entry names none, and compares it with the session the frame names,
+  as it compares a local agent's: a placed agent's frames are kept with its
+  attributes, as the controlling host's own roster holds them, and are served
+  to exactly the people who may view that agent. The host's visibility policy,
+  and the rule that a council participant's frames are served on no policy,
+  are asked about a placed agent's frames as about a local agent's. A frame
+  that names another session, such as the session of an earlier agent of the
+  same name, is still never kept as the agent's that holds the name now, and a
+  local agent's session is read from its roster entry as before. A frame of a
+  placed agent that was stored without the agent's attributes (by a Rust host
+  that placed agents itself, or by a build of this release made before this
+  change) stays as it was stored: it is served to an administrator, and on a
+  Console without sign-in to its operator, as before. Held by rows of the
+  Console's own suite and two rows of the Python SDK's member host suite,
+  against a real gateway and a real `rkat mob host`.
 - The shutdown of a runtime whose root mob had completed did not attest its
   cleanup. No gateway method or SDK call completes a mob; a Rust host does,
   through `UnifiedRuntime::mob_handle()`. For such a runtime
@@ -1529,7 +1602,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   agent memory, the tools a build callback registers, the stock tools
   `ask_user` and `alert_user`, and a profile that sets `tools.mob` (the
   reconcile answers such an agent `refused`). Parity with a local agent is
-  the aim; plan a placed agent without the four for now.
+  the aim; plan a placed agent without them for now, and read the list
+  under "An agent placed on a member host" on the RPC page before you place
+  one: it names more, the status read, gating, the Console and a wire to a
+  local agent among it.
 - Gateways that give a profile's placed agents the work order tools
   (`placed_work_orders` in a mob's definition). Both the gateway and the
   member host run this release: a member host of an earlier release never
@@ -1604,6 +1680,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stopped mob first (through `mob_handle()`); a host that activates its
   runtime itself activates it first (`activate_without_identity_context()`,
   or the identity bootstrap); then reconcile.
+
+- Hosts and agents that offer a work order to an agent key that holds a
+  name alone (`{"kind": "local", "key": {"kind": "agent", "id": "<name>"}}`).
+  0.9.21 and 0.9.22 answered such an offer `committed` whatever the name
+  and kept an order nobody could accept or decline. Where no member of the
+  mob holds the name, or the member has no seat, the order door and a
+  member's own `workgraph_order_offer` now refuse the offer
+  `authority_not_live`, and a member private to a person is refused as by
+  its own key (see Breaking). Name a member of the mob that can take the
+  order: its name or its member id in such a key, or
+  `{kind: "member", member}` at the order door.
 
 ## [0.9.22] - 2026-12-10
 

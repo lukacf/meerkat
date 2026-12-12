@@ -7798,15 +7798,71 @@ and with that host's own Meerkat configuration: the member host resolves the
 agent's model route, not the gateway. The mob lists the agent beside its
 other members, `list` counts it in the host's `materialized_member_count`,
 `meta/send` to it runs its turn on the member host and
-`meta/status_identity` answers for it.
+`meta/status_identity` answers for it. The launch's member account
+(`runtime_options.member_auth_binding`) is not filled in for a placed agent:
+it runs on the account its member host's configuration resolves. Its
+session is kept by its member host: its row in the Console's member list
+carries no `session_id`.
 
 What a placed agent is built with, and what it does not get yet. An agent
 placed on a member host is meant to differ from a local one as little as it
-can: the four "not yet" entries are limits of this release, not the design.
+can: the "not yet" entries below are limits of this release, not the design.
 
 - **The gateway's base prompt.** A placed agent whose profile has no skill of
   its own is built with the base system prompt of the gateway's Meerkat
   configuration.
+- **Not yet: its preview and token count in a status read.**
+  `meta/member_status` does not read a placed agent's session, which its
+  member host keeps: `output_preview` is absent and `tokens_used` is 0, and
+  no `preview_unavailable` says that they were not read. For a placed agent
+  the two mean "not read here", not an agent that has said nothing.
+  `progress` and the resolved model capabilities are absent too. Its
+  detached jobs are not in the answer either: on stdio `detached_jobs` and
+  `awaiting_detached` are taken from the gateway's own job projection, and a
+  placed agent's jobs run on its member host. What the status does carry is
+  where the agent runs and whether its host answers: `placement`,
+  `control_reachability`, `comms_reachability`, `last_seen_ms` and
+  `freshness_reason`.
+- **Not yet: gating.** [Gating](/concepts/gating) evaluates what a caller
+  submits, and the callers that submit for an agent are tools of the
+  gateway's host process, of which a placed agent is offered none (below).
+  So nothing a placed agent does reaches the gateway's risk policy, its
+  "Needs you" inbox or its gating audit. What its tools may do is decided
+  on its member host.
+- **Not yet: the Console.** The Console lists a placed agent, and its
+  timeline holds the frames of the agent's turns. It does not show that
+  the agent is placed, it does not load the agent's earlier conversation,
+  it shows no inline app of the agent's tools (MCP Apps), and its session
+  is mapped to no agent there. A person's chat message to it is refused at
+  the door as an invalid request, before anything is recorded (see
+  [`meta/console/send`](#meta/console/send)). A governed send is not judged
+  at that door: it goes to the host's binder. A schedule defined from the
+  agent's details in the Console fires as such a send and is refused the
+  same way: its occurrence ends `delivery_failed`. Send to a placed agent
+  from the host, with `meta/send`.
+- **Not yet: a wire between a placed agent and a local one.** A placed
+  agent and a local agent of the gateway's mob that are wired to each other
+  cannot message each other, in either direction. For a member host to
+  deliver to a member that stays local, Meerkat needs a listener on the
+  controlling process (`[mob_host]` `listen_tcp` and `advertise_tcp`, see
+  [Multi-Host Placement](https://docs.rkat.ai/guides/mobs#multi-host-placement)).
+  The gateway opens no such listener and uses neither key, and its
+  `member_comms_address` option does not open one either, so the route to
+  the local agent is not installed on the member host: the placed agent has
+  no route to that peer. Its `peers` tool lists none, and a send to the
+  local agent's peer id is refused (`execution_failed`,
+  `peer_not_found_or_not_trusted`). The local agent is shown the placed one
+  as a peer, and its `send_message` to it fails after a wait
+  (`execution_failed`, "peer delivery acknowledgement was not observed");
+  nothing reaches the placed agent. The wiring itself succeeds and every
+  read shows the edge: `meta/reconcile_edges` lists it as wired with no
+  failure, the roster shows each agent wired to the other, and
+  `meta/topology/query` shows the edge as actual. The sign of it is in the
+  gateway's log: a warning, repeated every few seconds, that begins
+  "route-install drain left obligation pending". The warning advises an
+  explicit listen and advertised address. That advice is for Meerkat's own
+  hosts: the gateway uses no `[mob_host]` table, so setting one in its
+  Meerkat configuration does not install the route in this release.
 - **Not yet: the tools a build callback registers.** The tools a build
   callback registers (`callback/build_agent`, the SDKs' agent customizer)
   are served by the gateway's host process, and no tool of that process
@@ -7819,10 +7875,22 @@ can: the four "not yet" entries are limits of this release, not the design.
   and [alerts](/concepts/gating#alerts)) are tools of the gateway's process
   too. A placed agent is offered neither, where a local agent of the same
   profile is offered both.
+- **Not yet: the identity tools.** The tools with which an agent creates,
+  changes, archives and reads long-term agents (`identity_create`,
+  `identity_update`, `identity_archive`, `identity_unarchive`,
+  `identity_remove`, `identity_list`, `identity_get` and
+  `identity_directory`) are tools of the gateway's process as well. A placed
+  agent is offered none of them.
 - **Not yet: agent memory.** Agent memory is kept by the gateway's process
   and does not follow an agent to a member host yet. A placed agent is given
   no `memory` tool, none of its protocol text and no memory section in its
   prompt, whatever its profile's memory switch says.
+- **Not yet: announcements.** A placed agent cannot use the announcement
+  tools, and it cannot be subscribed: a subscription that names it is
+  refused `unusable_member`, and a delivery to a subscribed agent that
+  is placed is suspended with the cause `placed_on_host` and is not made
+  while it is placed (see the delivery causes under
+  [Mob announcements](#mob-announcements-optional)).
 - **Not yet: a profile with the mob tools.** An agent whose profile sets
   `tools.mob` is not placed: built on a member host, it would hold the mob's
   operator tools with nothing of the gateway bounding what it spawns or
@@ -7838,7 +7906,13 @@ outcome for the agent is `refused`, `-32603`, naming
 `NonPortableWorkgraphTools`); and a compaction curator that a Rust host's
 agent customizer sets on the agent's build, which is passed on with the
 spawn and which Meerkat refuses on a placed spawn ("compaction curator
-overrides are in-process host behavior").
+overrides are in-process host behavior"). Nor are a side chat
+(`meta/fork_member` answers `-32055`, `fork_source_unavailable` with the
+cause `no_session`), voice, a governed send or dispatch, a held start, and
+a create that names a `placement` (`meta/identity/create` answers
+`unsupported`). A placed agent is declared in the host's roster and changed
+there: an update, an archive and a removal of it answer `owner_read_only`,
+and an adopt answers `not_adoptable` with the reason `placed`.
 
 ### A work order for a placed agent
 
@@ -8305,7 +8379,7 @@ Offers a work order as the caller, exactly once under `operation_key`.
 |-------|---------|
 | `operation_key` | Required, a non-empty string the caller chooses. It makes the offer happen once (see [Sending a write twice](#sending-a-write-twice)) |
 | `kind` | Required. `transfer`: the subject is an existing item the caller holds the claim of, and accepting moves the whole item to the acceptor. `assign`: the subject is an item the offer proposes, and accepting creates it, claimed by the acceptor |
-| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
+| `acceptor` | Required. `{kind: "member", member}` names a member of the request's mob by its name or by its member id, and takes no other key. A name is read by the mob's name rule: a name that is no member id (`team:alice`) names the member seated under the id the rule gives it (`mk--team_calice`). A member id in that form (a string that begins with `mk--`) is read as written. A 0.9.21 or 0.9.22 gateway took every name as written and admitted only the member id for such a member. Core's own local designation is accepted: `{kind: "local", key: {kind, id}}` names an owner of this WorkGraph by its owner key (a person is `{kind: "principal", id}`), and the member part of a mob member's key is read as `member` is. An agent key that holds a name alone (`{kind: "agent", id: "team:alice"}`, with no `mob/<mob_id>/agent/` before the name) names the member of the request's mob that the name names, read as `member` is. A 0.9.21 or 0.9.22 gateway committed such an offer to that key as written, which no caller can act as, so the order reached nobody. An agent key whose id holds a slash and has not the member form names no member and is stored as written. An acceptor of kind `counterpart` (the other side of an exchange) is refused `-32602`: work for another mob is offered by a member with its own tool, never through these methods |
 | `subject` | Required. For a transfer `{item: {item_id, item_revision}}`: the item and the revision the offer pins. For an assign `{proposed: {title, description?}}` |
 | `terms` | Optional `{offer_expires_at?, holder_lease_seconds?, note?}`. `offer_expires_at` (RFC 3339, whole milliseconds) is when the offer runs out; `holder_lease_seconds` is the lease the acceptor's claim gets at acceptance; `note` is free text for the acceptor |
 | `parent` | Optional, on an assign only: `{item_id, order_id?}`, the parent item the caller holds, under which the accepted item is linked |

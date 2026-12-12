@@ -3,7 +3,9 @@
 # (which pull requests run the GPT Live scenarios), scripts/live-gate-test-only
 # (which Rust sources are in no program a scenario runs; the first asks it)
 # and scripts/live-gate-verdict (GREEN / RED / VOID from one single-attempt
-# Bazel run).
+# Bazel run), and for the structure of the gate's two row jobs in
+# .github/workflows/live-gate.yml (which catalog rows a pull request touches,
+# and one live request to each of them).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -829,5 +831,286 @@ write_runfiles_rule "$work/long-rule-without-logs.bazel" no 4000
 } > "$work/logs-in-another-rule.bazel"
 ! runfiles_exclude_logs "$work/logs-in-another-rule.bazel" \
   || fail "a log exclusion that stands in another rule was read as workspace_runfiles' own"
+
+# The row jobs. A pull request that adds or changes an OpenAI row of the
+# model catalog gets two more jobs: catalog-rows names the rows and is given
+# no secret, and catalog-row-requests sends each of them one live request.
+# Both are read by their structure: the lines of the job, and of the step,
+# that a rule is about, without comment lines. A line that stands only in a
+# comment, or in another job, satisfies nothing.
+# job_lines <workflow> <job id>
+job_lines() {
+  awk -v job="  $2:" '
+    $0 == job { inside = 1; next }
+    inside && $0 ~ /^[[:space:]]*(#.*)?$/ { next }
+    inside && (/^[^ ]/ || /^ [^ ]/ || /^  [^ ]/) { exit }
+    inside { print }
+  ' "$1"
+}
+# step_lines <workflow> <job id> <step name>: the lines of one step of a job
+# after the line that names it. Nothing reads the job's lines on a pipe (see
+# runfiles_exclude_logs above).
+step_lines() {
+  job_lines "$1" "$2" > "$work/job-lines.txt"
+  awk -v step="      - name: $3" '
+    $0 == step { inside = 1; next }
+    inside && /^      - / { exit }
+    inside { print }
+  ' "$work/job-lines.txt"
+}
+# has_line <lines> <line>: one of the lines is this line, whole.
+has_line() { grep -q -x -F -- "$2" <<<"$1"; }
+# has_part <lines> <words>: one of the lines holds these words.
+has_part() { grep -q -F -- "$2" <<<"$1"; }
+# before <job's lines> <step name> <step name>: the job has both steps, the
+# first above the second.
+before() {
+  local first second
+  first="$(grep -n -x -F -- "      - name: $2" <<<"$1" || true)"
+  second="$(grep -n -x -F -- "      - name: $3" <<<"$1" || true)"
+  [[ -n "$first" && -n "$second" && "${first%%:*}" -lt "${second%%:*}" ]]
+}
+# job_keys <job's lines>: the keys of the job and of its steps, in order: a
+# line indented four or eight spaces that begins a key, and a step's first
+# line, each cut after its key.
+job_keys() {
+  awk '
+    match($0, /^(    |        )[A-Za-z_-]+:/) || match($0, /^      - [A-Za-z_-]+:/) { print substr($0, 1, RLENGTH) }
+  ' <<<"$1"
+}
+lane="${ROOT}/tests/integration/tests/e2e_models_lane.rs"
+# row_jobs_defect <workflow>: the first rule of the row jobs that the
+# workflow breaks, in words, or nothing.
+# shellcheck disable=SC2016
+row_jobs_defect() {
+  local file="$1" rows requests step lines words row_filter sample
+  rows="$(job_lines "$file" catalog-rows)"
+  requests="$(job_lines "$file" catalog-row-requests)"
+  [[ -n "$rows" ]] || { echo "there is no job catalog-rows"; return; }
+  [[ -n "$requests" ]] || { echo "there is no job catalog-row-requests"; return; }
+
+  # The word `secrets`, in any case and in any form of an expression, stands
+  # on these lines of the file and on no other, comment lines aside: a key
+  # given to the workflow, to another job or to another step adds a line.
+  lines="$(grep -i -F -- 'secrets' "$file" | grep -v -E '^[[:space:]]*#' || true)"
+  [[ "$lines" == $'      BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n              echo "::error::The live gate needs repository secret ${key}; a pull request from a fork has no secrets, so a maintainer must run the gate from a branch of this repository."\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n          HAS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY != \'\' }}\n            echo "::error::The live gate needs repository secret OPENAI_API_KEY; a pull request from a fork has no secrets, so a maintainer must run the gate from a branch of this repository."\n          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}' ]] \
+    || { echo "the workflow names a secret on a line that is not one of the lines the self-test holds"; return; }
+  # The steps of the two jobs, by their first lines and in order: a step
+  # that is added, renamed, removed or moved changes these lists.
+  [[ "$(grep -E '^      - ' <<<"$rows")" == $'      - name: Checkout pull request head\n      - name: Name the catalog rows the change touches' ]] \
+    || { echo "the steps of catalog-rows are not the ones the self-test holds"; return; }
+  [[ "$(grep -E '^      - ' <<<"$requests")" == $'      - name: Checkout pull request head\n      - name: Require credentialed inputs\n      - name: Setup Rust\n      - name: Install nextest\n      - name: Build the per-model lane\n      - name: Check the row selection without a key\n      - name: Send each row one live request\n      - name: Say what the requests proved\n      - name: Upload the row request log' ]] \
+    || { echo "the steps of catalog-row-requests are not the ones the self-test holds"; return; }
+  # The keys of the two jobs and of their steps: an `if` or a
+  # `continue-on-error` on the job or the step that names the rows would
+  # turn a script that failed or did not run into "no row".
+  [[ "$(job_keys "$rows")" == $'    name:\n    runs-on:\n    timeout-minutes:\n    outputs:\n    steps:\n      - name:\n        uses:\n        with:\n      - name:\n        id:\n        shell:\n        env:\n        run:' ]] \
+    || { echo "the keys of catalog-rows or of its steps are not the ones the self-test holds"; return; }
+  [[ "$(job_keys "$requests")" == $'    name:\n    needs:\n    if:\n    runs-on:\n    timeout-minutes:\n    env:\n    steps:\n      - name:\n        uses:\n      - name:\n        shell:\n        env:\n        run:\n      - name:\n        uses:\n      - name:\n        uses:\n        with:\n        env:\n      - name:\n        shell:\n        run:\n      - name:\n        shell:\n        run:\n      - name:\n        timeout-minutes:\n        shell:\n        env:\n        run:\n      - name:\n        if:\n        shell:\n        env:\n        run:\n      - name:\n        if:\n        uses:\n        with:' ]] \
+    || { echo "the keys of catalog-row-requests or of its steps are not the ones the self-test holds"; return; }
+
+  # The job that names the rows: no secret, a timeout of its own, the row
+  # list as its output, read off scripts/catalog-rows-changed, and a script
+  # that fails is never "no row".
+  ! has_part "$rows" 'secrets.' || { echo "catalog-rows is given a secret"; return; }
+  grep -q -E '^    timeout-minutes: [0-9]+$' <<<"$rows" || { echo "catalog-rows has no timeout of its own"; return; }
+  has_line "$rows" '      rows: ${{ steps.rows.outputs.rows }}' \
+    || { echo "catalog-rows does not give the row list as its output"; return; }
+  step="$(step_lines "$file" catalog-rows 'Name the catalog rows the change touches')"
+  has_line "$step" '        id: rows' \
+    && has_part "$step" 'scripts/catalog-rows-changed --plan openai "$BASE_SHA" "$HEAD_SHA" > "$out/plan.txt"' \
+    && has_line "$step" '          rows="$(scripts/catalog-rows-changed --to-send openai "$BASE_SHA" "$HEAD_SHA")"' \
+    && has_line "$step" '          echo "rows=${rows}" >> "$GITHUB_OUTPUT"' \
+    || { echo "catalog-rows does not read the rows off scripts/catalog-rows-changed"; return; }
+  has_part "$step" 'refusing to say that the change touches no row' && has_line "$step" '            exit 1' \
+    || { echo "catalog-rows does not fail when the rows cannot be read"; return; }
+
+  # The job that sends them: after the first, only with a row to answer for,
+  # under a name and a timeout of its own, and no step of it may fail
+  # without failing the job.
+  has_line "$requests" '    needs: catalog-rows' || { echo "catalog-row-requests does not wait for catalog-rows"; return; }
+  has_line "$requests" "    if: \${{ needs.catalog-rows.outputs.rows != '' }}" \
+    || { echo "catalog-row-requests can start without a row to answer for"; return; }
+  grep -q -E '^    name: .+$' <<<"$requests" && ! has_line "$requests" '    name: Live gate' \
+    || { echo "catalog-row-requests has no name of its own"; return; }
+  grep -q -E '^    timeout-minutes: [0-9]+$' <<<"$requests" || { echo "catalog-row-requests has no timeout of its own"; return; }
+  ! has_part "$requests" 'continue-on-error' || { echo "a step of catalog-row-requests can fail without failing the job"; return; }
+
+  # The provider key is given to one step. The guard against a pull request
+  # from a fork is told only whether the secret is set.
+  lines="$(grep -F -- 'secrets.' <<<"$requests" || true)"
+  [[ "$lines" == "          HAS_OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY != '' }}"$'\n'"          OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY }}" ]] \
+    || { echo "catalog-row-requests names a secret outside its guard and its one request step"; return; }
+  step="$(step_lines "$file" catalog-row-requests 'Require credentialed inputs')"
+  has_line "$step" "          HAS_OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY != '' }}" \
+    && has_part "$step" 'a pull request from a fork has no secrets' && has_line "$step" '            exit 1' \
+    || { echo "catalog-row-requests has no guard against a pull request from a fork"; return; }
+
+  # The request step: the key, the row list in the lane's variable, a timeout
+  # of its own, the lane's chat roundtrip alone, once, and a log without a
+  # line that could carry a credential, whole or masked.
+  step="$(step_lines "$file" catalog-row-requests 'Send each row one live request')"
+  has_line "$step" '          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}' \
+    || { echo "the request step is not given the provider key"; return; }
+  has_line "$step" '          MEERKAT_E2E_MODELS_ROWS: ${{ needs.catalog-rows.outputs.rows }}' \
+    || { echo "the request step does not give the lane its row list"; return; }
+  grep -q -E '^        timeout-minutes: [0-9]+$' <<<"$step" || { echo "the request step has no timeout of its own"; return; }
+  for words in '-p meerkat-integration-tests --test e2e_models_lane' '--run-ignored ignored-only' \
+    "-E 'test(=chat_roundtrip_all_models)'" '--no-tests=fail' '--retries 0' '--no-capture'; do
+    has_part "$step" "$words" || { echo "the request step does not run the lane with ${words}"; return; }
+  done
+  has_part "$step" '| tee "$out/rows.log"' && has_line "$step" '          echo "$status" > "$out/exit.txt"' \
+    && has_line "$step" '          exit "$status"' \
+    || { echo "the request step does not keep its log and its exit status"; return; }
+  row_filter="$(sed -n "s/.*grep --line-buffered -v -E '\([^']*\)'.*/\1/p" <<<"$step")"
+  [[ -n "$row_filter" ]] || { echo "the request step does not filter its log"; return; }
+  for sample in 'the key sk-test-0123 was refused' 'Authorization: Bearer abc' \
+    'Incorrect key provided: ab12*********cd34.' 'the variable OPENAI_API_KEY is unset'; do
+    ! grep -q -v -E -- "$row_filter" <<<"$sample" || { echo "the request step's filter lets through: ${sample}"; return; }
+  done
+  for sample in 'SENT model=gpt-5.5 provider=openai result=passed' \
+    'NOT SENT model=gpt-5.5 provider=openai reason=missing_api_key' 'ROWS named=1 sent=1'; do
+    grep -q -v -E -- "$row_filter" <<<"$sample" || { echo "the request step's filter drops the lane's line: ${sample}"; return; }
+  done
+
+  # The lane's rows on its own row list run first and without a key, and
+  # the verdict is read off the lane's lines by scripts/catalog-rows-verdict,
+  # also when the request step failed or was cut.
+  step="$(step_lines "$file" catalog-row-requests 'Check the row selection without a key')"
+  has_part "$step" "-E 'test(/^named_rows_/)'" && has_part "$step" '--no-tests=fail' \
+    || { echo "catalog-row-requests does not run the lane's rows on its row list"; return; }
+  step="$(step_lines "$file" catalog-row-requests 'Say what the requests proved')"
+  has_line "$step" '        if: ${{ always() }}' \
+    && has_line "$step" '          ROWS: ${{ needs.catalog-rows.outputs.rows }}' \
+    && has_part "$step" 'scripts/catalog-rows-verdict "$ROWS" "$out/rows.log" "$status" | tee "$out/verdict.txt"' \
+    && has_line "$step" '          exit "$verdict_exit"' \
+    || { echo "catalog-row-requests is not decided by the lane's lines"; return; }
+  before "$requests" 'Require credentialed inputs' 'Setup Rust' \
+    && before "$requests" 'Require credentialed inputs' 'Build the per-model lane' \
+    && before "$requests" 'Check the row selection without a key' 'Send each row one live request' \
+    && before "$requests" 'Send each row one live request' 'Say what the requests proved' \
+    || { echo "the steps of catalog-row-requests are out of order"; return; }
+
+  # A workflow expression stands in a key's value, never in a script line:
+  # the row list is read off the pull request's own files.
+  lines="$(grep -F -- '${{' <<<"${rows}"$'\n'"${requests}" | grep -v -E '^ +(if|rows|name|path|[A-Z][A-Z0-9_]*): ' || true)"
+  [[ -z "$lines" ]] || { echo "a script line of a row job holds a workflow expression: ${lines}"; return; }
+  # A line of a `run` block, whatever it begins with.
+  lines="$(awk '
+    /^        run: \|/ { in_run = 1; next }
+    in_run && match($0, /^ */) && RLENGTH <= 8 { in_run = 0 }
+    in_run && index($0, "${{") { print }
+  ' <<<"${rows}"$'\n'"${requests}")"
+  [[ -z "$lines" ]] || { echo "a line of a run block of a row job holds a workflow expression: ${lines}"; return; }
+}
+defect="$(row_jobs_defect "$workflow")"
+[[ -z "$defect" ]] || fail "live-gate.yml: ${defect}"
+
+# What the workflow names in the lane is in the lane: the variable the row
+# list goes into, the test the request step runs, and rows for the keyless
+# step to select.
+grep -q -x -F 'const ROWS_VAR: &str = "MEERKAT_E2E_MODELS_ROWS";' "$lane" \
+  || fail "the per-model lane no longer reads its row list from MEERKAT_E2E_MODELS_ROWS"
+grep -q -x -F 'async fn chat_roundtrip_all_models() {' "$lane" \
+  || fail "the per-model lane no longer has the test chat_roundtrip_all_models"
+grep -q -E '^fn named_rows_[a-z_]+\(\) \{$' "$lane" \
+  || fail "the per-model lane has no test whose name starts with named_rows_"
+
+# Each rule on a workflow that breaks it: the file with one edit is refused.
+# refused <what the edit does> <a command that prints the edited workflow>
+refused() {
+  local what="$1"
+  shift
+  "$@" "$workflow" > "$work/edited.yml"
+  ! cmp -s "$workflow" "$work/edited.yml" || fail "the edit that ${what} changed nothing"
+  [[ -n "$(row_jobs_defect "$work/edited.yml")" ]] || fail "a live-gate.yml that ${what} was accepted"
+}
+# add_after <line> <lines to add, a backslash and n between them> <workflow>
+add_after() { awk -v line="$1" -v added="$2" '{ print } $0 == line { print added }' "$3"; }
+# shellcheck disable=SC2016
+key_line='          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}'
+refused "gives the provider key to the whole row job" \
+  add_after '      CARGO_TERM_COLOR: never' "${key_line:4}"
+refused "gives the provider key to the build step too" \
+  add_after '      - name: Build the per-model lane' "        env:\n${key_line}"
+refused "gives a secret to the job that names the rows" \
+  add_after '        id: rows' "        env:\n${key_line}"
+refused "starts the row job without a row to answer for" \
+  sed -e "/^    if: \${{ needs.catalog-rows.outputs.rows != '' }}\$/d"
+refused "names the lane's row list only in a comment" \
+  sed -e 's|^          MEERKAT_E2E_MODELS_ROWS: |          # MEERKAT_E2E_MODELS_ROWS: |'
+refused "lets a request be sent a second time" \
+  sed -e '/test(=chat_roundtrip_all_models)/s| --retries 0||'
+refused "lets the request step fail without failing the job" \
+  add_after '      - name: Send each row one live request' '        continue-on-error: true'
+refused "takes the guard against a pull request from a fork out" \
+  sed -e "s|HAS_OPENAI_API_KEY: \${{ secrets.OPENAI_API_KEY != '' }}|HAS_OPENAI_API_KEY: \"true\"|"
+refused "keeps the row list out of the first job's output" \
+  sed -e '/^      rows: \${{ steps.rows.outputs.rows }}$/d'
+refused "decides the row job without the lane's lines" \
+  sed -e 's|scripts/catalog-rows-verdict "\$ROWS" "\$out/rows.log" "\$status"|true|'
+refused "leaves a masked key in the row log" \
+  sed -e "s/|\[\*\]\[\*\]\[\*\]'/'/"
+# The row job's toolchain step, moved above its guard.
+refused "builds before the guard against a pull request from a fork" \
+  awk '
+    { lines[NR] = $0 }
+    $0 == "  catalog-row-requests:" { job = NR }
+    job && !guard && $0 == "      - name: Require credentialed inputs" { guard = NR }
+    job && !setup && $0 == "      - name: Setup Rust" { setup = NR }
+    END {
+      for (at = 1; at <= NR; at++) {
+        if (at == guard) { print lines[setup]; print lines[setup + 1]; print "" }
+        if (setup && (at == setup || at == setup + 1)) continue
+        print lines[at]
+      }
+    }
+  '
+# add_before <line> <lines to add, a backslash and n between them> <workflow>
+add_before() { awk -v line="$1" -v added="$2" '$0 == line { print added } { print }' "$3"; }
+# The word `secrets` in every place of the file and in every form an
+# expression can take.
+refused "gives the provider key to the whole workflow" \
+  add_after '  contents: read' "\nenv:\n${key_line:8}"
+refused "gives the provider key to another job" \
+  awk -v key="$key_line" '
+    { print }
+    END {
+      print ""; print "  catalog-extra:"; print "    name: Catalog extra"; print "    runs-on: ubuntu-24.04"
+      print "    timeout-minutes: 5"; print "    steps:"; print "      - name: One step"; print "        shell: bash"
+      print "        env:"; print key; print "        run: echo done"
+    }
+  '
+refused "names the secret by an index" \
+  add_after '        id: rows' "        env:\n          OPENAI_API_KEY: \${{ secrets['OPENAI_API_KEY'] }}"
+refused "names the secrets in capitals" \
+  add_after '        id: rows' "        env:\n          OPENAI_API_KEY: \${{ SECRETS.OPENAI_API_KEY }}"
+refused "gives every secret to the build step" \
+  add_after '      - name: Build the per-model lane' "        env:\n          ALL_SECRETS: \${{ toJSON(secrets) }}"
+# A workflow expression in a line of a run block that begins like a key.
+refused "puts a workflow expression into a script line that begins like a key" \
+  add_after '          set +e' "          ROWS: \${{ needs.catalog-rows.outputs.rows }}"
+# A step that is none of the listed steps: one before the verdict (it could
+# write the log and the exit status itself), one before the build (it could
+# put another program in the wrapper's place), one in the job that names the
+# rows, and a listed step under another name.
+refused "adds a step before the verdict" \
+  add_before '      - name: Say what the requests proved' "      - name: Tidy the log\n        shell: bash\n        run: echo tidy\n"
+refused "adds a step before the build" \
+  add_before '      - name: Build the per-model lane' "      - name: Prepare the wrapper\n        shell: bash\n        run: echo wrapper\n"
+refused "adds a step to the job that names the rows" \
+  add_before '      - name: Name the catalog rows the change touches' "      - name: One more step\n        shell: bash\n        run: echo more\n"
+refused "gives the verdict step another name" \
+  sed -e 's|^      - name: Say what the requests proved$|      - name: Say what was proved|'
+# A key that is none of the listed keys, on the job that names the rows or on
+# its step: a script that failed or did not run would read as "no row".
+refused "lets the step that names the rows fail without failing the job" \
+  add_after '        id: rows' '        continue-on-error: true'
+refused "lets the job that names the rows fail without failing the run" \
+  add_after '    name: Catalog rows changed' '    continue-on-error: true'
+refused "skips the step that names the rows" \
+  add_after '        id: rows' "        if: \${{ false }}"
+refused "skips the job that names the rows" \
+  add_after '    name: Catalog rows changed' "    if: \${{ false }}"
 
 echo "live gate selftest: ok"

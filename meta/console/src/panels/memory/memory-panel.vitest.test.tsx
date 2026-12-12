@@ -389,6 +389,48 @@ describe("Memory panel v2", () => {
     expect(text(view, "memory-quarantine-error").length).toBeGreaterThan(0);
   });
 
+  it("counts active memory across spaces for an agent beyond the first page and opens that exact filter", async () => {
+    const scopes = Array.from({ length: 520 }, (_, i) => ({
+      ...overview[0]!, scope_key: `agent-${String(i + 1).padStart(3, "0")}`, active: 12,
+    }));
+    scopes.push({ ...scopes[519]!, realm: "tools", active: 3 });
+    const queried: Array<Record<string, unknown>> = [];
+    const view = renderPanel({
+      overview: { scopes, realms: ["ops", "tools"] },
+      nextCursor: "more",
+      onQueryRecords: async params => { queried.push(params); return null; },
+    });
+    fireEvent.click(view.getByTestId("memory-tab:knowledge"));
+    fireEvent.click(view.getByTestId("memory-knowledge-identity"));
+    const search = view.getByRole("combobox", { name: "Search agents" });
+    fireEvent.change(search, { target: { value: "agent-520" } });
+    expect(view.getAllByRole("option").length).toBe(1);
+    fireEvent.keyDown(search, { key: "Enter" });
+    const last = "memory-knowledge-segment:identity:agent-520";
+    expect(text(view, last)).toContain("15 records");
+    await act(async () => { fireEvent.click(view.getByTestId(last)); });
+    expect(queried.at(-1)).toMatchObject({ identity: "agent-520", status: "active" });
+  });
+
+  it("keeps recent memory events and marks on the same page and labels partial counts", () => {
+    const injections = Array.from({ length: 20 }, (_, i) => ({
+      realm: "ops", identity: `worker-${i}`, record_id: `memo-${i}`, surface: "turn", at_ms: NOW - i * HOUR / 5,
+    }));
+    const view = renderPanel({
+      injections, overview: { scopes: [{ ...overview[0]!, active: 2000 }], realms: ["ops"] }, nextCursor: "more",
+    });
+    expect(text(view, "memory-glance:records")).toMatch(/\d+\+ written this week/);
+    expect(text(view, "memory-glance:given")).toContain("20+");
+    fireEvent.click(view.getByTestId("memory-tab:knowledge"));
+    const marks = () => view.container.querySelectorAll(".memory-given-lane").length;
+    expect(marks()).toBe(10);
+    expect(view.queryByTestId("memory-injection:19") === null).toBe(true);
+    fireEvent.change(view.getByTestId("memory-given-search"), { target: { value: "worker-19" } });
+    expect(marks()).toBe(1);
+    expect(text(view, "memory-knowledge-given:worker-19")).toContain("1");
+    expect(text(view, "memory-injection:19")).toContain("Given to Worker 19");
+  });
+
   it("counts memory given from the ledger rows it lists, in the server's wire shape", async () => {
     // The record read's injections as the server serializes them
     // (InjectionLogEntry): no session key on a build row, at_ms in epoch ms.

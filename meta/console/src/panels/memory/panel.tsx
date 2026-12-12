@@ -488,7 +488,10 @@ export function MemoryPanel({
   const dreamSheets = React.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
   const sheetPartitions = React.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
   const dedupedVerdicts = React.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
-  const identities = React.useMemo(() => identityOptions(records), [records]);
+  const identities = React.useMemo(
+    () => recordsDenied ? [] : identityOptions(readRecords, overviewScopes),
+    [readRecords, overviewScopes, recordsDenied],
+  );
   const selectedIdentity = identities.includes(knowledgeIdentity) ? knowledgeIdentity : identities[0] || "";
   const memoryFrames = React.useMemo(() => liveFrames.filter((frame) => frame.event.startsWith("memory.")), [liveFrames]);
   const totals = React.useMemo(
@@ -577,7 +580,11 @@ export function MemoryPanel({
           : null,
     testId: `memory-tab:${candidate}`,
   }));
+  const partialRecords = overviewScopes
+    ? readRecords.length < totals.total
+    : Boolean(nextCursor && !lattice?.complete);
   const glanceInputs: GlanceInputs = {
+    partialRecords,
     loaded,
     recordsDenied,
     totals,
@@ -732,7 +739,9 @@ export function MemoryPanel({
       ) : null}
       {tab === "knowledge" ? (
         <KnowledgeTab
-          records={records}
+          records={readRecords}
+          overviewScopes={overviewScopes}
+          partial={partialRecords && !overviewScopes}
           identities={identities}
           selectedIdentity={selectedIdentity}
           onSelectIdentity={setKnowledgeIdentity}

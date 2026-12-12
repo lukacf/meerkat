@@ -53672,7 +53672,7 @@ function SearchPicker(props) {
     )
   ] });
 }
-function Choices({ choices, reset, noun, value, onChange, onClear, onDone }) {
+function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searchPlaceholder }) {
   const multiple = typeof value !== "string";
   const selected = import_react50.default.useMemo(() => new Set(typeof value === "string" ? [value] : value), [value]);
   const [query, setQuery] = import_react50.default.useState("");
@@ -53737,7 +53737,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone }) {
       SearchField,
       {
         label: "Search ".concat(noun, "s"),
-        placeholder: noun === "agent" ? "Search by name, group or ID" : "Search ".concat(noun, "s"),
+        placeholder: searchPlaceholder ?? (noun === "agent" ? "Search by name, group or ID" : "Search ".concat(noun, "s")),
         autoComplete: "off",
         value: query,
         onChange: (text18) => {
@@ -81217,42 +81217,38 @@ function evidenceExcerptLines(entries, range, maxLines = 30) {
   }
   return lines;
 }
-function identityOptions(records) {
+function identityOptions(records, scopes2) {
   const identities = /* @__PURE__ */ new Set();
+  for (const scope of scopes2 ?? []) {
+    if (scope.scope_kind === "identity" && scope.scope_key) identities.add(scope.scope_key);
+  }
   for (const record15 of records) {
     if (record15.scope.scope === "identity") identities.add(record15.scope.identity);
   }
   return Array.from(identities).sort((a2, b2) => a2.localeCompare(b2));
 }
-function knowledgeComposition(records, identity) {
-  const count3 = (predicate) => records.filter(predicate).length;
-  return [
-    {
-      label: "identity:".concat(identity),
-      count: count3(
-        (record15) => record15.scope.scope === "identity" && record15.scope.identity === identity
-      ),
-      filter: { scope: "identity", key: identity },
-      approximate: false
-    },
-    {
-      label: "mob (all mobs)",
-      count: count3((record15) => record15.scope.scope === "mob"),
-      filter: { scope: "mob" },
-      approximate: true
-    },
-    {
-      label: "operator",
-      count: count3((record15) => record15.scope.scope === "operator"),
-      filter: { scope: "operator" },
-      approximate: true
-    },
-    {
-      label: "realm",
-      count: count3((record15) => record15.scope.scope === "realm"),
-      filter: { scope: "realm" },
-      approximate: true
+function knowledgeComposition(records, identity, scopes2) {
+  const counts = { identity: 0, mob: 0, operator: 0, realm: 0 };
+  if (scopes2) {
+    for (const { scope_kind: kind, scope_key: key, active } of scopes2) {
+      if (kind === "identity" && key === identity) counts.identity += active ?? 0;
+      if (kind === "mob" || kind === "operator" || kind === "realm") counts[kind] += active ?? 0;
     }
+  } else {
+    for (const { scope, status } of records) {
+      if (status?.status !== "active") continue;
+      if (scope.scope === "identity") {
+        if (scope.identity === identity) counts.identity++;
+      } else {
+        counts[scope.scope]++;
+      }
+    }
+  }
+  return [
+    { label: "identity:".concat(identity), count: counts.identity, filter: { scope: "identity", key: identity, status: "active" }, approximate: false },
+    { label: "mob (all mobs)", count: counts.mob, filter: { scope: "mob", status: "active" }, approximate: true },
+    { label: "operator", count: counts.operator, filter: { scope: "operator", status: "active" }, approximate: true },
+    { label: "realm", count: counts.realm, filter: { scope: "realm", status: "active" }, approximate: true }
   ];
 }
 function knowledgeSegmentTitle(segment, agentName) {
@@ -83083,6 +83079,7 @@ function MemoryGlance({
   );
   const perHour = import_react83.default.useMemo(() => injectionsPerHour(inputs.injections, now3), [inputs.injections, now3]);
   const givenToday = perHour.reduce((sum, count3) => sum + count3, 0);
+  const partialDay = givenToday >= 20 && givenToday === inputs.injections.length;
   const givenAgents = new Set(
     inputs.injections.filter((entry) => entry.at_ms >= now3 - 24 * HOUR_MS).map((entry) => entry.identity)
   ).size;
@@ -83098,7 +83095,7 @@ function MemoryGlance({
         hero: true,
         label: "Records",
         loading: !inputs.loaded,
-        value: inputs.recordsDenied ? "-" : totals.active,
+        value: inputs.recordsDenied ? "-" : !inputs.totalsFromStore && inputs.morePages ? "".concat(totals.active, "+") : totals.active,
         unit: inputs.recordsDenied ? void 0 : "active",
         meter: inputs.recordsDenied ? void 0 : (
           // The kit's responsive meter: the bars take the room beside
@@ -83111,11 +83108,11 @@ function MemoryGlance({
               kind: "bars",
               width: Math.min(128, width),
               height: 26,
-              label: "".concat(plural(perDay.reduce((sum, count3) => sum + count3, 0), "record"), " written in the last 30 days")
+              label: "".concat(inputs.partialRecords ? "Among loaded records, " : "").concat(plural(perDay.reduce((sum, count3) => sum + count3, 0), "record"), " written in the last 30 days")
             }
           )
         ),
-        foot: inputs.recordsDenied ? "No access to records" : writtenThisWeek > 0 ? "+".concat(writtenThisWeek, " written this week") : "None written this week",
+        foot: inputs.recordsDenied ? "No access to records" : inputs.partialRecords ? writtenThisWeek > 0 ? "".concat(writtenThisWeek, "+ written this week") : "No new records in this sample" : writtenThisWeek > 0 ? "+".concat(writtenThisWeek, " written this week") : "None written this week",
         title: "Open the records",
         onActivate: onOpenRecords
       }
@@ -83139,11 +83136,11 @@ function MemoryGlance({
         testId: "memory-glance:given",
         label: "Given to agents \xB7 24h",
         loading: !inputs.loaded,
-        value: inputs.injectionsDenied ? "-" : givenToday,
+        value: inputs.injectionsDenied ? "-" : partialDay ? "".concat(givenToday, "+") : givenToday,
         trend: inputs.injectionsDenied ? void 0 : perHour,
         trendLive: lastHourLive,
-        trendLabel: "Memory given to agents ".concat(plural(givenToday, "time"), " in the last 24 hours"),
-        foot: inputs.injectionsDenied ? "No access to the injection history" : givenToday > 0 ? "to ".concat(plural(givenAgents, "agent")) : "None in the last day",
+        trendLabel: "Memory given to agents ".concat(partialDay ? "at least " : "").concat(plural(givenToday, "time"), " in the last 24 hours"),
+        foot: inputs.injectionsDenied ? "No access to the injection history" : givenToday > 0 ? "".concat(partialDay ? "to at least" : "to", " ").concat(plural(givenAgents, "agent")) : "None in the last day",
         title: "Open Knowledge",
         onActivate: onOpenGiven
       }
@@ -83642,6 +83639,17 @@ function HoldingsLoading() {
 var import_react85 = __toESM(require("react"));
 var import_jsx_runtime112 = require("react/jsx-runtime");
 var WEEK_DAYS = 7;
+function ageRange(ages) {
+  const oldest = Math.max(0, ...ages);
+  const newest = Math.min(oldest, ...ages);
+  const span2 = oldest - newest;
+  const minute = HOUR_MS / 60;
+  const unit = oldest > 4 * DAY_MS4 || span2 > 2 * DAY_MS4 ? DAY_MS4 : oldest > HOUR_MS || span2 > 30 * minute ? HOUR_MS : oldest > 10 * minute ? 5 * minute : minute;
+  const start2 = Math.min(WEEK_DAYS * DAY_MS4, (Math.floor(oldest / unit) + 1) * unit);
+  const end = Math.max(0, (Math.ceil(newest / unit) - 1) * unit);
+  const label2 = (ms) => ms === 0 ? "now" : ms % DAY_MS4 === 0 ? "".concat(ms / DAY_MS4, "d ago") : ms % HOUR_MS === 0 ? "".concat(ms / HOUR_MS, "h ago") : "".concat(ms / minute, "m ago");
+  return { start: start2, end, from: label2(start2), to: label2(end) };
+}
 var SEGMENT_STEP = { identity: "own", mob: "team", operator: "operator", realm: "shared" };
 function DrawOnBar({
   segments,
@@ -83649,29 +83657,23 @@ function DrawOnBar({
 }) {
   const total = segments.reduce((sum, segment) => sum + segment.count, 0);
   const words3 = segments.filter((segment) => segment.count > 0).map((segment) => "".concat(knowledgeSegmentTitle(segment, agentName), " ").concat(segment.count)).join(", ");
-  return /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("div", { className: "memory-drawon", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__bar", role: "img", "aria-label": total > 0 ? words3 : "Nothing to draw on yet", children: segments.map(
-      (segment) => segment.count > 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
-        "span",
-        {
-          className: "memory-drawon__seg",
-          "data-step": SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared",
-          style: { flexGrow: segment.count }
-        },
-        segment.label
-      ) : null
-    ) }),
-    /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__legend", "aria-hidden": "true", children: segments.map((segment) => /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("span", { className: "memory-drawon__key", "data-step": SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__swatch" }),
-      /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__word", children: knowledgeSegmentTitle(segment, agentName) }),
-      /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__count", children: segment.count })
-    ] }, segment.label)) })
-  ] });
+  return /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("div", { className: "memory-drawon", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__bar", role: "img", "aria-label": total > 0 ? words3 : "Nothing to draw on yet", children: segments.map(
+    (segment) => segment.count > 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
+      "span",
+      {
+        className: "memory-drawon__seg",
+        "data-step": SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared",
+        style: { flexGrow: segment.count }
+      },
+      segment.label
+    ) : null
+  ) }) });
 }
 function GivenLane({
   identity,
   injections,
   now: now3,
+  range,
   picked,
   width,
   recordTitles,
@@ -83680,7 +83682,6 @@ function GivenLane({
   const nameOf = useNameOf();
   const name2 = nameOf(identity) || identity;
   const dots = injectionDots(injections.map((entry) => entry.entry), identity, now3, WEEK_DAYS);
-  const realms = new Map(dots.map((dot) => [dot.key, dot.realm]));
   const byKey = new Map(dots.map((dot) => [dot.key, dot]));
   return /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("div", { className: cx("memory-given-lane", picked && "is-picked"), "data-testid": "memory-knowledge-given:".concat(identity), children: [
     /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-given-lane__who", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(AgentName, { id: identity, link: true }) }),
@@ -83698,15 +83699,15 @@ function GivenLane({
             formatRelativeTime2(dot.at, now3)
           )
         })),
-        start: now3 - WEEK_DAYS * DAY_MS4,
-        end: now3,
+        start: now3 - range.start,
+        end: now3 - range.end,
         width,
         height: 22,
         markSize: 7,
-        label: "Memory given to ".concat(name2, ": ").concat(plural(dots.length, "time"), " in the last week"),
+        label: "Memory given to ".concat(name2, ": ").concat(plural(dots.length, "time"), " on this page"),
         onSelect: (item) => {
           const dot = byKey.get(item.id);
-          if (dot) onSelectRecord(realms.get(item.id), dot.recordId);
+          if (dot) onSelectRecord(dot.realm, dot.recordId);
         }
       }
     ),
@@ -83715,6 +83716,8 @@ function GivenLane({
 }
 function KnowledgeTab({
   records,
+  overviewScopes,
+  partial: partial2,
   identities,
   selectedIdentity,
   onSelectIdentity,
@@ -83728,16 +83731,47 @@ function KnowledgeTab({
 }) {
   const nameOf = useNameOf();
   const agentName = selectedIdentity ? nameOf(selectedIdentity) || selectedIdentity : "";
-  const segments = selectedIdentity ? knowledgeComposition(records, selectedIdentity) : [];
+  const choices = import_react85.default.useCallback(() => identities.map((key) => {
+    const label2 = nameOf(key) || key;
+    return { key, label: label2, detail: key === label2 ? void 0 : key, search: "".concat(label2, " ").concat(key).toLowerCase() };
+  }).sort((a2, b2) => a2.label.localeCompare(b2.label, void 0, { numeric: true })), [identities, nameOf]);
+  const segments = import_react85.default.useMemo(
+    () => selectedIdentity ? knowledgeComposition(records, selectedIdentity, overviewScopes) : [],
+    [records, selectedIdentity, overviewScopes]
+  );
   const total = segments.reduce((sum, segment) => sum + segment.count, 0);
   const weekStart = now3 - WEEK_DAYS * DAY_MS4;
   const [axisRef, axisWidth] = useMeasuredWidth(420);
-  const givenAgents = import_react85.default.useMemo(() => {
+  const entries = import_react85.default.useMemo(
+    () => annotatedInjections.map((item, index3) => ({ ...item, index: index3 })),
+    [annotatedInjections]
+  );
+  const history = useRecordPages(
+    entries,
+    ({ entry, dup }) => [
+      nameOf(entry.identity),
+      entry.identity,
+      entry.record_id,
+      recordTitles.get(entry.record_id),
+      injectionMoment(entry.surface),
+      dup ? "Repeated" : "",
+      entry.session_key
+    ].join(" "),
+    { size: 10, label: "recent entries", testId: "memory-given-search" }
+  );
+  const { givenAgents, range } = import_react85.default.useMemo(() => {
+    const ages = [];
     const recent = /* @__PURE__ */ new Set();
-    for (const { entry } of annotatedInjections) if (entry.at_ms >= weekStart) recent.add(entry.identity);
-    const rest = Array.from(recent).filter((identity) => identity !== selectedIdentity).sort((a2, b2) => a2.localeCompare(b2));
-    return selectedIdentity ? [selectedIdentity, ...rest] : rest;
-  }, [annotatedInjections, selectedIdentity, weekStart]);
+    for (const { entry } of history.visible) {
+      if (entry.at_ms >= weekStart && entry.at_ms <= now3) {
+        recent.add(entry.identity);
+        ages.push(now3 - entry.at_ms);
+      }
+    }
+    const selected = recent.delete(selectedIdentity);
+    const rest = Array.from(recent).sort((a2, b2) => nameOf(a2).localeCompare(nameOf(b2)));
+    return { givenAgents: selected ? [selectedIdentity, ...rest] : rest, range: ageRange(ages) };
+  }, [history.visible, selectedIdentity, weekStart, now3, nameOf]);
   return /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("div", { className: "memory-tab memory-knowledge", "data-testid": "memory-knowledge", children: [
     identities.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
       EmptyState,
@@ -83747,18 +83781,34 @@ function KnowledgeTab({
         title: recordsDenied ? "Records: no access." : "No agent memory is loaded yet."
       }
     ) : /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)(import_jsx_runtime112.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(Toolbar, { className: "memory-toolbar memory-knowledge__picker", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(Toolbar, { className: "memory-toolbar memory-knowledge__picker", children: identities.length > 12 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)(import_jsx_runtime112.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-knowledge__label", children: "Agent" }),
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
+          SearchPicker,
+          {
+            searchPlaceholder: "Search by name or ID",
+            noun: "agent",
+            label: "Choose agent for memory, ".concat(agentName),
+            caption: agentName,
+            value: selectedIdentity,
+            onChange: onSelectIdentity,
+            choices,
+            className: "memory-knowledge__agent",
+            testId: "memory-knowledge-identity"
+          }
+        )
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
         SelectField,
         {
           label: "Agent",
           value: selectedIdentity,
           options: identities.map((identity) => ({ value: identity, label: nameOf(identity) || identity })),
           testId: "memory-knowledge-identity",
-          onChange: (value) => onSelectIdentity(value)
+          onChange: onSelectIdentity
         }
       ) }),
       /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("section", { className: "memory-block", "aria-labelledby": "memory-drawon-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(SectionHeader, { id: "memory-drawon-head", label: "What ".concat(agentName, " can draw on"), count: total }),
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(SectionHeader, { id: "memory-drawon-head", label: partial2 ? "Active memory in loaded records" : "Active memory by scope", count: total }),
         /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(DrawOnBar, { segments, agentName }),
         /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(RowList, { children: segments.map((segment) => /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
           ListRow,
@@ -83768,12 +83818,15 @@ function KnowledgeTab({
             onActivate: () => onOpenRecordsFiltered(segment.filter),
             lead: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-drawon__swatch", "data-step": SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared", "aria-hidden": "true" }),
             title: knowledgeSegmentTitle(segment, agentName),
-            subtitle: segment.approximate ? "Every record of this kind" : "Only this agent's records",
+            subtitle: segment.approximate ? "Across all visible spaces" : "Only this agent\u2019s records",
             meta: /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { className: "memory-count", children: plural(segment.count, "record") })
           },
           segment.label
         )) }),
-        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("p", { className: "memory-caption", children: "Team, operator and shared counts include every record of that kind, because this console cannot tell which teams an agent belongs to." })
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("p", { className: "memory-caption", children: [
+          partial2 ? "Only loaded records are counted. " : "",
+          "Team, operator and shared counts include all visible active records in those scopes. This agent may only have access to some of them."
+        ] })
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("section", { className: "memory-block", "data-testid": "memory-knowledge-history", "aria-labelledby": "memory-given-head", children: [
@@ -83791,19 +83844,26 @@ function KnowledgeTab({
           ] }) : void 0
         }
       ),
-      injectionsDenied ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Memory given to agents: no access." }) : annotatedInjections.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(EmptyState, { inline: true, title: "No memory has been given to an agent yet." }) : /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)(import_jsx_runtime112.Fragment, { children: [
+      injectionsDenied ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(EmptyState, { inline: true, kind: "no-access", title: "Memory given to agents: no access." }) : annotatedInjections.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(EmptyState, { inline: true, title: "No memory has been given to an agent yet." }) : /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("div", { className: "record-pages", ref: history.section, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("p", { className: "memory-caption memory-knowledge__sample", children: [
+          "Latest ".concat(plural(annotatedInjections.length, "entry", "entries"), ". "),
+          "Dots show entries on this page from the past week."
+        ] }),
+        history.filters,
+        !history.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(EmptyState, { inline: true, title: "No matching recent entries." }) : null,
         givenAgents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("div", { className: "memory-given-week", children: [
           /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("div", { className: "memory-given__axis", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime112.jsxs)("span", { className: "memory-given__axis-track", ref: axisRef, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { children: "7 days ago" }),
-            /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { children: "now" })
+            /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { children: range.from }),
+            /* @__PURE__ */ (0, import_jsx_runtime112.jsx)("span", { children: range.to })
           ] }) }),
           givenAgents.map((identity) => /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
             GivenLane,
             {
               identity,
-              injections: annotatedInjections,
+              injections: history.visible,
               now: now3,
               picked: identity === selectedIdentity,
+              range,
               width: axisWidth,
               recordTitles,
               onSelectRecord
@@ -83811,7 +83871,7 @@ function KnowledgeTab({
             identity
           ))
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(RowList, { children: annotatedInjections.map(({ entry, dup }, index3) => /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(RowList, { children: history.visible.map(({ entry, dup, index: index3 }) => /* @__PURE__ */ (0, import_jsx_runtime112.jsx)(
           ListRow,
           {
             className: "memory-injection-row",
@@ -85059,7 +85119,10 @@ function MemoryPanel({
   const dreamSheets = import_react91.default.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
   const sheetPartitions = import_react91.default.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
   const dedupedVerdicts = import_react91.default.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
-  const identities = import_react91.default.useMemo(() => identityOptions(records), [records]);
+  const identities = import_react91.default.useMemo(
+    () => recordsDenied ? [] : identityOptions(readRecords, overviewScopes),
+    [readRecords, overviewScopes, recordsDenied]
+  );
   const selectedIdentity = identities.includes(knowledgeIdentity) ? knowledgeIdentity : identities[0] || "";
   const memoryFrames = import_react91.default.useMemo(() => liveFrames.filter((frame2) => frame2.event.startsWith("memory.")), [liveFrames]);
   const totals = import_react91.default.useMemo(
@@ -85125,7 +85188,9 @@ function MemoryPanel({
     count: candidate === "pipeline" && quarantineCount > 0 ? quarantineCount : candidate === "dreams" && dreams.length > 0 ? dreams.length : null,
     testId: "memory-tab:".concat(candidate)
   }));
+  const partialRecords = overviewScopes ? readRecords.length < totals.total : Boolean(nextCursor && !lattice?.complete);
   const glanceInputs = {
+    partialRecords,
     loaded: loaded2,
     recordsDenied,
     totals,
@@ -85264,7 +85329,9 @@ function MemoryPanel({
     tab2 === "knowledge" ? /* @__PURE__ */ (0, import_jsx_runtime118.jsx)(
       KnowledgeTab,
       {
-        records,
+        records: readRecords,
+        overviewScopes,
+        partial: partialRecords && !overviewScopes,
         identities,
         selectedIdentity,
         onSelectIdentity: setKnowledgeIdentity,
@@ -109984,7 +110051,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "25a2690e1eb3".trim() : "";
+  const named = true ? "22798038c023".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

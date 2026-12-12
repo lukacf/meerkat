@@ -24782,6 +24782,17 @@ button.agent-connections__peer:focus-visible {
 .memory-knowledge__picker {
   padding: 12px var(--_cc-panel-pad-x) 0;
 }
+.memory-knowledge__label {
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.memory-knowledge__agent {
+  max-width: min(320px, 100% - 48px);
+  min-width: 0;
+}
+.memory-knowledge__sample.memory-caption {
+  padding-top: 0;
+}
 .memory-drawon {
   display: flex;
   flex-direction: column;
@@ -24798,46 +24809,26 @@ button.agent-connections__peer:focus-visible {
   border-radius: 2px;
 }
 .memory-drawon__seg[data-step=own],
-.memory-drawon__swatch[data-step=own],
-.memory-drawon__key[data-step=own] .memory-drawon__swatch {
+.memory-drawon__swatch[data-step=own] {
   background: var(--_cc-viz-seq-7);
 }
 .memory-drawon__seg[data-step=team],
-.memory-drawon__swatch[data-step=team],
-.memory-drawon__key[data-step=team] .memory-drawon__swatch {
+.memory-drawon__swatch[data-step=team] {
   background: var(--_cc-viz-seq-5);
 }
 .memory-drawon__seg[data-step=operator],
-.memory-drawon__swatch[data-step=operator],
-.memory-drawon__key[data-step=operator] .memory-drawon__swatch {
+.memory-drawon__swatch[data-step=operator] {
   background: var(--_cc-viz-seq-4);
 }
 .memory-drawon__seg[data-step=shared],
-.memory-drawon__swatch[data-step=shared],
-.memory-drawon__key[data-step=shared] .memory-drawon__swatch {
+.memory-drawon__swatch[data-step=shared] {
   background: var(--_cc-viz-seq-3);
-}
-.memory-drawon__legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 18px;
-}
-.memory-drawon__key {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--_cc-panel-fs-meta);
-  color: var(--_cc-foreground-muted);
 }
 .memory-drawon__swatch {
   display: inline-block;
   width: 10px;
   height: 10px;
   border-radius: 2px;
-}
-.memory-drawon__count {
-  font-family: var(--_cc-font-mono);
-  color: var(--_cc-foreground-meta);
 }
 .memory-count {
   min-width: 64px;
@@ -24862,6 +24853,7 @@ button.agent-connections__peer:focus-visible {
 }
 .memory-given__axis-track {
   grid-column: 2;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -25561,7 +25553,8 @@ button.memory-flow__hit:focus-visible {
   }
   .memory-given__axis,
   .memory-given-lane {
-    grid-template-columns: 96px minmax(0, 1fr) 24px;
+    grid-template-columns: min(96px, 35%) minmax(0, 1fr) 22px;
+    column-gap: 8px;
   }
   .memory-week__axis,
   .memory-week__row {

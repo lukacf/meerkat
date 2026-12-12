@@ -1,11 +1,13 @@
 // Knowledge (L1): what one agent can draw on (its own memory, team,
 // operator and shared memory, as one stacked bar and as rows), and the
 // memory given to agents over the last week (one dot strip per agent, the
-// picked agent first), with the full injection list under it.
+// picked agent first), with each page of entries under its matching dots.
 
 import React from "react";
 
-import type { MemoryPanelRecord } from "../../types";
+import type { MemoryPanelRecord, MemoryScopeOverview } from "../../types";
+import { SearchPicker } from "../../../../packages/console-components/src/panel-kit/search-picker";
+import { useRecordPages } from "../record-pages";
 import {
   AgentName,
   Chip,
@@ -30,10 +32,28 @@ import {
   type MemoryRecordsFilter,
 } from "./model";
 import { RecordLink, useMeasuredWidth, useNameOf } from "./parts";
-import { DAY_MS, injectionDots } from "./viz-model";
+import { DAY_MS, HOUR_MS, injectionDots } from "./viz-model";
 import { injectionMoment } from "./words";
 
 const WEEK_DAYS = 7;
+
+// Frame the page, including later pages with a burst well before now.
+// Use whole units at both ends so the labels never round to the same age.
+function ageRange(ages: number[]) {
+  const oldest = Math.max(0, ...ages);
+  const newest = Math.min(oldest, ...ages);
+  const span = oldest - newest;
+  const minute = HOUR_MS / 60;
+  const unit = oldest > 4 * DAY_MS || span > 2 * DAY_MS ? DAY_MS
+    : oldest > HOUR_MS || span > 30 * minute ? HOUR_MS
+    : oldest > 10 * minute ? 5 * minute : minute;
+  const start = Math.min(WEEK_DAYS * DAY_MS, (Math.floor(oldest / unit) + 1) * unit);
+  const end = Math.max(0, (Math.ceil(newest / unit) - 1) * unit);
+  const label = (ms: number) => ms === 0 ? "now"
+    : ms % DAY_MS === 0 ? `${ms / DAY_MS}d ago`
+    : ms % HOUR_MS === 0 ? `${ms / HOUR_MS}h ago` : `${ms / minute}m ago`;
+  return { start, end, from: label(start), to: label(end) };
+}
 
 /// The four places an agent's knowledge comes from, deepest ink for its own.
 const SEGMENT_STEP: Record<string, string> = { identity: "own", mob: "team", operator: "operator", realm: "shared" };
@@ -64,15 +84,6 @@ function DrawOnBar({
           ) : null,
         )}
       </span>
-      <span className="memory-drawon__legend" aria-hidden="true">
-        {segments.map((segment) => (
-          <span key={segment.label} className="memory-drawon__key" data-step={SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared"}>
-            <span className="memory-drawon__swatch" />
-            <span className="memory-drawon__word">{knowledgeSegmentTitle(segment, agentName)}</span>
-            <span className="memory-drawon__count">{segment.count}</span>
-          </span>
-        ))}
-      </span>
     </div>
   );
 }
@@ -83,6 +94,7 @@ function GivenLane({
   identity,
   injections,
   now,
+  range,
   picked,
   width,
   recordTitles,
@@ -91,6 +103,7 @@ function GivenLane({
   identity: string;
   injections: ReadonlyArray<AnnotatedInjection>;
   now: number;
+  range: ReturnType<typeof ageRange>;
   picked: boolean;
   /** The strip's width in px (measured once for every lane). */
   width: number;
@@ -100,7 +113,6 @@ function GivenLane({
   const nameOf = useNameOf();
   const name = nameOf(identity) || identity;
   const dots = injectionDots(injections.map((entry) => entry.entry), identity, now, WEEK_DAYS);
-  const realms = new Map(dots.map((dot) => [dot.key, dot.realm]));
   const byKey = new Map(dots.map((dot) => [dot.key, dot]));
   return (
     <div className={cx("memory-given-lane", picked && "is-picked")} data-testid={`memory-knowledge-given:${identity}`}>
@@ -119,15 +131,15 @@ function GivenLane({
             formatRelativeTime(dot.at, now),
           ),
         }))}
-        start={now - WEEK_DAYS * DAY_MS}
-        end={now}
+        start={now - range.start}
+        end={now - range.end}
         width={width}
         height={22}
         markSize={7}
-        label={`Memory given to ${name}: ${plural(dots.length, "time")} in the last week`}
+        label={`Memory given to ${name}: ${plural(dots.length, "time")} on this page`}
         onSelect={(item) => {
           const dot = byKey.get(item.id);
-          if (dot) onSelectRecord(realms.get(item.id), dot.recordId);
+          if (dot) onSelectRecord(dot.realm, dot.recordId);
         }}
       />
       <span className="memory-given-lane__count">{dots.length}</span>
@@ -137,6 +149,8 @@ function GivenLane({
 
 export function KnowledgeTab({
   records,
+  overviewScopes,
+  partial,
   identities,
   selectedIdentity,
   onSelectIdentity,
@@ -149,6 +163,8 @@ export function KnowledgeTab({
   onSelectRecord,
 }: {
   records: MemoryPanelRecord[];
+  overviewScopes: readonly MemoryScopeOverview[] | null;
+  partial: boolean;
   identities: string[];
   selectedIdentity: string;
   onSelectIdentity: (identity: string) => void;
@@ -162,17 +178,43 @@ export function KnowledgeTab({
 }): React.JSX.Element {
   const nameOf = useNameOf();
   const agentName = selectedIdentity ? nameOf(selectedIdentity) || selectedIdentity : "";
-  const segments = selectedIdentity ? knowledgeComposition(records, selectedIdentity) : [];
+  const choices = React.useCallback(() => identities.map(key => {
+    const label = nameOf(key) || key;
+    return { key, label, detail: key === label ? undefined : key, search: `${label} ${key}`.toLowerCase() };
+  }).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })), [identities, nameOf]);
+  const segments = React.useMemo(
+    () => selectedIdentity ? knowledgeComposition(records, selectedIdentity, overviewScopes) : [],
+    [records, selectedIdentity, overviewScopes],
+  );
   const total = segments.reduce((sum, segment) => sum + segment.count, 0);
   const weekStart = now - WEEK_DAYS * DAY_MS;
   const [axisRef, axisWidth] = useMeasuredWidth<HTMLSpanElement>(420);
-  // Agents given memory this week, the picked agent first.
-  const givenAgents = React.useMemo(() => {
+  const entries = React.useMemo(
+    () => annotatedInjections.map((item, index) => ({ ...item, index })),
+    [annotatedInjections],
+  );
+  const history = useRecordPages(
+    entries,
+    ({ entry, dup }) => [
+      nameOf(entry.identity), entry.identity, entry.record_id, recordTitles.get(entry.record_id),
+      injectionMoment(entry.surface), dup ? "Repeated" : "", entry.session_key,
+    ].join(" "),
+    { size: 10, label: "recent entries", testId: "memory-given-search" },
+  );
+  // Keep the marks and the readable, keyboard-accessible list in sync.
+  const { givenAgents, range } = React.useMemo(() => {
+    const ages: number[] = [];
     const recent = new Set<string>();
-    for (const { entry } of annotatedInjections) if (entry.at_ms >= weekStart) recent.add(entry.identity);
-    const rest = Array.from(recent).filter((identity) => identity !== selectedIdentity).sort((a, b) => a.localeCompare(b));
-    return selectedIdentity ? [selectedIdentity, ...rest] : rest;
-  }, [annotatedInjections, selectedIdentity, weekStart]);
+    for (const { entry } of history.visible) {
+      if (entry.at_ms >= weekStart && entry.at_ms <= now) {
+        recent.add(entry.identity);
+        ages.push(now - entry.at_ms);
+      }
+    }
+    const selected = recent.delete(selectedIdentity);
+    const rest = Array.from(recent).sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    return { givenAgents: selected ? [selectedIdentity, ...rest] : rest, range: ageRange(ages) };
+  }, [history.visible, selectedIdentity, weekStart, now, nameOf]);
   return (
     <div className="memory-tab memory-knowledge" data-testid="memory-knowledge">
       {identities.length === 0 ? (
@@ -184,16 +226,28 @@ export function KnowledgeTab({
       ) : (
         <>
           <Toolbar className="memory-toolbar memory-knowledge__picker">
-            <SelectField
-              label="Agent"
-              value={selectedIdentity}
-              options={identities.map((identity) => ({ value: identity, label: nameOf(identity) || identity }))}
-              testId="memory-knowledge-identity"
-              onChange={(value) => onSelectIdentity(value)}
-            />
+            {identities.length > 12 ? (
+              <>
+                <span className="memory-knowledge__label">Agent</span>
+                <SearchPicker
+                  searchPlaceholder="Search by name or ID"
+                  noun="agent" label={`Choose agent for memory, ${agentName}`} caption={agentName}
+                  value={selectedIdentity} onChange={onSelectIdentity} choices={choices}
+                  className="memory-knowledge__agent" testId="memory-knowledge-identity"
+                />
+              </>
+            ) : (
+              <SelectField
+                label="Agent"
+                value={selectedIdentity}
+                options={identities.map((identity) => ({ value: identity, label: nameOf(identity) || identity }))}
+                testId="memory-knowledge-identity"
+                onChange={onSelectIdentity}
+              />
+            )}
           </Toolbar>
           <section className="memory-block" aria-labelledby="memory-drawon-head">
-            <SectionHeader id="memory-drawon-head" label={`What ${agentName} can draw on`} count={total} />
+            <SectionHeader id="memory-drawon-head" label={partial ? "Active memory in loaded records" : "Active memory by scope"} count={total} />
             <DrawOnBar segments={segments} agentName={agentName} />
             <RowList>
               {segments.map((segment) => (
@@ -204,14 +258,15 @@ export function KnowledgeTab({
                   onActivate={() => onOpenRecordsFiltered(segment.filter)}
                   lead={<span className="memory-drawon__swatch" data-step={SEGMENT_STEP[segment.filter.scope ?? ""] ?? "shared"} aria-hidden="true" />}
                   title={knowledgeSegmentTitle(segment, agentName)}
-                  subtitle={segment.approximate ? "Every record of this kind" : "Only this agent's records"}
+                  subtitle={segment.approximate ? "Across all visible spaces" : "Only this agent’s records"}
                   meta={<span className="memory-count">{plural(segment.count, "record")}</span>}
                 />
               ))}
             </RowList>
             <p className="memory-caption">
-              Team, operator and shared counts include every record of that kind, because this
-              console cannot tell which teams an agent belongs to.
+              {partial ? "Only loaded records are counted. " : ""}
+              Team, operator and shared counts include all visible active records in those scopes.
+              This agent may only have access to some of them.
             </p>
           </section>
         </>
@@ -235,22 +290,29 @@ export function KnowledgeTab({
         ) : annotatedInjections.length === 0 ? (
           <EmptyState inline title="No memory has been given to an agent yet." />
         ) : (
-          <>
+          <div className="record-pages" ref={history.section}>
+            <p className="memory-caption memory-knowledge__sample">
+              {`Latest ${plural(annotatedInjections.length, "entry", "entries")}. `}
+              Dots show entries on this page from the past week.
+            </p>
+            {history.filters}
+            {!history.visible.length ? <EmptyState inline title="No matching recent entries." /> : null}
             {givenAgents.length > 0 ? (
               <div className="memory-given-week">
                 <div className="memory-given__axis" aria-hidden="true">
                   <span className="memory-given__axis-track" ref={axisRef}>
-                    <span>7 days ago</span>
-                    <span>now</span>
+                    <span>{range.from}</span>
+                    <span>{range.to}</span>
                   </span>
                 </div>
                 {givenAgents.map((identity) => (
                   <GivenLane
                     key={identity}
                     identity={identity}
-                    injections={annotatedInjections}
+                    injections={history.visible}
                     now={now}
                     picked={identity === selectedIdentity}
+                    range={range}
                     width={axisWidth}
                     recordTitles={recordTitles}
                     onSelectRecord={onSelectRecord}
@@ -259,7 +321,7 @@ export function KnowledgeTab({
               </div>
             ) : null}
             <RowList>
-              {annotatedInjections.map(({ entry, dup }, index) => (
+              {history.visible.map(({ entry, dup, index }) => (
                 <ListRow
                   key={`inj-${index}`}
                   className="memory-injection-row"
@@ -301,7 +363,7 @@ export function KnowledgeTab({
                 />
               ))}
             </RowList>
-          </>
+          </div>
         )}
       </section>
       <p className="memory-caption memory-footnote">

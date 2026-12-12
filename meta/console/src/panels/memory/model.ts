@@ -1342,8 +1342,14 @@ export function evidenceExcerptLines(
 
 // ── Knowledge Lens composition (§3.3 phase-1 slice) ───────────────────────
 
-export function identityOptions(records: MemoryPanelRecord[]): string[] {
+export function identityOptions(
+  records: readonly MemoryPanelRecord[],
+  scopes?: readonly MemoryScopeOverview[] | null,
+): string[] {
   const identities = new Set<string>();
+  for (const scope of scopes ?? []) {
+    if (scope.scope_kind === "identity" && scope.scope_key) identities.add(scope.scope_key);
+  }
   for (const record of records) {
     if (record.scope.scope === "identity") identities.add(record.scope.identity);
   }
@@ -1359,39 +1365,34 @@ export interface KnowledgeSegment {
   approximate: boolean;
 }
 
+/** Match the active Records pivots, including across spaces. The overview
+ * covers identities that may never turn up in a bounded record walk. */
 export function knowledgeComposition(
-  records: MemoryPanelRecord[],
+  records: readonly MemoryPanelRecord[],
   identity: string,
+  scopes?: readonly MemoryScopeOverview[] | null,
 ): KnowledgeSegment[] {
-  const count = (predicate: (record: MemoryPanelRecord) => boolean) =>
-    records.filter(predicate).length;
+  const counts = { identity: 0, mob: 0, operator: 0, realm: 0 };
+  if (scopes) {
+    for (const { scope_kind: kind, scope_key: key, active } of scopes) {
+      if (kind === "identity" && key === identity) counts.identity += active ?? 0;
+      if (kind === "mob" || kind === "operator" || kind === "realm") counts[kind] += active ?? 0;
+    }
+  } else {
+    for (const { scope, status } of records) {
+      if (status?.status !== "active") continue;
+      if (scope.scope === "identity") {
+        if (scope.identity === identity) counts.identity++;
+      } else {
+        counts[scope.scope]++;
+      }
+    }
+  }
   return [
-    {
-      label: `identity:${identity}`,
-      count: count(
-        (record) => record.scope.scope === "identity" && record.scope.identity === identity,
-      ),
-      filter: { scope: "identity", key: identity },
-      approximate: false,
-    },
-    {
-      label: "mob (all mobs)",
-      count: count((record) => record.scope.scope === "mob"),
-      filter: { scope: "mob" },
-      approximate: true,
-    },
-    {
-      label: "operator",
-      count: count((record) => record.scope.scope === "operator"),
-      filter: { scope: "operator" },
-      approximate: true,
-    },
-    {
-      label: "realm",
-      count: count((record) => record.scope.scope === "realm"),
-      filter: { scope: "realm" },
-      approximate: true,
-    },
+    { label: `identity:${identity}`, count: counts.identity, filter: { scope: "identity", key: identity, status: "active" }, approximate: false },
+    { label: "mob (all mobs)", count: counts.mob, filter: { scope: "mob", status: "active" }, approximate: true },
+    { label: "operator", count: counts.operator, filter: { scope: "operator", status: "active" }, approximate: true },
+    { label: "realm", count: counts.realm, filter: { scope: "realm", status: "active" }, approximate: true },
   ];
 }
 

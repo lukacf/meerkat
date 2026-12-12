@@ -27,6 +27,7 @@ type Props = {
   className: string;
   testId: string;
   searchIcon?: boolean;
+  searchPlaceholder?: string;
 } & (
   | { value: string; onClear?: never }
   /** Multi-select remains open while the caller toggles individual choices. */
@@ -75,7 +76,7 @@ export function SearchPicker(props: Props) {
   );
 }
 
-function Choices({ choices, reset, noun, value, onChange, onClear, onDone }: Props & { onDone: () => void }) {
+function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searchPlaceholder }: Props & { onDone: () => void }) {
   const multiple = typeof value !== "string";
   const selected = React.useMemo(() => new Set(typeof value === "string" ? [value] : value), [value]);
   const [query, setQuery] = React.useState("");
@@ -126,7 +127,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone }: Pro
   return (
     <>
       <SearchField
-        label={`Search ${noun}s`} placeholder={noun === "agent" ? "Search by name, group or ID" : `Search ${noun}s`} autoComplete="off"
+        label={`Search ${noun}s`} placeholder={searchPlaceholder ?? (noun === "agent" ? "Search by name, group or ID" : `Search ${noun}s`)} autoComplete="off"
         value={query} onChange={text => { setQuery(text); setHighlighted(null); }}
         role="combobox" aria-autocomplete="list" aria-expanded={true}
         aria-controls={listId} aria-activedescendant={matches.length ? `${listId}-${index}` : undefined}

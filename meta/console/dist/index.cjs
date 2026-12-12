@@ -68036,10 +68036,14 @@ function framesForPanelRuntime(frames, runtimeKey) {
 var OWN_SEND_LIMIT = 500;
 var ownSendKeys = /* @__PURE__ */ new Set();
 var ownCallerScope;
+var senderRevision = 0;
+function turnSenderVersion() {
+  return senderRevision;
+}
 function rememberOwnSend(key) {
   const trimmed = typeof key === "string" ? key.trim() : "";
   if (!trimmed) return;
-  ownSendKeys.delete(trimmed);
+  if (!ownSendKeys.delete(trimmed)) senderRevision++;
   ownSendKeys.add(trimmed);
   if (ownSendKeys.size > OWN_SEND_LIMIT) {
     const oldest = ownSendKeys.values().next().value;
@@ -68047,11 +68051,13 @@ function rememberOwnSend(key) {
   }
 }
 function forgetOwnSends() {
+  if (ownSendKeys.size || ownCallerScope) senderRevision++;
   ownSendKeys.clear();
   ownCallerScope = void 0;
 }
 function rememberOwnCallerScope(scope) {
   const trimmed = typeof scope === "string" ? scope.trim() : "";
+  if (ownCallerScope !== (trimmed || void 0)) senderRevision++;
   ownCallerScope = trimmed || void 0;
 }
 function isOwnSend(key) {
@@ -76220,6 +76226,7 @@ function createActivityProjection(options = {}, visible) {
   const keys2 = /* @__PURE__ */ new Map();
   let seen = /* @__PURE__ */ new Map();
   const inputs = [];
+  let senderVersion = turnSenderVersion();
   function prepare(frame2) {
     const known = cache2.get(frame2);
     if (known !== void 0 && (!known?.sender || known.sender === turnSender(recordOf7(frame2.data)))) return known;
@@ -76306,10 +76313,13 @@ function createActivityProjection(options = {}, visible) {
   }
   return (live, history = NO_FRAMES) => {
     let changedSender = false;
-    for (const event of inputs) {
-      if (event.sender !== turnSender(recordOf7(event.frame.data))) {
-        cache2.delete(event.frame);
-        changedSender = true;
+    if (senderVersion !== turnSenderVersion()) {
+      senderVersion = turnSenderVersion();
+      for (const event of inputs) {
+        if (event.sender !== turnSender(recordOf7(event.frame.data))) {
+          cache2.delete(event.frame);
+          changedSender = true;
+        }
       }
     }
     if (last && !changedSender) {
@@ -76430,15 +76440,32 @@ function todayBins(view, window2) {
 function inWindow(atMs, window2) {
   return atMs >= window2.start && atMs <= window2.end;
 }
+function activityBoundary(entries, atMs, afterTies) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
+    const time4 = entries[mid].atMs;
+    if (time4 > atMs || afterTies && time4 === atMs) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 function createActivityWindow() {
   let held;
   return (entries, window2) => {
-    let start2 = 0;
-    let end = entries.length;
-    while (start2 < end && entries[start2].atMs > window2.end) start2++;
-    while (end > start2 && entries[end - 1].atMs < window2.start) end--;
+    const start2 = activityBoundary(entries, window2.end, false);
+    const end = Math.max(start2, activityBoundary(entries, window2.start, true));
     if (held?.source === entries && held.start === start2 && held.end === end) return held.slice;
-    const slice = start2 === 0 && end === entries.length ? entries : entries.slice(start2, end);
+    const previous3 = held?.slice;
+    let same = previous3?.length === end - start2;
+    if (same && previous3) for (let i2 = 0; i2 < previous3.length; i2++) {
+      if (previous3[i2] !== entries[start2 + i2]) {
+        same = false;
+        break;
+      }
+    }
+    const slice = same && previous3 ? previous3 : start2 === 0 && end === entries.length ? entries : entries.slice(start2, end);
     held = { source: entries, start: start2, end, slice };
     return slice;
   };
@@ -77207,21 +77234,38 @@ function historyFramesOf(logs, includeDeltas = true) {
   const cache2 = includeDeltas ? complete : activity;
   const held = cache2.get(logs);
   const current = Object.values(logs);
-  if (held && held.sources.length === current.length && current.every((log, index3) => {
-    const source = held.sources[index3];
-    if (source.events !== log.events) return false;
-    const added = log.events.length - source.length;
-    if (!added) return source.version === log.version;
-    if (includeDeltas || added < 0 || log.version - source.version !== added) return false;
-    for (let i2 = source.length; i2 < log.events.length; i2++) if (!isDelta(log.events[i2])) return false;
-    source.version = log.version;
-    source.length = log.events.length;
-    return true;
-  })) return held.frames;
-  const sources = current.map(({ events, version: version2 }) => ({ events, version: version2, length: events.length }));
-  const frames = [];
-  for (const { events } of sources) {
-    for (const frame2 of events) if (includeDeltas || !isDelta(frame2)) frames.push(frame2);
+  const sources = held?.sources ?? [];
+  let changed = sources.length !== current.length;
+  sources.length = current.length;
+  for (let index4 = 0; index4 < current.length; index4++) {
+    const { events, version: version2 } = current[index4];
+    const source = sources[index4];
+    const length = events.length;
+    if (source?.events === events) {
+      const added = length - source.length;
+      if (!added && source.version === version2) continue;
+      if (source.visible && added > 0 && version2 - source.version === added) {
+        for (let i2 = source.length; i2 < length; i2++) {
+          if (isDelta(events[i2])) continue;
+          source.visible.push(events[i2]);
+          changed = true;
+        }
+        source.length = length;
+        source.version = version2;
+        continue;
+      }
+    }
+    changed = true;
+    sources[index4] = { events, version: version2, length, visible: includeDeltas ? void 0 : events.filter((frame2) => !isDelta(frame2)) };
+  }
+  if (!changed && held) return held.frames;
+  let size = 0;
+  for (const source of sources) size += source.visible?.length ?? source.length;
+  const frames = new Array(size);
+  let index3 = 0;
+  for (const source of sources) {
+    const items = source.visible ?? source.events;
+    for (let i2 = 0; i2 < items.length; i2++) frames[index3++] = items[i2];
   }
   cache2.set(logs, { sources, frames });
   return frames;
@@ -77476,14 +77520,29 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
   const loadedOnce = history.loaded;
   const project = import_react73.default.useMemo(() => createActivityProjection({ directory }), [directory]);
   const activity2 = import_react73.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  const expiredThrough = (approvals ?? []).reduce((last, approval) => {
+    const at = approval.deadlineAtMs;
+    return at !== void 0 && at < nowMs ? Math.max(last, at) : last;
+  }, -Infinity);
+  const pending = import_react73.default.useMemo(
+    () => (approvals ?? []).flatMap((approval) => approvalEntry(approval, expiredThrough)).sort((a2, b2) => b2.atMs - a2.atMs),
+    [approvals, expiredThrough]
+  );
   const allEntries = import_react73.default.useMemo(() => {
-    const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
-    return approvalEntries.length ? [...approvalEntries, ...activity2].sort((a2, b2) => b2.atMs - a2.atMs) : activity2;
-  }, [activity2, approvals, nowMs]);
-  const newestMs = allEntries[0]?.atMs;
+    if (!pending.length) return activity2;
+    const merged = [];
+    let i2 = 0;
+    for (const entry of activity2) {
+      while (i2 < pending.length && pending[i2].atMs >= entry.atMs) merged.push(pending[i2++]);
+      merged.push(entry);
+    }
+    while (i2 < pending.length) merged.push(pending[i2++]);
+    return merged;
+  }, [activity2, pending]);
+  const newestMs = view === "day" ? allEntries[0]?.atMs : void 0;
   const range = import_react73.default.useMemo(() => {
     const base = todayWindow(view, nowMs);
-    if (view === "day" && newestMs !== void 0 && newestMs > base.end && newestMs < base.start + 24 * 36e5) {
+    if (newestMs !== void 0 && newestMs > base.end && startOfLocalDay(newestMs) === base.start) {
       return { start: base.start, end: newestMs };
     }
     return base;
@@ -78042,7 +78101,7 @@ var TimelinePanel = import_react73.default.memo(function TimelinePanel2({
     ) })
   ] });
 });
-function approvalEntry(approval, nowMs) {
+function approvalEntry(approval, expiredThrough) {
   if (approval.status && approval.status !== "pending") return [];
   const atMs = approval.createdAtMs;
   if (!atMs) return [];
@@ -78055,7 +78114,7 @@ function approvalEntry(approval, nowMs) {
     timestampMs: atMs,
     data: { pending_id: approval.pendingId, action: approval.action, deadline_at_ms: approval.deadlineAtMs, risk_tier: approval.riskTier }
   };
-  const overdue = approval.deadlineAtMs !== void 0 && approval.deadlineAtMs < nowMs;
+  const overdue = approval.deadlineAtMs !== void 0 && approval.deadlineAtMs <= expiredThrough;
   const classified = classifyFrame(frame2);
   return [{
     key: "approval:".concat(approval.pendingId),
@@ -113257,7 +113316,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c2d669fc5566".trim() : "";
+  const named = true ? "3fcc41f7945e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

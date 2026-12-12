@@ -7,7 +7,7 @@
 // twice. Pure module (no React): node test bundles load it too.
 
 import type { ConsoleFrame } from "../../types";
-import { turnSender } from "../../lib/turn-origin";
+import { turnSender, turnSenderVersion } from "../../lib/turn-origin";
 import {
   classifyFrame,
   frameSentence,
@@ -433,6 +433,7 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
   const keys = new Map<string, PreparedEvent | PreparedEvent[] | null>();
   let seen = new Map<string, ConsoleFrame>();
   const inputs: PreparedEvent[] = [];
+  let senderVersion = turnSenderVersion();
 
   function prepare(frame: ConsoleFrame) {
     const known = cache.get(frame);
@@ -531,10 +532,13 @@ export function createActivityProjection(options: BuildActivityOptions = {}, vis
   return (live: readonly ConsoleFrame[], history: readonly ConsoleFrame[] = NO_FRAMES) => {
     // A late caller identity can change "An operator" into "You".
     let changedSender = false;
-    for (const event of inputs) {
-      if (event.sender !== turnSender(recordOf(event.frame.data))) {
-        cache.delete(event.frame);
-        changedSender = true;
+    if (senderVersion !== turnSenderVersion()) {
+      senderVersion = turnSenderVersion();
+      for (const event of inputs) {
+        if (event.sender !== turnSender(recordOf(event.frame.data))) {
+          cache.delete(event.frame);
+          changedSender = true;
+        }
       }
     }
     if (last && !changedSender) {

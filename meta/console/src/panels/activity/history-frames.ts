@@ -46,6 +46,8 @@ export interface HistoryLogLike {
 
 interface HistorySource {
   events: readonly ConsoleFrame[];
+  /** Only ordinary activity needs a private copy without fragments. */
+  visible?: ConsoleFrame[];
   version: number;
   length: number;
 }
@@ -64,23 +66,42 @@ export function historyFramesOf(logs: Readonly<Record<string, HistoryLogLike>>, 
   const cache = includeDeltas ? complete : activity;
   const held = cache.get(logs);
   const current = Object.values(logs);
-  if (held && held.sources.length === current.length && current.every((log, index) => {
-    const source = held.sources[index];
-    if (source.events !== log.events) return false;
-    const added = log.events.length - source.length;
-    if (!added) return source.version === log.version;
-    // The arrival array only grows at its end. Any update to an earlier
-    // frame also bumps the version, and trimming replaces the array.
-    if (includeDeltas || added < 0 || log.version - source.version !== added) return false;
-    for (let i = source.length; i < log.events.length; i++) if (!isDelta(log.events[i])) return false;
-    source.version = log.version;
-    source.length = log.events.length;
-    return true;
-  })) return held.frames;
-  const sources = current.map(({ events, version }) => ({ events, version, length: events.length }));
-  const frames: ConsoleFrame[] = [];
-  for (const { events } of sources) {
-    for (const frame of events) if (includeDeltas || !isDelta(frame)) frames.push(frame);
+  const sources = held?.sources ?? [];
+  let changed = sources.length !== current.length;
+  sources.length = current.length;
+  for (let index = 0; index < current.length; index++) {
+    const { events, version } = current[index];
+    const source = sources[index];
+    const length = events.length;
+    if (source?.events === events) {
+      const added = length - source.length;
+      if (!added && source.version === version) continue;
+      // Appends extend the arrival array and bump its version once each.
+      // A replacement or trim must take the full path for this agent.
+      if (source.visible && added > 0 && version - source.version === added) {
+        for (let i = source.length; i < length; i++) {
+          if (isDelta(events[i])) continue;
+          source.visible.push(events[i]);
+          changed = true;
+        }
+        source.length = length;
+        source.version = version;
+        continue;
+      }
+    }
+    changed = true;
+    sources[index] = { events, version, length, visible: includeDeltas ? undefined : events.filter(frame => !isDelta(frame)) };
+  }
+  if (!changed && held) return held.frames;
+  // Copy references once in agent order. Neither a growing source array
+  // nor the filtered cache may change a paused reader's snapshot.
+  let size = 0;
+  for (const source of sources) size += source.visible?.length ?? source.length;
+  const frames = new Array<ConsoleFrame>(size);
+  let index = 0;
+  for (const source of sources) {
+    const items = source.visible ?? source.events;
+    for (let i = 0; i < items.length; i++) frames[index++] = items[i];
   }
   cache.set(logs, { sources, frames });
   return frames;

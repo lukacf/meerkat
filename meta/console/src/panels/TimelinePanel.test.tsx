@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TimelinePanel, describeTodayFrame } from "./TimelinePanel";
@@ -130,6 +130,28 @@ describe("Today v2", () => {
       </ActivityLedgerProvider>,
     );
   }
+
+  it("updates approval deadlines as the clock advances without replacing unrelated events", () => {
+    const ledger = createActivityLedger({ notifyMs: 0 });
+    const approvals = [
+      { pendingId: "later", action: "Publish", actorId: "identity:billing", createdAtMs: at(9), deadlineAtMs: NOW + 1000 },
+      { pendingId: "first", action: "Dispatch", actorId: "identity:shipping", createdAtMs: at(3), deadlineAtMs: NOW },
+    ];
+    const view = render(
+      <ActivityLedgerProvider ledger={ledger}>
+        <TimelinePanel frames={frames} approvals={approvals} />
+      </ActivityLedgerProvider>,
+    );
+    const tone = (id: string) => view.container.querySelector(`[data-testid$="mark:approval:${id}"]`)?.getAttribute("data-tone");
+    expect(tone("later")).toBe("warn");
+    expect(tone("first")).toBe("warn");
+    for (const ms of [50, 1000, 1200]) {
+      vi.setSystemTime(NOW + ms);
+      act(() => { ledger.ingest(userInput("tick" + ms, { content: "Check" })); });
+      expect(tone("first")).toBe("crit");
+      expect(tone("later")).toBe(ms <= 1000 ? "warn" : "crit");
+    }
+  });
 
   it("draws the day's lanes: an agent per lane, its turns as spans the ledger paired", () => {
     const view = renderToday();

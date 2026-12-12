@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createAgentDirectory } from "../../../../packages/console-components/src/panel-kit/agents";
 import type { ConsoleFrame } from "../../types";
-import { forgetOwnSends, rememberOwnSend } from "../../lib/turn-origin";
+import { forgetOwnSends, rememberOwnCallerScope, rememberOwnSend } from "../../lib/turn-origin";
 import { buildActivityEntries, createActivityProjection, createEntrySearch, entrySentence, mergeFrameSources } from "./activity-model";
 
 const NOW = Date.parse("2026-11-01T10:00:00Z");
@@ -183,6 +183,32 @@ describe("live activity projection", () => {
       [[other], [displaced]],
     ]) {
       expect(project(live, saved)).toEqual(buildActivityEntries(mergeFrameSources(live, saved), { directory }));
+    }
+  });
+
+  it("relabels loaded inputs only when the caller or remembered sends change", () => {
+    const project = createActivityProjection({ directory });
+    let reads = 0;
+    const question = frame("billing", "user_input", 4, {
+      get origin_kind() { reads++; return "operator"; },
+      content: "Refund", sender: { kind: "operator", caller_scope: "caller" },
+    });
+    try {
+      expect(entrySentence(project([question])[0], nameOf)).toBe("An operator asked Billing");
+      const initial = reads;
+      const ready = frame("billing", "member_ready", 2);
+      project([ready, question]);
+      expect(reads).toBe(initial);
+      rememberOwnCallerScope("caller");
+      expect(entrySentence(project([ready, question])[1], nameOf)).toBe("You asked Billing");
+      const after = reads;
+      rememberOwnCallerScope("caller");
+      project([ready, question]);
+      expect(reads).toBe(after);
+      rememberOwnCallerScope("other");
+      expect(entrySentence(project([ready, question])[1], nameOf)).toBe("An operator asked Billing");
+    } finally {
+      forgetOwnSends();
     }
   });
 

@@ -53,6 +53,7 @@ import {
   filterCounts,
   foldFacts,
   rowEntries,
+  startOfLocalDay,
   todayBins,
   todayWindow,
   turnFacts,
@@ -217,15 +218,32 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 
   const project = React.useMemo(() => createActivityProjection({ directory }), [directory]);
   const activity = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  // A tick can make a deadline overdue. Keep every other clock update
+  // from synthesizing a new copy of each outstanding approval.
+  const expiredThrough = (approvals ?? []).reduce((last, approval) => {
+    const at = approval.deadlineAtMs;
+    return at !== undefined && at < nowMs ? Math.max(last, at) : last;
+  }, -Infinity);
+  const pending = React.useMemo(() =>
+    (approvals ?? []).flatMap(approval => approvalEntry(approval, expiredThrough)).sort((a, b) => b.atMs - a.atMs),
+  [approvals, expiredThrough]);
   const allEntries = React.useMemo(() => {
-    const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
-    return approvalEntries.length ? [...approvalEntries, ...activity].sort((a, b) => b.atMs - a.atMs) : activity;
-  }, [activity, approvals, nowMs]);
+    if (!pending.length) return activity;
+    // Both lists are newest first. As before, approvals win timestamp ties.
+    const merged: ActivityEntry[] = [];
+    let i = 0;
+    for (const entry of activity) {
+      while (i < pending.length && pending[i].atMs >= entry.atMs) merged.push(pending[i++]);
+      merged.push(entry);
+    }
+    while (i < pending.length) merged.push(pending[i++]);
+    return merged;
+  }, [activity, pending]);
   // The day ends now, or at its newest event when a clock runs ahead.
-  const newestMs = allEntries[0]?.atMs;
+  const newestMs = view === "day" ? allEntries[0]?.atMs : undefined;
   const range = React.useMemo(() => {
     const base = todayWindow(view, nowMs);
-    if (view === "day" && newestMs !== undefined && newestMs > base.end && newestMs < base.start + 24 * 3_600_000) {
+    if (newestMs !== undefined && newestMs > base.end && startOfLocalDay(newestMs) === base.start) {
       return { start: base.start, end: newestMs };
     }
     return base;
@@ -819,7 +837,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 });
 
 /** A pending approval as a Today event: the agent asked, a person decides. */
-function approvalEntry(approval: PendingApprovalLike, nowMs: number): ActivityEntry[] {
+function approvalEntry(approval: PendingApprovalLike, expiredThrough: number): ActivityEntry[] {
   if (approval.status && approval.status !== "pending") return [];
   const atMs = approval.createdAtMs;
   if (!atMs) return [];
@@ -832,7 +850,7 @@ function approvalEntry(approval: PendingApprovalLike, nowMs: number): ActivityEn
     timestampMs: atMs,
     data: { pending_id: approval.pendingId, action: approval.action, deadline_at_ms: approval.deadlineAtMs, risk_tier: approval.riskTier },
   };
-  const overdue = approval.deadlineAtMs !== undefined && approval.deadlineAtMs < nowMs;
+  const overdue = approval.deadlineAtMs !== undefined && approval.deadlineAtMs <= expiredThrough;
   const classified = classifyFrame(frame);
   return [{
     key: `approval:${approval.pendingId}`,

@@ -27,12 +27,19 @@ const OWN_SEND_LIMIT = 500;
 const ownSendKeys = new Set<string>();
 // The caller scope `meta/console/whoami` reports for this console's caller.
 let ownCallerScope: string | undefined;
+let senderRevision = 0;
+
+/** Previously loaded inputs only need to be relabelled if the caller or
+ * the set of locally sent messages has changed. */
+export function turnSenderVersion(): number {
+  return senderRevision;
+}
 
 /** Remember the idempotency key of a send this console made. */
 export function rememberOwnSend(key: string | null | undefined): void {
   const trimmed = typeof key === "string" ? key.trim() : "";
   if (!trimmed) return;
-  ownSendKeys.delete(trimmed);
+  if (!ownSendKeys.delete(trimmed)) senderRevision++;
   ownSendKeys.add(trimmed);
   if (ownSendKeys.size > OWN_SEND_LIMIT) {
     const oldest = ownSendKeys.values().next().value;
@@ -44,6 +51,7 @@ export function rememberOwnSend(key: string | null | undefined): void {
  * switch in the same tab the earlier sends belong to the previous account,
  * not to "You". */
 export function forgetOwnSends(): void {
+  if (ownSendKeys.size || ownCallerScope) senderRevision++;
   ownSendKeys.clear();
   ownCallerScope = undefined;
 }
@@ -53,6 +61,7 @@ export function forgetOwnSends(): void {
  * any tab. */
 export function rememberOwnCallerScope(scope: string | null | undefined): void {
   const trimmed = typeof scope === "string" ? scope.trim() : "";
+  if (ownCallerScope !== (trimmed || undefined)) senderRevision++;
   ownCallerScope = trimmed || undefined;
 }
 

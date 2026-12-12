@@ -50,17 +50,36 @@ export function inWindow(atMs: number, window: TimeWindow): boolean {
   return atMs >= window.start && atMs <= window.end;
 }
 
-/** Activity entries arrive newest first. Moving the clock without
- * crossing an event should leave the story and its filters alone. */
+function activityBoundary(entries: readonly ActivityEntry[], atMs: number, afterTies: boolean) {
+  let lo = 0;
+  let hi = entries.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const time = entries[mid].atMs;
+    if (time > atMs || (afterTies && time === atMs)) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** The live feed and ledger clock can advance on different renders.
+ * Keep the same array when a new event lands outside the current view.
+ * Both boundaries are inclusive, even for equal timestamps. */
 export function createActivityWindow() {
   let held: { source: ActivityEntry[]; start: number; end: number; slice: ActivityEntry[] } | undefined;
   return (entries: ActivityEntry[], window: TimeWindow) => {
-    let start = 0;
-    let end = entries.length;
-    while (start < end && entries[start].atMs > window.end) start++;
-    while (end > start && entries[end - 1].atMs < window.start) end--;
+    const start = activityBoundary(entries, window.end, false);
+    const end = Math.max(start, activityBoundary(entries, window.start, true));
     if (held?.source === entries && held.start === start && held.end === end) return held.slice;
-    const slice = start === 0 && end === entries.length ? entries : entries.slice(start, end);
+    const previous = held?.slice;
+    let same = previous?.length === end - start;
+    if (same && previous) for (let i = 0; i < previous.length; i++) {
+      if (previous[i] !== entries[start + i]) {
+        same = false;
+        break;
+      }
+    }
+    const slice = same && previous ? previous : start === 0 && end === entries.length ? entries : entries.slice(start, end);
     held = { source: entries, start, end, slice };
     return slice;
   };

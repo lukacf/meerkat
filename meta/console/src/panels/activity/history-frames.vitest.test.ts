@@ -115,6 +115,35 @@ describe("Activity history snapshots", () => {
     expect(historyFramesOf(logs, false)).toBe(updated);
   });
 
+  it("touches only the changed agent when logs grow and preserves source order", () => {
+    let reads = 0;
+    const source = (agent: string) => ({
+      version: 1,
+      events: page(agent).map(frame => ({ ...frame, get event() { reads++; return frame.event; } })) as ConsoleFrame[],
+    });
+    const logs = { a: source("a"), b: source("b"), c: source("c") };
+    const before = historyFramesOf(logs, false);
+    const originalReads = reads;
+    expect(before).toHaveLength(15);
+    const next = { id: "another", identity: "b", event: "member_ready", data: {} };
+    logs.b.events.push({ id: "delta", event: "text_delta", data: {} }, next);
+    logs.b.version += 2;
+    const after = historyFramesOf(logs, false);
+    expect(reads).toBe(originalReads);
+    expect(after).toEqual([...before.slice(0, 10), next, ...before.slice(10)]);
+    expect(before).toHaveLength(15);
+    const full = historyFramesOf(logs);
+    expect(full).toHaveLength(17);
+    logs.a.events.push({ id: "reasoning", event: "reasoning_delta", data: {} });
+    logs.a.version++;
+    expect(historyFramesOf(logs, false)).toBe(after);
+    expect(historyFramesOf(logs)).toHaveLength(18);
+    expect(full).toHaveLength(17);
+    logs.b.events[0] = { ...next, id: "updated" };
+    logs.b.version++;
+    expect(historyFramesOf(logs, false)[5].id).toBe("updated");
+  });
+
   it("rebuilds on corrections, trimming and replacement even at the same version and length", () => {
     const source = { version: 1, events: page() };
     const logs = { billing: source };

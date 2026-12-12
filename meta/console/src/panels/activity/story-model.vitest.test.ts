@@ -208,6 +208,14 @@ describe("Today's live story", () => {
     const middle = select(entries, range);
     expect(middle).toEqual(entries.slice(1, 4));
     expect(select(entries, { start: range.start - 5, end: range.end + 1 })).toBe(middle);
+    // A just-arrived live frame can precede the ledger's clock update.
+    // The visible rows are unchanged until that frame enters the range.
+    const extra = buildActivityEntries([frame("later", "member_ready", -1)]);
+    expect(select([...extra, ...entries], range)).toBe(middle);
+    expect(select([...entries, { ...entries[4], atMs: NOW - 7 * 60_000 }], range)).toBe(middle);
+    const changed = [...entries];
+    changed[1] = { ...changed[1], title: "Revised" };
+    expect(select(changed, range)).not.toBe(middle);
     expect(select(entries, { start: range.start + 1, end: range.end })).toEqual(entries.slice(1, 3));
     expect(select(entries, { start: NOW + 1, end: NOW + 4 })).toEqual([]);
     expect(select(entries, todayWindow("3h", NOW))).toBe(entries);

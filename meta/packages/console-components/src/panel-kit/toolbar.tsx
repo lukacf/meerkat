@@ -2,6 +2,7 @@ import { useId, type ChangeEvent, type ComponentPropsWithRef, type ReactNode } f
 
 import { useOverflowStrip } from "./overflow-strip";
 import { StripSteps } from "./strip-steps";
+import { Count } from "./chip";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 
@@ -201,7 +202,7 @@ export function SegmentedControl<Id extends string>({
             {option.count !== null && option.count !== undefined && option.count !== "" ? (
               <>
                 {" "}
-                <span className="cc-count">{option.count}</span>
+                <Count value={option.count} />
               </>
             ) : null}
           </button>

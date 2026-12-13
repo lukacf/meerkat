@@ -31102,7 +31102,7 @@ function StatusPill({
   return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(Chip, { tone, mark: true, variant, title, className, testId, children });
 }
 function Count({ value, className }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: cx("cc-count", className), children: value });
+  return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { className: cx("cc-count", className), children: typeof value === "number" ? value.toLocaleString() : value });
 }
 function StatusDot({
   tone = "neutral",
@@ -31972,7 +31972,7 @@ function SegmentedControl({
           ] }) : option.label,
           option.count !== null && option.count !== void 0 && option.count !== "" ? /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(import_jsx_runtime24.Fragment, { children: [
             " ",
-            /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { className: "cc-count", children: option.count })
+            /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(Count, { value: option.count })
           ] }) : null
         ]
       },
@@ -32886,18 +32886,18 @@ function RangePager({ range, label: label2, onChange }) {
   const { index: index3, total, start: start2, end, count: count3 } = range;
   if (total < 2) return null;
   return /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(PageControls, { index: index3, total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("label", { children: [
-    start2 + 1,
+    (start2 + 1).toLocaleString(),
     "\u2013",
-    end,
+    end.toLocaleString(),
     " of ",
-    count3,
+    count3.toLocaleString(),
     /* @__PURE__ */ (0, import_jsx_runtime30.jsx)(KitGlyph, { name: "chevron" }),
     /* @__PURE__ */ (0, import_jsx_runtime30.jsx)("select", { "aria-label": "Select range of ".concat(label2), value: index3, onChange: (event) => onChange(Number(event.target.value)), children: Array.from({ length: total }, (_2, i2) => {
       const row = "pages" in range ? range.pages[i2] : pageRange(count3, range.size, i2);
       return /* @__PURE__ */ (0, import_jsx_runtime30.jsxs)("option", { value: i2, children: [
-        row.start + 1,
+        (row.start + 1).toLocaleString(),
         "\u2013",
-        row.end
+        row.end.toLocaleString()
       ] }, i2);
     }) })
   ] }) });
@@ -33188,7 +33188,7 @@ function FilterChip({ label: label2, count: count3, pressed, onToggle, tone, gly
       children: [
         tone ? /* @__PURE__ */ (0, import_jsx_runtime34.jsx)(StatusMark, { tone }) : glyph ? /* @__PURE__ */ (0, import_jsx_runtime34.jsx)(KitGlyph, { name: glyph, className: "cc-filter-chip__glyph" }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime34.jsx)("span", { className: "cc-filter-chip__label", children: label2 }),
-        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime34.jsx)("span", { className: "cc-count", children: typeof count3 === "number" ? count3.toLocaleString() : count3 }) : null
+        count3 !== null && count3 !== void 0 && count3 !== "" ? /* @__PURE__ */ (0, import_jsx_runtime34.jsx)(Count, { value: count3 }) : null
       ]
     }
   );
@@ -81396,7 +81396,7 @@ function GatingInboxPanel({
     content3 = /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(import_jsx_runtime106.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(Notice, { className: "gating-inbox__note", children: "Approval records do not confirm execution." }),
       rows2.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(DecisionsStrip, { events: stripEvents, now: now3, automatic: tab2 === "auto" }) : null,
-      auditCapped ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)("p", { className: "gating-inbox__window", "data-testid": "gating-audit-window", children: "The newest ".concat(audit.length, " records. ").concat(tab2 === "auto" ? "".concat(automaticCount, " of them were allowed automatically.") : "Older records are not loaded.") }) : null,
+      auditCapped ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)("p", { className: "gating-inbox__window", "data-testid": "gating-audit-window", children: "The newest ".concat(audit.length.toLocaleString(), " records. ").concat(tab2 === "auto" ? "".concat(automaticCount.toLocaleString(), " of them were allowed automatically.") : "Older records are not loaded.") }) : null,
       auditRetention === "process" ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)("p", { className: "gating-inbox__window", "data-testid": "gating-audit-retention", children: "Kept in the gateway's memory: decisions from before a gateway restart may be missing." }) : null,
       rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(EmptyState, { title: "No ".concat(tab2, " items."), inline: hostShown }) : /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(GatingRecordList, { rows: rows2, now: now3, tab: tab2, titles, expandedId, toggle }, tab2),
       hostList
@@ -81405,9 +81405,9 @@ function GatingInboxPanel({
   const refreshShown = tab2 === "pending" ? onRefresh : tab2 === "policies" ? void 0 : onRefreshAudit;
   const updatedShown = tab2 === "pending" ? resource?.updatedAtMs : tab2 === "policies" ? void 0 : auditUpdatedAtMs ?? void 0;
   const errorShown = (tab2 === "auto" || tab2 === "audit") && auditError ? "Couldn't refresh the approval records (".concat(auditError, "). Showing the ones loaded before.") : null;
-  const automaticWords = "".concat(automaticCount, " allowed automatically").concat(auditCapped ? " in the last ".concat(audit.length, " records") : "");
+  const automaticWords = "".concat(automaticCount.toLocaleString(), " allowed automatically").concat(auditCapped ? " in the last ".concat(audit.length.toLocaleString(), " records") : "");
   const summary = approvalsUnsupported ? [{ key: "unsupported", text: "Not available on this connection", announce: false }] : [
-    pendingKnown ? { key: "pending", text: "".concat(pendingCount, " pending"), tone: pendingCount > 0 ? "warn" : void 0, testId: "gating-summary-pending" } : null,
+    pendingKnown ? { key: "pending", text: "".concat(pendingCount.toLocaleString(), " pending"), tone: pendingCount > 0 ? "warn" : void 0, testId: "gating-summary-pending" } : null,
     openAlerts > 0 ? { key: "alerts", text: plural(openAlerts, "alert"), tone: "warn", testId: "gating-summary-alerts" } : null,
     openQuestions > 0 ? { key: "questions", text: plural(openQuestions, "question set"), tone: "warn", testId: "gating-summary-questions" } : null,
     { key: "auto", text: automaticWords },
@@ -81422,7 +81422,7 @@ function GatingInboxPanel({
         loading: !pendingKnown,
         tone: pendingKnown && waiting > 0 ? "warn" : void 0,
         foot: pendingKnown ? joinMeta(
-          highRisk ? "".concat(highRisk, " high risk") : null,
+          highRisk ? "".concat(highRisk.toLocaleString(), " high risk") : null,
           oldest !== null ? "oldest ".concat(formatDuration(Math.max(0, now3 - oldest))) : waiting === 0 ? "nothing needs you" : null
         ) : void 0,
         testId: "gating-glance:waiting"
@@ -81452,7 +81452,7 @@ function GatingInboxPanel({
           decidedToday.escalate ? "".concat(decidedToday.escalate, " escalated") : null,
           decidedToday.timeout ? "".concat(decidedToday.timeout, " timed out") : null
         ) : "no decisions yet today",
-        title: auditCapped ? "Counted in the newest ".concat(audit.length, " records") : void 0,
+        title: auditCapped ? "Counted in the newest ".concat(audit.length.toLocaleString(), " records") : void 0,
         testId: "gating-glance:decided"
       }
     ),
@@ -116712,7 +116712,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ed7dbe10c78e".trim() : "";
+  const named = true ? "33ac7d0e73c8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

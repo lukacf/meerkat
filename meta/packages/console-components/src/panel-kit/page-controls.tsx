@@ -50,12 +50,12 @@ export function RangePager({ range, label, onChange }: {
   return (
     <PageControls index={index} total={total} label={label} onChange={onChange}>
       <label>
-        {start + 1}–{end} of {count}
+        {(start + 1).toLocaleString()}–{end.toLocaleString()} of {count.toLocaleString()}
         <KitGlyph name="chevron" />
         <select aria-label={`Select range of ${label}`} value={index} onChange={event => onChange(Number(event.target.value))}>
           {Array.from({ length: total }, (_, i) => {
             const row = "pages" in range ? range.pages[i] : pageRange(count, range.size, i);
-            return <option key={i} value={i}>{row.start + 1}–{row.end}</option>;
+            return <option key={i} value={i}>{(row.start + 1).toLocaleString()}–{row.end.toLocaleString()}</option>;
           })}
         </select>
       </label>

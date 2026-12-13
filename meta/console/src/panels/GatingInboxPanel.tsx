@@ -989,7 +989,7 @@ export function GatingInboxPanel({
         {rows.length > 0 ? <DecisionsStrip events={stripEvents as ReadonlyArray<DecisionEvent | { id: string; at: number; kind: "auto"; title: string }>} now={now} automatic={tab === "auto"} /> : null}
         {auditCapped ? (
           <p className="gating-inbox__window" data-testid="gating-audit-window">
-            {`The newest ${audit.length} records. ${tab === "auto" ? `${automaticCount} of them were allowed automatically.` : "Older records are not loaded."}`}
+            {`The newest ${audit.length.toLocaleString()} records. ${tab === "auto" ? `${automaticCount.toLocaleString()} of them were allowed automatically.` : "Older records are not loaded."}`}
           </p>
         ) : null}
         {auditRetention === "process" ? (
@@ -1016,11 +1016,11 @@ export function GatingInboxPanel({
     ? `Couldn't refresh the approval records (${auditError}). Showing the ones loaded before.`
     : null;
 
-  const automaticWords = `${automaticCount} allowed automatically${auditCapped ? ` in the last ${audit.length} records` : ""}`;
+  const automaticWords = `${automaticCount.toLocaleString()} allowed automatically${auditCapped ? ` in the last ${audit.length.toLocaleString()} records` : ""}`;
   const summary: Array<SummaryFact | null> = approvalsUnsupported
     ? [{ key: "unsupported", text: "Not available on this connection", announce: false }]
     : [
-      pendingKnown ? { key: "pending", text: `${pendingCount} pending`, tone: pendingCount > 0 ? "warn" : undefined, testId: "gating-summary-pending" } : null,
+      pendingKnown ? { key: "pending", text: `${pendingCount.toLocaleString()} pending`, tone: pendingCount > 0 ? "warn" : undefined, testId: "gating-summary-pending" } : null,
       openAlerts > 0 ? { key: "alerts", text: plural(openAlerts, "alert"), tone: "warn", testId: "gating-summary-alerts" } : null,
       openQuestions > 0 ? { key: "questions", text: plural(openQuestions, "question set"), tone: "warn", testId: "gating-summary-questions" } : null,
       { key: "auto", text: automaticWords },
@@ -1034,7 +1034,7 @@ export function GatingInboxPanel({
         loading={!pendingKnown}
         tone={pendingKnown && waiting > 0 ? "warn" : undefined}
         foot={pendingKnown ? joinMeta(
-          highRisk ? `${highRisk} high risk` : null,
+          highRisk ? `${highRisk.toLocaleString()} high risk` : null,
           oldest !== null ? `oldest ${formatDuration(Math.max(0, now - oldest))}` : waiting === 0 ? "nothing needs you" : null,
         ) : undefined}
         testId="gating-glance:waiting"
@@ -1060,7 +1060,7 @@ export function GatingInboxPanel({
             decidedToday.timeout ? `${decidedToday.timeout} timed out` : null,
           )
           : "no decisions yet today"}
-        title={auditCapped ? `Counted in the newest ${audit.length} records` : undefined}
+        title={auditCapped ? `Counted in the newest ${audit.length.toLocaleString()} records` : undefined}
         testId="gating-glance:decided"
       />
       <FigureTile

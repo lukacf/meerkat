@@ -408,6 +408,17 @@ describe("RelativeTime", () => {
 });
 
 describe("panel frame", () => {
+  it("groups large numeric tab counts and preserves caller-supplied count labels", () => {
+    const view = render(
+      <PanelTabs active="requests" onSelect={() => {}} tabs={[
+        { id: "requests", label: "Pending", count: 1214 },
+        { id: "logs", label: "Logs", count: "1000+" },
+      ]} />,
+    );
+    const labels = view.getAllByRole("tab").map(tab => tab.querySelector(".cc-count")?.textContent);
+    expect(labels).toEqual([(1214).toLocaleString(), "1000+"]);
+  });
+
   it("gives the panel one heading, a subtitle and actions", () => {
     const view = render(
       <PanelHeader title="Memory" subtitle="12 records" actions={<Button>Refresh</Button>} className="memory-head" />,

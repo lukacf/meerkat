@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 
+import { Count } from "./chip";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 import { useOverflowStrip } from "./overflow-strip";
@@ -37,7 +38,7 @@ export function FilterChip({ label, count, pressed, onToggle, tone, glyph, ariaL
     >
       {tone ? <StatusMark tone={tone} /> : glyph ? <KitGlyph name={glyph} className="cc-filter-chip__glyph" /> : null}
       <span className="cc-filter-chip__label">{label}</span>
-      {count !== null && count !== undefined && count !== "" ? <span className="cc-count">{typeof count === "number" ? count.toLocaleString() : count}</span> : null}
+      {count !== null && count !== undefined && count !== "" ? <Count value={count} /> : null}
     </button>
   );
 }

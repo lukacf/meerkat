@@ -4663,7 +4663,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         params: { item_id: item.id },
       });
     } catch (error) {
-      setActionError(`Could not dismiss the reply: ${errorMessage(error)}`);
+      if (consoleAttentionPollingRef.current === polling) setActionError(`Could not dismiss the reply: ${errorMessage(error)}`);
     }
     if (consoleAttentionPollingRef.current === polling) polling?.refresh();
   }
@@ -8216,7 +8216,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           readOnly
           hostAttention={hostAttention || { status: "loading", items: [], failedSources: [] }}
           consoleAttention={consoleAttention}
-          onDismissAttention={consoleReadOnly ? undefined : (item) => void dismissConsoleAttention(item)}
+          onDismissAttention={consoleReadOnly ? undefined : dismissConsoleAttention}
           showPending={approvalOpens}
         />
       );
@@ -8275,7 +8275,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           hostAttention={hostAttention}
           hostDecideSources={hostAttentionSources}
           consoleAttention={consoleAttention}
-          onDismissAttention={consoleReadOnly ? undefined : (item) => void dismissConsoleAttention(item)}
+          onDismissAttention={consoleReadOnly ? undefined : dismissConsoleAttention}
           showPending={approvalOpens}
           decisions={decisionCards}
           decisionsNextAfter={decisionNextAfter}
@@ -8423,7 +8423,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           hostAttention={hostAttention}
           hostDecideSources={hostAttentionSources}
           consoleAttention={consoleAttention}
-          onDismissAttention={consoleReadOnly ? undefined : (item) => void dismissConsoleAttention(item)}
+          onDismissAttention={consoleReadOnly ? undefined : dismissConsoleAttention}
           showPending={approvalOpens}
           decisions={decisionCards}
           decisionsNextAfter={decisionNextAfter}

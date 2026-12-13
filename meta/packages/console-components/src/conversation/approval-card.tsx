@@ -456,6 +456,7 @@ export function HostAttentionCard({ item }: { item: HostAttentionItem }) {
     <article
       className="cc-approval cc-host-attention"
       data-kind="host"
+      data-inbox-card={JSON.stringify([item.sourceId, item.id])}
       data-tone={item.tone || "attention"}
       data-testid={`host-attention:${item.sourceId}:${item.id}`}
     >
@@ -492,8 +493,10 @@ export function HostAttentionCard({ item }: { item: HostAttentionItem }) {
  * read-only console passes no `onDismiss` and offers none. */
 export function PrivateReplyCard({ item, onDismiss }: {
   item: ConsoleAttentionItem;
-  onDismiss?: (item: ConsoleAttentionItem) => void;
+  onDismiss?: (item: ConsoleAttentionItem) => void | Promise<void>;
 }) {
+  const [dismissal, setDismissal] = React.useState<"busy" | "failed" | null>(null);
+  const dismissing = dismissal === "busy";
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const identity = item.origin.identity;
@@ -503,6 +506,9 @@ export function PrivateReplyCard({ item, onDismiss }: {
     <article
       className="cc-approval cc-private-reply"
       data-kind="private-reply"
+      data-inbox-card={item.id}
+      tabIndex={-1}
+      aria-label={`Reply from ${name}`}
       data-redacted={item.redacted ? "true" : undefined}
       data-testid={`console-attention:${item.id}`}
     >
@@ -535,13 +541,22 @@ export function PrivateReplyCard({ item, onDismiss }: {
           {onDismiss ? (
             <Button
               size="sm"
-              onClick={() => onDismiss(item)}
+              aria-disabled={dismissing}
+              onClick={() => {
+                if (dismissing) return;
+                const waiting = onDismiss(item);
+                if (waiting) {
+                  setDismissal("busy");
+                  void waiting.then(() => setDismissal(null), () => setDismissal("failed"));
+                }
+              }}
               aria-label={`Dismiss the reply from ${name}`}
               data-testid={`console-attention-dismiss:${item.id}`}
             >
-              Dismiss
+              {dismissing ? "Dismissing…" : "Dismiss"}
             </Button>
           ) : null}
+          {dismissal === "failed" ? <span role="alert">Could not dismiss this reply. Try again.</span> : null}
         </div>
       ) : null}
     </article>

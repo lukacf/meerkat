@@ -560,6 +560,69 @@ describe("GatingInboxPanel private replies", () => {
     fireEvent.click(view.getByTestId("gating-tab:audit"));
     expect(view.queryByTestId("console-attention-list") === null).toBe(true);
   });
+  it("finds replies and host requests independently and keeps the failed sources visible", () => {
+    const replies = Array.from({ length: 100 }, (_, i) => ({
+      ...reply, id: "reply-" + i, text: i === 6 ? null : "Manifest " + i, redacted: i === 6,
+    }));
+    const requests = Array.from({ length: 250 }, (_, i) => ({
+      ...hostItem, id: "item-" + i % 50, sourceId: "team-" + Math.floor(i / 50),
+      sourceLabel: "Partner " + (1 + Math.floor(i / 50)), title: "Shipment " + i,
+      details: [{ label: "Route", value: String(i % 50) }], href: "/review/" + i,
+    }));
+    const view = render(<GatingInboxPanel pending={[]} audit={[]} onDecide={vi.fn()} resource={snapshot("ready")}
+      consoleAttention={{ status: "ready", items: replies }}
+      hostAttention={{ status: "ready", items: requests, failedSources: ["Operations"] }} />);
+    const local = within(view.getByTestId("console-attention-list"));
+    const host = within(view.getByTestId("host-attention-list"));
+    expect(local.getAllByRole("article")).toHaveLength(5);
+    expect(host.getAllByRole("article")).toHaveLength(6);
+    fireEvent.change(local.getByTestId("reply-search"), { target: { value: "hidden by policy" } });
+    expect(local.getByTestId("console-attention:reply-6")).toBeTruthy();
+    fireEvent.change(host.getByTestId("host-request-search"), { target: { value: "Partner 5 Route 49" } });
+    expect(host.getAllByRole("article")).toHaveLength(1);
+    expect(host.getByRole("link", { name: "Open: Shipment 249" }).getAttribute("href")).toBe("/review/249");
+    fireEvent.change(host.getByTestId("host-request-search"), { target: { value: "/review/249" } });
+    expect(host.queryByRole("article")).toBeNull();
+    expect(host.getByText("Could not read: Operations")).toBeTruthy();
+    expect(local.getByTestId("console-attention:reply-6")).toBeTruthy();
+  });
+
+  it("restores keyboard focus after dismissal without targeting a second Dismiss", async () => {
+    const replies = Array.from({ length: 10 }, (_, i) => ({ ...reply, id: "reply-" + i, text: "Manifest " + i }));
+    let finish!: () => void;
+    const dismiss = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+    const panel = (count: number) => (
+      <GatingInboxPanel pending={[]} audit={[]} onDecide={vi.fn()} resource={snapshot("ready")}
+        consoleAttention={{ status: "ready", items: replies.slice(0, count) }} onDismissAttention={dismiss} />
+    );
+    const view = render(panel(10));
+    fireEvent.change(view.getByLabelText("Select range of private replies"), { target: { value: "1" } });
+    const button = view.getByTestId("console-attention-dismiss:reply-9");
+    button.focus();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledWith(replies[9]);
+    await act(async () => finish());
+    view.rerender(panel(9));
+    expect(document.activeElement).toBe(view.getByTestId("console-attention:reply-8"));
+    const search = view.getByTestId("reply-search");
+    fireEvent.change(search, { target: { value: "Manifest 8" } });
+    const next = view.getByTestId("console-attention-dismiss:reply-8");
+    next.focus();
+    fireEvent.click(next);
+    await act(async () => finish());
+    view.rerender(panel(8));
+    expect(document.activeElement).toBe(search);
+    fireEvent.change(search, { target: { value: "" } });
+    const first = view.getByTestId("console-attention-dismiss:reply-0");
+    first.focus();
+    fireEvent.click(first);
+    await act(async () => finish());
+    view.rerender(panel(0));
+    expect(document.activeElement).toBe(view.getByTestId("gating-tab:pending"));
+  });
+
   it("keeps an empty approval list to one line while a reply shows", () => {
     const view = render(<GatingInboxPanel pending={[]} audit={[]} onDecide={vi.fn()} resource={{ ...snapshot("ready"), requests: [] }}
       consoleAttention={{ status: "ready", items: [reply] }} />);

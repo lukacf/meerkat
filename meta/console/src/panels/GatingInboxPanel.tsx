@@ -7,7 +7,8 @@ import { countedQuestionSets } from "../../../packages/console-core/src/pending-
 import { countedAlerts } from "../../../packages/console-core/src/pending-alerts";
 import type { GatingAuditEntryView } from "../../../packages/console-core/src/control-plane";
 import type { ConsoleAttentionItem, ConsoleAttentionSnapshot } from "../../../packages/console-core/src/console-attention";
-import { hostDecideLinks, type HostAttentionSnapshot, type HostAttentionSourceConfig } from "../../../packages/console-core/src/host-attention";
+import { hostDecideLinks, type HostAttentionItem, type HostAttentionSnapshot, type HostAttentionSourceConfig } from "../../../packages/console-core/src/host-attention";
+import { usePendingFocus } from "../../../packages/console-components/src/conversation/pending-pages";
 import { useRecordPages } from "./record-pages";
 import type { PendingApproval, PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
 import {
@@ -30,6 +31,7 @@ import {
   PanelTabs,
   RelativeTime,
   RowList,
+  SelectField,
   StatusDot,
   StatusMark,
   StatusRow,
@@ -109,7 +111,7 @@ interface GatingInboxPanelProps {
   consoleAttention?: ConsoleAttentionSnapshot;
   /** Dismisses one of the person's items; absent on a read-only console,
    *  which offers no Dismiss. */
-  onDismissAttention?: (item: ConsoleAttentionItem) => void;
+  onDismissAttention?: (item: ConsoleAttentionItem) => void | Promise<void>;
   /** Grows by one each time Needs you opens the inbox: each new value shows
    *  the Pending tab, also in an inbox that is already open on another tab. */
   showPending?: number;
@@ -579,6 +581,105 @@ function RiskMix({ mix }: { mix: ReturnType<typeof riskMix> }) {
   );
 }
 
+function focusInboxCard(selected: HTMLElement, body: HTMLElement | null, section?: Element | null) {
+  // Review may jump from another queue or the end of a long page.
+  // Leave the title, risk and deadline clear of the pinned search bar,
+  // even when a card is taller than the pane or the bar wraps.
+  if (body) {
+    const bar = section?.querySelector(".record-pages__filters");
+    const inset = bar && getComputedStyle(bar).position === "sticky" ? bar.getBoundingClientRect().height : 0;
+    const bounds = body.getBoundingClientRect();
+    const card = selected.getBoundingClientRect();
+    const top = bounds.top + inset + 8;
+    if (card.top < top || card.bottom > bounds.bottom - 8) body.scrollTop += card.top - top;
+  }
+  selected.focus({ preventScroll: true });
+}
+
+// Keep the focus on the next reply after Dismiss, never on a new
+// dismissal action. A reader who moved away while the host answered
+// keeps their place. With no matches left, return to that list's search.
+function useDismissReply(
+  body: React.RefObject<HTMLDivElement | null>,
+  replies: readonly ConsoleAttentionItem[],
+  onDismiss: GatingInboxPanelProps["onDismissAttention"],
+) {
+  const restoring = React.useRef<{ id: string; index: number } | null>(null);
+  React.useLayoutEffect(() => {
+    const was = restoring.current;
+    if (!was || replies.some(item => item.id === was.id)) return;
+    restoring.current = null;
+    const root = body.current;
+    if (!root || root.ownerDocument.activeElement !== root.ownerDocument.body) return;
+    const list = root.querySelector(".gating-inbox__replies");
+    const rows = list?.querySelectorAll<HTMLElement>("[data-inbox-card]");
+    const next = rows?.[Math.min(was.index, rows.length - 1)]
+      ?? list?.querySelector<HTMLElement>("input")
+      ?? root.closest(".cc-panel")?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    if (next?.hasAttribute("data-inbox-card")) focusInboxCard(next, root, list);
+    else next?.focus();
+  }, [body, replies]);
+  return onDismiss ? (item: ConsoleAttentionItem) => {
+    const root = body.current;
+    const rows = root?.querySelectorAll<HTMLElement>(".gating-inbox__replies [data-inbox-card]");
+    const index = rows ? Array.from(rows).findIndex(row => row.contains(row.ownerDocument.activeElement)) : -1;
+    restoring.current = index < 0 ? null : { id: item.id, index };
+    return onDismiss(item);
+  } : undefined;
+}
+
+function PrivateReplies({ items, dismiss }: {
+  items: readonly ConsoleAttentionItem[];
+  dismiss: GatingInboxPanelProps["onDismissAttention"];
+}) {
+  const directory = useAgentDirectory();
+  const describe = React.useCallback((item: ConsoleAttentionItem) => [
+    item.origin.identity, agentDisplayName(item.origin.identity, directory),
+    item.text ?? "Content hidden by policy",
+  ].join(" "), [directory]);
+  const { focus, events } = usePendingFocus();
+  const page = useRecordPages(items, describe, {
+    size: 5, label: "private replies", testId: "reply-search",
+    keepVisible: item => item.id === focus.current,
+  });
+  return (
+    <div ref={page.section} {...events} className="gating-inbox__cards gating-inbox__replies record-pages"
+      role="region" aria-label="Private replies" tabIndex={-1} data-testid="console-attention-list">
+      {page.filters}
+      {!page.visible.length ? <EmptyState inline title="No private replies match this search." /> : null}
+      {page.visible.map(item => <PrivateReplyCard key={item.id} item={item} onDismiss={dismiss} />)}
+    </div>
+  );
+}
+
+function hostRequestText(item: HostAttentionItem) {
+  return [item.title, item.sourceLabel, ...item.details.flatMap(detail => [detail.label, detail.value])].join(" ");
+}
+
+function HostRequests({ items, failed }: {
+  items: readonly HostAttentionItem[];
+  failed: readonly string[];
+}) {
+  const { focus, events } = usePendingFocus();
+  const page = useRecordPages(items, hostRequestText, {
+    size: 6, label: "host requests", testId: "host-request-search",
+    keepVisible: focus.current ? item => JSON.stringify([item.sourceId, item.id]) === focus.current : undefined,
+  });
+  return (
+    <div ref={page.section} {...events} className="gating-inbox__cards gating-inbox__host record-pages"
+      role="region" aria-label="Host requests" tabIndex={-1} data-testid="host-attention-list">
+      {page.filters}
+      {failed.length ? (
+        <Notice tone="warn" role="status" className="gating-inbox__host-note">
+          {`Could not read: ${failed.join(", ")}`}
+        </Notice>
+      ) : null}
+      {page.query && !page.visible.length ? <EmptyState inline title="No host requests match this search." /> : null}
+      {page.visible.map(item => <HostAttentionCard key={JSON.stringify([item.sourceId, item.id])} item={item} />)}
+    </div>
+  );
+}
+
 export function GatingInboxPanel({
   pending,
   audit,
@@ -659,19 +760,7 @@ export function GatingInboxPanel({
     const selected = selectedRef.current;
     if (!selected || selected.dataset.approvalId !== focusRequest.current) return;
     focusRequest.current = null;
-    // Review may jump from another queue or the end of a long page.
-    // Leave the title, risk and deadline clear of the pinned search bar,
-    // even when a card is taller than the pane or the bar wraps.
-    const body = bodyRef.current;
-    if (body) {
-      const bar = queue.section.current?.querySelector(".record-pages__filters");
-      const inset = bar && getComputedStyle(bar).position === "sticky" ? bar.getBoundingClientRect().height : 0;
-      const bounds = body.getBoundingClientRect();
-      const card = selected.getBoundingClientRect();
-      const top = bounds.top + inset + 8;
-      if (card.top < top || card.bottom > bounds.bottom - 8) body.scrollTop += card.top - top;
-    }
-    selected.focus({ preventScroll: true });
+    focusInboxCard(selected, bodyRef.current, queue.section.current);
   });
 
   const auditEntries = React.useMemo(() => auditRows(audit), [audit]);
@@ -710,6 +799,7 @@ export function GatingInboxPanel({
   // approval. While any show, an empty approval list says so in one line, so
   // the items stay in view.
   const replyItems = tab === "pending" ? consoleAttention?.items ?? [] : [];
+  const dismiss = useDismissReply(bodyRef, replyItems, onDismissAttention);
   const hostItems = tab === "pending" ? hostAttention?.items ?? [] : [];
   const hostFailedSources = tab === "pending" ? hostAttention?.failedSources ?? [] : [];
   // Durable decisions follow the approvals too, read only: each one is
@@ -737,23 +827,8 @@ export function GatingInboxPanel({
           own={ownDecisions}
         />
       ) : null}
-      {replyItems.length ? (
-        <div className="gating-inbox__cards gating-inbox__replies" role="region" aria-label="Private replies" tabIndex={-1} data-testid="console-attention-list">
-          {replyItems.map((item) => (
-            <PrivateReplyCard key={item.id} item={item} onDismiss={onDismissAttention} />
-          ))}
-        </div>
-      ) : null}
-      {hostCardsShown ? (
-        <div className="gating-inbox__cards gating-inbox__host" role="region" aria-label="Host requests" tabIndex={-1} data-testid="host-attention-list">
-          {hostItems.map((item) => <HostAttentionCard key={`${item.sourceId}:${item.id}`} item={item} />)}
-          {hostFailedSources.length ? (
-            <Notice tone="warn" role="status" className="gating-inbox__host-note">
-              {`Could not read: ${hostFailedSources.join(", ")}`}
-            </Notice>
-          ) : null}
-        </div>
-      ) : null}
+      {replyItems.length ? <PrivateReplies items={replyItems} dismiss={dismiss} /> : null}
+      {hostCardsShown ? <HostRequests items={hostItems} failed={hostFailedSources} /> : null}
     </>
   ) : null;
   // The agents' question sets head Pending (the only tab that lists what
@@ -802,6 +877,11 @@ export function GatingInboxPanel({
   };
   const jumps = sections.length > 1 && sections.some(section => section.count > 1) ? (
     <nav aria-label="Pending sections" className="gating-inbox__jumps">
+      {sections.length > 4 ? (
+        <SelectField className="gating-inbox__pick" label="Jump to pending section" showLabel={false}
+          testId="gating-section" value="" onChange={jumpTo}
+          options={[{ value: "", label: "Jump to section…", disabled: true }, ...sections.map(({ key, name }) => ({ value: key, label: name }))]} />
+      ) : null}
       <span>Jump to</span>
       {sections.map(({ key, name }) => (
         <Button key={key} variant="ghost" size="sm" aria-label={`Go to ${name.toLowerCase()}`}

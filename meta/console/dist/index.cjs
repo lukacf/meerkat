@@ -35510,6 +35510,7 @@ function HostAttentionCard({ item }) {
     {
       className: "cc-approval cc-host-attention",
       "data-kind": "host",
+      "data-inbox-card": JSON.stringify([item.sourceId, item.id]),
       "data-tone": item.tone || "attention",
       "data-testid": "host-attention:".concat(item.sourceId, ":").concat(item.id),
       children: [
@@ -35540,6 +35541,8 @@ function HostAttentionCard({ item }) {
   );
 }
 function PrivateReplyCard({ item, onDismiss }) {
+  const [dismissal, setDismissal] = React6.useState(null);
+  const dismissing = dismissal === "busy";
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const identity = item.origin.identity;
@@ -35550,6 +35553,9 @@ function PrivateReplyCard({ item, onDismiss }) {
     {
       className: "cc-approval cc-private-reply",
       "data-kind": "private-reply",
+      "data-inbox-card": item.id,
+      tabIndex: -1,
+      "aria-label": "Reply from ".concat(name2),
       "data-redacted": item.redacted ? "true" : void 0,
       "data-testid": "console-attention:".concat(item.id),
       children: [
@@ -35574,12 +35580,21 @@ function PrivateReplyCard({ item, onDismiss }) {
             Button,
             {
               size: "sm",
-              onClick: () => onDismiss(item),
+              "aria-disabled": dismissing,
+              onClick: () => {
+                if (dismissing) return;
+                const waiting = onDismiss(item);
+                if (waiting) {
+                  setDismissal("busy");
+                  void waiting.then(() => setDismissal(null), () => setDismissal("failed"));
+                }
+              },
               "aria-label": "Dismiss the reply from ".concat(name2),
               "data-testid": "console-attention-dismiss:".concat(item.id),
-              children: "Dismiss"
+              children: dismissing ? "Dismissing\u2026" : "Dismiss"
             }
-          ) : null
+          ) : null,
+          dismissal === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { role: "alert", children: "Could not dismiss this reply. Try again." }) : null
         ] }) : null
       ]
     }
@@ -80442,6 +80457,101 @@ function RiskMix({ mix }) {
     )
   ] }) });
 }
+function focusInboxCard(selected, body, section) {
+  if (body) {
+    const bar = section?.querySelector(".record-pages__filters");
+    const inset = bar && getComputedStyle(bar).position === "sticky" ? bar.getBoundingClientRect().height : 0;
+    const bounds = body.getBoundingClientRect();
+    const card = selected.getBoundingClientRect();
+    const top = bounds.top + inset + 8;
+    if (card.top < top || card.bottom > bounds.bottom - 8) body.scrollTop += card.top - top;
+  }
+  selected.focus({ preventScroll: true });
+}
+function useDismissReply(body, replies, onDismiss) {
+  const restoring = import_react78.default.useRef(null);
+  import_react78.default.useLayoutEffect(() => {
+    const was = restoring.current;
+    if (!was || replies.some((item) => item.id === was.id)) return;
+    restoring.current = null;
+    const root4 = body.current;
+    if (!root4 || root4.ownerDocument.activeElement !== root4.ownerDocument.body) return;
+    const list5 = root4.querySelector(".gating-inbox__replies");
+    const rows2 = list5?.querySelectorAll("[data-inbox-card]");
+    const next = rows2?.[Math.min(was.index, rows2.length - 1)] ?? list5?.querySelector("input") ?? root4.closest(".cc-panel")?.querySelector('[role="tab"][aria-selected="true"]');
+    if (next?.hasAttribute("data-inbox-card")) focusInboxCard(next, root4, list5);
+    else next?.focus();
+  }, [body, replies]);
+  return onDismiss ? (item) => {
+    const root4 = body.current;
+    const rows2 = root4?.querySelectorAll(".gating-inbox__replies [data-inbox-card]");
+    const index3 = rows2 ? Array.from(rows2).findIndex((row) => row.contains(row.ownerDocument.activeElement)) : -1;
+    restoring.current = index3 < 0 ? null : { id: item.id, index: index3 };
+    return onDismiss(item);
+  } : void 0;
+}
+function PrivateReplies({ items, dismiss }) {
+  const directory = useAgentDirectory();
+  const describe3 = import_react78.default.useCallback((item) => [
+    item.origin.identity,
+    agentDisplayName(item.origin.identity, directory),
+    item.text ?? "Content hidden by policy"
+  ].join(" "), [directory]);
+  const { focus, events } = usePendingFocus();
+  const page = useRecordPages(items, describe3, {
+    size: 5,
+    label: "private replies",
+    testId: "reply-search",
+    keepVisible: (item) => item.id === focus.current
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(
+    "div",
+    {
+      ref: page.section,
+      ...events,
+      className: "gating-inbox__cards gating-inbox__replies record-pages",
+      role: "region",
+      "aria-label": "Private replies",
+      tabIndex: -1,
+      "data-testid": "console-attention-list",
+      children: [
+        page.filters,
+        !page.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(EmptyState, { inline: true, title: "No private replies match this search." }) : null,
+        page.visible.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PrivateReplyCard, { item, onDismiss: dismiss }, item.id))
+      ]
+    }
+  );
+}
+function hostRequestText(item) {
+  return [item.title, item.sourceLabel, ...item.details.flatMap((detail) => [detail.label, detail.value])].join(" ");
+}
+function HostRequests({ items, failed }) {
+  const { focus, events } = usePendingFocus();
+  const page = useRecordPages(items, hostRequestText, {
+    size: 6,
+    label: "host requests",
+    testId: "host-request-search",
+    keepVisible: focus.current ? (item) => JSON.stringify([item.sourceId, item.id]) === focus.current : void 0
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(
+    "div",
+    {
+      ref: page.section,
+      ...events,
+      className: "gating-inbox__cards gating-inbox__host record-pages",
+      role: "region",
+      "aria-label": "Host requests",
+      tabIndex: -1,
+      "data-testid": "host-attention-list",
+      children: [
+        page.filters,
+        failed.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(Notice, { tone: "warn", role: "status", className: "gating-inbox__host-note", children: "Could not read: ".concat(failed.join(", ")) }) : null,
+        page.query && !page.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(EmptyState, { inline: true, title: "No host requests match this search." }) : null,
+        page.visible.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(HostAttentionCard, { item }, JSON.stringify([item.sourceId, item.id])))
+      ]
+    }
+  );
+}
 function GatingInboxPanel({
   pending,
   audit,
@@ -80518,16 +80628,7 @@ function GatingInboxPanel({
     const selected = selectedRef.current;
     if (!selected || selected.dataset.approvalId !== focusRequest.current) return;
     focusRequest.current = null;
-    const body = bodyRef.current;
-    if (body) {
-      const bar = queue.section.current?.querySelector(".record-pages__filters");
-      const inset = bar && getComputedStyle(bar).position === "sticky" ? bar.getBoundingClientRect().height : 0;
-      const bounds = body.getBoundingClientRect();
-      const card = selected.getBoundingClientRect();
-      const top = bounds.top + inset + 8;
-      if (card.top < top || card.bottom > bounds.bottom - 8) body.scrollTop += card.top - top;
-    }
-    selected.focus({ preventScroll: true });
+    focusInboxCard(selected, bodyRef.current, queue.section.current);
   });
   const auditEntries = import_react78.default.useMemo(() => auditRows(audit), [audit]);
   const legacyRequests = import_react78.default.useMemo(() => resource ? [] : auditRows(pending), [resource, pending]);
@@ -80556,6 +80657,7 @@ function GatingInboxPanel({
   const highRisk = pendingRequests?.filter((request) => request.riskTier === "r3" || request.riskTier === "r4").length ?? 0;
   const toggle = (key) => setExpandedId((current) => current === key ? null : key);
   const replyItems = tab2 === "pending" ? consoleAttention?.items ?? [] : [];
+  const dismiss = useDismissReply(bodyRef, replyItems, onDismissAttention);
   const hostItems = tab2 === "pending" ? hostAttention?.items ?? [] : [];
   const hostFailedSources = tab2 === "pending" ? hostAttention?.failedSources ?? [] : [];
   const decisionCards = tab2 === "pending" ? decisionCardsBesideAlerts(decisionCardsBesideQuestions(durableDecisions ?? [], questions?.snapshot), alerts?.snapshot) : [];
@@ -80575,11 +80677,8 @@ function GatingInboxPanel({
         own: ownDecisions
       }
     ) : null,
-    replyItems.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "gating-inbox__cards gating-inbox__replies", role: "region", "aria-label": "Private replies", tabIndex: -1, "data-testid": "console-attention-list", children: replyItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PrivateReplyCard, { item, onDismiss: onDismissAttention }, item.id)) }) : null,
-    hostCardsShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "gating-inbox__cards gating-inbox__host", role: "region", "aria-label": "Host requests", tabIndex: -1, "data-testid": "host-attention-list", children: [
-      hostItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(HostAttentionCard, { item }, "".concat(item.sourceId, ":").concat(item.id))),
-      hostFailedSources.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(Notice, { tone: "warn", role: "status", className: "gating-inbox__host-note", children: "Could not read: ".concat(hostFailedSources.join(", ")) }) : null
-    ] }) : null
+    replyItems.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PrivateReplies, { items: replyItems, dismiss }) : null,
+    hostCardsShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(HostRequests, { items: hostItems, failed: hostFailedSources }) : null
   ] }) : null;
   const [questionListShows, setQuestionListShows] = import_react78.default.useState(false);
   const questionsShown = questions !== void 0 && questionListShows;
@@ -80605,6 +80704,18 @@ function GatingInboxPanel({
     body.scrollTop += section.getBoundingClientRect().top - body.getBoundingClientRect().top;
   };
   const jumps = sections.length > 1 && sections.some((section) => section.count > 1) ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("nav", { "aria-label": "Pending sections", className: "gating-inbox__jumps", children: [
+    sections.length > 4 ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
+      SelectField,
+      {
+        className: "gating-inbox__pick",
+        label: "Jump to pending section",
+        showLabel: false,
+        testId: "gating-section",
+        value: "",
+        onChange: jumpTo,
+        options: [{ value: "", label: "Jump to section\u2026", disabled: true }, ...sections.map(({ key, name: name2 }) => ({ value: key, label: name2 }))]
+      }
+    ) : null,
     /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("span", { children: "Jump to" }),
     sections.map(({ key, name: name2 }) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
       Button,
@@ -115675,7 +115786,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8d7cf7bd45f2".trim() : "";
+  const named = true ? "716b989ba387".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120580,7 +120691,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         params: { item_id: item.id }
       });
     } catch (error49) {
-      setActionError("Could not dismiss the reply: ".concat(errorMessage(error49)));
+      if (consoleAttentionPollingRef.current === polling) setActionError("Could not dismiss the reply: ".concat(errorMessage(error49)));
     }
     if (consoleAttentionPollingRef.current === polling) polling?.refresh();
   }
@@ -123262,7 +123373,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           readOnly: true,
           hostAttention: hostAttention || { status: "loading", items: [], failedSources: [] },
           consoleAttention,
-          onDismissAttention: consoleReadOnly ? void 0 : (item) => void dismissConsoleAttention(item),
+          onDismissAttention: consoleReadOnly ? void 0 : dismissConsoleAttention,
           showPending: approvalOpens
         }
       );
@@ -123320,7 +123431,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           hostAttention,
           hostDecideSources: hostAttentionSources,
           consoleAttention,
-          onDismissAttention: consoleReadOnly ? void 0 : (item) => void dismissConsoleAttention(item),
+          onDismissAttention: consoleReadOnly ? void 0 : dismissConsoleAttention,
           showPending: approvalOpens,
           decisions: decisionCards,
           decisionsNextAfter: decisionNextAfter,
@@ -123460,7 +123571,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           hostAttention,
           hostDecideSources: hostAttentionSources,
           consoleAttention,
-          onDismissAttention: consoleReadOnly ? void 0 : (item) => void dismissConsoleAttention(item),
+          onDismissAttention: consoleReadOnly ? void 0 : dismissConsoleAttention,
           showPending: approvalOpens,
           decisions: decisionCards,
           decisionsNextAfter: decisionNextAfter,

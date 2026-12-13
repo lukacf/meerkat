@@ -598,6 +598,8 @@ The earliest approval deadlines come first. When several queues are busy,
 use the links below **Pending** to jump to alerts, questions, approvals,
 decisions, private replies or host requests. Each long list has its own search. Select the numbered
 range to jump to a page. Searching one list leaves the others in place.
+On a narrow screen, **Jump to section** gives you the same shortcuts
+when there are too many to fit.
 
 Search approval requests by agent, action, risk level or request ID.
 **Review** in Signals opens the page containing that request and highlights
@@ -610,7 +612,7 @@ the full card. **Back to requests** or **Esc** returns to the same result.
 Opening or leaving a card sends no decision.
 
 **Needs you** also counts host-provided attention items when the console configuration
-names `[[attention.sources]]`. The inbox lists them after the approvals, as cards with one
+names `[[attention.sources]]`. You can search by source, title or the details shown on the card. The inbox lists them after the approvals, as cards with one
 **Open** link to the host's page, which owns the decision. A source that cannot be read is
 named and hides nothing else (see [host-provided attention items](/reference/configuration#host-provided-attention-items)).
 A source with a `decide_href` gives a read-only console a **Decide in** link on each pending approval, in the inbox and in an agent's chat, to the host page that decides it.
@@ -1211,7 +1213,7 @@ shared conversation:
 The console counts the person's items in **Needs you** and lists them in its
 inbox after the approvals. Each names the agent that answered and opens the
 chat it answers, and **Dismiss** takes it off the list (a read-only console
-offers no Dismiss). A reply whose text a payload policy hid reads
+offers no Dismiss). On a long list, search by agent or by words in the reply. A reply whose text a payload policy hid reads
 **Content hidden by policy** and is dismissed the same way. A reply in the
 person's own conversation reads there as the agent's message.
 

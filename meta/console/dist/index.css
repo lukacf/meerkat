@@ -23989,11 +23989,27 @@ button.agent-connections__peer:focus-visible {
 .gating-inbox__jumps > button {
   flex: none;
 }
+.gating-inbox__jumps .gating-inbox__pick {
+  display: none;
+}
+@container cc-panel (max-width: 555px) {
+  .gating-inbox__jumps .gating-inbox__pick {
+    display: flex;
+    flex: 1;
+  }
+  .gating-inbox__pick ~ :is(button, span) {
+    display: none;
+  }
+}
+.gating-inbox__replies > .cc-private-reply:focus-visible {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -2px;
+}
 .gating-inbox__body :is(.gating-inbox__cards, .gating-inbox__requests):focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: -2px;
 }
-.gating-inbox__cards.record-pages {
+.gating-inbox__cards.record-pages:has(> .record-pages__filters) {
   padding-top: 0;
 }
 .gating-inbox__cards.record-pages > .record-pages__filters {

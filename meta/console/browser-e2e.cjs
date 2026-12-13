@@ -261,6 +261,7 @@ function startMockConsoleServer(options = {}) {
   // The open question sets agents asked (null: this gateway has no question
   // sets). A decide that names one of them takes it off the list, as the
   // gateway does once a person answered or dismissed it.
+  let privateReplies = options.privateReplies?.slice();
   let openQuestionSets = Array.isArray(options.questionSets) ? [...options.questionSets] : null;
   const collapseWorkersSection = options.collapseWorkersSection === true;
   const extraSidebarAgents = Array.isArray(options.extraSidebarAgents) ? options.extraSidebarAgents : [];
@@ -598,6 +599,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/pending",
                 "meta/gating/audit",
                 "meta/gating/decide",
+                ...(privateReplies ? ["meta/console/attention", "meta/console/attention/dismiss"] : []),
                 ...(options.heldDecisions ? ["meta/decisions/list", "meta/decisions/rendering"] : []),
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
                 ...(options.alerts ? ["meta/gating/alerts"] : []),
@@ -791,6 +793,20 @@ function startMockConsoleServer(options = {}) {
               }],
             },
           }));
+          return;
+        }
+        if (privateReplies && payload.method === "meta/console/attention") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { items: privateReplies } }));
+          return;
+        }
+        if (privateReplies && payload.method === "meta/console/attention/dismiss") {
+          const id = payload.params.item_id;
+          const before = privateReplies.length;
+          privateReplies = privateReplies.filter(item => item.id !== id);
+          const result = { item_id: id, dismissed: privateReplies.length < before };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
           return;
         }
         if (options.heldDecisions && payload.method === "meta/decisions/list") {
@@ -1902,6 +1918,10 @@ async function runLargeInboxProof() {
   await withWorkbench({ width: 1520, height: 940 }, {
     sidebarAgents: agents, questionSets: sets,
     holdTimelineStream: true,
+    privateReplies: agents.slice(0, 100).map((agent, i) => ({
+      id: "reply-" + (i + 1), kind: "private_reply", text: "Delivery update " + (i + 1),
+      created_at_ms: now - i * 1000, origin: { identity: agent.identity, interaction_id: "delivery-" + i, input_frame_id: "input-" + i },
+    })),
     heldDecisions: agents.map((agent, i) => ({
       decision_id: "manifest-" + (i + 1), kind: "route.release", phase: "open", deadline_at_ms: now + 60_000 + i * 5000,
       ...(i === 0 ? {} : { requester: agent.identity, approver_id: "team:reviewers" }),
@@ -1941,7 +1961,8 @@ async function runLargeInboxProof() {
     assert.ok(await shipment.evaluate(el => el === document.activeElement));
     await page.setViewportSize({ width: 1520, height: 940 });
     await id("nav:gating").click();
-    const jump = key => id("gating-jump:" + key).press("Enter");
+    const jump = async key => await id("gating-section").isVisible()
+      ? id("gating-section").selectOption(key) : id("gating-jump:" + key).press("Enter");
     await jump("questions");
     await id("question-set-search").waitFor();
     assert.equal(await id("question-set-list").locator("article").count(), 4);
@@ -1980,6 +2001,15 @@ async function runLargeInboxProof() {
     }
     await id("decision-card:manifest-520").getByText("Dispatch manifest-520").waitFor();
     assert.equal(detailReads(), 5);
+    await jump("replies");
+    await page.getByLabel("Select range of private replies").selectOption("19");
+    await id("console-attention-dismiss:reply-100").press("Enter");
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "console-attention:reply-99");
+    assert.ok(await id("console-attention:reply-99").locator(".cc-approval__title").evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    }));
+    assert.equal(rpcMethodsFromRequests(server.requests).filter(method => method === "meta/console/attention/dismiss").length, 1);
     // Reviewing the earliest deadline from far down the page must not
     // leave the title and risk behind a pinned search bar.
     await page.setViewportSize({ width: 1520, height: 940 });

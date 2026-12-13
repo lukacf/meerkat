@@ -877,14 +877,27 @@ button.workgraph-drawer__link-title:focus-visible {
   gap: 4px;
 }
 .workgraph-binding__reassign {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  display: grid;
   gap: 6px;
-  margin-top: 8px;
-  padding-left: 26px;
+  grid-template-columns: minmax(0, 1fr);
+  margin: 8px 0 0 26px;
+  scroll-margin-block: 10px;
+  padding-left: 12px;
+  max-width: 380px;
+  border-left: 2px solid var(--_cc-border-soft);
 }
-.workgraph-binding__reassign .cc-input { flex: 1 1 180px; max-width: 320px; }
+.workgraph-binding__choose {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+}
+.workgraph-binding__reassign .cc-input { width: 100%; min-width: 0; }
+.workgraph-binding__selection { overflow-wrap: anywhere; font-size: var(--_cc-panel-fs-meta); }
+.workgraph-binding__selection:empty { display: none; }
+.workgraph-binding__selection[data-error] { color: var(--_cc-negative-ink); }
 
 /* Work item rows: actions sit before the status so the status words line up
    at the right edge whether or not a row has actions. */

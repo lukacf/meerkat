@@ -1000,6 +1000,7 @@ export function WorkGraphPanel({
   onAttentionPause,
   onAttentionResume,
   onAttentionReassign,
+  reassignChoices,
 }: WorkGraphPanelProps): React.JSX.Element {
   const directory = useAgentDirectory();
   const now = useNow();
@@ -1374,6 +1375,7 @@ export function WorkGraphPanel({
     onAttentionPause,
     onAttentionResume,
     onAttentionReassign,
+    reassignChoices,
   };
   const goalRevisionOf = (binding: WorkGraphWireBinding) => workGraphGoalRevisionOf(binding, data.items);
   const titleOf = (itemId: string) => model.items.get(itemId)?.title;

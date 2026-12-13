@@ -2,6 +2,8 @@ import React from "react";
 import { WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
 import { WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
 import { useRecordPages } from "./record-pages";
+import type { workPanelAssignees } from "../lib/work-panel-door";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import { CopyGlyph } from "../../../packages/console-components/src/copy-glyph";
@@ -89,6 +91,7 @@ export interface WorkGraphBindingHandlers {
   onGoalRequestClose?: (input: { bindingId: string; revision?: number }) => void;
   onAttentionPause?: (input: { bindingId: string; revision?: number }) => void;
   onAttentionResume?: (input: { bindingId: string; revision?: number }) => void;
+  reassignChoices?: () => ReturnType<typeof workPanelAssignees>;
   onAttentionReassign?: (input: { bindingId: string; revision?: number; identity: string }) => void;
 }
 
@@ -242,7 +245,6 @@ function WorkGraphAttentionRow({
   const inputId = React.useId();
   const reassignButton = React.useRef<HTMLButtonElement>(null);
   const [reassignOpen, setReassignOpen] = React.useState(false);
-  const [reassignIdentity, setReassignIdentity] = React.useState("");
   const bindingId = binding.binding_id || "";
   const revision = binding.machine_state?.revision;
   const statusLabel = workGraphBindingStatusLabel(binding);
@@ -267,14 +269,8 @@ function WorkGraphAttentionRow({
   const reassignable = manageable && onAttentionReassign && canReassign;
   const closeReassign = () => {
     setReassignOpen(false);
-    setReassignIdentity("");
     reassignButton.current?.focus({ preventScroll: true });
-  };
-  const submitReassign = () => {
-    const identity = reassignIdentity.trim();
-    if (!identity || !onAttentionReassign) return;
-    onAttentionReassign({ ...bindingInput, identity });
-    closeReassign();
+    reassignButton.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const pausedUntil = isPaused ? binding.status?.until : undefined;
   return (
@@ -325,7 +321,7 @@ function WorkGraphAttentionRow({
                 ref={reassignButton}
                 title="Hand the goal to another agent"
                 aria-expanded={reassignOpen}
-                aria-controls={reassignOpen ? inputId : undefined}
+                aria-controls={reassignOpen ? `${inputId}-editor` : undefined}
                 onClick={() => reassignOpen ? closeReassign() : setReassignOpen(true)}
               >
                 Reassign
@@ -335,41 +331,98 @@ function WorkGraphAttentionRow({
         ) : null}
       </div>
       {reassignOpen && reassignable ? (
-        <div className="workgraph-binding__reassign">
-          <label className="cc-visually-hidden" htmlFor={inputId}>Agent identity to reassign to</label>
-          <input
-            id={inputId}
-            className="cc-input"
-            autoFocus
-            autoCapitalize="none"
-            spellCheck={false}
-            placeholder="Agent identity"
-            value={reassignIdentity}
-            onChange={(event) => setReassignIdentity(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-              if (event.key === "Enter") {
-                event.preventDefault();
-                if (!event.repeat) submitReassign();
-              } else if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                closeReassign();
-              }
-            }}
-            data-testid={`workgraph-panel-reassign-input:${bindingId}`}
-          />
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!reassignIdentity.trim()}
-            data-testid={`workgraph-panel-reassign-submit:${bindingId}`}
-            onClick={submitReassign}
-          >
-            Assign
-          </Button>
-        </div>
+        <ReassignAgent
+          id={inputId} bindingId={bindingId} revision={revision}
+          choices={handlers.reassignChoices} assign={onAttentionReassign}
+          onCancel={closeReassign}
+        />
       ) : null}
+    </div>
+  );
+}
+
+/** Keep the original revision through a background refresh. Choosing
+ * a suggestion edits the field, never the actual assignment. */
+function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }: {
+  id: string;
+  bindingId: string;
+  revision?: number;
+  choices?: WorkGraphBindingHandlers["reassignChoices"];
+  assign: NonNullable<WorkGraphBindingHandlers["onAttentionReassign"]>;
+  onCancel: () => void;
+}) {
+  const editor = React.useRef<HTMLDivElement>(null);
+  const [initialRevision] = React.useState(revision);
+  const [value, setValue] = React.useState({ text: "", picked: false });
+  React.useLayoutEffect(() => {
+    // The picker returns focus to Browse. Keep the selected ID and the
+    // confirmation controls in view even in a short drawer.
+    if (value.picked || !value.text) editor.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [value]);
+  const agents = React.useMemo(() => choices?.() ?? [], [choices]);
+  const identity = value.text.trim();
+  const agent = identity && agents.find(option => option.key === identity);
+  const problem = initialRevision !== revision
+    ? "This assignment changed. Close and reopen Reassign to review it."
+    : value.picked && !agent ? "This agent is no longer listed. Choose another agent." : null;
+  const submit = () => {
+    if (!identity || problem) return;
+    assign({ bindingId, revision: initialRevision, identity });
+    onCancel();
+  };
+  return (
+    <div ref={editor} id={`${id}-editor`} className="workgraph-binding__reassign"
+      onKeyDown={event => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229
+          || !event.currentTarget.contains(event.target as Node)) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onCancel();
+        }
+      }}
+    >
+      <div className="workgraph-binding__choose">
+        <label htmlFor={id}>New agent</label>
+        {agents.length > 0 && (
+          <SearchPicker
+            noun="agent" label="Find an agent on this team" caption="Browse" searchIcon
+            className="workgraph-binding__browse"
+            testId={`workgraph-panel-reassign-browse:${bindingId}`}
+            choices={() => agents}
+            value={identity}
+            onChange={key => setValue({ text: key, picked: true })}
+          />
+        )}
+      </div>
+      <input
+        id={id}
+        className="cc-input"
+        autoFocus
+        autoCapitalize="none"
+        autoComplete="off"
+        spellCheck={false}
+        placeholder="Enter agent ID"
+        aria-describedby={`${id}-status`}
+        value={value.text}
+        onChange={event => setValue({ text: event.target.value, picked: false })}
+        onKeyDown={event => {
+          if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!event.repeat) submit();
+        }}
+        data-testid={`workgraph-panel-reassign-input:${bindingId}`}
+      />
+      <div id={`${id}-status`} className="workgraph-binding__selection" role="status" data-error={problem ? "" : undefined}>
+        {problem || (agent ? agent.label : "")}
+      </div>
+      <div className="cc-btn-row">
+        <Button size="sm" variant="primary" disabled={!identity || !!problem}
+          data-testid={`workgraph-panel-reassign-submit:${bindingId}`} onClick={submit}>
+          Assign
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>
+      </div>
     </div>
   );
 }

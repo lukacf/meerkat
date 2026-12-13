@@ -69292,10 +69292,78 @@ function accessSaveNotice(failure2, edit) {
   }
 }
 
+// src/lib/agent-status.ts
+function distinctAgentGroup(role, group, section) {
+  const stem = (value) => value.trim().toLowerCase().replace(/s$/, "");
+  const key = stem(group);
+  return key && key !== stem(role) && (!section || key !== stem(section)) ? group : "";
+}
+var ACTIVE_RESPONSE_PHASES = /* @__PURE__ */ new Set(["waiting", "tool-executing", "generating"]);
+var RETIRED_STATES = /* @__PURE__ */ new Set(["retired", "retiring", "stopped", "completed"]);
+function agentStateWord(agent) {
+  return (agent.state || "").trim().toLowerCase();
+}
+function isAgentRetired(agent) {
+  return RETIRED_STATES.has(agentStateWord(agent));
+}
+function hasActiveResponsePhase(agent) {
+  return typeof agent.response_phase === "string" && ACTIVE_RESPONSE_PHASES.has(agent.response_phase);
+}
+function isAgentStuck(agent) {
+  return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
+}
+function isAgentWorking(agent, options = {}) {
+  if (isAgentRetired(agent) || isAgentStuck(agent)) return false;
+  if (hasActiveResponsePhase(agent)) return true;
+  if (agent.progress?.run_state === "run_open") return true;
+  return options.openRun === true && agent.response_phase === void 0 && agent.progress?.run_state !== "idle";
+}
+var HEALTH = {
+  healthy: { kind: "healthy", tone: "ok", word: "Healthy", problem: false },
+  working: { kind: "working", tone: "live", word: "Working", problem: false },
+  degraded: { kind: "degraded", tone: "warn", word: "Degraded", problem: true },
+  needs_repair: { kind: "needs_repair", tone: "warn", word: "Needs repair", problem: true },
+  stalled: { kind: "stalled", tone: "crit", word: "Stalled", problem: true },
+  broken: { kind: "broken", tone: "crit", word: "Broken", problem: true },
+  retiring: { kind: "retiring", tone: "neutral", word: "Retiring", problem: false },
+  retired: { kind: "retired", tone: "neutral", word: "Retired", problem: false },
+  unobserved: { kind: "unobserved", tone: "locked", word: "Not observed", problem: false }
+};
+function agentHealth(agent, options = {}) {
+  const state = agentStateWord(agent);
+  if (state === "retiring") return HEALTH.retiring;
+  if (isAgentRetired(agent)) return HEALTH.retired;
+  if (state === "broken") return HEALTH.broken;
+  if (agent.progress?.health === "wedged") return HEALTH.stalled;
+  if (state === "needs_repair") return HEALTH.needs_repair;
+  if (agent.progress?.health === "degraded" || agent.labels?.console_degraded === "true" || state.includes("degrade")) {
+    return HEALTH.degraded;
+  }
+  if (agent.progress?.health === "unknown") {
+    return isAgentWorking(agent, options) ? HEALTH.working : HEALTH.unobserved;
+  }
+  if (agent.unobserved) return HEALTH.unobserved;
+  return HEALTH.healthy;
+}
+
 // src/lib/work-panel-door.ts
 function workPanelReassignRefusal(identity, door, team) {
   if (door(identity).mobId === null) return null;
   return "The Work panel shows the work of ".concat(team, ". ").concat(identity, " is an agent of another team, and a work item is reassigned within its own team. Nothing was sent.");
+}
+function workPanelAssignees(agents, door) {
+  const seen = /* @__PURE__ */ new Set();
+  const options = [];
+  for (const agent of agents) {
+    const key = (agent.identity || agent.agent_id)?.trim();
+    if (!key || seen.has(key) || isAgentRetired(agent) || door(key).mobId !== null) continue;
+    seen.add(key);
+    const label2 = agentDisplayTitle(agent);
+    const detail = [agent.group || agent.role, key].filter(Boolean).join(" \xB7 ");
+    const search2 = [label2, key, agent.group, agent.role].join(" ").toLowerCase();
+    options.push({ key, label: label2, detail, search: search2 });
+  }
+  return options.sort((a2, b2) => compareDisplayNames(a2.label, b2.label) || compareDisplayNames(a2.key, b2.key));
 }
 
 // src/lib/single-flight.ts
@@ -72560,60 +72628,6 @@ function spawnChain(agent, parentOf) {
     current = parentOf(current.member_id);
   }
   return chain.reverse();
-}
-
-// src/lib/agent-status.ts
-function distinctAgentGroup(role, group, section) {
-  const stem = (value) => value.trim().toLowerCase().replace(/s$/, "");
-  const key = stem(group);
-  return key && key !== stem(role) && (!section || key !== stem(section)) ? group : "";
-}
-var ACTIVE_RESPONSE_PHASES = /* @__PURE__ */ new Set(["waiting", "tool-executing", "generating"]);
-var RETIRED_STATES = /* @__PURE__ */ new Set(["retired", "retiring", "stopped", "completed"]);
-function agentStateWord(agent) {
-  return (agent.state || "").trim().toLowerCase();
-}
-function isAgentRetired(agent) {
-  return RETIRED_STATES.has(agentStateWord(agent));
-}
-function hasActiveResponsePhase(agent) {
-  return typeof agent.response_phase === "string" && ACTIVE_RESPONSE_PHASES.has(agent.response_phase);
-}
-function isAgentStuck(agent) {
-  return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
-}
-function isAgentWorking(agent, options = {}) {
-  if (isAgentRetired(agent) || isAgentStuck(agent)) return false;
-  if (hasActiveResponsePhase(agent)) return true;
-  if (agent.progress?.run_state === "run_open") return true;
-  return options.openRun === true && agent.response_phase === void 0 && agent.progress?.run_state !== "idle";
-}
-var HEALTH = {
-  healthy: { kind: "healthy", tone: "ok", word: "Healthy", problem: false },
-  working: { kind: "working", tone: "live", word: "Working", problem: false },
-  degraded: { kind: "degraded", tone: "warn", word: "Degraded", problem: true },
-  needs_repair: { kind: "needs_repair", tone: "warn", word: "Needs repair", problem: true },
-  stalled: { kind: "stalled", tone: "crit", word: "Stalled", problem: true },
-  broken: { kind: "broken", tone: "crit", word: "Broken", problem: true },
-  retiring: { kind: "retiring", tone: "neutral", word: "Retiring", problem: false },
-  retired: { kind: "retired", tone: "neutral", word: "Retired", problem: false },
-  unobserved: { kind: "unobserved", tone: "locked", word: "Not observed", problem: false }
-};
-function agentHealth(agent, options = {}) {
-  const state = agentStateWord(agent);
-  if (state === "retiring") return HEALTH.retiring;
-  if (isAgentRetired(agent)) return HEALTH.retired;
-  if (state === "broken") return HEALTH.broken;
-  if (agent.progress?.health === "wedged") return HEALTH.stalled;
-  if (state === "needs_repair") return HEALTH.needs_repair;
-  if (agent.progress?.health === "degraded" || agent.labels?.console_degraded === "true" || state.includes("degrade")) {
-    return HEALTH.degraded;
-  }
-  if (agent.progress?.health === "unknown") {
-    return isAgentWorking(agent, options) ? HEALTH.working : HEALTH.unobserved;
-  }
-  if (agent.unobserved) return HEALTH.unobserved;
-  return HEALTH.healthy;
 }
 
 // src/lib/topology-relations.ts
@@ -100711,7 +100725,6 @@ function WorkGraphAttentionRow({
   const inputId = import_react115.default.useId();
   const reassignButton = import_react115.default.useRef(null);
   const [reassignOpen, setReassignOpen] = import_react115.default.useState(false);
-  const [reassignIdentity, setReassignIdentity] = import_react115.default.useState("");
   const bindingId = binding.binding_id || "";
   const revision = binding.machine_state?.revision;
   const statusLabel2 = workGraphBindingStatusLabel(binding);
@@ -100732,14 +100745,8 @@ function WorkGraphAttentionRow({
   const reassignable = manageable && onAttentionReassign && canReassign;
   const closeReassign = () => {
     setReassignOpen(false);
-    setReassignIdentity("");
     reassignButton.current?.focus({ preventScroll: true });
-  };
-  const submitReassign = () => {
-    const identity = reassignIdentity.trim();
-    if (!identity || !onAttentionReassign) return;
-    onAttentionReassign({ ...bindingInput, identity });
-    closeReassign();
+    reassignButton.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const pausedUntil = isPaused ? binding.status?.until : void 0;
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-binding", "data-testid": bindingId ? "workgraph-panel-binding:".concat(bindingId) : void 0, "data-state": state, children: [
@@ -100773,53 +100780,113 @@ function WorkGraphAttentionRow({
             ref: reassignButton,
             title: "Hand the goal to another agent",
             "aria-expanded": reassignOpen,
-            "aria-controls": reassignOpen ? inputId : void 0,
+            "aria-controls": reassignOpen ? "".concat(inputId, "-editor") : void 0,
             onClick: () => reassignOpen ? closeReassign() : setReassignOpen(true),
             children: "Reassign"
           }
         ) : null
       ] }) : null
     ] }),
-    reassignOpen && reassignable ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-binding__reassign", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("label", { className: "cc-visually-hidden", htmlFor: inputId, children: "Agent identity to reassign to" }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-        "input",
-        {
-          id: inputId,
-          className: "cc-input",
-          autoFocus: true,
-          autoCapitalize: "none",
-          spellCheck: false,
-          placeholder: "Agent identity",
-          value: reassignIdentity,
-          onChange: (event) => setReassignIdentity(event.target.value),
-          onKeyDown: (event) => {
-            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key === "Enter") {
-              event.preventDefault();
-              if (!event.repeat) submitReassign();
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopPropagation();
-              closeReassign();
-            }
-          },
-          "data-testid": "workgraph-panel-reassign-input:".concat(bindingId)
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-        Button,
-        {
-          size: "sm",
-          variant: "primary",
-          disabled: !reassignIdentity.trim(),
-          "data-testid": "workgraph-panel-reassign-submit:".concat(bindingId),
-          onClick: submitReassign,
-          children: "Assign"
-        }
-      )
-    ] }) : null
+    reassignOpen && reassignable ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+      ReassignAgent,
+      {
+        id: inputId,
+        bindingId,
+        revision,
+        choices: handlers2.reassignChoices,
+        assign: onAttentionReassign,
+        onCancel: closeReassign
+      }
+    ) : null
   ] });
+}
+function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
+  const editor = import_react115.default.useRef(null);
+  const [initialRevision] = import_react115.default.useState(revision);
+  const [value, setValue] = import_react115.default.useState({ text: "", picked: false });
+  import_react115.default.useLayoutEffect(() => {
+    if (value.picked || !value.text) editor.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [value]);
+  const agents = import_react115.default.useMemo(() => choices?.() ?? [], [choices]);
+  const identity = value.text.trim();
+  const agent = identity && agents.find((option) => option.key === identity);
+  const problem = initialRevision !== revision ? "This assignment changed. Close and reopen Reassign to review it." : value.picked && !agent ? "This agent is no longer listed. Choose another agent." : null;
+  const submit = () => {
+    if (!identity || problem) return;
+    assign({ bindingId, revision: initialRevision, identity });
+    onCancel();
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+    "div",
+    {
+      ref: editor,
+      id: "".concat(id, "-editor"),
+      className: "workgraph-binding__reassign",
+      onKeyDown: (event) => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229 || !event.currentTarget.contains(event.target)) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onCancel();
+        }
+      },
+      children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-binding__choose", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("label", { htmlFor: id, children: "New agent" }),
+          agents.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+            SearchPicker,
+            {
+              noun: "agent",
+              label: "Find an agent on this team",
+              caption: "Browse",
+              searchIcon: true,
+              className: "workgraph-binding__browse",
+              testId: "workgraph-panel-reassign-browse:".concat(bindingId),
+              choices: () => agents,
+              value: identity,
+              onChange: (key) => setValue({ text: key, picked: true })
+            }
+          )
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+          "input",
+          {
+            id,
+            className: "cc-input",
+            autoFocus: true,
+            autoCapitalize: "none",
+            autoComplete: "off",
+            spellCheck: false,
+            placeholder: "Enter agent ID",
+            "aria-describedby": "".concat(id, "-status"),
+            value: value.text,
+            onChange: (event) => setValue({ text: event.target.value, picked: false }),
+            onKeyDown: (event) => {
+              if (event.key !== "Enter" || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              if (!event.repeat) submit();
+            },
+            "data-testid": "workgraph-panel-reassign-input:".concat(bindingId)
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { id: "".concat(id, "-status"), className: "workgraph-binding__selection", role: "status", "data-error": problem ? "" : void 0, children: problem || (agent ? agent.label : "") }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+            Button,
+            {
+              size: "sm",
+              variant: "primary",
+              disabled: !identity || !!problem,
+              "data-testid": "workgraph-panel-reassign-submit:".concat(bindingId),
+              onClick: submit,
+              children: "Assign"
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, children: "Cancel" })
+        ] })
+      ]
+    }
+  );
 }
 function WorkGraphActivityList({
   events,
@@ -102181,7 +102248,8 @@ function WorkGraphPanel({
   onGoalRequestClose,
   onAttentionPause,
   onAttentionResume,
-  onAttentionReassign
+  onAttentionReassign,
+  reassignChoices
 }) {
   const directory = useAgentDirectory();
   const now3 = useNow();
@@ -102482,7 +102550,8 @@ function WorkGraphPanel({
     onGoalRequestClose,
     onAttentionPause,
     onAttentionResume,
-    onAttentionReassign
+    onAttentionReassign,
+    reassignChoices
   };
   const goalRevisionOf = (binding) => workGraphGoalRevisionOf(binding, data.items);
   const titleOf = (itemId2) => model.items.get(itemId2)?.title;
@@ -115153,7 +115222,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "76854f5d9031".trim() : "";
+  const named = true ? "9c3d2bba08d3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121986,6 +122055,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return void 0;
     }
   }, [mcpAppsHost, baseUrl, experience?.console_config?.mcp_apps_sandbox_url, experience?.runtime_id, sendScope, consoleReadOnly, callerForRequest, reportCallerFailure, memberDoorForRequest, memberHeldBackForRequest]);
+  const workGraphAssignees = import_react136.default.useCallback(
+    () => workPanelAssignees(agents, memberDoorForRequest),
+    [agents, memberDoorForRequest, mobDoorsKey]
+  );
   const canManageWorkGraph = experience?.workgraph?.can_manage === true && !consoleReadOnly;
   const runWorkGraphCommand = import_react136.default.useCallback(
     async (command, params, cardIdentity) => {
@@ -123077,7 +123150,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             onGoalRequestClose: workGraphPanelHandlers.onGoalRequestClose,
             onAttentionPause: workGraphPanelHandlers.onAttentionPause,
             onAttentionResume: workGraphPanelHandlers.onAttentionResume,
-            onAttentionReassign: workGraphPanelHandlers.onAttentionReassign
+            onAttentionReassign: workGraphPanelHandlers.onAttentionReassign,
+            reassignChoices: workGraphAssignees
           }
         )
       );

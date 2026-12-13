@@ -124,7 +124,7 @@ import {
   type TimelineDerivation,
 } from "./lib/adapters";
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
-import { workPanelReassignRefusal } from "./lib/work-panel-door";
+import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
 import { createSingleFlight } from "./lib/single-flight";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
 import {
@@ -7177,6 +7177,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // WORKGRAPH OPERATOR ACTIONS (inline card + panel)
   // =========================================================================
 
+  // Build the list only while an editor is open. The roster can stay
+  // the same across a change to which team serves a member.
+  const workGraphAssignees = React.useCallback(
+    () => workPanelAssignees(agents, memberDoorForRequest),
+    [agents, memberDoorForRequest, mobDoorsKey],
+  );
   const canManageWorkGraph =
     experience?.workgraph?.can_manage === true && !consoleReadOnly;
 
@@ -8586,6 +8592,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onAttentionPause={workGraphPanelHandlers.onAttentionPause}
           onAttentionResume={workGraphPanelHandlers.onAttentionResume}
           onAttentionReassign={workGraphPanelHandlers.onAttentionReassign}
+          reassignChoices={workGraphAssignees}
         />
       );
     }

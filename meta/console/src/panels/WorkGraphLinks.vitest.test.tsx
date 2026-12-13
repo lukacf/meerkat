@@ -6,9 +6,9 @@ import { buildWorkGraphModel } from "../lib/workgraph-layout";
 import { buildWorkGraphOverview } from "../lib/workgraph-overview";
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
 
-function graph(shape: "chain" | "hub", groups = false) {
+function graph(shape: "chain" | "hub", groups = false, alerts: Record<number, "blocked" | "failed"> = {}) {
   const items = Array.from({ length: 1_000 }, (_, i): WorkGraphWireItem => ({
-    id: String(i + 1), title: "Work " + (i + 1), status: "in_progress", revision: 1,
+    id: String(i + 1), title: "Work " + (i + 1), status: alerts[i + 1] ?? "in_progress", revision: 1,
     created_at: new Date(i * 60000).toISOString(),
   }));
   const edges = items.slice(1).map((item, i): WorkGraphWireEdge => ({
@@ -118,6 +118,39 @@ describe("tracing linked work", () => {
     view.rerender(ui(links.slice(0, 7)));
     expect(center()).toBe("Work 2");
     expect(neighbors()).toEqual(["1", "3"]);
+  });
+
+  it("jumps between adjacent blocked steps, wraps and returns to the previous selection", () => {
+    const { view, center } = graph("chain", false, { 8: "blocked", 9: "blocked", 37: "failed", 998: "blocked" });
+    const slider = view.getByRole("slider");
+    const blocked = view.getByRole("button", { name: /Next blocked step, 3 blocked, step 8 of 1000/ });
+    fireEvent.click(blocked);
+    expect(center()).toBe("Work 8");
+    fireEvent.click(blocked);
+    expect(center()).toBe("Work 9");
+    fireEvent.click(blocked);
+    expect(center()).toBe("Work 998");
+    fireEvent.click(blocked);
+    expect(center()).toBe("Work 8");
+    const failed = view.getByRole("button", { name: /Next failed step, 1 failed, step 37/ });
+    fireEvent.click(failed);
+    expect(slider.getAttribute("aria-valuetext")).toBe("Step 37 of 1000 · Work 37 · Failed");
+    expect(failed.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(view.getByTestId("workgraph-trace-back"));
+    expect(center()).toBe("Work 8");
+    fireEvent.change(slider, { target: { value: "999" } });
+    expect(blocked.getAttribute("aria-label")).toContain("step 8 of 1000");
+  });
+
+  it("draws one bounded set of marks for even a fully blocked chain", () => {
+    const { view, center } = graph("chain", false, Object.fromEntries(
+      Array.from({ length: 1_000 }, (_, i) => [i + 1, "blocked" as const]),
+    ));
+    const marks = view.container.querySelectorAll(".work-links__rail path");
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.getAttribute("d")!.match(/M/g)!.length).toBeLessThanOrEqual(257);
+    fireEvent.click(view.getByRole("button", { name: /Next blocked step, 1,000 blocked/ }));
+    expect(center()).toBe("Work 3");
   });
 
   it("loads three neighbors at a time for a large fan and jumps without hundreds of options", () => {

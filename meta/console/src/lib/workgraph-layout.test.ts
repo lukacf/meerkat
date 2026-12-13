@@ -540,6 +540,11 @@ test("the blocked figure names the one blocker the blocked items wait on", () =>
   assert.equal(workGraphBlockedFoot(two), "waiting on 2 items");
   const marked = buildWorkGraphModel({ items: [item("a", at(0), { status: "blocked" })], edges: [], now: NOW });
   assert.equal(workGraphBlockedFoot(marked), "marked blocked");
+  const waiting = buildWorkGraphModel({
+    items: [item("x", at(0)), item("y", at(1))], edges: [blocks("x", "y")], now: NOW,
+  });
+  assert.deepEqual(waiting.items.get("y")?.unresolvedBlockerIds, ["x"]);
+  assert.equal(workGraphBlockedFoot(waiting), "none marked blocked");
 });
 
 test("counts: statuses, ready and the distinct owners of work in progress", () => {

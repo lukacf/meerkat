@@ -3,7 +3,6 @@ import { AgentAvatar, Button, IconButton, KitGlyph, SegmentedControl, SelectFiel
 import { PageControls, RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
-import { useMeasuredWidth } from "../lib/use-element-width";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
 import { workGraphEdgeWord } from "../lib/workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
@@ -319,6 +318,35 @@ function LinkList({ model, links, card, critical, highlightCriticalPath, page, s
   );
 }
 
+// Observe the viewport, not each new set of neighbor cards. In a short
+// split the pane itself scrolls and the map can grow to its content.
+function useTraceShape() {
+  const [section, attach] = React.useState<HTMLElement | null>(null);
+  const [shape, setShape] = React.useState<"wide" | "short" | "stacked">("wide");
+  const [shortHeight, setShortHeight] = React.useState(0);
+  React.useLayoutEffect(() => {
+    const canvas = section?.closest<HTMLElement>(".workgraph-graph__main");
+    if (!canvas) return;
+    const pane = canvas.closest<HTMLElement>(".pane__body");
+    const resize = () => {
+      const width = canvas.clientWidth;
+      const height = Math.min(canvas.clientHeight, pane?.clientHeight ?? Infinity);
+      if (!width || !height) return;
+      setShape(width < 652 ? "stacked" : height < 390 ? "short" : "wide");
+      // Keep the focused step visible after the new layout commits,
+      // including when a short pane shrinks within the same breakpoint.
+      setShortHeight(height <= 340 ? height : 0);
+    };
+    resize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(resize);
+    observer.observe(canvas);
+    if (pane) observer.observe(pane);
+    return () => observer.disconnect();
+  }, [section]);
+  return [attach, shape, shortHeight] as const;
+}
+
 /** Connect a bounded set of adjacent cards. Coordinates are fractions of
  * equal-height rows, so resizing the pane needs no DOM measurements. */
 function Branches({ model, links, card, critical, highlightCriticalPath, side, onTrace, size, offsets, anchor }: LinksProps & {
@@ -364,8 +392,9 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
           );
         })}
       </div>
-      {range.total > 1 ? (
+      {size === 1 || range.total > 1 ? (
         <div className="work-links__pages">
+          <span>{before ? "Incoming" : "Outgoing"}</span>
           <LinkPages range={range} label={label} onChange={index => {
             offsets.current.set(key, index * size);
             setOffset(index * size);
@@ -376,26 +405,78 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
   );
 }
 
-function PathPosition({ model, route, id, choose }: {
+// A single path per status keeps the slider cheap even when entire
+// stretches of a dependency chain are blocked. Coalesce nearby marks
+// only in the drawing. Every flagged step remains directly reachable.
+function pathAlerts(model: WorkGraphModel, route: readonly string[]) {
+  const flagged = { blocked: [] as number[], failed: [] as number[] };
+  for (const [step, id] of route.entries()) {
+    const status = model.items.get(id)?.status;
+    if (status === "blocked" || status === "failed") flagged[status].push(step);
+  }
+  return (["blocked", "failed"] as const).flatMap(status => {
+    const steps = flagged[status];
+    if (!steps.length) return [];
+    const marks = new Set(steps.map(step => Math.round(step * 256 / (route.length - 1))));
+    const d = Array.from(marks, x => `M${x} 3v10`).join("");
+    return [{ status, steps, d }];
+  });
+}
+
+function PathPosition({ model, route, id, choose, jump }: {
   model: WorkGraphModel;
   route: readonly string[];
   id: string;
   choose: (id: string) => void;
+  jump: (id: string) => void;
 }) {
+  const alerts = React.useMemo(() => pathAlerts(model, route), [model, route]);
   const step = route.indexOf(id);
   if (!route.length) return null;
   if (step === -1) return (
-    <Button size="sm" variant="ghost" onClick={() => choose(route[0]!)}>
+    <Button size="sm" variant="ghost" onClick={() => jump(route[0]!)}>
       Show critical path · {plural(route.length, "step")}
     </Button>
   );
+  const item = model.items.get(id)!;
   return (
     <div className="work-links__path">
-      <span>Critical path</span>
-      <input type="range" min={1} max={route.length} value={step + 1}
-        aria-label="Critical path step"
-        aria-valuetext={`Step ${step + 1} of ${route.length} · ${model.items.get(id)?.title}`}
-        onChange={event => choose(route[event.target.valueAsNumber - 1]!)} />
+      <span className="work-links__caption">
+        Critical path
+        {alerts.map(({ status, steps }) => {
+          const next = steps.find(value => value > step) ?? steps[0]!;
+          const selected = next === step;
+          const destination = route[next]!;
+          const count = `${steps.length.toLocaleString("en-US")} ${status}`;
+          return (
+            <button type="button" className="work-links__alert" data-state={status} key={status}
+              aria-label={`Next ${status} step, ${count}, step ${next + 1} of ${route.length}`}
+              title={`Step ${next + 1} · ${model.items.get(destination)?.title}`}
+              aria-disabled={selected || undefined}
+              onClick={() => { if (!selected) jump(destination); }}>
+              <span className="work-map__mark" />{count}
+              <KitGlyph name={selected ? "check" : "arrow-right"} />
+            </button>
+          );
+        })}
+      </span>
+      <span className="work-links__slider">
+        <span className="work-links__rail" aria-hidden="true">
+          <span style={{ width: `${step * 100 / (route.length - 1)}%` }} />
+          {alerts.length > 0 && (
+            <svg viewBox="0 0 256 16" preserveAspectRatio="none">
+              {alerts.map(({ status, d }) => (
+                <path key={status} data-state={status} d={d} stroke="var(--_wg-status)" strokeWidth="3"
+                  strokeLinecap="round" vectorEffect="non-scaling-stroke" />
+              ))}
+            </svg>
+          )}
+        </span>
+        <input type="range" min={1} max={route.length} value={step + 1}
+          aria-label="Critical path step"
+          aria-valuetext={`Step ${step + 1} of ${route.length} · ${item.title} · ${workStateLabel(workState(item))}`}
+          onChange={event => choose(route[event.target.valueAsNumber - 1]!)} />
+      </span>
       <span className="work-links__jump">
         Step <JumpNumber value={step + 1} max={route.length} label="Jump to step" onChange={value => choose(route[value - 1]!)} />
         of {route.length}
@@ -418,20 +499,24 @@ export function WorkGraphLinks(props: LinksProps) {
   // Remember the first neighbor, not just its page. A drawer can change
   // the number of cards that fit on each side while traversing the graph.
   const offsets = React.useRef(new Map<string, number>());
-  const [measure, width] = useMeasuredWidth<HTMLElement>();
-  const branchSize = width && width < 600 ? 1 : BRANCH_SIZE;
+  const [measure, shape, shortHeight] = useTraceShape();
+  const branchSize = shape === "wide" ? BRANCH_SIZE : 1;
   const primary = React.useRef<HTMLDivElement>(null);
+  const controls = React.useRef<HTMLDivElement>(null);
   const moveFocus = React.useRef(false);
   const current = index.neighbors.get(cursor ?? initialId ?? "") ?? index.start;
   const trace = Boolean(initialId) || links.length > 3;
   const showImpact = trace && mode === "impact" && index.hasImpact;
   const showTrace = trace && !showImpact && mode !== "list" && (mode === "trace" || !!initialId || index.hasBranches);
   React.useLayoutEffect(() => {
-    if (!moveFocus.current) return;
-    moveFocus.current = false;
-    primary.current?.querySelector<HTMLButtonElement>(".work-map__item")?.focus({ preventScroll: true });
+    if (moveFocus.current) {
+      moveFocus.current = false;
+      primary.current?.querySelector<HTMLButtonElement>(".work-map__item")?.focus({ preventScroll: true });
+    } else if (!shortHeight || !controls.current?.contains(document.activeElement)) {
+      return;
+    }
     primary.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [current?.id, showTrace]);
+  }, [current?.id, showTrace, shape, shortHeight]);
   React.useLayoutEffect(() => {
     const id = props.reveal?.id;
     if (id && index.neighbors.has(id)) {
@@ -453,6 +538,10 @@ export function WorkGraphLinks(props: LinksProps) {
   const hasBefore = current.before.length > 0;
   const hasAfter = current.after.length > 0;
   const active = model.items.get(current.id)!;
+  const incoming = showTrace && hasBefore ? (
+    <Branches {...props} key={"before:" + current.id} side="before"
+      links={current.before} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} />
+  ) : null;
   return (
     <section data-section="links" ref={measure}>
       <div className="work-map__head" data-link-modes={trace || undefined}>
@@ -483,7 +572,7 @@ export function WorkGraphLinks(props: LinksProps) {
           trace={id => choose(id, true)} restore={restoreImpact} />
       ) : showTrace ? (
         <>
-          <div className="work-links__navigation">
+          <div className="work-links__navigation" ref={controls}>
             {last >= 0 ? (
               <Button size="sm" variant="ghost" onClick={() => {
                 const previous = trail[last]!;
@@ -501,7 +590,7 @@ export function WorkGraphLinks(props: LinksProps) {
               </Button>
             ) : null}
             {highlightCriticalPath && index.route.length ? (
-              <PathPosition model={model} route={index.route} id={current.id} choose={setCursor} />
+              <PathPosition model={model} route={index.route} id={current.id} choose={setCursor} jump={choose} />
             ) : (
               <span className="work-links__hint">
                 {plural(current.before.length + current.after.length, "link")} on this item
@@ -510,11 +599,11 @@ export function WorkGraphLinks(props: LinksProps) {
             )}
           </div>
           <div className="work-links" data-before={hasBefore || undefined} data-after={hasAfter || undefined}>
-            {hasBefore ? <Branches {...props} key={"before:" + current.id} side="before"
-              links={current.before} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} /> : null}
+            {shape !== "stacked" && incoming}
             <div className="work-links__center" ref={primary} data-testid="workgraph-trace-center">
               {card(active)}
             </div>
+            {shape === "stacked" && incoming}
             {hasAfter ? <Branches {...props} key={"after:" + current.id} side="after"
               links={current.after} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} /> : null}
           </div>

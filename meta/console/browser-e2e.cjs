@@ -1967,6 +1967,7 @@ async function runLargeWorkGraphProof() {
   }, { hasTouch: true });
 
   // One long chain, a fan out to all the later tasks, and lateral links.
+  items[517].status = "blocked";
   const dense = items.slice(1).flatMap((target, i) => [
     { kind: "blocks", from_id: items[i].id, to_id: target.id },
     ...(i ? [{ kind: "blocks", from_id: items[0].id, to_id: target.id }] : []),
@@ -2069,6 +2070,25 @@ async function runLargeWorkGraphProof() {
     await jump.fill("312");
     await jump.press("Enter");
     assert.equal(await active(), "task-312");
+    const blockedStep = map.getByRole("button", { name: /^Next blocked step/ });
+    await blockedStep.press("Enter");
+    assert.equal(await active(), "task-518");
+    // All four edges of the active card and the focused controls must
+    // survive the change to stacked links in a short phone pane.
+    await page.setViewportSize({ width: 280, height: 510 });
+    await page.waitForFunction(() => {
+      const current = document.querySelector(".work-links__center");
+      const control = document.activeElement;
+      return control.matches(".work-links__alert") && [current, control].every(el => {
+        const b = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(b.left + 5, b.top + 5))
+          && el.contains(document.elementFromPoint(b.right - 5, b.bottom - 5));
+      });
+    });
+    assert.ok(await map.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await map.getByTestId("workgraph-trace-back").tap();
+    assert.equal(await active(), "task-312");
+    await page.setViewportSize({ width: 1620, height: 940 });
     const follow = map.locator('[data-neighbor-id="task-313"] .cc-btn');
     await follow.press("Enter");
     assert.equal(await active(), "task-313");

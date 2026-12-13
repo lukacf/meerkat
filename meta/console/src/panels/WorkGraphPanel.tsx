@@ -2028,7 +2028,7 @@ export function WorkGraphPanel({
             label="Longest chain"
             value={chainLength}
             unit={chainLength === 1 ? "step" : "steps"}
-            foot={chainLength < 2 ? (chainLength ? "no linked steps" : "no steps left") : (
+            foot={chainLength < 2 ? (chainLength ? "no dependency chain" : "no steps left") : (
               <Button
                 size="sm"
                 variant="ghost"

@@ -822,7 +822,7 @@ export function workGraphBlockedFoot(model: WorkGraphModel): string {
     if (entry.status !== "blocked") continue;
     for (const blocker of entry.unresolvedBlockerIds) blockers.add(blocker);
   }
-  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "nothing waiting";
+  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "none marked blocked";
   if (blockers.size === 1) {
     const [only] = blockers;
     return `waiting on ${model.items.get(only)?.title ?? "an item outside this view"}`;

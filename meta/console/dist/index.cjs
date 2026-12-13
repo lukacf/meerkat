@@ -63010,7 +63010,7 @@ function workGraphBlockedFoot(model) {
     if (entry.status !== "blocked") continue;
     for (const blocker of entry.unresolvedBlockerIds) blockers.add(blocker);
   }
-  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "nothing waiting";
+  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "none marked blocked";
   if (blockers.size === 1) {
     const [only] = blockers;
     return "waiting on ".concat(model.items.get(only)?.title ?? "an item outside this view");
@@ -98935,6 +98935,30 @@ function LinkList({ model, links, card, critical, highlightCriticalPath, page, s
     ] }, link3.id))
   ] });
 }
+function useTraceShape() {
+  const [section, attach] = import_react111.default.useState(null);
+  const [shape, setShape] = import_react111.default.useState("wide");
+  const [shortHeight, setShortHeight] = import_react111.default.useState(0);
+  import_react111.default.useLayoutEffect(() => {
+    const canvas = section?.closest(".workgraph-graph__main");
+    if (!canvas) return;
+    const pane = canvas.closest(".pane__body");
+    const resize2 = () => {
+      const width = canvas.clientWidth;
+      const height = Math.min(canvas.clientHeight, pane?.clientHeight ?? Infinity);
+      if (!width || !height) return;
+      setShape(width < 652 ? "stacked" : height < 390 ? "short" : "wide");
+      setShortHeight(height <= 340 ? height : 0);
+    };
+    resize2();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(resize2);
+    observer.observe(canvas);
+    if (pane) observer.observe(pane);
+    return () => observer.disconnect();
+  }, [section]);
+  return [attach, shape, shortHeight];
+}
 function Branches({ model, links, card, critical, highlightCriticalPath, side, onTrace, size, offsets, anchor }) {
   const key = side + ":" + anchor;
   const [offset, setOffset] = import_react111.default.useState(() => offsets.current.get(key) ?? 0);
@@ -98991,33 +99015,97 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
         link3.id
       );
     }) }),
-    range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "work-links__pages", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(LinkPages, { range, label: label2, onChange: (index3) => {
-      offsets.current.set(key, index3 * size);
-      setOffset(index3 * size);
-    } }) }) : null
+    size === 1 || range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__pages", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: before ? "Incoming" : "Outgoing" }),
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(LinkPages, { range, label: label2, onChange: (index3) => {
+        offsets.current.set(key, index3 * size);
+        setOffset(index3 * size);
+      } })
+    ] }) : null
   ] });
 }
-function PathPosition({ model, route, id, choose }) {
+function pathAlerts(model, route) {
+  const flagged = { blocked: [], failed: [] };
+  for (const [step, id] of route.entries()) {
+    const status = model.items.get(id)?.status;
+    if (status === "blocked" || status === "failed") flagged[status].push(step);
+  }
+  return ["blocked", "failed"].flatMap((status) => {
+    const steps = flagged[status];
+    if (!steps.length) return [];
+    const marks = new Set(steps.map((step) => Math.round(step * 256 / (route.length - 1))));
+    const d2 = Array.from(marks, (x3) => "M".concat(x3, " 3v10")).join("");
+    return [{ status, steps, d: d2 }];
+  });
+}
+function PathPosition({ model, route, id, choose, jump }) {
+  const alerts = import_react111.default.useMemo(() => pathAlerts(model, route), [model, route]);
   const step = route.indexOf(id);
   if (!route.length) return null;
-  if (step === -1) return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => choose(route[0]), children: [
+  if (step === -1) return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => jump(route[0]), children: [
     "Show critical path \xB7 ",
     plural(route.length, "step")
   ] });
+  const item = model.items.get(id);
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__path", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: "Critical path" }),
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
-      "input",
-      {
-        type: "range",
-        min: 1,
-        max: route.length,
-        value: step + 1,
-        "aria-label": "Critical path step",
-        "aria-valuetext": "Step ".concat(step + 1, " of ").concat(route.length, " \xB7 ").concat(model.items.get(id)?.title),
-        onChange: (event) => choose(route[event.target.valueAsNumber - 1])
-      }
-    ),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__caption", children: [
+      "Critical path",
+      alerts.map(({ status, steps }) => {
+        const next = steps.find((value) => value > step) ?? steps[0];
+        const selected = next === step;
+        const destination = route[next];
+        const count3 = "".concat(steps.length.toLocaleString("en-US"), " ").concat(status);
+        return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "work-links__alert",
+            "data-state": status,
+            "aria-label": "Next ".concat(status, " step, ").concat(count3, ", step ").concat(next + 1, " of ").concat(route.length),
+            title: "Step ".concat(next + 1, " \xB7 ").concat(model.items.get(destination)?.title),
+            "aria-disabled": selected || void 0,
+            onClick: () => {
+              if (!selected) jump(destination);
+            },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "work-map__mark" }),
+              count3,
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: selected ? "check" : "arrow-right" })
+            ]
+          },
+          status
+        );
+      })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__slider", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__rail", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { style: { width: "".concat(step * 100 / (route.length - 1), "%") } }),
+        alerts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("svg", { viewBox: "0 0 256 16", preserveAspectRatio: "none", children: alerts.map(({ status, d: d2 }) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+          "path",
+          {
+            "data-state": status,
+            d: d2,
+            stroke: "var(--_wg-status)",
+            strokeWidth: "3",
+            strokeLinecap: "round",
+            vectorEffect: "non-scaling-stroke"
+          },
+          status
+        )) })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
+        "input",
+        {
+          type: "range",
+          min: 1,
+          max: route.length,
+          value: step + 1,
+          "aria-label": "Critical path step",
+          "aria-valuetext": "Step ".concat(step + 1, " of ").concat(route.length, " \xB7 ").concat(item.title, " \xB7 ").concat(workStateLabel(workState(item))),
+          onChange: (event) => choose(route[event.target.valueAsNumber - 1])
+        }
+      )
+    ] }),
     /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__jump", children: [
       "Step ",
       /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(JumpNumber, { value: step + 1, max: route.length, label: "Jump to step", onChange: (value) => choose(route[value - 1]) }),
@@ -99038,20 +99126,24 @@ function WorkGraphLinks(props) {
   const [trail2, setTrail] = import_react111.default.useState([]);
   const [cursor, setCursor] = import_react111.default.useState(null);
   const offsets = import_react111.default.useRef(/* @__PURE__ */ new Map());
-  const [measure, width] = useMeasuredWidth2();
-  const branchSize = width && width < 600 ? 1 : BRANCH_SIZE;
+  const [measure, shape, shortHeight] = useTraceShape();
+  const branchSize = shape === "wide" ? BRANCH_SIZE : 1;
   const primary = import_react111.default.useRef(null);
+  const controls = import_react111.default.useRef(null);
   const moveFocus = import_react111.default.useRef(false);
   const current = index3.neighbors.get(cursor ?? initialId ?? "") ?? index3.start;
   const trace = Boolean(initialId) || links.length > 3;
   const showImpact = trace && mode === "impact" && index3.hasImpact;
   const showTrace = trace && !showImpact && mode !== "list" && (mode === "trace" || !!initialId || index3.hasBranches);
   import_react111.default.useLayoutEffect(() => {
-    if (!moveFocus.current) return;
-    moveFocus.current = false;
-    primary.current?.querySelector(".work-map__item")?.focus({ preventScroll: true });
+    if (moveFocus.current) {
+      moveFocus.current = false;
+      primary.current?.querySelector(".work-map__item")?.focus({ preventScroll: true });
+    } else if (!shortHeight || !controls.current?.contains(document.activeElement)) {
+      return;
+    }
     primary.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [current?.id, showTrace]);
+  }, [current?.id, showTrace, shape, shortHeight]);
   import_react111.default.useLayoutEffect(() => {
     const id = props.reveal?.id;
     if (id && index3.neighbors.has(id)) {
@@ -99073,6 +99165,19 @@ function WorkGraphLinks(props) {
   const hasBefore = current.before.length > 0;
   const hasAfter = current.after.length > 0;
   const active = model.items.get(current.id);
+  const incoming = showTrace && hasBefore ? /* @__PURE__ */ (0, import_react112.createElement)(
+    Branches,
+    {
+      ...props,
+      key: "before:" + current.id,
+      side: "before",
+      links: current.before,
+      anchor: current.id,
+      offsets,
+      size: branchSize,
+      onTrace: (id) => choose(id, true)
+    }
+  ) : null;
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { "data-section": "links", ref: measure, children: [
     /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-map__head", "data-link-modes": trace || void 0, children: [
       /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("h4", { children: [
@@ -99131,7 +99236,7 @@ function WorkGraphLinks(props) {
         restore: restoreImpact
       }
     ) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__navigation", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__navigation", ref: controls, children: [
         last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
           const previous3 = trail2[last];
           if (previous3.fromImpact && index3.hasImpact) {
@@ -99147,7 +99252,7 @@ function WorkGraphLinks(props) {
           /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "arrow-right" }),
           " Back"
         ] }) : null,
-        highlightCriticalPath && index3.route.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PathPosition, { model, route: index3.route, id: current.id, choose: setCursor }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__hint", children: [
+        highlightCriticalPath && index3.route.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PathPosition, { model, route: index3.route, id: current.id, choose: setCursor, jump: choose }) : /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "work-links__hint", children: [
           plural(current.before.length + current.after.length, "link"),
           " on this item",
           " \xB7 ",
@@ -99156,20 +99261,9 @@ function WorkGraphLinks(props) {
         ] })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links", "data-before": hasBefore || void 0, "data-after": hasAfter || void 0, children: [
-        hasBefore ? /* @__PURE__ */ (0, import_react112.createElement)(
-          Branches,
-          {
-            ...props,
-            key: "before:" + current.id,
-            side: "before",
-            links: current.before,
-            anchor: current.id,
-            offsets,
-            size: branchSize,
-            onTrace: (id) => choose(id, true)
-          }
-        ) : null,
+        shape !== "stacked" && incoming,
         /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "work-links__center", ref: primary, "data-testid": "workgraph-trace-center", children: card(active) }),
+        shape === "stacked" && incoming,
         hasAfter ? /* @__PURE__ */ (0, import_react112.createElement)(
           Branches,
           {
@@ -101971,7 +102065,7 @@ function WorkGraphPanel({
           label: "Longest chain",
           value: chainLength,
           unit: chainLength === 1 ? "step" : "steps",
-          foot: chainLength < 2 ? chainLength ? "no linked steps" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+          foot: chainLength < 2 ? chainLength ? "no dependency chain" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
             Button,
             {
               size: "sm",
@@ -113936,7 +114030,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "24845efe6101".trim() : "";
+  const named = true ? "bf25e76871da".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

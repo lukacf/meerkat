@@ -66,6 +66,7 @@ import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-r
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { ChatHeader, runningToolOf } from "./chat-header";
+import { transcriptMatchRanges, transcriptSearchText } from "../lib/transcript-find";
 import { EarlierHistoryDialog, type EarlierHistory } from "./EarlierHistoryDialog";
 
 const NO_TURN_IDS: ReadonlySet<string> = new Set();
@@ -522,9 +523,9 @@ export function transcriptFindMatches(messages: readonly Msg[], query: string): 
   for (const message of messages) {
     let text = searchText.get(message);
     if (text === undefined) {
-      text = (message.kind === "event" || message.kind === "origin"
+      text = transcriptSearchText(message.kind === "event" || message.kind === "origin"
         ? `${message.source?.sentence ?? ""} ${msgCopyText(message)}`
-        : msgCopyText(message)).toLocaleLowerCase();
+        : msgCopyText(message));
       searchText.set(message, text);
     }
     if (text.includes(needle)) rows.push(message.scrollRowId ?? message.id);
@@ -542,21 +543,7 @@ function highlightRow(body: HTMLElement, rowId: string, query: string, onJump: F
   const row = [...body.querySelectorAll<HTMLElement>("[data-conversation-row-id]")]
     .find((candidate) => candidate.dataset.conversationRowId === rowId);
   if (!row || row.closest("[hidden]")) return null;
-  const needle = query.trim().toLocaleLowerCase();
-  const ranges: Range[] = [];
-  const walker = body.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const source = node.textContent ?? "";
-    const text = source.toLocaleLowerCase();
-    for (let at = text.indexOf(needle); needle && at >= 0; at = text.indexOf(needle, at + needle.length)) {
-      // Locale casing can change the number of UTF-16 code units.
-      if (at + needle.length > source.length) continue;
-      const range = body.ownerDocument.createRange();
-      range.setStart(node, at);
-      range.setEnd(node, at + needle.length);
-      ranges.push(range);
-    }
-  }
+  const ranges = transcriptMatchRanges(row, query);
 
   // The controller reveals the message. Centre its first occurrence if
   // needed, without scrolling a parent pane or the host document.

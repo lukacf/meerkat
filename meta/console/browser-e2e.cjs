@@ -2628,6 +2628,7 @@ async function runComposerInteractionProof() {
       identity, interaction_id: `turn-${n}`, timestamp_ms: Date.now() - (3 - n) * 1000,
       payload: { text: n === 1 ? "Delivery 1 confirmed" : [
         "Delivery 2 confirmed",
+        "See **tracking** in `order history` and [delivery notes](https://example.test/guide).",
         ...Array.from({ length: 10 }, (_, index) => "Order " + index + " was accepted."),
         [
           "| Team | Location | State | Notes | Receipt |",
@@ -2658,6 +2659,12 @@ async function runComposerInteractionProof() {
     const first = await count.textContent();
     await find.press("Enter");
     assert.notEqual(await count.textContent(), first);
+    const phrase = "tracking in order history and delivery notes";
+    await find.fill(phrase);
+    await page.waitForFunction(text => {
+      const match = CSS.highlights.get("transcript-find")?.values().next().value;
+      return match?.toString() === text && match.startContainer !== match.endContainer;
+    }, phrase, { timeout: 5000 });
     await find.fill("NorthernLights");
     await count.filter({ hasText: /1 of 1/ }).waitFor();
     // The first line of the matching message is well above the hit.

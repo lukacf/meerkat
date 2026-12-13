@@ -109725,6 +109725,69 @@ var ChatHeader = import_react124.default.memo(function ChatHeader2({
   ] });
 });
 
+// src/lib/transcript-find.ts
+function transcriptSearchText(value) {
+  const raw = value.toLocaleLowerCase();
+  if (!/[`*_~[\n\t]/.test(raw)) return raw;
+  const display = raw.replace(/\[([^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, "$1").replace(/`+|\*{1,3}|~~|(?<![\p{L}\p{N}_])_{1,2}|_{1,2}(?![\p{L}\p{N}_])/gu, "").replace(/[\n\t]/g, " ");
+  return display === raw ? raw : raw + "\0" + display;
+}
+var MAX_RANGES = 128;
+var BLOCK = "p,li,td,th,pre,h1,h2,h3,h4,h5,h6,div,blockquote,summary";
+function offsetsFor(text18) {
+  const offsets = [];
+  let start2 = 0;
+  for (const point4 of text18) {
+    const lower = point4.toLocaleLowerCase();
+    for (let i2 = 0; i2 < lower.length; i2++) offsets.push(start2);
+    start2 += point4.length;
+  }
+  return offsets;
+}
+function transcriptMatchRanges(row, query) {
+  const needle = query.trim().toLocaleLowerCase();
+  if (!needle) return [];
+  const doc = row.ownerDocument;
+  const walker = doc.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  const ranges = [];
+  let block = null;
+  let source = "";
+  const parts = [];
+  function collect() {
+    const text18 = source.toLocaleLowerCase().replace(/[\n\t]/g, " ");
+    const offsets = text18.length === source.length ? null : offsetsFor(source);
+    let part2 = 0;
+    for (let at = text18.indexOf(needle); at >= 0 && ranges.length < MAX_RANGES; at = text18.indexOf(needle, at + needle.length)) {
+      const start2 = offsets?.[at] ?? at;
+      const lastUnit = offsets?.[at + needle.length - 1];
+      const end = lastUnit === void 0 ? at + needle.length : lastUnit + (source.codePointAt(lastUnit) > 65535 ? 2 : 1);
+      if (end > source.length) break;
+      while (part2 + 1 < parts.length && parts[part2 + 1].start <= start2) part2++;
+      const first = parts[part2];
+      while (part2 + 1 < parts.length && parts[part2 + 1].start < end) part2++;
+      const last = parts[part2];
+      const range = doc.createRange();
+      range.setStart(first.node, start2 - first.start);
+      range.setEnd(last.node, end - last.start);
+      ranges.push(range);
+    }
+    source = "";
+    parts.length = 0;
+  }
+  for (let node2 = walker.nextNode(); node2; node2 = walker.nextNode()) {
+    const parent = node2.parentElement;
+    if (!node2.nodeValue || !parent || parent.closest('[hidden], [aria-hidden="true"]')) continue;
+    const next = parent.closest(BLOCK);
+    if (block !== next && parts.length) collect();
+    if (ranges.length >= MAX_RANGES) break;
+    block = next;
+    parts.push({ node: node2, start: source.length });
+    source += node2.nodeValue;
+  }
+  if (parts.length) collect();
+  return ranges;
+}
+
 // src/panels/EarlierHistoryDialog.tsx
 var import_react125 = __toESM(require("react"));
 var import_jsx_runtime146 = require("react/jsx-runtime");
@@ -110012,7 +110075,7 @@ function transcriptFindMatches(messages, query) {
   for (const message of messages) {
     let text18 = searchText.get(message);
     if (text18 === void 0) {
-      text18 = (message.kind === "event" || message.kind === "origin" ? "".concat(message.source?.sentence ?? "", " ").concat(msgCopyText(message)) : msgCopyText(message)).toLocaleLowerCase();
+      text18 = transcriptSearchText(message.kind === "event" || message.kind === "origin" ? "".concat(message.source?.sentence ?? "", " ").concat(msgCopyText(message)) : msgCopyText(message));
       searchText.set(message, text18);
     }
     if (text18.includes(needle)) rows2.push(message.scrollRowId ?? message.id);
@@ -110023,20 +110086,7 @@ var FIND_HIGHLIGHT = "transcript-find";
 function highlightRow(body, rowId, query, onJump) {
   const row = [...body.querySelectorAll("[data-conversation-row-id]")].find((candidate) => candidate.dataset.conversationRowId === rowId);
   if (!row || row.closest("[hidden]")) return null;
-  const needle = query.trim().toLocaleLowerCase();
-  const ranges = [];
-  const walker = body.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-  for (let node2 = walker.nextNode(); node2; node2 = walker.nextNode()) {
-    const source = node2.textContent ?? "";
-    const text18 = source.toLocaleLowerCase();
-    for (let at = text18.indexOf(needle); needle && at >= 0; at = text18.indexOf(needle, at + needle.length)) {
-      if (at + needle.length > source.length) continue;
-      const range = body.ownerDocument.createRange();
-      range.setStart(node2, at);
-      range.setEnd(node2, at + needle.length);
-      ranges.push(range);
-    }
-  }
+  const ranges = transcriptMatchRanges(row, query);
   const first = ranges[0];
   if (!first) return () => {
   };
@@ -113675,7 +113725,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a0045f68e69d".trim() : "";
+  const named = true ? "c3f67595b554".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

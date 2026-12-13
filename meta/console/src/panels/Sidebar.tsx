@@ -2304,6 +2304,50 @@ function navItemProps(active: boolean) {
   };
 }
 
+/** Direction buttons appear only when some views are out of sight. Keep
+ * scrolling local to the Workbench, including on a touch-sized sidebar. */
+function WorkbenchScroll({ listRef, toggleRef, count }: {
+  listRef: React.RefObject<HTMLDivElement | null>;
+  toggleRef: React.RefObject<HTMLButtonElement | null>;
+  count: number;
+}) {
+  const pager = React.useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = React.useState({ up: false, down: false });
+  React.useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const update = () => {
+      const up = list.scrollTop > 1;
+      const down = list.scrollHeight - list.scrollTop - list.clientHeight > 1;
+      if (!up && !down && pager.current?.contains(document.activeElement)) {
+        toggleRef.current?.focus({ preventScroll: true });
+      }
+      setEdges(prev => up === prev.up && down === prev.down ? prev : { up, down });
+    };
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(list);
+    list.addEventListener("scroll", update, { passive: true });
+    return () => {
+      observer?.disconnect();
+      list.removeEventListener("scroll", update);
+    };
+  }, [listRef, toggleRef, count]);
+  if (!edges.up && !edges.down) return null;
+  const page = (direction: 1 | -1) => {
+    const list = listRef.current;
+    if (list) list.scrollTop += direction * list.clientHeight;
+  };
+  return (
+    <div className="sidebar__nav-pager" ref={pager}>
+      <IconButton quiet size="sm" label="Previous Workbench views" glyph="arrow-right"
+        aria-disabled={!edges.up} onClick={() => { if (edges.up) page(-1); }} />
+      <IconButton quiet size="sm" label="Next Workbench views" glyph="arrow-right"
+        aria-disabled={!edges.down} onClick={() => { if (edges.down) page(1); }} />
+    </div>
+  );
+}
+
 /** The Workbench stays a list of ordinary links and buttons. Arrow keys
  * also move in the direction of the rows (two columns in a phone drawer). */
 function moveWorkbenchFocus(event: React.KeyboardEvent<HTMLDivElement>) {
@@ -3207,6 +3251,7 @@ export const Sidebar = React.memo(function Sidebar({
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
   const workbenchList = React.useRef<HTMLDivElement>(null);
+  const workbenchToggle = React.useRef<HTMLButtonElement>(null);
   // A pane switch or a shortcut can activate a view below the fold. Move
   // only this list, leaving keyboard focus and the roster scroll alone.
   React.useLayoutEffect(() => {
@@ -3576,26 +3621,36 @@ export const Sidebar = React.memo(function Sidebar({
           aria-label="Workbench"
           data-collapsed={workbenchCollapsed ? "true" : undefined}
         >
-          <button
-            type="button"
-            className="sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host"
-            aria-expanded={!workbenchCollapsed}
-            aria-describedby={workbenchCollapsed && workbenchAttention ? `${navDescriptionId}-workbench` : undefined}
-            data-testid="sidebar-workbench-toggle"
-            onClick={toggleWorkbench}
-          >
-            <span className="sidebar__sec-label">Workbench</span>
-            {workbenchCollapsed && workbenchAttention ? (
-              <span className="sidebar__navbadge" data-tone={workbenchAttention.tone} aria-hidden="true">
-                <StatusMark tone={workbenchAttention.tone} />
-                {workbenchAttention.count}
+          <div className="sidebar__nav-bar">
+            <button
+              type="button"
+              className="sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host"
+              aria-expanded={!workbenchCollapsed}
+              aria-describedby={workbenchCollapsed && workbenchAttention ? `${navDescriptionId}-workbench` : undefined}
+              ref={workbenchToggle}
+              data-testid="sidebar-workbench-toggle"
+              onClick={toggleWorkbench}
+            >
+              <span className="sidebar__sec-label">Workbench</span>
+              {workbenchCollapsed && workbenchAttention ? (
+                <span className="sidebar__navbadge" data-tone={workbenchAttention.tone} aria-hidden="true">
+                  <StatusMark tone={workbenchAttention.tone} />
+                  {workbenchAttention.count}
+                </span>
+              ) : null}
+              <span className="sidebar__sec-spacer" />
+              <span className="sidebar__sec-chevron cc-reveal" aria-hidden="true" data-testid="sidebar-section-collapse:workbench">
+                <Icon name="i-chevron" />
               </span>
-            ) : null}
-            <span className="sidebar__sec-spacer" />
-            <span className="sidebar__sec-chevron cc-reveal" aria-hidden="true" data-testid="sidebar-section-collapse:workbench">
-              <Icon name="i-chevron" />
-            </span>
-          </button>
+            </button>
+            {!workbenchCollapsed && (
+              <WorkbenchScroll
+                listRef={workbenchList}
+                toggleRef={workbenchToggle}
+                count={navKinds.length + customPanels.length + customSidebarButtons.length}
+              />
+            )}
+          </div>
           {workbenchCollapsed && workbenchAttention ? (
             <span id={`${navDescriptionId}-workbench`} hidden>
               {workbenchAttention.count} {workbenchAttention.count === 1 ? "thing needs" : "things need"} attention

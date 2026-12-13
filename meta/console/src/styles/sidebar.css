@@ -11,6 +11,30 @@
   padding: 4px 0 8px;
   border-bottom: 1px solid var(--_cc-border-soft);
 }
+.sidebar__nav-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.sidebar__nav-pager {
+  display: flex;
+  flex: none;
+  padding-right: 6px;
+}
+.sidebar__nav-pager .cc-btn[aria-disabled="true"] { opacity: .4; cursor: default; }
+.sidebar__nav-pager .cc-btn:first-child .cc-glyph { transform: rotate(-90deg); }
+.sidebar__nav-pager .cc-btn:last-child .cc-glyph { transform: rotate(90deg); }
+.sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__nav-head {
+  min-width: 0;
+  width: auto;
+  flex: 1;
+  padding-right: 4px;
+}
+.sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__sec-spacer { display: none; }
+@container cc-sidebar (max-width: 200px) {
+  .sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__nav-head { padding-left: 8px; gap: 2px; }
+  .sidebar__nav-pager { padding-right: 2px; }
+}
 .sidebar__sec-head.sidebar__nav-head {
   height: 28px;
   padding: 0 10px 0 14px;
@@ -144,7 +168,8 @@
    ══════════════════════════════════════════════════════════════ */
 
 .sidebar {
-  container: cc-sidebar / inline-size;
+  container: cc-sidebar / size;
+  --_nav-row: 28px;
   background: var(--_cc-surface-soft);
   border-right: 1px solid var(--_cc-border-soft);
   overflow: hidden;
@@ -1170,7 +1195,10 @@
 /* Long lists of host views and short windows must leave a reachable roster. */
 .sidebar:not(.sidebar--collapsed) { overflow-y: auto; overscroll-behavior: contain; }
 .sidebar__navlist {
-  max-height: min(45dvh, 480px);
+  --_nav-limit: min(45dvh, 480px, 100cqh - 310px);
+  max-height: var(--_nav-limit);
+  max-height: round(down, var(--_nav-limit), var(--_nav-row));
+  scroll-snap-type: y mandatory;
   overflow-y: auto;
   scrollbar-width: thin;
   /* Local covers move away at either edge to reveal a scroll cue, even
@@ -1181,17 +1209,42 @@
     linear-gradient(var(--_cc-border-soft), transparent) top / 100% 8px scroll no-repeat,
     linear-gradient(to top, var(--_cc-border-soft), transparent) bottom / 100% 8px scroll no-repeat;
 }
-.sidebar__navitem { flex: none; }
-/* On a phone, let the stock views share rows so the last actions and
-   the roster are both visible without scrolling a list inside a drawer. */
-@container cc-sidebar (min-width: 264px) {
+.sidebar__navitem { flex: none; scroll-snap-align: start; }
+/* Reserve space for Needs you, search and at least one full agent row.
+   The available height excludes the top bar and any connection notice.
+   A page of Workbench views always ends on a row boundary. */
+@media (pointer: coarse) {
+  .sidebar { --_nav-row: 36px; }
+}
+@container cc-sidebar (max-height: 500px) {
+  .sidebar__section.sidebar__section--nav { padding-block: 0; }
+  .sidebar__navlist { --_nav-limit: clamp(var(--_nav-row), 100cqh - 246px, 180px); }
+  .sidebar__mast { padding-block: 5px 0; }
+  .sidebar__search { padding-block: 4px 5px; }
+  .sidebar .cc-approval-attention { padding-block: 0; }
+}
+/* Share rows in a phone drawer and in short landscape windows. */
+@container cc-sidebar (min-width: 240px) and (max-height: 500px) {
+  .sidebar__navlist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sidebar__navitem { gap: 5px; padding-inline: 8px 4px; }
+  .sidebar__navbadge { padding-inline: 4px; }
+}
+@container cc-sidebar (min-width: 264px) and (height > 500px) {
   .shell[data-layout="phone"] .sidebar__navlist {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    max-height: min(52dvh, 480px);
+    --_nav-limit: min(52dvh, 480px, 100cqh - 326px);
   }
   .shell[data-layout="phone"] .sidebar__navitem { gap: 6px; padding-inline: 10px 6px; }
   .shell[data-layout="phone"] .sidebar__navbadge { padding-inline: 4px; }
+}
+/* At the shortest heights keep search and its view menu side by side. */
+@container cc-sidebar (max-height: 276px) {
+  .sidebar__head { display: grid; grid-template-columns: minmax(0, 1fr) 40px; align-items: center; }
+  .sidebar__mast { display: contents; }
+  .sidebar__mast .sidebar__mast-text { display: none; }
+  .sidebar__head .sidebar__view-trigger { grid-area: 1 / 2; opacity: 1; margin: 0; }
+  .sidebar__search { grid-area: 1 / 1; padding-inline-end: 6px; }
 }
 /* Align the elbow with the parent's mark as the indents tighten. The
    activity column keeps one width even when unread counts reach 1,000. */
@@ -1217,4 +1270,5 @@
     padding-left: min(var(--sidebar-mob-indent, 0px), max(0px, 100cqi - 180px));
   }
 }
-.sidebar__virtual-list { min-height: min(128px, 42dvh); }
+.sidebar__virtual-list { min-height: 80px; }
+.sidebar__empty--filtered + .sidebar__virtual-space { min-height: 0; }

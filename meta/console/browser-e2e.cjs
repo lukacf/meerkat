@@ -2753,6 +2753,33 @@ async function runLargeColonyProof() {
     await page.locator(".logs__list").getByText(/Check manifest 518/).first().waitFor();
     assert.equal(await page.locator(".logs__list").getByText(/Check manifest 519/).count(), 0);
 
+    // A one-row Workbench still shows the active pane, search and an
+    // agent. Paging just the views must leave the roster in place.
+    const beforeLandscape = page.viewportSize();
+    await page.setViewportSize({ width: 720, height: 320 });
+    const earlierViews = page.getByRole("button", { name: "Previous Workbench views" });
+    const laterViews = page.getByRole("button", { name: "Next Workbench views" });
+    await earlierViews.waitFor();
+    const nav = page.locator(".sidebar__navlist");
+    const logsVisible = () => page.waitForFunction(() => {
+      const row = document.querySelector('[data-testid="nav:logs"]').getBoundingClientRect();
+      const bounds = document.querySelector(".sidebar__navlist").getBoundingClientRect();
+      return row.top >= bounds.top - 1 && row.bottom <= bounds.bottom + 1;
+    });
+    await logsVisible();
+    const logsOffset = await nav.evaluate(list => list.scrollTop);
+    await earlierViews.click();
+    assert.ok(await nav.evaluate((list, offset) => list.scrollTop < offset, logsOffset));
+    await laterViews.press("Enter");
+    await logsVisible();
+    assert.ok(await id("sidebar-root").evaluate(side => {
+      const firstRow = side.querySelector(".sidebar__virtual-list .agent").getBoundingClientRect();
+      const search = side.querySelector('[data-testid="sidebar-search"]').getBoundingClientRect();
+      return side.scrollTop === 0 && search.bottom <= firstRow.top && firstRow.bottom <= side.getBoundingClientRect().bottom + 1;
+    }));
+    await page.setViewportSize(beforeLandscape);
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "sidebar-workbench-toggle");
+
     // Exercise both ends of a live roster. The drawer can change the
     // column count twice, moving the focused card between DOM parents.
     await id("sidebar-view-menu").click();

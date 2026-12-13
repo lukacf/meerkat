@@ -108488,6 +108488,63 @@ function navItemProps(active) {
     "aria-current": active ? "true" : void 0
   };
 }
+function WorkbenchScroll({ listRef, toggleRef, count: count3 }) {
+  const pager = import_react122.default.useRef(null);
+  const [edges, setEdges] = import_react122.default.useState({ up: false, down: false });
+  import_react122.default.useEffect(() => {
+    const list5 = listRef.current;
+    if (!list5) return;
+    const update = () => {
+      const up = list5.scrollTop > 1;
+      const down = list5.scrollHeight - list5.scrollTop - list5.clientHeight > 1;
+      if (!up && !down && pager.current?.contains(document.activeElement)) {
+        toggleRef.current?.focus({ preventScroll: true });
+      }
+      setEdges((prev) => up === prev.up && down === prev.down ? prev : { up, down });
+    };
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(list5);
+    list5.addEventListener("scroll", update, { passive: true });
+    return () => {
+      observer?.disconnect();
+      list5.removeEventListener("scroll", update);
+    };
+  }, [listRef, toggleRef, count3]);
+  if (!edges.up && !edges.down) return null;
+  const page = (direction) => {
+    const list5 = listRef.current;
+    if (list5) list5.scrollTop += direction * list5.clientHeight;
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__nav-pager", ref: pager, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+      IconButton,
+      {
+        quiet: true,
+        size: "sm",
+        label: "Previous Workbench views",
+        glyph: "arrow-right",
+        "aria-disabled": !edges.up,
+        onClick: () => {
+          if (edges.up) page(-1);
+        }
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+      IconButton,
+      {
+        quiet: true,
+        size: "sm",
+        label: "Next Workbench views",
+        glyph: "arrow-right",
+        "aria-disabled": !edges.down,
+        onClick: () => {
+          if (edges.down) page(1);
+        }
+      }
+    )
+  ] });
+}
 function moveWorkbenchFocus(event) {
   if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) return;
   if (!["Home", "End", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
@@ -109232,6 +109289,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
   const workbenchList = import_react122.default.useRef(null);
+  const workbenchToggle = import_react122.default.useRef(null);
   import_react122.default.useLayoutEffect(() => {
     const list5 = workbenchList.current;
     const active = list5?.querySelector('[aria-current="true"]');
@@ -109556,26 +109614,37 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
         "aria-label": "Workbench",
         "data-collapsed": workbenchCollapsed ? "true" : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
-            "button",
-            {
-              type: "button",
-              className: "sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host",
-              "aria-expanded": !workbenchCollapsed,
-              "aria-describedby": workbenchCollapsed && workbenchAttention ? "".concat(navDescriptionId, "-workbench") : void 0,
-              "data-testid": "sidebar-workbench-toggle",
-              onClick: toggleWorkbench,
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
-                workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(StatusMark, { tone: workbenchAttention.tone }),
-                  workbenchAttention.count
-                ] }) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-spacer" }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Icon, { name: "i-chevron" }) })
-              ]
-            }
-          ),
+          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__nav-bar", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+              "button",
+              {
+                type: "button",
+                className: "sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host",
+                "aria-expanded": !workbenchCollapsed,
+                "aria-describedby": workbenchCollapsed && workbenchAttention ? "".concat(navDescriptionId, "-workbench") : void 0,
+                ref: workbenchToggle,
+                "data-testid": "sidebar-workbench-toggle",
+                onClick: toggleWorkbench,
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
+                  workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(StatusMark, { tone: workbenchAttention.tone }),
+                    workbenchAttention.count
+                  ] }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-spacer" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Icon, { name: "i-chevron" }) })
+                ]
+              }
+            ),
+            !workbenchCollapsed && /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+              WorkbenchScroll,
+              {
+                listRef: workbenchList,
+                toggleRef: workbenchToggle,
+                count: navKinds.length + customPanels.length + customSidebarButtons.length
+              }
+            )
+          ] }),
           workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { id: "".concat(navDescriptionId, "-workbench"), hidden: true, children: [
             workbenchAttention.count,
             " ",
@@ -116365,7 +116434,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "428d370a2bfc".trim() : "";
+  const named = true ? "feb951edd896".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

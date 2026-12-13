@@ -64,6 +64,9 @@ import type { FitLimits } from "./zoom-pan";
 
 /** Above these the canvas renderer draws (A3.9). */
 export const SVG_LIMITS = { nodes: 300, edges: 800 } as const;
+/** Beyond a handful of live nodes, let the pointer or focus choose which
+ * ring pulses. A moving SVG ring can add several compositing layers. */
+const LIVE_PULSE_LIMIT = 12;
 const MOVE_MS = 320;
 /** Lanes never fit below this: further out the marks would crowd their labels. */
 const LANE_MIN_SCALE = 0.6;
@@ -833,7 +836,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // canvas: redrawing every edge for a pulse can monopolise the main thread.
   // Cluster dots indicate activity with colour and never pulse.
   const liveIds = React.useMemo(() => new Set(model.nodes.filter((node) => node.live || node.tone === "live").map((node) => node.id)), [model.nodes]);
-  const canvasPulse = useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0
+  const manyLive = liveIds.size > LIVE_PULSE_LIMIT;
+  const canvasPulse = !manyLive && useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0
     && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
   /** Repaints the canvas with a pulse phase, without a React render (set by the canvas effect). */
   const repaintRef = React.useRef<((phase: number | null) => void) | null>(null);
@@ -1691,6 +1695,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         density === "compact" && "is-compact",
         size.width > 0 && size.width < 480 && "is-narrow",
         reduced && "is-reduced",
+        manyLive && "has-many-live",
         focusMode && "is-focus-mode",
         props.className,
       )}

@@ -58313,6 +58313,7 @@ function wheelZoomFactor(event) {
 // ../packages/console-components/src/viz/graph/graph-view.tsx
 var import_jsx_runtime84 = require("react/jsx-runtime");
 var SVG_LIMITS = { nodes: 300, edges: 800 };
+var LIVE_PULSE_LIMIT = 12;
 var MOVE_MS = 320;
 var LANE_MIN_SCALE = 0.6;
 var LEGEND_NARROW = 560;
@@ -58959,7 +58960,8 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     trimSeen(seenMemory.current);
   }, [props.memoryEvents, addMemory]);
   const liveIds = import_react56.default.useMemo(() => new Set(model.nodes.filter((node2) => node2.live || node2.tone === "live").map((node2) => node2.id)), [model.nodes]);
-  const canvasPulse = useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0 && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
+  const manyLive = liveIds.size > LIVE_PULSE_LIMIT;
+  const canvasPulse = !manyLive && useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0 && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
   const repaintRef = import_react56.default.useRef(null);
   import_react56.default.useEffect(() => {
     if (!onScreen || typeof requestAnimationFrame !== "function") return void 0;
@@ -59729,6 +59731,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
         density === "compact" && "is-compact",
         size.width > 0 && size.width < 480 && "is-narrow",
         reduced && "is-reduced",
+        manyLive && "has-many-live",
         focusMode && "is-focus-mode",
         props.className
       ),
@@ -116276,7 +116279,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "fee5d3b8fdc6".trim() : "";
+  const named = true ? "96b803b92cf8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

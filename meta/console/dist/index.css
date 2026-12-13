@@ -8245,6 +8245,9 @@ button.topo-roletree__agent:focus-visible {
   transform-origin: center;
   animation: cc-viz-pulse var(--_cc-dur-pulse, 1600ms) ease-in-out infinite;
 }
+.cc-viz-graph.has-many-live .cc-viz-node:not(:hover, :focus) :is(.cc-viz-square__pulse, .cc-viz-pulse) {
+  animation: none;
+}
 .cc-viz-square.is-blocked .cc-viz-square__box {
   fill: var(--_cc-surface-card);
   stroke: var(--_cc-warning);

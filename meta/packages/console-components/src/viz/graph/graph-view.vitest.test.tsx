@@ -191,6 +191,26 @@ describe("GraphView", () => {
     expect(within(screen.getByTestId("t-legend")).getByText("Routes need routing access")).toBeInTheDocument();
   });
 
+  it("keeps every running status visible but limits motion by live count, not total work", () => {
+    const tasks = (liveCount: number): VizNode[] => Array.from({ length: 30 }, (_, index) => ({
+      id: String(index),
+      kind: "item",
+      label: "Task " + index,
+      status: index < liveCount ? "in_progress" : "completed",
+      tone: index < liveCount ? "live" : "neutral",
+    }));
+    const graph = (count: number) => (
+      <GraphView nodes={tasks(count)} edges={[]} layout="layered" ariaLabel="Tasks" />
+    );
+    const view = render(graph(26));
+    const root = screen.getByRole("group", { name: "Tasks" });
+    expect(root).toHaveClass("has-many-live");
+    expect(root.querySelectorAll('[data-live="true"] .cc-viz-square__pulse')).toHaveLength(26);
+    view.rerender(graph(4));
+    expect(root).not.toHaveClass("has-many-live");
+    expect(root.querySelectorAll('[data-live="true"] .cc-viz-square__pulse')).toHaveLength(4);
+  });
+
   it("keeps WorkGraph's pins: fixed test ids, data attributes, title classes and goal frames", () => {
     const nodes: VizNode[] = [
       { id: "goal", kind: "goal", label: "Ship the 2.4 release", status: "in_progress", progress: { done: 1, inProgress: 1, blocked: 1, total: 5 }, trailing: { text: "Coordinator · Leading the work", avatar: "C" }, attributes: { "data-item-id": "goal", "data-status": "in_progress" }, className: "is-in_progress" },

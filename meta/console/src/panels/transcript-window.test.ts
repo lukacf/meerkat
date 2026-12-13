@@ -61,6 +61,30 @@ describe("planTurnWindow", () => {
     expect(planTurnWindow(input({ keys })).mounted).toContain(5);
   });
 
+  it("keeps the active band during a drag and refreshes all stale widths in bounded batches", () => {
+    const m = measurements();
+    const pinned = new Set([52]);
+    const current = planTurnWindow(input({ pinned }));
+    const drag = planTurnWindow(input({ measurements: m, pinned, width: 540, widthBatch: 0 }));
+    expect(drag).toEqual(current);
+    const changed = input({ pinned, width: 540, measurements: m, widthBatch: 0 });
+    changed.keys = changed.keys.map((key, index) => index === 1 ? "new-text" : key);
+    expect(planTurnWindow(changed).mounted).toContain(1);
+    m.delete("t2");
+    expect(planTurnWindow(changed).mounted).toContain(2);
+    m.set("t2", { height: heights[2], key: "k2", width: 800 });
+
+    for (let pass = 0; pass <= turns.length; pass++) {
+      const next = planTurnWindow(input({ measurements: m, pinned, width: 540, widthBatch: 5 }));
+      for (const index of current.mounted) expect(next.mounted).toContain(index);
+      expect(next.mounted.length).toBeLessThanOrEqual(current.mounted.length + 5);
+      const updates = next.mounted.map(index => m.get(turns[index].id)!).filter(row => row.width !== 540);
+      if (!updates.length) break;
+      for (const row of updates) row.width = 540;
+    }
+    expect([...m.values()].every(row => row.width === 540)).toBe(true);
+  });
+
   it("parks the measured turns within the find band around the window, and nothing beyond it", () => {
     const plan = planTurnWindow(input());
     const mounted = new Set(plan.mounted);

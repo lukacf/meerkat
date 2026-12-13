@@ -7,10 +7,13 @@ import { selectionChangeIsInTextField } from "../../../packages/console-componen
 /// Only the turns near the viewport are mounted. A run of other turns is
 /// replaced by one spacer whose height is the sum of those turns' measured
 /// border-box heights plus the flex gaps between them, so the scroll height
-/// and everything under the viewport stay exactly where they were. A turn is
-/// only ever represented by a spacer once it has been measured at the
-/// current width with its current content; any other turn stays mounted. No
-/// height is estimated.
+/// and everything under the viewport stay exactly where they were. Never
+/// replace unmeasured or changed content with a guess. While resizing, keep
+/// the last measured offscreen placeholders until they can be refreshed
+/// at the new width without mounting the entire history during a drag.
+
+const RESIZE_QUIET_MS = 100;
+const WIDTH_BATCH = 24;
 
 /** Viewport heights mounted above and below the viewport. */
 export const TURN_WINDOW_OVERSCAN = 1.5;
@@ -49,6 +52,9 @@ export interface TurnWindowInput {
   current: { from: number; to: number } | null;
   /** Indexes that must stay mounted: a selection, keyboard focus, a requested jump. */
   pinned: ReadonlySet<number>;
+  /** Extra offscreen turns to refresh after a resize. Zero holds their
+   * last measured heights during a drag. Omit for a full measurement. */
+  widthBatch?: number;
 }
 
 export interface TurnWindowPlan {
@@ -63,7 +69,7 @@ export interface TurnWindowPlan {
 function measured(input: TurnWindowInput, index: number): TurnMeasurement | null {
   const turn = input.turns[index];
   const measurement = input.measurements.get(turn.id);
-  return measurement && measurement.key === input.keys[index] && measurement.width === input.width ? measurement : null;
+  return measurement && measurement.key === input.keys[index] ? measurement : null;
 }
 
 /// Which turns to mount. Pure: the hook supplies geometry it read after layout.
@@ -75,9 +81,11 @@ export function planTurnWindow(input: TurnWindowInput): TurnWindowPlan {
   const tops = new Array<number>(count + 1);
   tops[0] = input.top;
   const unmeasured: number[] = [];
+  const refresh: number[] = [];
   for (let i = 0; i < count; i += 1) {
     const measurement = measured(input, i);
     if (!measurement) unmeasured.push(i);
+    else if (measurement.width !== input.width && refresh.length < (input.widthBatch ?? count)) refresh.push(i);
     tops[i + 1] = tops[i] + (measurement?.height ?? 0) + input.gap;
   }
   const viewTop = input.scrollTop;
@@ -115,6 +123,7 @@ export function planTurnWindow(input: TurnWindowInput): TurnWindowPlan {
   // With the row tops known, only walk the window, the find band and the
   // explicit exceptions. A typical reply has one unmeasured turn at most.
   const mounted = new Set(unmeasured);
+  for (const index of refresh) mounted.add(index);
   for (const index of input.pinned) if (index >= 0 && index < count) mounted.add(index);
   mounted.add(count - 1);
   const parked: number[] = [];
@@ -186,6 +195,7 @@ export function useTurnWindow<T extends { id: string }>(
   actionable: ReadonlySet<string> = NO_ACTIONABLE_TURNS,
 ): TurnWindow {
   const measurements = React.useRef(new Map<string, TurnMeasurement>());
+  const widthTimer = React.useRef<number | null>(null);
   const geometry = React.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
   const turnsRef = React.useRef(turns);
   turnsRef.current = turns;
@@ -244,6 +254,7 @@ export function useTurnWindow<T extends { id: string }>(
       ...geometry.current,
       scrollTop: body.scrollTop,
       current: previous?.positions === positions ? previous.range : null,
+      widthBatch: widthTimer.current === null ? WIDTH_BATCH : 0,
       pinned,
     });
     if (previous?.positions === positions && previous.mounted.length === next.mounted.length
@@ -273,6 +284,16 @@ export function useTurnWindow<T extends { id: string }>(
       const style = getComputedStyle(body);
       const width = body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       const gap = parseFloat(style.rowGap) || 0;
+      if (geometry.current.width && width !== geometry.current.width) {
+        // The next observer delivery measures each newly mounted batch
+        // and replans the next one. Repeated width changes defer this
+        // background work, never the active band or explicit jumps.
+        if (widthTimer.current !== null) window.clearTimeout(widthTimer.current);
+        widthTimer.current = window.setTimeout(() => {
+          widthTimer.current = null;
+          replan();
+        }, RESIZE_QUIET_MS);
+      }
       geometry.current = { ...geometry.current, width, gap, viewportHeight: body.clientHeight };
       const indexById = indexes.current;
       for (const entry of entries) {
@@ -371,6 +392,8 @@ export function useTurnWindow<T extends { id: string }>(
     return () => {
       observer.disconnect();
       observeMounted.current = null;
+      if (widthTimer.current !== null) window.clearTimeout(widthTimer.current);
+      widthTimer.current = null;
       if (frame) window.cancelAnimationFrame(frame);
       body.removeEventListener("scroll", onScroll);
       body.removeEventListener("wheel", releaseJump);
@@ -465,7 +488,7 @@ export function useTurnWindow<T extends { id: string }>(
     const mounted = new Set(remap(plan.mounted));
     for (let i = 0; i < turns.length; i += 1) {
       const measurement = measurements.current.get(turns[i].id);
-      if (!measurement || measurement.key !== keys[i] || measurement.width !== geometry.current.width) mounted.add(i);
+      if (!measurement || measurement.key !== keys[i]) mounted.add(i);
     }
     const parked = remap(plan.parked).filter((index) => !mounted.has(index));
     return turnSlots(turns, [...mounted].sort((a, b) => a - b), measurements.current, geometry.current.gap, parked);

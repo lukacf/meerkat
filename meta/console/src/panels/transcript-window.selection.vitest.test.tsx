@@ -106,9 +106,10 @@ function MeasuredTurns({ turns }: { turns: { id: string }[] }) {
 }
 
 describe("a shifted turn window", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
   it("observes unparked turns afresh when their height at a new width is unchanged", () => {
+    vi.useFakeTimers();
     const mounted = new Set<Element>();
     let measure!: () => void;
     vi.stubGlobal("ResizeObserver", class {
@@ -132,6 +133,13 @@ describe("a shifted turn window", () => {
     expect(mounted.has(before)).toBe(false);
     width = 480;
     act(measure);
+    act(() => { vi.advanceTimersByTime(75); });
+    width = 520;
+    act(measure);
+    act(() => { vi.advanceTimersByTime(75); });
+    expect(mounted.has(before)).toBe(false);
+    expect(screen.getByText("turn-8")).toBeVisible();
+    act(() => { vi.advanceTimersByTime(100); });
     expect(mounted.has(before)).toBe(true);
     act(measure);
     expect(screen.getByText("turn-8")).toBeVisible();

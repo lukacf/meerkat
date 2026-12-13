@@ -109125,13 +109125,15 @@ function composerFits(contentHeight, lineHeight) {
 
 // src/panels/transcript-window.ts
 var React80 = __toESM(require("react"));
+var RESIZE_QUIET_MS = 100;
+var WIDTH_BATCH = 24;
 var TURN_WINDOW_OVERSCAN = 1.5;
 var TURN_WINDOW_MARGIN = 0.5;
 var TURN_FIND_BAND = 20;
 function measured(input, index3) {
   const turn = input.turns[index3];
   const measurement = input.measurements.get(turn.id);
-  return measurement && measurement.key === input.keys[index3] && measurement.width === input.width ? measurement : null;
+  return measurement && measurement.key === input.keys[index3] ? measurement : null;
 }
 function planTurnWindow(input) {
   const count3 = input.turns.length;
@@ -109139,9 +109141,11 @@ function planTurnWindow(input) {
   const tops = new Array(count3 + 1);
   tops[0] = input.top;
   const unmeasured = [];
+  const refresh = [];
   for (let i2 = 0; i2 < count3; i2 += 1) {
     const measurement = measured(input, i2);
     if (!measurement) unmeasured.push(i2);
+    else if (measurement.width !== input.width && refresh.length < (input.widthBatch ?? count3)) refresh.push(i2);
     tops[i2 + 1] = tops[i2] + (measurement?.height ?? 0) + input.gap;
   }
   const viewTop = input.scrollTop;
@@ -109174,6 +109178,7 @@ function planTurnWindow(input) {
   const current = input.current;
   const range = !unmeasured.length && current && current.from <= needed.from && current.to >= needed.to && current.to <= count3 ? current : span2(TURN_WINDOW_OVERSCAN, TURN_WINDOW_OVERSCAN);
   const mounted = new Set(unmeasured);
+  for (const index3 of refresh) mounted.add(index3);
   for (const index3 of input.pinned) if (index3 >= 0 && index3 < count3) mounted.add(index3);
   mounted.add(count3 - 1);
   const parked = [];
@@ -109206,6 +109211,7 @@ function turnSlots(turns, mounted, measurements, gap, parked = []) {
 var NO_ACTIONABLE_TURNS = /* @__PURE__ */ new Set();
 function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIONABLE_TURNS) {
   const measurements = React80.useRef(/* @__PURE__ */ new Map());
+  const widthTimer = React80.useRef(null);
   const geometry = React80.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
   const turnsRef = React80.useRef(turns);
   turnsRef.current = turns;
@@ -109257,6 +109263,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       ...geometry.current,
       scrollTop: body.scrollTop,
       current: previous3?.positions === positions ? previous3.range : null,
+      widthBatch: widthTimer.current === null ? WIDTH_BATCH : 0,
       pinned
     });
     if (previous3?.positions === positions && previous3.mounted.length === next.mounted.length && previous3.mounted.every((index3, i2) => index3 === next.mounted[i2]) && previous3.parked.length === next.parked.length && previous3.parked.every((index3, i2) => index3 === next.parked[i2]) && previous3.range.from === next.range.from && previous3.range.to === next.range.to) return;
@@ -109276,6 +109283,13 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       const style = getComputedStyle(body);
       const width = body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       const gap = parseFloat(style.rowGap) || 0;
+      if (geometry.current.width && width !== geometry.current.width) {
+        if (widthTimer.current !== null) window.clearTimeout(widthTimer.current);
+        widthTimer.current = window.setTimeout(() => {
+          widthTimer.current = null;
+          replan();
+        }, RESIZE_QUIET_MS);
+      }
       geometry.current = { ...geometry.current, width, gap, viewportHeight: body.clientHeight };
       const indexById2 = indexes.current;
       for (const entry of entries) {
@@ -109361,6 +109375,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     return () => {
       observer.disconnect();
       observeMounted.current = null;
+      if (widthTimer.current !== null) window.clearTimeout(widthTimer.current);
+      widthTimer.current = null;
       if (frame2) window.cancelAnimationFrame(frame2);
       body.removeEventListener("scroll", onScroll);
       body.removeEventListener("wheel", releaseJump);
@@ -109428,7 +109444,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const mounted = new Set(remap(plan.mounted));
     for (let i2 = 0; i2 < turns.length; i2 += 1) {
       const measurement = measurements.current.get(turns[i2].id);
-      if (!measurement || measurement.key !== keys2[i2] || measurement.width !== geometry.current.width) mounted.add(i2);
+      if (!measurement || measurement.key !== keys2[i2]) mounted.add(i2);
     }
     const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
@@ -113920,7 +113936,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "90e996afffb4".trim() : "";
+  const named = true ? "24845efe6101".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

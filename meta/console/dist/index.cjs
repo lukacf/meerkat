@@ -116622,7 +116622,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "117c8fc2ecd5".trim() : "";
+  const named = true ? "1835f0698951".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -122373,24 +122373,43 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
   const inspectScope = JSON.stringify([accessScope, panelRuntimeKey]);
-  const inspectScopeRef = import_react136.default.useRef(inspectScope);
-  inspectScopeRef.current = inspectScope;
   const openingInspects = import_react136.default.useRef(/* @__PURE__ */ new Set());
-  const refreshInspectIdentity = import_react136.default.useCallback((identity, by, signal) => panelRefreshFlight("inspect:".concat(inspectScope, ":").concat(identity), async () => {
-    if (inspectScopeRef.current !== inspectScope) return;
-    let view = null;
-    try {
-      view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
-    } finally {
-      if (inspectScopeRef.current === inspectScope) {
-        setInspections((current) => {
-          const rows2 = new Map(current.scope === inspectScope ? current.rows : []);
-          rows2.set(identity, view);
-          return { scope: inspectScope, rows: rows2 };
-        });
-      }
+  const nextInspection = import_react136.default.useRef(0);
+  const inspectionIds = import_react136.default.useMemo(() => /* @__PURE__ */ new Map(), [inspectScope]);
+  import_react136.default.useEffect(() => () => inspectionIds.clear(), [inspectionIds]);
+  import_react136.default.useEffect(() => {
+    const open = /* @__PURE__ */ new Set();
+    for (const { target } of dock.viewState.panels) {
+      if (target?.kind === "identity-inspect") open.add(target.identity);
     }
-  }, signal), [consoleController, consoleTransport, inspectScope, panelRefreshFlight]);
+    for (const identity of inspectionIds.keys()) {
+      if (!open.has(identity)) inspectionIds.delete(identity);
+    }
+    setInspections((current) => {
+      if (current.scope !== inspectScope) return current.rows.size ? { scope: inspectScope, rows: /* @__PURE__ */ new Map() } : current;
+      if ([...current.rows.keys()].every((id) => open.has(id))) return current;
+      return { scope: inspectScope, rows: new Map([...current.rows].filter(([id]) => open.has(id))) };
+    });
+  }, [dock.viewState.panels, inspectionIds, inspectScope]);
+  const refreshInspectIdentity = import_react136.default.useCallback((identity, by, signal) => {
+    const id = inspectionIds.get(identity) ?? ++nextInspection.current;
+    inspectionIds.set(identity, id);
+    return panelRefreshFlight("inspect:".concat(id), async () => {
+      if (inspectionIds.get(identity) !== id) return;
+      let view = null;
+      try {
+        view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
+      } finally {
+        if (inspectionIds.get(identity) === id) {
+          setInspections((current) => {
+            const rows2 = new Map(current.scope === inspectScope ? current.rows : []);
+            rows2.set(identity, view);
+            return { scope: inspectScope, rows: rows2 };
+          });
+        }
+      }
+    }, signal);
+  }, [consoleController, consoleTransport, inspectScope, inspectionIds, panelRefreshFlight]);
   const refreshPanelData = import_react136.default.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(

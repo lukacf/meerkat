@@ -32,7 +32,7 @@ interface Harness extends MetaConsoleTransport {
  * is what the gateway answers the details read of an agent. */
 function transport(
   family: Family,
-  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> } = {},
+  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> | Promise<Record<string, unknown>> } = {},
 ): Harness {
   const harness: Harness = {
     commands: [],
@@ -67,7 +67,7 @@ function transport(
       }
       // The details of an agent: its status, as the gateway answers it.
       if (method === CONSOLE_RPC_METHODS.inspectIdentity && inspect) {
-        return { command: input.command, accepted: true, result: inspect() } as never;
+        return { command: input.command, accepted: true, result: await inspect() } as never;
       }
       const answer = family.handle(method, params);
       if (!answer) return { command: input.command, accepted: true, result: {} } as never;
@@ -2032,6 +2032,42 @@ describe("long-term agents in the console", () => {
     fireEvent.click(retry);
     await find(view, "inspect-state:warden");
     expect(reads).toBe(2);
+  });
+
+  it.each([false, true])("drops a closed Details pane’s record even if it is still arriving (%s)", async delayed => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let count = 0;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: async () => {
+        const old = ++count === 1;
+        if (old && delayed) await first;
+        if (!old) await second;
+        return { identity: { identity: "warden", health: old ? "needs_repair" : "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    try {
+      fireEvent.click(await find(view, "conv-action:details"));
+      await waitFor(() => expect(count).toBe(1));
+      if (!delayed) expect((await find(view, "inspect-state:warden")).textContent).toBe("Needs repair");
+      fireEvent.click(await find(view, "sidebar-agent:warden"));
+      await gone(view, "inspect-panel:warden");
+      fireEvent.click(await find(view, "conv-action:details"));
+      await find(view, "inspect-panel:warden");
+      await waitFor(() => expect(count).toBe(2));
+      releaseFirst();
+      await settle(60);
+      expect(present(view, "inspect-state:warden")).toBe(false);
+      releaseSecond();
+      expect((await find(view, "inspect-state:warden")).textContent).toBe("Active");
+    } finally {
+      releaseFirst();
+      releaseSecond();
+    }
   });
 
   it("refreshes the roster behind a member's health together with Details", async () => {

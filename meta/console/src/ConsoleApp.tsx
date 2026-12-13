@@ -5740,19 +5740,40 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }, [accessScope]);
 
   const inspectScope = JSON.stringify([accessScope, panelRuntimeKey]);
-  const inspectScopeRef = React.useRef(inspectScope);
-  inspectScopeRef.current = inspectScope;
   const openingInspects = React.useRef(new Set<string>());
-  const refreshInspectIdentity = React.useCallback((identity: string, by?: ConsoleRequestBy, signal?: ExperienceSignal) =>
-    panelRefreshFlight(`inspect:${inspectScope}:${identity}`, async () => {
-      if (inspectScopeRef.current !== inspectScope) return;
+  // Split panes and hidden tabs can still share this identity. Once the last
+  // pane closes, neither its record nor any late response belongs to a
+  // future visit. A new visit can start even if the old gateway read hangs.
+  const nextInspection = React.useRef(0);
+  const inspectionIds = React.useMemo(() => new Map<string, number>(), [inspectScope]);
+  React.useEffect(() => () => inspectionIds.clear(), [inspectionIds]);
+  React.useEffect(() => {
+    const open = new Set<string>();
+    for (const { target } of dock.viewState.panels) {
+      if (target?.kind === "identity-inspect") open.add(target.identity);
+    }
+    for (const identity of inspectionIds.keys()) {
+      if (!open.has(identity)) inspectionIds.delete(identity);
+    }
+    setInspections(current => {
+      if (current.scope !== inspectScope) return current.rows.size ? { scope: inspectScope, rows: new Map() } : current;
+      if ([...current.rows.keys()].every(id => open.has(id))) return current;
+      return { scope: inspectScope, rows: new Map([...current.rows].filter(([id]) => open.has(id))) };
+    });
+  }, [dock.viewState.panels, inspectionIds, inspectScope]);
+
+  const refreshInspectIdentity = React.useCallback((identity: string, by?: ConsoleRequestBy, signal?: ExperienceSignal) => {
+    const id = inspectionIds.get(identity) ?? ++nextInspection.current;
+    inspectionIds.set(identity, id);
+    return panelRefreshFlight(`inspect:${id}`, async () => {
+      if (inspectionIds.get(identity) !== id) return;
       let view: IdentityInspectViewState | null = null;
       try {
         view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
       } finally {
         // A refused read must also leave the loading state. Clear previous
         // details and commands when the gateway no longer supplies them.
-        if (inspectScopeRef.current === inspectScope) {
+        if (inspectionIds.get(identity) === id) {
           setInspections(current => {
             const rows = new Map(current.scope === inspectScope ? current.rows : []);
             rows.set(identity, view);
@@ -5760,7 +5781,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           });
         }
       }
-    }, signal), [consoleController, consoleTransport, inspectScope, panelRefreshFlight]);
+    }, signal);
+  }, [consoleController, consoleTransport, inspectScope, inspectionIds, panelRefreshFlight]);
 
   const refreshPanelData = React.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening }: {
     access?: boolean;

@@ -455,6 +455,24 @@ function PaneView({
   const titleRef = React.useRef<HTMLButtonElement | null>(null);
   const menuId = `${React.useId()}-pane-menu`;
   const panel = viewState.panels.find((p) => p.id === panelId);
+  const bodyRef = React.useRef<HTMLDivElement>(null);
+  const isChat = panel?.target?.kind === "agent-chat";
+  React.useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const Observer = body?.ownerDocument.defaultView?.ResizeObserver;
+    if (!body || !isChat || !Observer) return;
+    // Above the widest and tallest compact chat queries, the entire
+    // transcript need not be in a size container with the text input.
+    // Measure the pane, not the viewport: a split can be small on desktop.
+    const observer = new Observer(([{ contentRect: { width, height } }]) => {
+      body.toggleAttribute("data-roomy-chat", width > 720 && height > 720);
+    });
+    observer.observe(body);
+    return () => {
+      observer.disconnect();
+      body.removeAttribute("data-roomy-chat");
+    };
+  }, [isChat]);
   if (!panel) return null;
 
   const isFocused = viewState.focusedPanelId === panelId;
@@ -564,7 +582,7 @@ function PaneView({
           onClick={(e) => { e.stopPropagation(); onClosePanel(panelId); }}
         />
       </div>
-      <div className="pane__body">
+      <div className="pane__body" ref={bodyRef}>
         {target ? renderPanelBody({ id: panelId, target }, browseAgents) : (
           <PanelShell>
             <EmptyState

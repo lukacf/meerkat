@@ -18092,6 +18092,9 @@ svg[data-svg=fit],
   overflow: hidden;
   background: var(--_cc-surface-card);
 }
+.pane__body[data-roomy-chat]:not(:has(.stack--console, .cc-context-chips, .record-pages)) {
+  container: none;
+}
 .pane__body .cc-panel-head__tools.cc-reveal,
 .pane__body .cc-panel-head__tools > .cc-reveal {
   opacity: 1;

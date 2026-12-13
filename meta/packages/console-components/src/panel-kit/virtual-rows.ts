@@ -97,6 +97,7 @@ export function VirtualRows<T extends { key: string }>({
   const layout = React.useRef<RowLayout | null>(null);
   const [viewport, setViewport] = React.useState({ top: 0, height: 0, width: 0, anchor: null as RowLayout | null });
   const atEnd = React.useRef(false);
+  const readViewport = React.useRef<(() => void) | null>(null);
   const jump = React.useRef<{ index: number; key: string; top: number; align: RowAlignment } | null>(null);
 
   React.useEffect(() => {
@@ -127,12 +128,14 @@ export function VirtualRows<T extends { key: string }>({
       atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
       read();
     };
+    readViewport.current = read;
     read();
     scroller.addEventListener("scroll", onScroll, { passive: true });
     const resize = typeof ResizeObserver === "function" ? new ResizeObserver(read) : null;
     resize?.observe(scroller);
     if (listRef?.current) resize?.observe(listRef.current);
     return () => {
+      readViewport.current = null;
       scroller.removeEventListener("scroll", onScroll);
       resize?.disconnect();
     };
@@ -226,18 +229,26 @@ export function VirtualRows<T extends { key: string }>({
     // Nearest keeps the viewport still while moving among visible options.
     // For rows taller than the viewport, show the start of the row.
     const spare = align === "start" ? 0 : Math.max(0, scroller.clientHeight - height);
+    const before = scroller.scrollTop;
     const target = align === "center" ? top - spare / 2
-      : align === "nearest" ? Math.min(top, Math.max(scroller.scrollTop, top - spare)) : top;
+      : align === "nearest" ? Math.min(top, Math.max(before, top - spare)) : top;
     scroller.scrollTop = Math.max(0, target);
-    jump.current = { index: i, key: items[i].key, align, top: scroller.scrollTop };
+    const actual = scroller.scrollTop;
+    jump.current = { index: i, key: items[i].key, align, top: actual };
     atEnd.current = false;
+    // Mount a distant keyboard target in this update. Waiting for the
+    // scroll event can send the next arrow or Enter to the old row.
+    if (actual !== before) readViewport.current?.();
   }, [count, offsets, items, scrollRef, listRef]);
 
   React.useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const target = jump.current;
     if (target && scroller) {
-      if (target.key !== items[target.index]?.key || Math.abs(scroller.scrollTop - target.top) > 1) {
+      // A render can temporarily clamp scrollTop while replacing estimated
+      // heights with measured rows. Only the scroll listener cancels a jump
+      // for reader input. Reapply it when a new window mounts, too.
+      if (target.key !== items[target.index]?.key) {
         jump.current = null;
       } else {
         scrollToIndex(target.index, target.align);
@@ -245,7 +256,7 @@ export function VirtualRows<T extends { key: string }>({
     } else if (atEnd.current && scroller && scroller.scrollTop > 0) {
       scroller.scrollTop = scroller.scrollHeight;
     }
-  }, [scrollToIndex, items, scrollRef, viewport.height]);
+  }, [scrollToIndex, items, scrollRef, viewport]);
 
   React.useImperativeHandle(apiRef, () => ({
     indexAt: offset => firstAfter(offsets, Math.max(0, offset)),

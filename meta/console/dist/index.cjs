@@ -54102,6 +54102,7 @@ function VirtualRows({
   const layout = import_react51.default.useRef(null);
   const [viewport, setViewport] = import_react51.default.useState({ top: 0, height: 0, width: 0, anchor: null });
   const atEnd = import_react51.default.useRef(false);
+  const readViewport = import_react51.default.useRef(null);
   const jump = import_react51.default.useRef(null);
   import_react51.default.useEffect(() => {
     const scroller = scrollRef.current;
@@ -54127,12 +54128,14 @@ function VirtualRows({
       atEnd.current = scroller.scrollTop > 0 && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
       read();
     };
+    readViewport.current = read;
     read();
     scroller.addEventListener("scroll", onScroll, { passive: true });
     const resize2 = typeof ResizeObserver === "function" ? new ResizeObserver(read) : null;
     resize2?.observe(scroller);
     if (listRef?.current) resize2?.observe(listRef.current);
     return () => {
+      readViewport.current = null;
       scroller.removeEventListener("scroll", onScroll);
       resize2?.disconnect();
     };
@@ -54210,16 +54213,19 @@ function VirtualRows({
     const height = offsets[i2 + 1] - offsets[i2];
     const top2 = offsets[i2] + listOffset(scroller, listRef?.current);
     const spare = align === "start" ? 0 : Math.max(0, scroller.clientHeight - height);
-    const target = align === "center" ? top2 - spare / 2 : align === "nearest" ? Math.min(top2, Math.max(scroller.scrollTop, top2 - spare)) : top2;
+    const before = scroller.scrollTop;
+    const target = align === "center" ? top2 - spare / 2 : align === "nearest" ? Math.min(top2, Math.max(before, top2 - spare)) : top2;
     scroller.scrollTop = Math.max(0, target);
-    jump.current = { index: i2, key: items[i2].key, align, top: scroller.scrollTop };
+    const actual = scroller.scrollTop;
+    jump.current = { index: i2, key: items[i2].key, align, top: actual };
     atEnd.current = false;
+    if (actual !== before) readViewport.current?.();
   }, [count3, offsets, items, scrollRef, listRef]);
   import_react51.default.useLayoutEffect(() => {
     const scroller = scrollRef.current;
     const target = jump.current;
     if (target && scroller) {
-      if (target.key !== items[target.index]?.key || Math.abs(scroller.scrollTop - target.top) > 1) {
+      if (target.key !== items[target.index]?.key) {
         jump.current = null;
       } else {
         scrollToIndex(target.index, target.align);
@@ -54227,7 +54233,7 @@ function VirtualRows({
     } else if (atEnd.current && scroller && scroller.scrollTop > 0) {
       scroller.scrollTop = scroller.scrollHeight;
     }
-  }, [scrollToIndex, items, scrollRef, viewport.height]);
+  }, [scrollToIndex, items, scrollRef, viewport]);
   import_react51.default.useImperativeHandle(apiRef, () => ({
     indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
     offsetAt: (index3) => offsets[Math.max(0, Math.min(offsets.length - 1, index3))],
@@ -89353,11 +89359,11 @@ function rosterBands(rows2, buckets, columns, cards) {
   add2("Retired", retired);
   return bands;
 }
-function focusTitle(cell) {
+function focusTitle(cell, reveal = true) {
   const title = cell.querySelector(".cc-entity__hit");
   if (!title) return;
   title.focus({ preventScroll: true });
-  cell.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  if (reveal) cell.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 }
 function estimateBand(band) {
   return 132 + (band.heading ? 32 : 0);
@@ -89522,7 +89528,7 @@ function RosterWindow({
                       ref: (cell) => {
                         if (cell && requested.current === member.agent.member_id) {
                           requested.current = null;
-                          focusTitle(cell);
+                          focusTitle(cell, false);
                         }
                       },
                       className: cards ? "roster__cell" : void 0,
@@ -117139,7 +117145,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3d04bf449abe".trim() : "";
+  const named = true ? "2046d703fee8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

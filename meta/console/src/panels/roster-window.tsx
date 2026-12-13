@@ -52,11 +52,11 @@ function rosterBands<T extends Member>(
   return bands;
 }
 
-function focusTitle(cell: HTMLElement) {
+function focusTitle(cell: HTMLElement, reveal = true) {
   const title = cell.querySelector<HTMLButtonElement>(".cc-entity__hit");
   if (!title) return;
   title.focus({ preventScroll: true });
-  cell.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  if (reveal) cell.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 }
 
 function estimateBand<T extends Member>(band: Band<T>) {
@@ -218,7 +218,9 @@ export function RosterWindow<T extends Member>({
                       ref={cell => {
                         if (cell && requested.current === member.agent.member_id) {
                           requested.current = null;
-                          focusTitle(cell);
+                          // VirtualRows keeps the destination centered as newly mounted
+                          // cards are measured. A second scroll would cancel that jump.
+                          focusTitle(cell, false);
                         }
                       }}
                       className={cards ? "roster__cell" : undefined}

@@ -1,5 +1,5 @@
-import { createRef } from "react";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { createRef, useLayoutEffect } from "react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualRows, type VirtualRowsApi } from "../../../../packages/console-components/src/panel-kit/virtual-rows";
 
@@ -31,7 +31,7 @@ describe("VirtualRows", () => {
       </VirtualRows>
     );
     const view = render(rows([40, 100, 60]));
-    apiRef.current!.scrollToIndex(1, "center");
+    act(() => apiRef.current!.scrollToIndex(1, "center"));
     expect(scrollRef.current.scrollTop).toBe(90);
     // Same count and total height, different offsets.
     view.rerender(rows([60, 100, 40]));
@@ -40,8 +40,39 @@ describe("VirtualRows", () => {
     fireEvent.scroll(scrollRef.current, { target: { scrollTop: 40 } });
     view.rerender(rows([80, 80, 40]));
     expect(scrollRef.current.scrollTop).toBe(40);
-    apiRef.current!.scrollToIndex(99);
+    act(() => apiRef.current!.scrollToIndex(99));
     expect(scrollRef.current.scrollTop).toBe(260);
+  });
+
+  it("keeps a requested row visible when replacing a window temporarily shortens the list", () => {
+    const scrollRef = scroller();
+    const apiRef = createRef<VirtualRowsApi>();
+    const items = Array.from({ length: 1_000 }, (_, i) => ({ key: String(i) }));
+    const estimate = () => 40;
+    const windowMounted = vi.fn();
+    function Window({ end }: { end: number }) {
+      useLayoutEffect(() => {
+        windowMounted(end);
+        // WebKit can clamp the scroll position during the same commit
+        // that mounts the target, before a scroll event is dispatched.
+        if (end === items.length) scrollRef.current.scrollTop = 39_100;
+      }, [end]);
+      return null;
+    }
+    const rows = (
+      <VirtualRows items={items} estimate={estimate} density="cards" scrollRef={scrollRef} apiRef={apiRef}>
+        {({ end }) => <Window end={end} />}
+      </VirtualRows>
+    );
+    render(rows);
+    // The target must mount in the key event's update, before the next
+    // keystroke. A native scroll event may arrive several frames later.
+    act(() => apiRef.current!.scrollToIndex(999, "nearest"));
+    expect(windowMounted).toHaveBeenLastCalledWith(1_000);
+    expect(scrollRef.current.scrollTop).toBe(39_800);
+    // An actual scroll away from that row must still win.
+    fireEvent.scroll(scrollRef.current, { target: { scrollTop: 16_000 } });
+    expect(scrollRef.current.scrollTop).toBe(16_000);
   });
 
   it("keeps a reader above the same key across prepends, moves, removals and measured heights", () => {

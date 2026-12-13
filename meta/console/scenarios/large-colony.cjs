@@ -332,12 +332,26 @@ async function runLargeColonyProof({ withWorkbench }) {
     await id("roster-filters").getByRole("button", { name: "Clear", exact: true }).click();
     assert.equal(await id("roster-parent-picker").count(), 0);
     const cell = index => page.locator(`[data-roster-index="${index}"]`);
-    const focusAt = index => page.waitForFunction(expected =>
-      document.activeElement?.closest("[data-roster-index]")?.dataset.rosterIndex === String(expected), index);
+    const visibleFocus = expected => {
+      const title = document.activeElement;
+      if (title?.closest("[data-roster-index]")?.dataset.rosterIndex !== String(expected)) return false;
+      const { x, y, width, height } = title.getBoundingClientRect();
+      return title.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    };
+    const focusAt = async index => {
+      await page.waitForFunction(visibleFocus, index);
+      // Measuring the newly mounted cards can move the focused row.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await page.waitForFunction(visibleFocus, index);
+    };
     await cell(0).locator(".cc-entity__hit").focus();
     await page.keyboard.press("End");
     await focusAt(519);
     assert.ok(await page.locator(".roster__card").count() < 60);
+    // Navigate again without waiting for the scroll events. An immediate
+    // ArrowLeft belongs to the last card, even if it just remounted.
+    await page.keyboard.press("Home");
+    await page.keyboard.press("End");
     await page.keyboard.press("ArrowLeft");
     await focusAt(518);
     const chosen = await cell(518).locator(".cc-entity__hit").getAttribute("aria-label");

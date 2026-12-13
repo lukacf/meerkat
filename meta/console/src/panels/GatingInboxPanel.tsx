@@ -123,6 +123,7 @@ interface GatingInboxPanelProps {
   onLoadMoreDecisions?: (after: string) => void;
   /** Whether a further page of decisions is being read. */
   decisionsLoadingMore?: boolean;
+  decisionsMoreFailed?: boolean;
   /** The withdrawal of this page's own requests from their decision cards. */
   ownDecisions?: OwnDecisionWithdrawal;
   /** Whether a person is signed in to the console. The decision cards offer
@@ -602,6 +603,7 @@ export function GatingInboxPanel({
   decisionsNextAfter,
   onLoadMoreDecisions,
   decisionsLoadingMore = false,
+  decisionsMoreFailed = false,
   ownDecisions,
   signedIn = false,
 }: GatingInboxPanelProps): React.JSX.Element {
@@ -723,7 +725,7 @@ export function GatingInboxPanel({
   const hostShown = replyItems.length > 0 || hostCardsShown || decisionCards.length > 0
     || decisionCursor !== undefined;
   const hostList = hostShown ? (
-    <div className="gating-inbox__other" tabIndex={-1} role="region" aria-label="Other pending items">
+    <>
       {decisionCards.length || decisionCursor !== undefined ? (
         <DecisionCardList
           cards={decisionCards}
@@ -731,18 +733,19 @@ export function GatingInboxPanel({
           nextAfter={decisionCursor}
           onLoadMore={onLoadMoreDecisions}
           loadingMore={decisionsLoadingMore}
+          moreFailed={decisionsMoreFailed}
           own={ownDecisions}
         />
       ) : null}
       {replyItems.length ? (
-        <div className="gating-inbox__cards" data-testid="console-attention-list">
+        <div className="gating-inbox__cards gating-inbox__replies" role="region" aria-label="Private replies" tabIndex={-1} data-testid="console-attention-list">
           {replyItems.map((item) => (
             <PrivateReplyCard key={item.id} item={item} onDismiss={onDismissAttention} />
           ))}
         </div>
       ) : null}
       {hostCardsShown ? (
-        <div className="gating-inbox__cards gating-inbox__host" data-testid="host-attention-list">
+        <div className="gating-inbox__cards gating-inbox__host" role="region" aria-label="Host requests" tabIndex={-1} data-testid="host-attention-list">
           {hostItems.map((item) => <HostAttentionCard key={`${item.sourceId}:${item.id}`} item={item} />)}
           {hostFailedSources.length ? (
             <Notice tone="warn" role="status" className="gating-inbox__host-note">
@@ -751,7 +754,7 @@ export function GatingInboxPanel({
           ) : null}
         </div>
       ) : null}
-    </div>
+    </>
   ) : null;
   // The agents' question sets head Pending (the only tab that lists what
   // waits): each is answered on its card. The ones still open count with the
@@ -786,7 +789,9 @@ export function GatingInboxPanel({
     { key: "alerts", name: "Alerts", count: alerts ? alerts.snapshot.alerts.length + alerts.snapshot.closed.length : 0 },
     { key: "questions", name: "Questions", count: questions ? questions.snapshot.sets.length + questions.snapshot.closed.length : 0 },
     { key: "requests", name: "Approvals", count: cards.length || legacyRequests.length },
-    { key: "other", name: "Other", count: decisionCards.length + replyItems.length + hostItems.length + hostFailedSources.length },
+    { key: "decisions", name: "Decisions", count: decisionCards.length },
+    { key: "replies", name: "Replies", count: replyItems.length },
+    { key: "host", name: "Host requests", count: hostItems.length + hostFailedSources.length },
   ].filter(section => section.count) : [];
   const jumpTo = (key: string) => {
     const body = bodyRef.current;

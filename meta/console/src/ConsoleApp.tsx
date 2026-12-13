@@ -261,7 +261,7 @@ import {
 import { TimelinePanel } from "./panels/TimelinePanel";
 import { OperatorPanel } from "./panels/OperatorPanel";
 import { GatingInboxPanel } from "./panels/GatingInboxPanel";
-import { decisionCardsOf, decisionPageCursor, decisionPageParams, mergeDecisionCards, renderingOf, wholeDecisionIds, type DecisionCardView, type OwnDecisionWithdrawal } from "./panels/decision-cards";
+import { decisionCardsOf, decisionPageCursor, decisionPageParams, mergeDecisionCards, renderingOf, type DecisionCardView, type OwnDecisionWithdrawal } from "./panels/decision-cards";
 import { AccessPanel, type AccessPreviewResult } from "./panels/AccessPanel";
 import {
   MemoryPanel,
@@ -5650,7 +5650,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
-  // rendering of each one the caller may read whole. "Load more" follows the
+  // rendering read as a whole card becomes visible. "Load more" follows the
   // list's cursor; no further page is read by itself, and a refresh reads
   // the first page again. They belong to the scope (principal and runtime)
   // that read them. A gateway that lists no decision methods shows none.
@@ -5659,20 +5659,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     cards: DecisionCardView[];
     nextAfter?: string;
     loadingMore?: boolean;
+    moreFailed?: boolean;
   }>({ scope: "", cards: [] });
   async function readDecisionPage(after?: string): Promise<{ cards: DecisionCardView[]; nextAfter?: string }> {
+    const scope = accessScopeRef.current;
     const target = controlWorkbenchTarget("gating");
     const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
-    const renderings = new Map<string, string>();
-    await Promise.all(wholeDecisionIds(page).map(async (decisionId) => {
-      try {
-        const rendering = renderingOf(await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.getDecisionRendering, target, { decision_id: decisionId }));
-        if (rendering !== undefined) renderings.set(decisionId, rendering);
-      } catch {
-        // A rendering that cannot be read leaves its card without one.
-      }
-    }));
-    return { cards: decisionCardsOf(page, renderings), nextAfter: decisionPageCursor(page) };
+    const cards = decisionCardsOf(page, async decisionId => {
+      if (scope !== accessScopeRef.current) return undefined;
+      const answer = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.getDecisionRendering, target, { decision_id: decisionId });
+      return scope === accessScopeRef.current ? renderingOf(answer) : undefined;
+    });
+    return { cards, nextAfter: decisionPageCursor(page) };
   }
   const refreshDecisions = React.useCallback(() => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
@@ -5691,24 +5689,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = React.useCallback((after: string) => {
     const scope = accessScopeRef.current;
-    setDecisionRead((current) => (current.scope === scope ? { ...current, loadingMore: true } : current));
+    setDecisionRead((current) => (current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current));
     void (async () => {
       try {
         const more = await readDecisionPage(after);
         if (scope !== accessScopeRef.current) return;
-        setDecisionRead((current) => (current.scope === scope && current.nextAfter === after
+        setDecisionRead((current) => (current.scope === scope && current.loadingMore && current.nextAfter === after
           ? { scope, cards: mergeDecisionCards(current.cards, more.cards), nextAfter: more.nextAfter }
           : current));
       } catch {
         // The cursor stays: the control asks for the same page again.
         if (scope !== accessScopeRef.current) return;
-        setDecisionRead((current) => (current.scope === scope ? { ...current, loadingMore: false } : current));
+        setDecisionRead((current) => (current.scope === scope && current.loadingMore && current.nextAfter === after
+          ? { ...current, loadingMore: false, moreFailed: true } : current));
       }
     })();
   }, [baseUrl]);
   const decisionCards = decisionRead.scope === accessScope ? decisionRead.cards : [];
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : undefined;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
+  const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
 
   // Routing reads need routing access (runtime.admin): a refusal shows the
   // no-access state, never "no routes". The data belongs to the principal
@@ -8281,6 +8281,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           decisionsNextAfter={decisionNextAfter}
           onLoadMoreDecisions={loadMoreDecisions}
           decisionsLoadingMore={decisionLoadingMore}
+          decisionsMoreFailed={decisionMoreFailed}
           ownDecisions={ownIdentityDecisions}
           signedIn={Boolean(experience?.access?.subject)}
         />
@@ -8428,6 +8429,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           decisionsNextAfter={decisionNextAfter}
           onLoadMoreDecisions={loadMoreDecisions}
           decisionsLoadingMore={decisionLoadingMore}
+          decisionsMoreFailed={decisionMoreFailed}
           ownDecisions={ownIdentityDecisions}
           signedIn={Boolean(experience?.access?.subject)}
         />

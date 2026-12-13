@@ -79795,6 +79795,13 @@ function presentationsOf(value) {
     return channelRef && messageRef && atMs !== void 0 ? [{ channelRef, messageRef, atMs }] : [];
   });
 }
+function decisionReader(read, id) {
+  let answer;
+  return () => answer ?? (answer = read(id).catch(() => void 0).then((value) => {
+    if (value === void 0) answer = void 0;
+    return value;
+  }));
+}
 function wholeCard(decision, renderings) {
   const decisionId = textOf4(decision.decision_id);
   const kind = textOf4(decision.kind);
@@ -79813,7 +79820,7 @@ function wholeCard(decision, renderings) {
     approverName: approverId ? approverName(approverId) : void 0,
     requester,
     requesterName: requester ? principalName(requester) : void 0,
-    rendering: renderings.get(decisionId),
+    ...typeof renderings === "function" ? { readRendering: decisionReader(renderings, decisionId) } : { rendering: renderings.get(decisionId) },
     presentations: presentationsOf(decision.presentations),
     statusOnly: false
   };
@@ -79832,14 +79839,6 @@ function statusCard(status) {
     endedAtMs: msOf(status.ended_at_ms),
     statusOnly: true
   };
-}
-function wholeDecisionIds(page) {
-  const decisions = recordOf9(page)?.decisions;
-  if (!Array.isArray(decisions)) return [];
-  return decisions.flatMap((entry) => {
-    const id = textOf4(recordOf9(entry)?.decision_id);
-    return id ? [id] : [];
-  });
 }
 function byDeadline(left, right) {
   return (left.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) || left.decisionId.localeCompare(right.decisionId);
@@ -79942,6 +79941,37 @@ function phaseTone(phase2) {
       return "neutral";
   }
 }
+function decisionSearch(card) {
+  const fields = [card.decisionId, card.kind, decisionKindWords(card.kind), card.phase, phaseWords(card.phase)];
+  if (!card.statusOnly) fields.push(card.approverId ?? "", card.approverName ?? "", card.requester ?? "", card.requesterName ?? "");
+  return fields.join(" ");
+}
+function DecisionContents({ card }) {
+  const read = card.readRendering;
+  const [answer, setAnswer] = import_react77.default.useState();
+  const [attempt, retry] = import_react77.default.useReducer((n2) => n2 + 1, 0);
+  import_react77.default.useEffect(() => {
+    if (!read) return;
+    let active = true;
+    void read().then((text19) => {
+      if (active) setAnswer({ read, text: text19 });
+    });
+    return () => {
+      active = false;
+    };
+  }, [read, attempt]);
+  if (read && answer?.read !== read) {
+    return /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("p", { className: "cc-decision__note", "aria-busy": "true", children: "Loading decision\u2026" });
+  }
+  const text18 = read ? answer?.text : card.rendering;
+  return text18 !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("pre", { className: "cc-decision__rendering", "data-testid": "decision-card-rendering", children: text18 }) : /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)("p", { className: "cc-decision__note", children: [
+    "What this decision holds could not be read.",
+    read ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => {
+      setAnswer(void 0);
+      retry();
+    }, children: "Try again" }) : null
+  ] });
+}
 function DecisionCard({ card, now: now3, own: own9 }) {
   const open = card.phase === "open";
   const presentations = card.presentations ?? [];
@@ -79962,6 +79992,7 @@ function DecisionCard({ card, now: now3, own: own9 }) {
     {
       className: "cc-approval cc-decision",
       "data-kind": "decision",
+      "data-inbox-card": card.decisionId,
       "data-phase": card.phase,
       "data-status-only": card.statusOnly ? "true" : void 0,
       "data-testid": "decision-card:".concat(card.decisionId),
@@ -79984,7 +80015,7 @@ function DecisionCard({ card, now: now3, own: own9 }) {
               /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("span", { className: "cc-decision__requester", children: card.requesterName })
             ] }) : null
           ] }),
-          card.rendering !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("pre", { className: "cc-decision__rendering", "data-testid": "decision-card-rendering", children: card.rendering }) : /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("p", { className: "cc-decision__note", children: "What this decision holds could not be read." }),
+          /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(DecisionContents, { card }),
           presentations.length ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(
             KeyValueList,
             {
@@ -80025,31 +80056,44 @@ function DecisionCard({ card, now: now3, own: own9 }) {
     }
   );
 }
-function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own: own9 }) {
-  const deadlines = cards.map((card) => card.phase === "open" ? card.deadlineAtMs : void 0);
-  const now3 = useApprovalClock(deadlines);
-  const more = nextAfter !== void 0 && onLoadMore !== void 0 ? { after: nextAfter, load: onLoadMore } : null;
+function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, moreFailed = false, own: own9 }) {
+  const { focus, events } = usePendingFocus();
+  const more = nextAfter !== void 0 && onLoadMore ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(
+    Button,
+    {
+      size: "sm",
+      "data-testid": "decision-card-load-more",
+      "aria-disabled": loadingMore,
+      onClick: () => {
+        if (!loadingMore) onLoadMore(nextAfter);
+      },
+      children: loadingMore ? "Loading more decisions\u2026" : moreFailed ? "Retry loading decisions" : "Load more decisions"
+    }
+  ) : null;
+  const page = useRecordPages(cards, decisionSearch, {
+    size: 5,
+    label: "loaded decisions",
+    testId: "decision-search",
+    action: more,
+    keepVisible: (card) => card.decisionId === focus.current
+  });
+  const now3 = useApprovalClock(page.visible.map((card) => card.phase === "open" ? card.deadlineAtMs : void 0));
   if (!cards.length && !more) return null;
   return /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(
     "section",
     {
-      className: "gating-inbox__cards gating-inbox__decisions",
+      ref: page.section,
+      tabIndex: -1,
+      ...events,
+      className: "gating-inbox__cards gating-inbox__decisions record-pages",
       "aria-label": "Decisions",
       "data-signed-in": signedIn ? "true" : "false",
       "data-testid": "decision-card-list",
       children: [
-        cards.map((card) => /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(DecisionCard, { card, now: now3, own: own9 }, card.decisionId)),
-        more ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(
-          "button",
-          {
-            type: "button",
-            className: "cc-decision__more",
-            "data-testid": "decision-card-load-more",
-            disabled: loadingMore,
-            onClick: () => more.load(more.after),
-            children: loadingMore ? "Loading more decisions" : "Load more decisions"
-          }
-        ) : null
+        page.filters,
+        moreFailed && more ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Notice, { tone: "warn", role: "status", children: "Could not load more decisions. The list below still shows the last successful read." }) : null,
+        !page.visible.length && page.query ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(EmptyState, { inline: true, title: "No matches in ".concat(plural(cards.length, "loaded decision"), ".") }) : null,
+        page.visible.map((card) => /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(DecisionCard, { card, now: now3, own: own9 }, card.decisionId))
       ]
     }
   );
@@ -80422,6 +80466,7 @@ function GatingInboxPanel({
   decisionsNextAfter,
   onLoadMoreDecisions,
   decisionsLoadingMore = false,
+  decisionsMoreFailed = false,
   ownDecisions,
   signedIn = false
 }) {
@@ -80517,7 +80562,7 @@ function GatingInboxPanel({
   const decisionCursor = tab2 === "pending" && onLoadMoreDecisions ? decisionsNextAfter : void 0;
   const hostCardsShown = hostItems.length > 0 || hostFailedSources.length > 0;
   const hostShown = replyItems.length > 0 || hostCardsShown || decisionCards.length > 0 || decisionCursor !== void 0;
-  const hostList = hostShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "gating-inbox__other", tabIndex: -1, role: "region", "aria-label": "Other pending items", children: [
+  const hostList = hostShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)(import_jsx_runtime105.Fragment, { children: [
     decisionCards.length || decisionCursor !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(
       DecisionCardList,
       {
@@ -80526,11 +80571,12 @@ function GatingInboxPanel({
         nextAfter: decisionCursor,
         onLoadMore: onLoadMoreDecisions,
         loadingMore: decisionsLoadingMore,
+        moreFailed: decisionsMoreFailed,
         own: ownDecisions
       }
     ) : null,
-    replyItems.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "gating-inbox__cards", "data-testid": "console-attention-list", children: replyItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PrivateReplyCard, { item, onDismiss: onDismissAttention }, item.id)) }) : null,
-    hostCardsShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "gating-inbox__cards gating-inbox__host", "data-testid": "host-attention-list", children: [
+    replyItems.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)("div", { className: "gating-inbox__cards gating-inbox__replies", role: "region", "aria-label": "Private replies", tabIndex: -1, "data-testid": "console-attention-list", children: replyItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(PrivateReplyCard, { item, onDismiss: onDismissAttention }, item.id)) }) : null,
+    hostCardsShown ? /* @__PURE__ */ (0, import_jsx_runtime105.jsxs)("div", { className: "gating-inbox__cards gating-inbox__host", role: "region", "aria-label": "Host requests", tabIndex: -1, "data-testid": "host-attention-list", children: [
       hostItems.map((item) => /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(HostAttentionCard, { item }, "".concat(item.sourceId, ":").concat(item.id))),
       hostFailedSources.length ? /* @__PURE__ */ (0, import_jsx_runtime105.jsx)(Notice, { tone: "warn", role: "status", className: "gating-inbox__host-note", children: "Could not read: ".concat(hostFailedSources.join(", ")) }) : null
     ] }) : null
@@ -80547,7 +80593,9 @@ function GatingInboxPanel({
     { key: "alerts", name: "Alerts", count: alerts ? alerts.snapshot.alerts.length + alerts.snapshot.closed.length : 0 },
     { key: "questions", name: "Questions", count: questions ? questions.snapshot.sets.length + questions.snapshot.closed.length : 0 },
     { key: "requests", name: "Approvals", count: cards.length || legacyRequests.length },
-    { key: "other", name: "Other", count: decisionCards.length + replyItems.length + hostItems.length + hostFailedSources.length }
+    { key: "decisions", name: "Decisions", count: decisionCards.length },
+    { key: "replies", name: "Replies", count: replyItems.length },
+    { key: "host", name: "Host requests", count: hostItems.length + hostFailedSources.length }
   ].filter((section) => section.count) : [];
   const jumpTo = (key) => {
     const body = bodyRef.current;
@@ -115627,7 +115675,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "644c96bef6ad".trim() : "";
+  const named = true ? "8d7cf7bd45f2".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121309,17 +121357,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }), [baseUrl, panelRefreshFlight]);
   const [decisionRead, setDecisionRead] = import_react136.default.useState({ scope: "", cards: [] });
   async function readDecisionPage(after) {
+    const scope = accessScopeRef.current;
     const target = controlWorkbenchTarget("gating");
     const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
-    const renderings = /* @__PURE__ */ new Map();
-    await Promise.all(wholeDecisionIds(page).map(async (decisionId) => {
-      try {
-        const rendering = renderingOf(await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.getDecisionRendering, target, { decision_id: decisionId }));
-        if (rendering !== void 0) renderings.set(decisionId, rendering);
-      } catch {
-      }
-    }));
-    return { cards: decisionCardsOf(page, renderings), nextAfter: decisionPageCursor(page) };
+    const cards = decisionCardsOf(page, async (decisionId) => {
+      if (scope !== accessScopeRef.current) return void 0;
+      const answer = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.getDecisionRendering, target, { decision_id: decisionId });
+      return scope === accessScopeRef.current ? renderingOf(answer) : void 0;
+    });
+    return { cards, nextAfter: decisionPageCursor(page) };
   }
   const refreshDecisions = import_react136.default.useCallback(() => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
@@ -121336,21 +121382,22 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = import_react136.default.useCallback((after) => {
     const scope = accessScopeRef.current;
-    setDecisionRead((current) => current.scope === scope ? { ...current, loadingMore: true } : current);
+    setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current);
     void (async () => {
       try {
         const more = await readDecisionPage(after);
         if (scope !== accessScopeRef.current) return;
-        setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { scope, cards: mergeDecisionCards(current.cards, more.cards), nextAfter: more.nextAfter } : current);
+        setDecisionRead((current) => current.scope === scope && current.loadingMore && current.nextAfter === after ? { scope, cards: mergeDecisionCards(current.cards, more.cards), nextAfter: more.nextAfter } : current);
       } catch {
         if (scope !== accessScopeRef.current) return;
-        setDecisionRead((current) => current.scope === scope ? { ...current, loadingMore: false } : current);
+        setDecisionRead((current) => current.scope === scope && current.loadingMore && current.nextAfter === after ? { ...current, loadingMore: false, moreFailed: true } : current);
       }
     })();
   }, [baseUrl]);
   const decisionCards = decisionRead.scope === accessScope ? decisionRead.cards : [];
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
+  const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
   const refreshRoutingData = import_react136.default.useCallback(() => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
@@ -123279,6 +123326,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           decisionsNextAfter: decisionNextAfter,
           onLoadMoreDecisions: loadMoreDecisions,
           decisionsLoadingMore: decisionLoadingMore,
+          decisionsMoreFailed: decisionMoreFailed,
           ownDecisions: ownIdentityDecisions,
           signedIn: Boolean(experience?.access?.subject)
         }
@@ -123418,6 +123466,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           decisionsNextAfter: decisionNextAfter,
           onLoadMoreDecisions: loadMoreDecisions,
           decisionsLoadingMore: decisionLoadingMore,
+          decisionsMoreFailed: decisionMoreFailed,
           ownDecisions: ownIdentityDecisions,
           signedIn: Boolean(experience?.access?.subject)
         }

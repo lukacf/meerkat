@@ -30,6 +30,8 @@ export interface DecisionCardView {
   requesterName?: string;
   /** The decision's rendering, when it was read. */
   rendering?: string;
+  /** Only a whole decision can have a reader, scoped to this list snapshot. */
+  readRendering?: () => Promise<string | undefined>;
   presentations?: readonly DecisionPresentationView[];
   /** The caller may read the decision's status, not what it holds. */
   statusOnly: boolean;
@@ -91,7 +93,20 @@ function presentationsOf(value: unknown): DecisionPresentationView[] {
   });
 }
 
-function wholeCard(decision: RawRecord, renderings: ReadonlyMap<string, string>): DecisionCardView | null {
+type Renderings = ReadonlyMap<string, string> | ((decisionId: string) => Promise<string | undefined>);
+
+/** Two views of the same card share the read, including while it is in
+ * flight. A fresh list starts with fresh readers. An unavailable answer
+ * may be retried, and is never confused with an empty rendering. */
+function decisionReader(read: (id: string) => Promise<string | undefined>, id: string) {
+  let answer: Promise<string | undefined> | undefined;
+  return () => answer ??= read(id).catch(() => undefined).then(value => {
+    if (value === undefined) answer = undefined;
+    return value;
+  });
+}
+
+function wholeCard(decision: RawRecord, renderings: Renderings): DecisionCardView | null {
   const decisionId = textOf(decision.decision_id);
   const kind = textOf(decision.kind);
   const phase = textOf(decision.phase);
@@ -109,7 +124,9 @@ function wholeCard(decision: RawRecord, renderings: ReadonlyMap<string, string>)
     approverName: approverId ? approverName(approverId) : undefined,
     requester,
     requesterName: requester ? principalName(requester) : undefined,
-    rendering: renderings.get(decisionId),
+    ...(typeof renderings === "function"
+      ? { readRendering: decisionReader(renderings, decisionId) }
+      : { rendering: renderings.get(decisionId) }),
     presentations: presentationsOf(decision.presentations),
     statusOnly: false,
   };
@@ -131,16 +148,6 @@ function statusCard(status: RawRecord): DecisionCardView | null {
   };
 }
 
-/** The decision ids of a list page whose rendering the caller may read. */
-export function wholeDecisionIds(page: unknown): string[] {
-  const decisions = recordOf(page)?.decisions;
-  if (!Array.isArray(decisions)) return [];
-  return decisions.flatMap((entry) => {
-    const id = textOf(recordOf(entry)?.decision_id);
-    return id ? [id] : [];
-  });
-}
-
 /** Soonest deadline first; the decision id breaks ties. */
 function byDeadline(left: DecisionCardView, right: DecisionCardView): number {
   return (left.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineAtMs ?? Number.MAX_SAFE_INTEGER)
@@ -148,8 +155,8 @@ function byDeadline(left: DecisionCardView, right: DecisionCardView): number {
 }
 
 /** The cards of one `meta/decisions/list` page, soonest deadline first;
- *  `renderings` holds the renderings read for its whole decisions. */
-export function decisionCardsOf(page: unknown, renderings: ReadonlyMap<string, string>): DecisionCardView[] {
+ *  `renderings` supplies the text of whole decisions, immediately or on demand. */
+export function decisionCardsOf(page: unknown, renderings: Renderings): DecisionCardView[] {
   const record = recordOf(page);
   if (!record) return [];
   const whole = Array.isArray(record.decisions)

@@ -598,6 +598,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/pending",
                 "meta/gating/audit",
                 "meta/gating/decide",
+                ...(options.heldDecisions ? ["meta/decisions/list", "meta/decisions/rendering"] : []),
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
                 ...(options.alerts ? ["meta/gating/alerts"] : []),
                 ...(options.workGraphSnapshot ? ["meta/workgraph/snapshot", "meta/workgraph/events"] : []),
@@ -790,6 +791,26 @@ function startMockConsoleServer(options = {}) {
               }],
             },
           }));
+          return;
+        }
+        if (options.heldDecisions && payload.method === "meta/decisions/list") {
+          const { limit, after } = payload.params;
+          const all = options.heldDecisions;
+          const start = after ? all.findIndex(row => row.decision_id === after) + 1 : 0;
+          const rows = all.slice(start, start + limit);
+          const result = {
+            decisions: rows.filter(row => row.approver_id),
+            statuses: rows.filter(row => !row.approver_id),
+            next_after: start + rows.length < all.length ? rows.at(-1)?.decision_id : undefined,
+          };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
+          return;
+        }
+        if (options.heldDecisions && payload.method === "meta/decisions/rendering") {
+          const result = { rendering: "Dispatch " + payload.params.decision_id };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
           return;
         }
         if (payload.method === "meta/gating/pending") {
@@ -1880,6 +1901,11 @@ async function runLargeInboxProof() {
   }));
   await withWorkbench({ width: 1520, height: 940 }, {
     sidebarAgents: agents, questionSets: sets,
+    holdTimelineStream: true,
+    heldDecisions: agents.map((agent, i) => ({
+      decision_id: "manifest-" + (i + 1), kind: "route.release", phase: "open", deadline_at_ms: now + 60_000 + i * 5000,
+      ...(i === 0 ? {} : { requester: agent.identity, approver_id: "team:reviewers" }),
+    })),
     timelineFramesByIdentity: {
       "operator-100": [{
         id: "batch", cursor: "console:1", kind: "user_input", timestamp_ms: now - 900_000,
@@ -1939,6 +1965,21 @@ async function runLargeInboxProof() {
     }
     await page.getByLabel("Select range of question sets").selectOption("129");
     assert.equal(await last.getByRole("textbox").inputValue(), "Check with Operations");
+    // Only the four whole decisions on the first page need rendering.
+    // The first one is status-only. A search can span loaded pages.
+    await jump("decisions");
+    const detailReads = () => rpcMethodsFromRequests(server.requests).filter(method => method === "meta/decisions/rendering").length;
+    await id("decision-card:manifest-5").getByTestId("decision-card-rendering").waitFor();
+    assert.equal(detailReads(), 4);
+    await page.keyboard.press("/");
+    assert.ok(await id("decision-search").evaluate(input => input === document.activeElement));
+    await id("decision-search").fill("operator-520");
+    for (let i = 0; i < 5; i++) {
+      const more = id("decision-card-load-more");
+      await more.filter({ hasText: "Load more decisions" }).click();
+    }
+    await id("decision-card:manifest-520").getByText("Dispatch manifest-520").waitFor();
+    assert.equal(detailReads(), 5);
     // Reviewing the earliest deadline from far down the page must not
     // leave the title and risk behind a pinned search bar.
     await page.setViewportSize({ width: 1520, height: 940 });

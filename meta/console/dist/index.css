@@ -23989,7 +23989,7 @@ button.agent-connections__peer:focus-visible {
 .gating-inbox__jumps > button {
   flex: none;
 }
-.gating-inbox__body :is(.gating-inbox__cards, .gating-inbox__requests, .gating-inbox__other):focus-visible {
+.gating-inbox__body :is(.gating-inbox__cards, .gating-inbox__requests):focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: -2px;
 }

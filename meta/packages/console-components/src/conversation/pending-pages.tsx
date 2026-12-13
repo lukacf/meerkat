@@ -13,11 +13,11 @@ interface Place { slot?: number }
  * click on the pager or search field is an explicit choice to move on. */
 export function usePendingFocus() {
   const focus = React.useRef<string | null>(null);
-  const moving = (event: React.SyntheticEvent<HTMLDivElement>) => {
+  const moving = (event: React.SyntheticEvent<HTMLElement>) => {
     if ((event.target as Element).closest(".record-pages__filters")) focus.current = null;
   };
   const events = {
-    onFocusCapture: (event: React.FocusEvent<HTMLDivElement>) => {
+    onFocusCapture: (event: React.FocusEvent<HTMLElement>) => {
       focus.current = event.target.closest<HTMLElement>("[data-inbox-card]")?.dataset.inboxCard ?? null;
     },
     onBlurCapture: () => { focus.current = null; },

@@ -595,8 +595,8 @@ does not say whether the mob runs; a stopped mob's dot is red.
 
 Open **Approvals** from the sidebar or **Needs you** to inspect current requests.
 The earliest approval deadlines come first. When several queues are busy,
-use the links below **Pending** to jump to alerts, questions, approvals or
-other requests. Each long list has its own search. Select the numbered
+use the links below **Pending** to jump to alerts, questions, approvals,
+decisions, private replies or host requests. Each long list has its own search. Select the numbered
 range to jump to a page. Searching one list leaves the others in place.
 
 Search approval requests by agent, action, risk level or request ID.
@@ -678,6 +678,13 @@ stdio gateways, see [`gating_config_path`](/reference/configuration#sdk-and-gate
 That option does not configure unrelated HTTP or library entrypoints.
 
 ### Decisions held for a person
+
+For a long list, use **Decisions** under **Pending**. Search the loaded
+decisions by kind, ID, requester or approver. Each page shows up to five
+cards. **Load more decisions** extends your search to the next set from the
+gateway. The console reads the contents of a decision only when it shows
+the card and you have access. Searching uses the details on the list and
+skips the contents.
 
 A change that a host rule holds for a person's decision shows under
 **Approvals** as a card of its own kind: a created agent under a

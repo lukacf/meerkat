@@ -423,7 +423,7 @@ describe("console typing lag benchmark", () => {
     view.unmount();
   }, 30_000);
 
-  it("renders streamed text on every third animation frame, other frames on the next, completion at once", async () => {
+  it("paces text and background activity, shows visible chat changes next frame and completions at once", async () => {
     const frames = transcript(CHAT_IDENTITY, 5);
     const transport = fakeTransport(frames);
     seedDockedChat(1);
@@ -447,10 +447,10 @@ describe("console typing lag benchmark", () => {
       await vi.advanceTimersByTimeAsync(16);
     });
     let seq = 0;
-    const live = (event: string, data?: unknown) => act(async () => {
+    const live = (event: string, data?: unknown, identity = CHAT_IDENTITY) => act(async () => {
       seq += 1;
       data ??= `token ${seq} `;
-      transport.live?.({ id: `cadence:${seq}`, event, identity: CHAT_IDENTITY, interactionId: "cadence-turn", timestampMs: 1_950_000_000_000 + seq, cursor: `console:${950_000 + seq}`, data });
+      transport.live?.({ id: `cadence:${seq}`, event, identity, interactionId: "cadence-turn", timestampMs: 1_950_000_000_000 + seq, cursor: `console:${950_000 + seq}`, data });
     });
     const flushes = () => counts["LiveRenderFlush"] ?? 0;
     try {
@@ -470,7 +470,7 @@ describe("console typing lag benchmark", () => {
       await animationFrame();
       expect(flushes()).toBe(1);
       expect(view.container.textContent).toContain(`token ${seq}`);
-      // Any other frame ends the text cadence: it renders on the next frame.
+      // A tool in the visible chat brings the render forward to the next frame.
       await live("text_delta");
       await animationFrame();
       await live("tool_call_requested", { id: "call-1", name: "read_file", args: {} });
@@ -491,6 +491,25 @@ describe("console typing lag benchmark", () => {
       expect(transport.timelineQueries).toBe(readsBefore + 1);
       await animationFrame();
       expect(flushes()).toBe(4);
+
+      // Activity elsewhere in the colony shares a single paced render.
+      const other = agentRow(1).identity;
+      await live("user_input", { content: "Check totals" }, other);
+      await animationFrame();
+      await live("tool_call_requested", { id: "call-2", name: "sum", args: {} }, agentRow(2).identity);
+      await animationFrame();
+      expect(flushes()).toBe(4);
+      await animationFrame();
+      expect(flushes()).toBe(5);
+
+      // A visible prompt preempts the batch. A failure anywhere is urgent.
+      await live("user_input", { content: "Check totals again" }, other);
+      await live("user_input", { content: "Show my report" });
+      await animationFrame();
+      expect(flushes()).toBe(6);
+      await live("user_input", { content: "Retry" }, other);
+      await live("interaction_failed", { error: "Unavailable" }, other);
+      expect(flushes()).toBe(7);
     } finally {
       window.requestAnimationFrame = raf;
       window.cancelAnimationFrame = caf;

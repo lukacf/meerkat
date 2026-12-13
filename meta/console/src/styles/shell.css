@@ -37,6 +37,9 @@
   min-width: 0;
   display: grid;
   grid-template-columns: var(--side-track) var(--side-divider) minmax(0, 1fr) var(--signals-divider) var(--signals-track);
+  /* The workspace fills the space below the header. An auto row asks
+     all three columns for a content height as live entries arrive. */
+  grid-template-rows: minmax(0, 1fr);
   grid-template-areas: "sidebar rs main ra rail";
   background: var(--bg);
   position: relative;

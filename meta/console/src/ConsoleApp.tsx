@@ -477,11 +477,9 @@ const IDENTITY_LOG_TRIM_SLACK = 500;
 const HISTORY_PAGE_SIZE = 200;
 /// Coalesced render flush cadence while the tab is hidden (no rAF there).
 const HIDDEN_TAB_FLUSH_MS = 250;
-/// Animation frames between renders while only streamed text has arrived.
-const STREAM_TEXT_FRAMES = 3;
-/// Why a render is requested: streamed text (paced), any other change (next
-/// animation frame), or a stream's completion (at once).
-type RenderCause = "text" | "frame" | "now";
+/// Allow keystrokes to preempt renders of streamed text and background activity.
+const PACED_RENDER_FRAMES = 3;
+type RenderCause = "paced" | "frame" | "now";
 
 /// See `IdentityLogCore` (src/lib/identity-log.ts) for the frame store and
 /// its transcript-ordered view; this adds the console's paging and busy
@@ -2130,12 +2128,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // the refs either way), and a pending timer flush is brought forward the
   // moment the tab becomes visible.
   //
-  // Streamed text alone renders less often: on every STREAM_TEXT_FRAMES-th
-  // animation frame, counted in frames so it slows with the frame rate
-  // instead of fighting it, and as a transition, so a keystroke always
-  // preempts it. Any other frame commits on the next animation frame, and a
-  // stream's completion commits at once.
-  const renderScheduledRef = React.useRef<{ kind: "raf" | "timeout"; id: number; textOnly: boolean; frames: number } | null>(null);
+  // Streamed text and prompts or tool requests in other chats share a
+  // transition every three animation frames. Counting frames lets the
+  // cadence slow down with the display. An ordinary update brings the
+  // batch forward to the next frame and a completion flushes it at once.
+  const renderScheduledRef = React.useRef<{ kind: "raf" | "timeout"; id: number; paced: boolean; frames: number } | null>(null);
   const liveFramesDirtyRef = React.useRef(false);
   const flushScheduledRender = React.useCallback((transition = false) => {
     renderScheduledRef.current = null;
@@ -2154,11 +2151,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const pending = renderScheduledRef.current;
     if (!pending || pending.kind !== "raf") return;
     pending.frames += 1;
-    if (pending.textOnly && pending.frames < STREAM_TEXT_FRAMES) {
+    if (pending.paced && pending.frames < PACED_RENDER_FRAMES) {
       pending.id = window.requestAnimationFrame(onScheduledFrame);
       return;
     }
-    flushScheduledRender(pending.textOnly);
+    flushScheduledRender(pending.paced);
   }, [flushScheduledRender]);
   const cancelScheduledRender = React.useCallback(() => {
     const pending = renderScheduledRef.current;
@@ -2175,8 +2172,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return;
     }
     if (pending !== null) {
-      // Anything but streamed text ends the text cadence: next frame, urgent.
-      if (cause !== "text") pending.textOnly = false;
+      if (cause === "frame") pending.paced = false;
       return;
     }
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -2184,7 +2180,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       renderScheduledRef.current = {
         kind: "raf",
         id: window.requestAnimationFrame(onScheduledFrame),
-        textOnly: cause === "text",
+        paced: cause === "paced",
         frames: 0,
       };
       return;
@@ -2192,7 +2188,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     renderScheduledRef.current = {
       kind: "timeout",
       id: window.setTimeout(() => flushScheduledRender(), hidden ? HIDDEN_TAB_FLUSH_MS : 16),
-      textOnly: false,
+      paced: false,
       frames: 0,
     };
   }, [cancelScheduledRender, flushScheduledRender, onScheduledFrame]);
@@ -6245,6 +6241,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const hasVisibleChat = (identity: string) => visibleTargetsRef.current.some(
+      target => target.kind === "agent-chat" &&
+        canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity,
+    );
     // Seed activity with recent history (only on mount) — apply same
     // filter as SSE. The activity rail is its own concern; it doesn't
     // share state with the per-identity logs.
@@ -6262,8 +6262,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         canonicalIdentity && canonicalIdentity !== incomingFrame.identity
           ? { ...incomingFrame, identity: canonicalIdentity }
           : incomingFrame;
-      const cause: RenderCause = frame.event === "text_delta" ? "text"
-        : frame.event === "text_complete" || HISTORY_REFRESH_EVENTS.has(frame.event) || isTerminalTurnCompletedFrame(frame) ? "now"
+      const identity = canonicalIdentity || frame.identity?.trim();
+      const refreshHistory = HISTORY_REFRESH_EVENTS.has(frame.event) || isTerminalTurnCompletedFrame(frame);
+      // Only pace the paint. Every event still reaches the ledger and the
+      // identity log immediately, even during a colony-wide burst.
+      const backgroundActivity = (frame.event === "user_input" || frame.event === "tool_call_requested") &&
+        identity && identity !== "_system" && !hasVisibleChat(identity);
+      const cause: RenderCause = refreshHistory || frame.event === "text_complete" ? "now"
+        : frame.event === "text_delta" || backgroundActivity ? "paced"
         : "frame";
       // The activity ledger counts every frame, before any buffer filters it.
       scope.ledger.ingest(frame);
@@ -6284,7 +6290,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
 
       // Identity log (single canonical store)
-      const identity = canonicalIdentity || frame.identity?.trim();
       if (
         PANEL_ROUTABLE_EVENTS.has(frame.event) &&
         identity &&
@@ -6300,20 +6305,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // Terminal events → reconcile server backfill (idempotent — keys
       // already seen via SSE are skipped). If hasServerLog is false,
       // scheduleHistoryRefresh short-circuits.
-      if (
-        (HISTORY_REFRESH_EVENTS.has(frame.event) || isTerminalTurnCompletedFrame(frame)) &&
-        identity &&
-        identity !== "_system"
-      ) {
+      if (refreshHistory && identity && identity !== "_system") {
         scheduleHistoryRefreshRef.current(identity);
       }
       const signal = experienceSignal(frame.event);
       if (signal) {
         // A new interaction in a chat on screen needs its roster and
         // delivery state promptly. Its tools still share the normal cadence.
-        const visibleTurn = frame.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
-          target => target.kind === "agent-chat" && (target.identity || target.memberId) === identity,
-        );
+        const visibleTurn = frame.event === "interaction_started" && !!identity && hasVisibleChat(identity);
         notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }

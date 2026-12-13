@@ -110824,7 +110824,7 @@ function recordOf10(value) {
 function textFromValue(value) {
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!trimmed) return "";
+    if (trimmed[0] !== "{" && trimmed[0] !== "[" && trimmed[0] !== '"') return trimmed;
     try {
       return textFromValue(JSON.parse(trimmed)) || trimmed;
     } catch {
@@ -117146,7 +117146,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "840f7fd0e952".trim() : "";
+  const named = true ? "e3ec278e1029".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119136,7 +119136,7 @@ var MAX_IDENTITY_LOG_EVENTS = 5e3;
 var IDENTITY_LOG_TRIM_SLACK = 500;
 var HISTORY_PAGE_SIZE = 200;
 var HIDDEN_TAB_FLUSH_MS = 250;
-var STREAM_TEXT_FRAMES = 3;
+var PACED_RENDER_FRAMES = 3;
 function identityHasOlderHistory(log) {
   return log.hasServerLog === true && Boolean(log.oldestTimelineCursor) && log.olderHistoryExhausted !== true;
 }
@@ -120248,11 +120248,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const pending = renderScheduledRef.current;
     if (!pending || pending.kind !== "raf") return;
     pending.frames += 1;
-    if (pending.textOnly && pending.frames < STREAM_TEXT_FRAMES) {
+    if (pending.paced && pending.frames < PACED_RENDER_FRAMES) {
       pending.id = window.requestAnimationFrame(onScheduledFrame);
       return;
     }
-    flushScheduledRender(pending.textOnly);
+    flushScheduledRender(pending.paced);
   }, [flushScheduledRender]);
   const cancelScheduledRender = import_react138.default.useCallback(() => {
     const pending = renderScheduledRef.current;
@@ -120269,7 +120269,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return;
     }
     if (pending !== null) {
-      if (cause !== "text") pending.textOnly = false;
+      if (cause === "frame") pending.paced = false;
       return;
     }
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
@@ -120277,7 +120277,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       renderScheduledRef.current = {
         kind: "raf",
         id: window.requestAnimationFrame(onScheduledFrame),
-        textOnly: cause === "text",
+        paced: cause === "paced",
         frames: 0
       };
       return;
@@ -120285,7 +120285,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     renderScheduledRef.current = {
       kind: "timeout",
       id: window.setTimeout(() => flushScheduledRender(), hidden ? HIDDEN_TAB_FLUSH_MS : 16),
-      textOnly: false,
+      paced: false,
       frames: 0
     };
   }, [cancelScheduledRender, flushScheduledRender, onScheduledFrame]);
@@ -123255,6 +123255,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const hasVisibleChat = (identity) => visibleTargetsRef.current.some(
+      (target) => target.kind === "agent-chat" && canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity
+    );
     const handleLiveFrame = (incomingFrame) => {
       if (incomingFrame.event === "access_changed") {
         const signalled = incomingFrame.data?.revision;
@@ -123266,7 +123269,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         identityAliasesRef.current
       );
       const frame2 = canonicalIdentity && canonicalIdentity !== incomingFrame.identity ? { ...incomingFrame, identity: canonicalIdentity } : incomingFrame;
-      const cause = frame2.event === "text_delta" ? "text" : frame2.event === "text_complete" || HISTORY_REFRESH_EVENTS.has(frame2.event) || isTerminalTurnCompletedFrame(frame2) ? "now" : "frame";
+      const identity = canonicalIdentity || frame2.identity?.trim();
+      const refreshHistory = HISTORY_REFRESH_EVENTS.has(frame2.event) || isTerminalTurnCompletedFrame(frame2);
+      const backgroundActivity = (frame2.event === "user_input" || frame2.event === "tool_call_requested") && identity && identity !== "_system" && !hasVisibleChat(identity);
+      const cause = refreshHistory || frame2.event === "text_complete" ? "now" : frame2.event === "text_delta" || backgroundActivity ? "paced" : "frame";
       scope.ledger.ingest(frame2);
       if (!ACTIVITY_SKIP_EVENTS.has(frame2.event)) {
         scope.activity.add(frame2);
@@ -123275,21 +123281,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         const liveFrames2 = insertConsoleFrame(liveFramesRef.current, frame2, 300);
         if (liveFrames2) commitLiveFrames(liveFrames2, cause === "now" ? "frame" : cause);
       }
-      const identity = canonicalIdentity || frame2.identity?.trim();
       if (PANEL_ROUTABLE_EVENTS.has(frame2.event) && identity && identity !== "_system") {
         appendFrame(identity, frame2, true);
         updateBusyStateForFrame(identity, frame2);
         updatePhaseForIdentity(identity, frame2);
       }
       forceRender(cause);
-      if ((HISTORY_REFRESH_EVENTS.has(frame2.event) || isTerminalTurnCompletedFrame(frame2)) && identity && identity !== "_system") {
+      if (refreshHistory && identity && identity !== "_system") {
         scheduleHistoryRefreshRef.current(identity);
       }
       const signal = experienceSignal(frame2.event);
       if (signal) {
-        const visibleTurn = frame2.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
-          (target) => target.kind === "agent-chat" && (target.identity || target.memberId) === identity
-        );
+        const visibleTurn = frame2.event === "interaction_started" && !!identity && hasVisibleChat(identity);
         notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }

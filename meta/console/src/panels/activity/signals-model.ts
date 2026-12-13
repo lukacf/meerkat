@@ -119,7 +119,9 @@ function recordOf(value: unknown): Record<string, unknown> {
 function textFromValue(value: unknown): string {
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!trimmed) return "";
+    // Only a JSON object, array or quoted string can supply different
+    // display text. A typical burst is plain text from many agents.
+    if (trimmed[0] !== "{" && trimmed[0] !== "[" && trimmed[0] !== '"') return trimmed;
     try {
       return textFromValue(JSON.parse(trimmed)) || trimmed;
     } catch {

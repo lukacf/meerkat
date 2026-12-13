@@ -126,6 +126,7 @@ import {
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
 import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
 import { createSingleFlight } from "./lib/single-flight";
+import { createExperienceRefresh, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
 import {
   DEFAULT_CONSOLE_FETCH_TIMEOUT_MS,
@@ -261,7 +262,7 @@ import {
 import { TimelinePanel } from "./panels/TimelinePanel";
 import { OperatorPanel } from "./panels/OperatorPanel";
 import { GatingInboxPanel } from "./panels/GatingInboxPanel";
-import { decisionCardsOf, decisionPageCursor, decisionPageParams, mergeDecisionCards, renderingOf, type DecisionCardView, type OwnDecisionWithdrawal } from "./panels/decision-cards";
+import { decisionCardsOf, decisionPageCursor, decisionPageParams, keepDecisionRenderings, mergeDecisionCards, refreshDecisionWindow, renderingOf, type DecisionCardView, type OwnDecisionWithdrawal } from "./panels/decision-cards";
 import { AccessPanel, type AccessPreviewResult } from "./panels/AccessPanel";
 import {
   MemoryPanel,
@@ -892,24 +893,6 @@ function isTerminalServerToolContentFrame(frame: ConsoleFrame): boolean {
 }
 
 // --- Event sets for the SSE handler ---
-const REFRESH_TRIGGER_EVENTS = new Set([
-  "interaction_started",
-  "run_started",
-  "interaction_complete",
-  "interaction_failed",
-  "state_changed",
-  "member_ready",
-  "member_retired",
-  "topology_updated",
-  "gating_decision",
-  "route_changed",
-  "tool_call_requested",
-  "tool_call",
-  "tool_result_received",
-  "tool_execution_started",
-  "tool_execution_completed",
-  "server_tool_content",
-]);
 /// Periodic experience refreshes rebuild every agent record. Keep unchanged
 /// records (and the list, when nothing changed) so the roster, transcripts
 /// and panels memoised on them do not re-render or re-derive.
@@ -3418,8 +3401,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Per-identity refresh debounce timers
   const refreshTimersRef = React.useRef<Record<string, number>>({});
 
-  // Experience refresh debounce
-  const experienceTimerRef = React.useRef<number | null>(null);
   const experienceLoadInFlightRef = React.useRef<Promise<ConsoleAgent[]> | null>(
     null,
   );
@@ -5651,8 +5632,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
   // rendering read as a whole card becomes visible. "Load more" follows the
-  // list's cursor; no further page is read by itself, and a refresh reads
-  // the first page again. They belong to the scope (principal and runtime)
+  // list's cursor. Background reads refresh the loaded range. An explicit
+  // refresh starts over. They belong to the scope (principal and runtime)
   // that read them. A gateway that lists no decision methods shows none.
   const [decisionRead, setDecisionRead] = React.useState<{
     scope: string;
@@ -5661,10 +5642,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     loadingMore?: boolean;
     moreFailed?: boolean;
   }>({ scope: "", cards: [] });
-  async function readDecisionPage(after?: string): Promise<{ cards: DecisionCardView[]; nextAfter?: string }> {
+  const decisionReadRef = React.useRef(decisionRead);
+  decisionReadRef.current = decisionRead;
+  async function readDecisionPage(after?: string, limit = DECISION_PAGE_LIMIT): Promise<{ cards: DecisionCardView[]; nextAfter?: string }> {
     const scope = accessScopeRef.current;
     const target = controlWorkbenchTarget("gating");
-    const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
+    const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listDecisions, target, decisionPageParams(limit, after));
     const cards = decisionCardsOf(page, async decisionId => {
       if (scope !== accessScopeRef.current) return undefined;
       const answer = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.getDecisionRendering, target, { decision_id: decisionId });
@@ -5672,12 +5655,23 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = React.useCallback(() => panelRefreshFlight("decisions", async () => {
+  const refreshDecisions = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
+    const before = decisionReadRef.current;
+    // A routine refresh must not cancel an explicit Load more, including
+    // one started between the request and its response.
+    if (signal === "activity" && before.scope === scope && before.loadingMore) return;
     try {
-      const first = await readDecisionPage();
+      const loaded = signal && before.scope === scope ? before.cards.length : 0;
+      const fresh = await refreshDecisionWindow(loaded, DECISION_PAGE_LIMIT, async (after, limit) => {
+        if (scope !== accessScopeRef.current) return { cards: [] };
+        return readDecisionPage(after, limit);
+      });
       if (scope !== accessScopeRef.current) return;
-      setDecisionRead({ scope, cards: first.cards, nextAfter: first.nextAfter });
+      const cards = signal === "activity" && before.scope === scope
+        ? keepDecisionRenderings(before.cards, fresh.cards) : fresh.cards;
+      setDecisionRead(current => signal === "activity" && current.scope === scope && current !== before
+        ? current : { scope, cards, nextAfter: fresh.nextAfter });
     } catch (error) {
       if (scope !== accessScopeRef.current) return;
       setDecisionRead({ scope, cards: [] });
@@ -5747,7 +5741,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" }: { access?: boolean; afterEvents?: boolean; workGraph?: "person" | "owed" } = {}) => {
+  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents, workGraph = "person" }: { access?: boolean; afterEvents?: ExperienceSignal; workGraph?: "person" | "owed" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5781,7 +5775,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       openPanels.some((t) => t.kind === "gating" || t.kind === "gates")
     ) {
       refreshes.push(refreshGatingAudit());
-      refreshes.push(refreshDecisions());
+      refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
   }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
@@ -5817,18 +5811,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
 
-  const scheduleExperienceRefresh = React.useCallback(() => {
-    if (experienceTimerRef.current !== null) return;
-    experienceTimerRef.current = window.setTimeout(() => {
-      experienceTimerRef.current = null;
-      // Events keep arriving while a refresh is in flight; they coalesce
-      // into one trailing refresh instead of overlapping requests. The roster
-      // and each panel kind coalesce separately, so a slow panel (topology
-      // on a loaded server) never holds back the others.
-      void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
-      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {});
-    }, 150);
-  }, [loadExperience, panelRefreshFlight]);
+  const experienceRefresh = React.useMemo(() => createExperienceRefresh((signal) => {
+    void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
+    void refreshPanelDataRef.current({ access: false, afterEvents: signal }).catch(() => {});
+  }), [loadExperience, panelRefreshFlight]);
+  const scheduleExperienceRefresh = experienceRefresh.schedule;
+  React.useEffect(() => () => experienceRefresh.stop(), [experienceRefresh]);
 
   // The timeline stream names the owner's access revision when it goes live
   // and again after each committed access change (access_changed). A
@@ -6059,6 +6047,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const target = panel.target as MetaDockTarget | null;
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
+  const visibleTargetsRef = React.useRef(visiblePanelTargets);
+  visibleTargetsRef.current = visiblePanelTargets;
   const memoryRefreshTimerRef = React.useRef<number | null>(null);
   // The WorkGraph panel is refreshed by its schedule while it is docked:
   // live workgraph signals (workgraph.* frames or workgraph_* tool
@@ -6203,8 +6193,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       ) {
         scheduleHistoryRefreshRef.current(identity);
       }
-      if (REFRESH_TRIGGER_EVENTS.has(frame.event)) {
-        scheduleExperienceRefreshRef.current();
+      const signal = experienceSignal(frame.event);
+      if (signal) {
+        // A new interaction in a chat on screen needs its roster and
+        // delivery state promptly. Its tools still share the normal cadence.
+        const visibleTurn = frame.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
+          target => target.kind === "agent-chat" && (target.identity || target.memberId) === identity,
+        );
+        scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
       if (
         frame.event.startsWith("memory.") &&
@@ -6275,8 +6271,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(timer);
       for (const timer of Object.values(refreshTimersRef.current))
         window.clearTimeout(timer);
-      if (experienceTimerRef.current !== null)
-        window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
       workGraphRefreshScheduleRef.current?.stop();

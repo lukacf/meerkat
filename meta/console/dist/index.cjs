@@ -69725,6 +69725,61 @@ function createSingleFlight() {
   };
 }
 
+// src/lib/experience-refresh.ts
+var ACTIVITY = /* @__PURE__ */ new Set([
+  "interaction_started",
+  "run_started",
+  "interaction_complete",
+  "interaction_failed",
+  "tool_call_requested",
+  "tool_call",
+  "tool_result_received",
+  "tool_execution_started",
+  "tool_execution_completed",
+  "server_tool_content"
+]);
+var CHANGES = /* @__PURE__ */ new Set([
+  "state_changed",
+  "member_ready",
+  "member_retired",
+  "topology_updated",
+  "gating_decision",
+  "route_changed"
+]);
+function experienceSignal(event) {
+  return ACTIVITY.has(event) ? "activity" : CHANGES.has(event) ? "change" : null;
+}
+var SETTLE_MS = 150;
+var ACTIVITY_INTERVAL_MS = 2e3;
+function createExperienceRefresh(refresh) {
+  let lastStart = -Infinity;
+  let planned;
+  return {
+    schedule(signal = "change", visibleTurn = false) {
+      const now3 = performance.now();
+      const at = signal === "change" || visibleTurn ? now3 + SETTLE_MS : Math.max(now3 + SETTLE_MS, lastStart + ACTIVITY_INTERVAL_MS);
+      if (planned) {
+        if (signal === "change") planned.signal = signal;
+        if (planned.at <= at) return;
+        window.clearTimeout(planned.timer);
+      }
+      const timer3 = window.setTimeout(() => {
+        if (!planned || planned.timer !== timer3) return;
+        const reason = planned.signal;
+        planned = void 0;
+        lastStart = performance.now();
+        refresh(reason);
+      }, at - now3);
+      planned = { timer: timer3, at, signal };
+    },
+    stop() {
+      if (planned) window.clearTimeout(planned.timer);
+      planned = void 0;
+      lastStart = -Infinity;
+    }
+  };
+}
+
 // src/lib/conversation-visibility.ts
 function richBlockHasVisibleContent(block) {
   if (!block || typeof block !== "object") return false;
@@ -79835,6 +79890,7 @@ function wholeCard(decision, renderings) {
     approverName: approverId ? approverName(approverId) : void 0,
     requester,
     requesterName: requester ? principalName(requester) : void 0,
+    subjectDigest: textOf4(decision.subject_digest),
     ...typeof renderings === "function" ? { readRendering: decisionReader(renderings, decisionId) } : { rendering: renderings.get(decisionId) },
     presentations: presentationsOf(decision.presentations),
     statusOnly: false
@@ -79914,6 +79970,27 @@ function mergeDecisionCards(current, more) {
   const byId = /* @__PURE__ */ new Map();
   for (const card of [...current, ...more]) byId.set(card.decisionId, card);
   return [...byId.values()].sort(byDeadline);
+}
+function keepDecisionRenderings(previous3, fresh) {
+  const prior = new Map(previous3.map((card) => [card.decisionId, card]));
+  return fresh.map((card) => {
+    const old = prior.get(card.decisionId);
+    if (!old?.readRendering || !card.readRendering || old.statusOnly || card.statusOnly || !card.subjectDigest || old.subjectDigest !== card.subjectDigest || old.kind !== card.kind || old.phase !== card.phase || old.requester !== card.requester || old.approverId !== card.approverId) return card;
+    return { ...card, readRendering: old.readRendering };
+  });
+}
+async function refreshDecisionWindow(loaded2, pageSize, read) {
+  const maxRows = 500;
+  const depth = Math.max(loaded2, pageSize);
+  let page = await read(void 0, Math.min(depth, maxRows));
+  const seen = /* @__PURE__ */ new Set();
+  const cards = [...page.cards];
+  for (let offset = maxRows; offset < depth && page.nextAfter && !seen.has(page.nextAfter); offset += maxRows) {
+    seen.add(page.nextAfter);
+    page = await read(page.nextAfter, Math.min(depth - offset, maxRows));
+    cards.push(...page.cards);
+  }
+  return { cards: seen.size ? mergeDecisionCards([], cards) : cards, nextAfter: page.nextAfter };
 }
 function renderingOf(answer) {
   const record15 = recordOf9(answer);
@@ -115786,7 +115863,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "716b989ba387".trim() : "";
+  const named = true ? "b07ebe4392e5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -117983,24 +118060,6 @@ function isTerminalServerToolContentFrame2(frame2) {
   }
   return type.includes(".completed") || type.includes(".done") || type.includes(".failed") || type.includes(".error") || status === "completed" || status === "done" || status === "succeeded" || status === "failed" || status === "error";
 }
-var REFRESH_TRIGGER_EVENTS = /* @__PURE__ */ new Set([
-  "interaction_started",
-  "run_started",
-  "interaction_complete",
-  "interaction_failed",
-  "state_changed",
-  "member_ready",
-  "member_retired",
-  "topology_updated",
-  "gating_decision",
-  "route_changed",
-  "tool_call_requested",
-  "tool_call",
-  "tool_result_received",
-  "tool_execution_started",
-  "tool_execution_completed",
-  "server_tool_content"
-]);
 function internAgents(current, next) {
   const byKey = new Map(current.map((agent) => [JSON.stringify(agent), agent]));
   let changed = next.length !== current.length;
@@ -119780,7 +119839,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const phaseSinceByKey = import_react136.default.useRef({});
   const phaseTimerByKey = import_react136.default.useRef({});
   const refreshTimersRef = import_react136.default.useRef({});
-  const experienceTimerRef = import_react136.default.useRef(null);
   const experienceLoadInFlightRef = import_react136.default.useRef(
     null
   );
@@ -121467,10 +121525,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [baseUrl, panelRefreshFlight]);
   const [decisionRead, setDecisionRead] = import_react136.default.useState({ scope: "", cards: [] });
-  async function readDecisionPage(after) {
+  const decisionReadRef = import_react136.default.useRef(decisionRead);
+  decisionReadRef.current = decisionRead;
+  async function readDecisionPage(after, limit = DECISION_PAGE_LIMIT) {
     const scope = accessScopeRef.current;
     const target = controlWorkbenchTarget("gating");
-    const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
+    const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listDecisions, target, decisionPageParams(limit, after));
     const cards = decisionCardsOf(page, async (decisionId) => {
       if (scope !== accessScopeRef.current) return void 0;
       const answer = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.getDecisionRendering, target, { decision_id: decisionId });
@@ -121478,12 +121538,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = import_react136.default.useCallback(() => panelRefreshFlight("decisions", async () => {
+  const refreshDecisions = import_react136.default.useCallback((signal) => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
+    const before = decisionReadRef.current;
+    if (signal === "activity" && before.scope === scope && before.loadingMore) return;
     try {
-      const first = await readDecisionPage();
+      const loaded2 = signal && before.scope === scope ? before.cards.length : 0;
+      const fresh = await refreshDecisionWindow(loaded2, DECISION_PAGE_LIMIT, async (after, limit) => {
+        if (scope !== accessScopeRef.current) return { cards: [] };
+        return readDecisionPage(after, limit);
+      });
       if (scope !== accessScopeRef.current) return;
-      setDecisionRead({ scope, cards: first.cards, nextAfter: first.nextAfter });
+      const cards = signal === "activity" && before.scope === scope ? keepDecisionRenderings(before.cards, fresh.cards) : fresh.cards;
+      setDecisionRead((current) => signal === "activity" && current.scope === scope && current !== before ? current : { scope, cards, nextAfter: fresh.nextAfter });
     } catch (error49) {
       if (scope !== accessScopeRef.current) return;
       setDecisionRead({ scope, cards: [] });
@@ -121544,7 +121611,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react136.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
+  const refreshPanelData = import_react136.default.useCallback(async ({ access = true, afterEvents, workGraph = "person" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -121566,7 +121633,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "gating" || t.kind === "gates")) {
       refreshes.push(refreshGatingAudit());
-      refreshes.push(refreshDecisions());
+      refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
   }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
@@ -121591,17 +121658,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }).catch(() => {
     });
   }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
-  const scheduleExperienceRefresh = import_react136.default.useCallback(() => {
-    if (experienceTimerRef.current !== null) return;
-    experienceTimerRef.current = window.setTimeout(() => {
-      experienceTimerRef.current = null;
-      void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
-      }, () => {
-      }));
-      void refreshPanelDataRef.current({ access: false, afterEvents: true }).catch(() => {
-      });
-    }, 150);
-  }, [loadExperience, panelRefreshFlight]);
+  const experienceRefresh = import_react136.default.useMemo(() => createExperienceRefresh((signal) => {
+    void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
+    }, () => {
+    }));
+    void refreshPanelDataRef.current({ access: false, afterEvents: signal }).catch(() => {
+    });
+  }), [loadExperience, panelRefreshFlight]);
+  const scheduleExperienceRefresh = experienceRefresh.schedule;
+  import_react136.default.useEffect(() => () => experienceRefresh.stop(), [experienceRefresh]);
   const handleAccessChangedRef = import_react136.default.useRef(() => {
   });
   handleAccessChangedRef.current = (revision) => {
@@ -121752,6 +121817,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const target = panel.target;
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
+  const visibleTargetsRef = import_react136.default.useRef(visiblePanelTargets);
+  visibleTargetsRef.current = visiblePanelTargets;
   const memoryRefreshTimerRef = import_react136.default.useRef(null);
   const workGraphPanelDockedRef = import_react136.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
@@ -121833,8 +121900,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if ((HISTORY_REFRESH_EVENTS.has(frame2.event) || isTerminalTurnCompletedFrame(frame2)) && identity && identity !== "_system") {
         scheduleHistoryRefreshRef.current(identity);
       }
-      if (REFRESH_TRIGGER_EVENTS.has(frame2.event)) {
-        scheduleExperienceRefreshRef.current();
+      const signal = experienceSignal(frame2.event);
+      if (signal) {
+        const visibleTurn = frame2.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
+          (target) => target.kind === "agent-chat" && (target.identity || target.memberId) === identity
+        );
+        scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
       if (frame2.event.startsWith("memory.") && memoryPanelDockedRef.current && memoryRefreshTimerRef.current === null) {
         memoryRefreshTimerRef.current = window.setTimeout(() => {
@@ -121890,8 +121961,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(timer3);
       for (const timer3 of Object.values(refreshTimersRef.current))
         window.clearTimeout(timer3);
-      if (experienceTimerRef.current !== null)
-        window.clearTimeout(experienceTimerRef.current);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
       workGraphRefreshScheduleRef.current?.stop();

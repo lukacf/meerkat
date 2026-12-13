@@ -1,0 +1,53 @@
+/** Frames update the live transcript, phase and activity immediately.
+ * Reading the whole roster, modules and every open panel is much more
+ * expensive. Settle short bursts and pace sustained activity, always
+ * answering the last event even if the colony goes quiet. */
+const ACTIVITY = new Set([
+  "interaction_started", "run_started", "interaction_complete", "interaction_failed",
+  "tool_call_requested", "tool_call", "tool_result_received", "tool_execution_started",
+  "tool_execution_completed", "server_tool_content",
+]);
+const CHANGES = new Set([
+  "state_changed", "member_ready", "member_retired", "topology_updated", "gating_decision", "route_changed",
+]);
+
+export type ExperienceSignal = "activity" | "change";
+
+export function experienceSignal(event: string): ExperienceSignal | null {
+  return ACTIVITY.has(event) ? "activity" : CHANGES.has(event) ? "change" : null;
+}
+
+const SETTLE_MS = 150;
+const ACTIVITY_INTERVAL_MS = 2_000;
+
+/** The independent single flights handle overlap with slow responses.
+ * Only delay starting another round of activity reads. A change to the
+ * roster, permissions, routing or approvals can always bring it forward. */
+export function createExperienceRefresh(refresh: (signal: ExperienceSignal) => void) {
+  let lastStart = -Infinity;
+  let planned: { timer: number; at: number; signal: ExperienceSignal } | undefined;
+  return {
+    schedule(signal: ExperienceSignal = "change", visibleTurn = false) {
+      const now = performance.now();
+      const at = signal === "change" || visibleTurn ? now + SETTLE_MS : Math.max(now + SETTLE_MS, lastStart + ACTIVITY_INTERVAL_MS);
+      if (planned) {
+        if (signal === "change") planned.signal = signal;
+        if (planned.at <= at) return;
+        window.clearTimeout(planned.timer);
+      }
+      const timer = window.setTimeout(() => {
+        if (!planned || planned.timer !== timer) return;
+        const reason = planned.signal;
+        planned = undefined;
+        lastStart = performance.now();
+        refresh(reason);
+      }, at - now);
+      planned = { timer, at, signal };
+    },
+    stop() {
+      if (planned) window.clearTimeout(planned.timer);
+      planned = undefined;
+      lastStart = -Infinity;
+    },
+  };
+}

@@ -1915,16 +1915,18 @@ async function runLargeInboxProof() {
       choices: [{ id: "eu", label: "Europe" }, { id: "am", label: "Americas" }],
     }],
   }));
+  const heldDecisions = agents.map((agent, i) => ({
+    decision_id: "manifest-" + (i + 1), kind: "route.release", phase: "open", deadline_at_ms: now + 60_000 + i * 5000,
+    ...(i === 0 ? {} : {
+      requester: agent.identity, approver_id: "team:reviewers", subject_digest: "sha256:" + i.toString(16).padStart(64, "0"),
+    }),
+  }));
   await withWorkbench({ width: 1520, height: 940 }, {
-    sidebarAgents: agents, questionSets: sets,
+    sidebarAgents: agents, questionSets: sets, heldDecisions,
     holdTimelineStream: true,
     privateReplies: agents.slice(0, 100).map((agent, i) => ({
       id: "reply-" + (i + 1), kind: "private_reply", text: "Delivery update " + (i + 1),
       created_at_ms: now - i * 1000, origin: { identity: agent.identity, interaction_id: "delivery-" + i, input_frame_id: "input-" + i },
-    })),
-    heldDecisions: agents.map((agent, i) => ({
-      decision_id: "manifest-" + (i + 1), kind: "route.release", phase: "open", deadline_at_ms: now + 60_000 + i * 5000,
-      ...(i === 0 ? {} : { requester: agent.identity, approver_id: "team:reviewers" }),
     })),
     timelineFramesByIdentity: {
       "operator-100": [{
@@ -1999,7 +2001,22 @@ async function runLargeInboxProof() {
       const more = id("decision-card-load-more");
       await more.filter({ hasText: "Load more decisions" }).click();
     }
-    await id("decision-card:manifest-520").getByText("Dispatch manifest-520").waitFor();
+    const decision = id("decision-card:manifest-520");
+    await decision.getByText("Dispatch manifest-520").waitFor();
+    assert.equal(detailReads(), 5);
+    // Another worker's tools refresh this list. Follow the cursor beyond
+    // the gateway's 500-row cap and update metadata in place without
+    // re-fetching identical text or interrupting the person searching.
+    await id("decision-search").focus();
+    heldDecisions.at(-1).presentations = [{ channel_ref: "Release desk", message_ref: "ticket", at_ms: now }];
+    assert.ok(server.emitTimelineStreamFrames([{
+      frame_version: 1, identity: "operator-15", session_id: "operator-15", id: "batch-check",
+      run_id: "batch-check", interaction_id: "batch-check", kind: "tool_call_requested", timestamp_ms: Date.now(),
+      payload: { tool_name: "check_release", call_id: "batch-tool", arguments: {} },
+    }]));
+    await decision.getByText(/Release desk/).waitFor();
+    assert.ok(await decision.getByText("Dispatch manifest-520").isVisible());
+    assert.ok(await id("decision-search").evaluate(input => input === document.activeElement));
     assert.equal(detailReads(), 5);
     await jump("replies");
     await page.getByLabel("Select range of private replies").selectOption("19");

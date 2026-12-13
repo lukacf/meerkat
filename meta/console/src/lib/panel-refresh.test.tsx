@@ -11,6 +11,7 @@ import React from "react";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createExperienceRefresh, experienceSignal } from "./experience-refresh";
 import { ConsoleApp } from "../ConsoleApp";
 import { buildControlTarget } from "./adapters";
 import { CONSOLE_RPC_METHODS } from "./contract";
@@ -127,6 +128,55 @@ async function agentActivity(harness: Harness, frames: number): Promise<void> {
     await wait(200);
   }
 }
+
+describe("live snapshot requests", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("paces snapshots across tool bursts without losing the trailing read", () => {
+    vi.useFakeTimers();
+    const read = vi.fn();
+    const refresh = createExperienceRefresh(read);
+    for (let i = 0; i < 20; i++) {
+      refresh.schedule("activity");
+      vi.advanceTimersByTime(185);
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith("activity");
+    refresh.schedule("activity");
+    refresh.stop();
+    vi.advanceTimersByTime(5000);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("brings a pending activity refresh forward for permissions, lifecycle or approval changes", () => {
+    vi.useFakeTimers();
+    const read = vi.fn();
+    const refresh = createExperienceRefresh(read);
+    expect(experienceSignal("tool_execution_started")).toBe("activity");
+    expect(experienceSignal("gating_decision")).toBe("change");
+    expect(experienceSignal("member_retired")).toBe("change");
+    expect(experienceSignal("content_delta")).toBeNull();
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(150);
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(200);
+    refresh.schedule();
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(150);
+    expect(read.mock.calls).toEqual([["activity"], ["change"]]);
+    vi.advanceTimersByTime(4000);
+    expect(read).toHaveBeenCalledTimes(2);
+    // A structural event arriving during the initial settle wins too.
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(100);
+    refresh.schedule("change");
+    vi.advanceTimersByTime(50);
+    expect(read.mock.calls.at(-1)).toEqual(["change"]);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+});
 
 describe("event-driven panel refresh", () => {
   beforeEach(() => window.localStorage.clear());

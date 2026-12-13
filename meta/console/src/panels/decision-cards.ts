@@ -30,7 +30,9 @@ export interface DecisionCardView {
   requesterName?: string;
   /** The decision's rendering, when it was read. */
   rendering?: string;
-  /** Only a whole decision can have a reader, scoped to this list snapshot. */
+  /** The gateway's digest of the held rendering, only on whole decisions. */
+  subjectDigest?: string;
+  /** Only a whole decision can have a reader. */
   readRendering?: () => Promise<string | undefined>;
   presentations?: readonly DecisionPresentationView[];
   /** The caller may read the decision's status, not what it holds. */
@@ -124,6 +126,7 @@ function wholeCard(decision: RawRecord, renderings: Renderings): DecisionCardVie
     approverName: approverId ? approverName(approverId) : undefined,
     requester,
     requesterName: requester ? principalName(requester) : undefined,
+    subjectDigest: textOf(decision.subject_digest),
     ...(typeof renderings === "function"
       ? { readRendering: decisionReader(renderings, decisionId) }
       : { rendering: renderings.get(decisionId) }),
@@ -307,6 +310,47 @@ export function mergeDecisionCards(
   const byId = new Map<string, DecisionCardView>();
   for (const card of [...current, ...more]) byId.set(card.decisionId, card);
   return [...byId.values()].sort(byDeadline);
+}
+
+/** A routine activity read with the same principal and runtime has
+ * confirmed the caller still sees this decision whole. Only its text can
+ * be reused, and only when the server confirms the same rendering digest.
+ * Take every other field, including presentations, from the new list. */
+export function keepDecisionRenderings(previous: readonly DecisionCardView[], fresh: DecisionCardView[]) {
+  const prior = new Map(previous.map(card => [card.decisionId, card]));
+  return fresh.map(card => {
+    const old = prior.get(card.decisionId);
+    if (!old?.readRendering || !card.readRendering || old.statusOnly || card.statusOnly
+      || !card.subjectDigest || old.subjectDigest !== card.subjectDigest
+      || old.kind !== card.kind || old.phase !== card.phase
+      || old.requester !== card.requester || old.approverId !== card.approverId) return card;
+    return { ...card, readRendering: old.readRendering };
+  });
+}
+
+type DecisionPage = { cards: DecisionCardView[]; nextAfter?: string };
+
+/** A background refresh must re-authorize the cards a person has already
+ * loaded. Keep the same depth, even past the gateway's 500-row cap, and
+ * never append unseen pages or retain rows a new answer left out. Limit
+ * the number of reads too, in case the gateway repeats a cursor or serves
+ * unexpectedly short pages. */
+export async function refreshDecisionWindow(
+  loaded: number,
+  pageSize: number,
+  read: (after: string | undefined, limit: number) => Promise<DecisionPage>,
+): Promise<DecisionPage> {
+  const maxRows = 500;
+  const depth = Math.max(loaded, pageSize);
+  let page = await read(undefined, Math.min(depth, maxRows));
+  const seen = new Set<string>();
+  const cards = [...page.cards];
+  for (let offset = maxRows; offset < depth && page.nextAfter && !seen.has(page.nextAfter); offset += maxRows) {
+    seen.add(page.nextAfter);
+    page = await read(page.nextAfter, Math.min(depth - offset, maxRows));
+    cards.push(...page.cards);
+  }
+  return { cards: seen.size ? mergeDecisionCards([], cards) : cards, nextAfter: page.nextAfter };
 }
 
 /** The rendering of one `meta/decisions/rendering` answer, as the decision

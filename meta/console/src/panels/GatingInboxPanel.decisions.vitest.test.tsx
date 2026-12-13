@@ -1,7 +1,7 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { decisionCardsOf } from "./decision-cards";
+import { decisionCardsOf, keepDecisionRenderings, refreshDecisionWindow } from "./decision-cards";
 import { DecisionCardList } from "./DecisionCard";
 import { GatingInboxPanel } from "./GatingInboxPanel";
 
@@ -142,6 +142,50 @@ describe("GatingInboxPanel decision cards", () => {
     expect(more).not.toHaveBeenCalled();
     fireEvent.click(view.getByRole("button", { name: "Retry loading decisions" }));
     expect(more).toHaveBeenCalledWith("held");
+  });
+
+  it("uses a confirmed rendering digest only for the same authorized whole decision", async () => {
+    const whole = {
+      decision_id: "one", kind: "route.release", phase: "open", subject_digest: "digest-one",
+      requester: "sam", approver_id: "team:owners",
+    };
+    const previous = decisionCardsOf({ decisions: [whole] }, async () => "First");
+    const another = (override: Partial<typeof whole> = {}) => decisionCardsOf({
+      decisions: [{ ...whole, ...override, deadline_at_ms: 20_000 }],
+    }, async () => "Another");
+    const unchanged = keepDecisionRenderings(previous, another());
+    expect(unchanged[0].deadlineAtMs).toBe(20_000);
+    expect(unchanged[0].readRendering).toBe(previous[0].readRendering);
+    for (const change of [
+      { subject_digest: "second" }, { subject_digest: "" }, { decision_id: "two" }, { requester: "other" },
+      { approver_id: "team:new" }, { kind: "other" }, { phase: "approved" },
+    ]) {
+      const current = keepDecisionRenderings(previous, another(change));
+      expect(await current[0].readRendering?.()).toBe("Another");
+    }
+    const limited = decisionCardsOf({ statuses: [whole] }, vi.fn());
+    expect(keepDecisionRenderings(previous, limited)[0].readRendering).toBeUndefined();
+    expect(keepDecisionRenderings(limited, another())[0].readRendering).toBeDefined();
+  });
+
+  it("refreshes only the range already requested, including beyond a 500-row gateway page", async () => {
+    const current = Array.from({ length: 521 }, (_, i) => ({ ...HELD, decisionId: "id-" + (i + 1), deadlineAtMs: 2000 - i }));
+    const read = vi.fn(async (after: string | undefined, limit: number) => {
+      const start = after ? current.findIndex(card => card.decisionId === after) + 1 : 0;
+      const cards = current.slice(start, start + limit);
+      return { cards, nextAfter: cards.at(-1)?.decisionId };
+    });
+    const refreshed = await refreshDecisionWindow(520, 100, read);
+    expect(read.mock.calls).toEqual([[undefined, 500], ["id-500", 20]]);
+    expect(refreshed.cards).toHaveLength(520);
+    expect(refreshed.cards[0].decisionId).toBe("id-520");
+    expect(refreshed.nextAfter).toBe("id-520");
+    read.mockClear();
+    expect((await refreshDecisionWindow(0, 100, read)).cards).toHaveLength(100);
+    expect(read.mock.calls).toEqual([[undefined, 100]]);
+    const shorter = vi.fn(async () => ({ cards: [HELD] }));
+    expect((await refreshDecisionWindow(1100, 100, shorter)).cards).toEqual([HELD]);
+    expect(shorter).toHaveBeenCalledTimes(1);
   });
 
   it("a_returned_cursor_shows_load_more_and_the_control_fetches_the_next_page", async () => {

@@ -22958,12 +22958,53 @@ function entryOriginFromFrameData(data) {
     ...renderClass ? { renderClass } : {}
   };
 }
+function compactionDetail(eventType, payload) {
+  const data = recordOf(payload);
+  if (eventType === "requested_compaction_skipped") {
+    if (data?.reason === "first_model_request") return "The first model request hasn't started yet.";
+    if (data?.reason === "nothing_to_fold") return "There are no earlier messages to summarize.";
+    return void 0;
+  }
+  if (eventType === "compaction_completed") {
+    const before = data?.messages_before;
+    const after = data?.messages_after;
+    if (typeof before === "number" && Number.isSafeInteger(before) && before >= 0 && typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
+      return "The context now holds ".concat(after.toLocaleString(), " ").concat(after === 1 ? "message" : "messages", " (previously ").concat(before.toLocaleString(), ").");
+    }
+  }
+  if (eventType !== "compaction_failed") return void 0;
+  const reason = recordOf(data?.reason);
+  switch (reason?.kind) {
+    case "llm_failed":
+      return "The model could not summarize the conversation.";
+    case "empty_summary":
+      return "The model returned an empty summary.";
+    case "curator_failed":
+      return "The curator could not summarize the conversation.";
+    case "estimation_failed":
+      return "The size of the conversation could not be estimated.";
+    case "memory_indexing_failed":
+      return "Memory indexing failed. The original history was kept.";
+    case "transcript_rewrite_failed":
+      return "The summary could not be saved. The original history was kept.";
+    case "projection_handoff_refused":
+      if (reason.preserved_history === "over_window") return "The original history exceeds a request limit. The agent cannot continue until compaction succeeds.";
+      if (reason.preserved_history === "still_fits") return "The runtime kept the original history. It still fits the request limits.";
+      return "The runtime kept the original history.";
+    default:
+      return void 0;
+  }
+}
 function runtimeEventText(event, options = {}) {
   if (event.peer) {
     return describeRuntimeEvent(event, null, options).sentence || "";
   }
   if (event.eventType === "skill_resolution_failed") {
     return skillResolutionFailureSentence(event.payload);
+  }
+  if (event.eventType === "requested_compaction_skipped" || event.eventType === "compaction_completed" || event.eventType === "compaction_failed") {
+    const detail2 = compactionDetail(event.eventType, event.payload);
+    if (detail2) return "".concat(humanizeRuntimeEventType(event.eventType), ". ").concat(detail2);
   }
   const record15 = recordOf(event.payload);
   const detail = trimmedString(record15?.message) || trimmedString(record15?.error) || trimmedString(record15?.reason) || trimmedString(record15?.text) || trimmedString(record15?.result) || trimmedString(record15?.delta);
@@ -74717,15 +74758,27 @@ function classifyTurn(frame2, data, who) {
       snippet: share !== void 0 ? "".concat(Math.round(share * 100), "% used") : void 0
     };
   }
-  if (event === "compaction_started" || event === "compaction_completed" || event === "compaction_failed") {
-    const failed = event === "compaction_failed";
+  if (event === "requested_compaction_skipped") {
     return {
       family: "turn",
-      tone: failed ? "warn" : event === "compaction_completed" ? "ok" : "neutral",
+      tone: "neutral",
+      title: "Requested compaction skipped",
+      verb: "skipped a compaction request",
+      segments: [who, " skipped a compaction request"],
+      snippet: snippetOf(compactionDetail(event, data) ?? textValue(data.reason))
+    };
+  }
+  if (event === "compaction_started" || event === "compaction_completed" || event === "compaction_failed") {
+    const failed = event === "compaction_failed";
+    const reason = recordOf5(data.reason);
+    const blocked = failed && reason.kind === "projection_handoff_refused" && reason.preserved_history === "over_window";
+    return {
+      family: "turn",
+      tone: blocked ? "crit" : failed ? "warn" : event === "compaction_completed" ? "ok" : "neutral",
       title: failed ? "Compaction failed" : event === "compaction_completed" ? "Conversation compacted" : "Compacting the conversation",
       verb: failed ? "could not compact its conversation" : event === "compaction_completed" ? "compacted its conversation" : "is compacting its conversation",
       segments: [who, failed ? " could not compact its conversation" : event === "compaction_completed" ? " compacted its conversation" : " is compacting its conversation"],
-      snippet: failed ? snippetOf(textOf2(data.reason) || describeFailure(data, "")) : void 0
+      snippet: snippetOf(compactionDetail(event, data) ?? (failed ? textOf2(data.reason) || describeFailure(data, "") : ""))
     };
   }
   if (event === "stream_truncated") {
@@ -115100,7 +115153,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7fdc6b6d634b".trim() : "";
+  const named = true ? "76854f5d9031".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

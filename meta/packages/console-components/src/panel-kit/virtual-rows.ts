@@ -22,9 +22,13 @@ interface VirtualRowsInput<T extends { key: string }> {
   children: (window: RowWindow) => React.ReactNode;
 }
 
+type RowAlignment = "start" | "center" | "nearest";
+
 export interface VirtualRowsApi {
   indexAt: (offset: number) => number;
-  scrollToIndex: (index: number, align?: "start" | "center") => void;
+  /** Measured top of a row. The offset at the item count is the total height. */
+  offsetAt: (index: number) => number;
+  scrollToIndex: (index: number, align?: RowAlignment) => void;
 }
 
 interface RowWindow {
@@ -89,7 +93,7 @@ export function VirtualRows<T extends { key: string }>({
   const layout = React.useRef<RowLayout | null>(null);
   const [viewport, setViewport] = React.useState({ top: 0, height: 0, width: 0, anchor: null as RowLayout | null });
   const atEnd = React.useRef(false);
-  const jump = React.useRef<{ index: number; key: string; top: number; align: "start" | "center" } | null>(null);
+  const jump = React.useRef<{ index: number; key: string; top: number; align: RowAlignment } | null>(null);
 
   React.useEffect(() => {
     const scroller = scrollRef.current;
@@ -215,7 +219,11 @@ export function VirtualRows<T extends { key: string }>({
     const i = Math.max(0, Math.min(count - 1, index));
     const height = offsets[i + 1] - offsets[i];
     const top = offsets[i] + listOffset(scroller, listRef?.current);
-    const target = align === "center" ? top - Math.max(0, (scroller.clientHeight - height) / 2) : top;
+    // Nearest keeps the viewport still while moving among visible options.
+    // For rows taller than the viewport, show the start of the row.
+    const spare = align === "start" ? 0 : Math.max(0, scroller.clientHeight - height);
+    const target = align === "center" ? top - spare / 2
+      : align === "nearest" ? Math.min(top, Math.max(scroller.scrollTop, top - spare)) : top;
     scroller.scrollTop = Math.max(0, target);
     jump.current = { index: i, key: items[i].key, align, top: scroller.scrollTop };
     atEnd.current = false;
@@ -237,6 +245,7 @@ export function VirtualRows<T extends { key: string }>({
 
   React.useImperativeHandle(apiRef, () => ({
     indexAt: offset => firstAfter(offsets, Math.max(0, offset)),
+    offsetAt: index => offsets[Math.max(0, Math.min(offsets.length - 1, index))]!,
     scrollToIndex,
   }), [offsets, scrollToIndex]);
 

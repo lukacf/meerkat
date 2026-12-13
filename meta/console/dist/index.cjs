@@ -53709,7 +53709,8 @@ function VirtualRows({
     const i2 = Math.max(0, Math.min(count3 - 1, index3));
     const height = offsets[i2 + 1] - offsets[i2];
     const top2 = offsets[i2] + listOffset(scroller, listRef?.current);
-    const target = align === "center" ? top2 - Math.max(0, (scroller.clientHeight - height) / 2) : top2;
+    const spare = align === "start" ? 0 : Math.max(0, scroller.clientHeight - height);
+    const target = align === "center" ? top2 - spare / 2 : align === "nearest" ? Math.min(top2, Math.max(scroller.scrollTop, top2 - spare)) : top2;
     scroller.scrollTop = Math.max(0, target);
     jump.current = { index: i2, key: items[i2].key, align, top: scroller.scrollTop };
     atEnd.current = false;
@@ -53729,6 +53730,7 @@ function VirtualRows({
   }, [scrollToIndex, items, scrollRef, viewport.height]);
   import_react49.default.useImperativeHandle(apiRef, () => ({
     indexAt: (offset) => firstAfter(offsets, Math.max(0, offset)),
+    offsetAt: (index3) => offsets[Math.max(0, Math.min(offsets.length - 1, index3))],
     scrollToIndex
   }), [offsets, scrollToIndex]);
   const top = Math.min(viewport.top + shift, Math.max(0, total - viewport.height));
@@ -53740,6 +53742,30 @@ function VirtualRows({
 // ../packages/console-components/src/panel-kit/search-picker.tsx
 var import_jsx_runtime78 = require("react/jsx-runtime");
 var estimate = () => 44;
+function findChoices(options, query, reset) {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return reset ? [reset, ...options] : options;
+  const text18 = terms.join(" ");
+  const exact = [];
+  const ids = [];
+  const prefixes = [];
+  const words3 = [];
+  const partial2 = [];
+  const details = [];
+  for (const option of options) {
+    const name2 = option.label.toLowerCase();
+    const search2 = option.search ?? name2;
+    if (!terms.every((term) => search2.includes(term))) continue;
+    if (name2 === text18) exact.push(option);
+    else if (option.key.toLowerCase() === text18) ids.push(option);
+    else if (name2.startsWith(text18)) prefixes.push(option);
+    else if (terms.every((term) => name2.includes(term))) {
+      const padded = " " + name2 + " ";
+      (terms.every((term) => padded.includes(" " + term + " ")) ? words3 : partial2).push(option);
+    } else details.push(option);
+  }
+  return exact.concat(ids, prefixes, words3, partial2, details);
+}
 function SearchPicker(props) {
   const { caption, label: label2, value, reset, className, testId, searchIcon } = props;
   const [open, setOpen] = import_react50.default.useState(false);
@@ -53792,26 +53818,39 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
   const multiple = typeof value !== "string";
   const selected = import_react50.default.useMemo(() => new Set(typeof value === "string" ? [value] : value), [value]);
   const [query, setQuery] = import_react50.default.useState("");
-  const [highlighted, setHighlighted] = import_react50.default.useState(multiple ? value[0] ?? null : value);
+  const [cursor, setCursor] = import_react50.default.useState({
+    key: multiple ? value[0] ?? null : value
+  });
   const listId = import_react50.default.useId();
   const api = import_react50.default.useRef(null);
   const scroll = import_react50.default.useRef(null);
   const options = import_react50.default.useMemo(choices, [choices]);
-  const matches = import_react50.default.useMemo(() => {
-    const words3 = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return words3.length ? options.filter((option) => words3.every((word) => (option.search ?? option.label.toLowerCase()).includes(word))) : reset ? [reset, ...options] : options;
-  }, [options, query, reset]);
-  const index3 = Math.max(0, matches.findIndex((option) => option.key === highlighted));
+  const matches = import_react50.default.useMemo(() => findChoices(options, query, reset), [options, query, reset]);
+  const index3 = Math.max(0, matches.findIndex((option) => option.key === cursor.key));
   const choose = (position3) => {
     const key = matches[position3]?.key;
     if (key === void 0) return;
-    if (multiple) setHighlighted(key);
+    if (multiple) setCursor({ key });
     onChange(key);
     if (!multiple) onDone();
   };
   import_react50.default.useLayoutEffect(() => {
-    api.current?.scrollToIndex(index3, "center");
-  }, [index3, query]);
+    if (!cursor.fromScroll) api.current?.scrollToIndex(index3, "nearest");
+  }, [index3, query, cursor.fromScroll]);
+  const followScroll = (event) => {
+    const list5 = api.current;
+    const { scrollTop: top, clientHeight: height } = event.currentTarget;
+    if (!list5 || !height || !matches.length) return;
+    const bottom = top + height;
+    const first = list5.indexAt(top);
+    const last = list5.indexAt(bottom - 1);
+    if (list5.offsetAt(index3) >= top - 1 && list5.offsetAt(index3 + 1) <= bottom + 1) return;
+    const low = first + (list5.offsetAt(first) < top - 1 ? 1 : 0);
+    const high = last - (list5.offsetAt(last + 1) > bottom + 1 ? 1 : 0);
+    const next = low > high ? list5.indexAt(top + height / 2) : index3 <= first ? low : high;
+    const item = matches[next];
+    if (item && next !== index3) setCursor({ key: item.key, fromScroll: true });
+  };
   const keyDown = (event) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey) return;
     let next;
@@ -53845,8 +53884,8 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
     }
     event.preventDefault();
     const target = Math.min(matches.length - 1, Math.max(0, next));
-    setHighlighted(matches[target]?.key ?? null);
-    if (target === index3) api.current?.scrollToIndex(index3, "center");
+    setCursor({ key: matches[target]?.key ?? null });
+    if (target === index3) api.current?.scrollToIndex(index3, "nearest");
   };
   return /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(
@@ -53858,7 +53897,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
         value: query,
         onChange: (text18) => {
           setQuery(text18);
-          setHighlighted(null);
+          setCursor({ key: null });
         },
         role: "combobox",
         "aria-autocomplete": "list",
@@ -53868,7 +53907,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
         onKeyDown: keyDown
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, onScroll: followScroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime78.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(import_jsx_runtime78.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime78.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
       matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime78.jsxs)(
         "div",
@@ -61743,7 +61782,7 @@ function TopologyPanel({
     setHovered(null);
     pickView(next);
   };
-  const findChoices = import_react59.default.useCallback(() => {
+  const findChoices2 = import_react59.default.useCallback(() => {
     const roles = shownView === "roles";
     return graph.agents.flatMap((agent) => {
       const status = model.statusById.get(agent.id);
@@ -62123,7 +62162,7 @@ function TopologyPanel({
                       label: "Find agent in topology",
                       caption: "Find agent",
                       searchIcon: true,
-                      choices: findChoices,
+                      choices: findChoices2,
                       value: shownView === "roles" ? roleTarget?.id ?? "" : selectedNode ?? "",
                       onChange: findAgent,
                       className: "topo__find",
@@ -114997,7 +115036,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "95821c38bfde".trim() : "";
+  const named = true ? "e4043b3bab08".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

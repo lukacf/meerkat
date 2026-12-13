@@ -36,6 +36,34 @@ type Props = {
 
 const estimate = () => 44;
 
+/** Enter chooses the first result. Keep the host's order within each rank,
+ * so a busy agent cannot outrank an exact name or identity. Avoid sorting
+ * or tokenizing all the labels again for every keystroke. */
+function findChoices(options: readonly Choice[], query: string, reset?: Choice) {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return reset ? [reset, ...options] : options;
+  const text = terms.join(" ");
+  const exact: Choice[] = [];
+  const ids: Choice[] = [];
+  const prefixes: Choice[] = [];
+  const words: Choice[] = [];
+  const partial: Choice[] = [];
+  const details: Choice[] = [];
+  for (const option of options) {
+    const name = option.label.toLowerCase();
+    const search = option.search ?? name;
+    if (!terms.every(term => search.includes(term))) continue;
+    if (name === text) exact.push(option);
+    else if (option.key.toLowerCase() === text) ids.push(option);
+    else if (name.startsWith(text)) prefixes.push(option);
+    else if (terms.every(term => name.includes(term))) {
+      const padded = " " + name + " ";
+      (terms.every(term => padded.includes(" " + term + " ")) ? words : partial).push(option);
+    } else details.push(option);
+  }
+  return exact.concat(ids, prefixes, words, partial, details);
+}
+
 /** A filter with enough options to need its own search. */
 export function SearchPicker(props: Props) {
   const { caption, label, value, reset, className, testId, searchIcon } = props;
@@ -80,28 +108,42 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
   const multiple = typeof value !== "string";
   const selected = React.useMemo(() => new Set(typeof value === "string" ? [value] : value), [value]);
   const [query, setQuery] = React.useState("");
-  const [highlighted, setHighlighted] = React.useState<string | null>(multiple ? value[0] ?? null : value);
+  const [cursor, setCursor] = React.useState<{ key: string | null; fromScroll?: boolean }>({
+    key: multiple ? value[0] ?? null : value,
+  });
   const listId = React.useId();
   const api = React.useRef<VirtualRowsApi>(null);
   const scroll = React.useRef<HTMLDivElement>(null);
   const options = React.useMemo(choices, [choices]);
-  const matches = React.useMemo(() => {
-    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return words.length
-      ? options.filter(option => words.every(word => (option.search ?? option.label.toLowerCase()).includes(word)))
-      : reset ? [reset, ...options] : options;
-  }, [options, query, reset]);
-  const index = Math.max(0, matches.findIndex(option => option.key === highlighted));
+  const matches = React.useMemo(() => findChoices(options, query, reset), [options, query, reset]);
+  const index = Math.max(0, matches.findIndex(option => option.key === cursor.key));
   const choose = (position: number) => {
     const key = matches[position]?.key;
     if (key === undefined) return;
-    if (multiple) setHighlighted(key);
+    if (multiple) setCursor({ key });
     onChange(key);
     if (!multiple) onDone();
   };
   React.useLayoutEffect(() => {
-    api.current?.scrollToIndex(index, "center");
-  }, [index, query]);
+    if (!cursor.fromScroll) api.current?.scrollToIndex(index, "nearest");
+  }, [index, query, cursor.fromScroll]);
+
+  // A wheel or touch scroll can unmount the active option. Follow the
+  // nearest fully visible row without recentering the list underneath it.
+  const followScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const list = api.current;
+    const { scrollTop: top, clientHeight: height } = event.currentTarget;
+    if (!list || !height || !matches.length) return;
+    const bottom = top + height;
+    const first = list.indexAt(top);
+    const last = list.indexAt(bottom - 1);
+    if (list.offsetAt(index) >= top - 1 && list.offsetAt(index + 1) <= bottom + 1) return;
+    const low = first + (list.offsetAt(first) < top - 1 ? 1 : 0);
+    const high = last - (list.offsetAt(last + 1) > bottom + 1 ? 1 : 0);
+    const next = low > high ? list.indexAt(top + height / 2) : index <= first ? low : high;
+    const item = matches[next];
+    if (item && next !== index) setCursor({ key: item.key, fromScroll: true });
+  };
   const keyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.altKey || event.metaKey || event.ctrlKey) return;
     let next: number;
@@ -120,20 +162,20 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
     }
     event.preventDefault();
     const target = Math.min(matches.length - 1, Math.max(0, next));
-    setHighlighted(matches[target]?.key ?? null);
-    if (target === index) api.current?.scrollToIndex(index, "center");
+    setCursor({ key: matches[target]?.key ?? null });
+    if (target === index) api.current?.scrollToIndex(index, "nearest");
   };
 
   return (
     <>
       <SearchField
         label={`Search ${noun}s`} placeholder={searchPlaceholder ?? (noun === "agent" ? "Search by name, group or ID" : `Search ${noun}s`)} autoComplete="off"
-        value={query} onChange={text => { setQuery(text); setHighlighted(null); }}
+        value={query} onChange={text => { setQuery(text); setCursor({ key: null }); }}
         role="combobox" aria-autocomplete="list" aria-expanded={true}
         aria-controls={listId} aria-activedescendant={matches.length ? `${listId}-${index}` : undefined}
         onKeyDown={keyDown}
       />
-      <div className="cc-search-picker__choices" id={listId} ref={scroll} role="listbox" aria-multiselectable={multiple || undefined} aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
+      <div className="cc-search-picker__choices" id={listId} ref={scroll} onScroll={followScroll} role="listbox" aria-multiselectable={multiple || undefined} aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
         <VirtualRows items={matches} estimate={estimate} density="picker" scrollRef={scroll} apiRef={api} overscanPx={180}>
           {({ start, end, padTop, padBottom, measureRef }) => (
             <>

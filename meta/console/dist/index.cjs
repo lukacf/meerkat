@@ -68204,7 +68204,7 @@ function framesAfterIdleWatermark(frames, watermark) {
 }
 
 // src/ConsoleApp.tsx
-var import_react134 = __toESM(require("react"));
+var import_react135 = __toESM(require("react"));
 
 // src/lib/panel-runtime.ts
 var SHARED_CONSOLE_RUNTIME_ID = "console-aggregator";
@@ -108794,7 +108794,7 @@ var SignalsRail = import_react122.default.memo(function SignalsRail2({
 });
 
 // src/panels/ChatPane.tsx
-var import_react127 = __toESM(require("react"));
+var import_react128 = __toESM(require("react"));
 
 // src/panels/VoiceBar.tsx
 var import_react123 = __toESM(require("react"));
@@ -109560,8 +109560,82 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
   return React80.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
 }
 
-// src/panels/chat-header.tsx
+// src/panels/visible-turns.ts
 var import_react124 = __toESM(require("react"));
+function useVisibleTurns(bodyRef, enabled, slots) {
+  const [indexes, setIndexes] = import_react124.default.useState([]);
+  const sync = import_react124.default.useRef(null);
+  import_react124.default.useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!enabled || !body) return;
+    const observed = /* @__PURE__ */ new Set();
+    const visible = /* @__PURE__ */ new Set();
+    let last = [];
+    const publish = () => {
+      if (!visible.size) return;
+      const next = Array.from(visible, (node2) => Number(node2.dataset.chatTurnIndex)).sort((a2, b2) => a2 - b2);
+      if (last.length === next.length && last.every((value, i2) => value === next[i2])) return;
+      last = next;
+      setIndexes(next);
+    };
+    const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const node2 = entry.target;
+        if (!observed.has(node2)) continue;
+        if (entry.isIntersecting) visible.add(node2);
+        else visible.delete(node2);
+      }
+      publish();
+    }, { root: body });
+    let frame2 = 0;
+    const measure = () => {
+      if (frame2) return;
+      frame2 = requestAnimationFrame(() => {
+        frame2 = 0;
+        const viewport = body.getBoundingClientRect();
+        visible.clear();
+        for (const node2 of observed) {
+          const rect = node2.getBoundingClientRect();
+          if (rect.top <= viewport.bottom && rect.bottom >= viewport.top) visible.add(node2);
+        }
+        publish();
+      });
+    };
+    if (!observer) {
+      body.addEventListener("scroll", measure);
+      window.addEventListener("resize", measure);
+    }
+    sync.current = () => {
+      for (const node2 of observed) {
+        if (node2.parentElement === body && !node2.hidden) continue;
+        observer?.unobserve(node2);
+        observed.delete(node2);
+        visible.delete(node2);
+      }
+      for (const node2 of Array.from(body.children)) {
+        if (!(node2 instanceof HTMLElement) || !node2.dataset.chatTurnIndex || node2.hidden || observed.has(node2)) continue;
+        observed.add(node2);
+        observer?.observe(node2);
+      }
+      if (observer) publish();
+      else measure();
+    };
+    return () => {
+      sync.current = null;
+      observed.clear();
+      visible.clear();
+      observer?.disconnect();
+      if (frame2) cancelAnimationFrame(frame2);
+      body.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+    };
+  }, [bodyRef, enabled]);
+  import_react124.default.useLayoutEffect(() => sync.current?.(), [enabled, slots]);
+  return indexes;
+}
+
+// src/panels/chat-header.tsx
+var import_react125 = __toESM(require("react"));
 var import_jsx_runtime145 = require("react/jsx-runtime");
 var PEER_TOOL_VERBS = {
   send_message: "Messaging",
@@ -109619,8 +109693,8 @@ function chatRoleGroupWords(agent, agentLabel) {
   return [roleWords2, groupWords].filter(Boolean).join(" \xB7 ");
 }
 function useElapsedClock(sinceMs) {
-  const [now3, setNow] = import_react124.default.useState(() => Date.now());
-  import_react124.default.useEffect(() => {
+  const [now3, setNow] = import_react125.default.useState(() => Date.now());
+  import_react125.default.useEffect(() => {
     if (sinceMs === void 0) return void 0;
     let timer3;
     const schedule = () => {
@@ -109676,9 +109750,9 @@ function ConfirmStrip({
   onConfirm,
   onCancel
 }) {
-  const confirmRef = import_react124.default.useRef(null);
-  const questionId = import_react124.default.useId();
-  import_react124.default.useEffect(() => {
+  const confirmRef = import_react125.default.useRef(null);
+  const questionId = import_react125.default.useId();
+  import_react125.default.useEffect(() => {
     confirmRef.current?.focus();
   }, [action]);
   return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
@@ -109726,7 +109800,7 @@ function ConfirmStrip({
     }
   );
 }
-var ChatHeader = import_react124.default.memo(function ChatHeader2({
+var ChatHeader = import_react125.default.memo(function ChatHeader2({
   identity,
   agentLabel,
   agent,
@@ -109765,16 +109839,16 @@ var ChatHeader = import_react124.default.memo(function ChatHeader2({
   const statusIsActivity = activity2 && activity2.text === status?.word;
   const roleGroup = chatRoleGroupWords(agent, agentLabel);
   const lastActiveMs = agent?.last_activity_ms ?? live.lastActivityMs;
-  const [confirm, setConfirm] = import_react124.default.useState(null);
+  const [confirm, setConfirm] = import_react125.default.useState(null);
   const confirmAction = confirm === "respawn" ? onRespawn : confirm === "retire" ? onRetire : void 0;
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     if (confirm && !confirmAction) setConfirm(null);
   }, [confirm, confirmAction]);
-  import_react124.default.useEffect(() => {
+  import_react125.default.useEffect(() => {
     setConfirm(null);
   }, [identity]);
-  const frameRef = import_react124.default.useRef(null);
-  const closeConfirm = import_react124.default.useCallback(() => {
+  const frameRef = import_react125.default.useRef(null);
+  const closeConfirm = import_react125.default.useCallback(() => {
     setConfirm(null);
     frameRef.current?.querySelector(".conv__menu")?.focus();
   }, []);
@@ -109922,7 +109996,7 @@ function transcriptMatchRanges(row, query) {
 }
 
 // src/panels/TranscriptFindBar.tsx
-var import_react125 = __toESM(require("react"));
+var import_react126 = __toESM(require("react"));
 var import_jsx_runtime146 = require("react/jsx-runtime");
 var FIND_HIGHLIGHT = "transcript-find";
 function highlightRow(body, rowId, query, onJump) {
@@ -109975,18 +110049,18 @@ function TranscriptFindBar({
   inputRef
 }) {
   const label2 = identity ? "Find in transcript" : "Find on this page";
-  const deferredQuery = import_react125.default.useDeferredValue(query);
-  const matches = import_react125.default.useMemo(() => find3(deferredQuery), [find3, deferredQuery]);
-  const [selection, select] = import_react125.default.useState(null);
+  const deferredQuery = import_react126.default.useDeferredValue(query);
+  const matches = import_react126.default.useMemo(() => find3(deferredQuery), [find3, deferredQuery]);
+  const [selection, select] = import_react126.default.useState(null);
   const chosen = selection?.page === page ? selection?.id : null;
-  const [visit2, revisit] = import_react125.default.useReducer((count4) => count4 + 1, 0);
+  const [visit2, revisit] = import_react126.default.useReducer((count4) => count4 + 1, 0);
   const chosenAt = chosen ? matches.indexOf(chosen) : -1;
   const current = chosenAt >= 0 ? chosenAt : chosen && matches.length ? 0 : matches.length - 1;
   const target = matches[current] ?? null;
-  import_react125.default.useEffect(() => {
+  import_react126.default.useEffect(() => {
     if (target && target !== chosen && deferredQuery === query) select({ id: target, page });
   }, [target, chosen, deferredQuery, query, page]);
-  import_react125.default.useEffect(() => {
+  import_react126.default.useEffect(() => {
     if (!target || deferredQuery !== query) return;
     onJump?.(target);
     let frames = 0;
@@ -110074,27 +110148,27 @@ function TranscriptFindBar({
 }
 
 // src/panels/EarlierHistoryDialog.tsx
-var import_react126 = __toESM(require("react"));
+var import_react127 = __toESM(require("react"));
 var import_jsx_runtime147 = require("react/jsx-runtime");
 var SEARCH_PAGES = 5;
 var noMatches = () => [];
 function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onClose, children }) {
-  const title = import_react126.default.useId();
-  const close = import_react126.default.useRef(null);
+  const title = import_react127.default.useId();
+  const close = import_react127.default.useRef(null);
   const dialog = useModalDialog(close);
-  const body = import_react126.default.useRef(null);
-  const input = import_react126.default.useRef(null);
-  const reader = import_react126.default.useRef({ load: source.load, indexPage });
+  const body = import_react127.default.useRef(null);
+  const input = import_react127.default.useRef(null);
+  const reader = import_react127.default.useRef({ load: source.load, indexPage });
   reader.current = { load: source.load, indexPage };
-  const [start2] = import_react126.default.useState(source.before);
-  const [query, setQuery] = import_react126.default.useState(initialQuery);
-  const [request, setRequest] = import_react126.default.useState({ trail: [start2], search: initialQuery.trim() });
-  const [failed, setFailed] = import_react126.default.useState(null);
-  const [result, setResult] = import_react126.default.useState(null);
-  const [reading, setReading] = import_react126.default.useState(1);
-  const latest = import_react126.default.useRef(null);
-  const fromOlder = import_react126.default.useRef(false);
-  import_react126.default.useEffect(() => {
+  const [start2] = import_react127.default.useState(source.before);
+  const [query, setQuery] = import_react127.default.useState(initialQuery);
+  const [request, setRequest] = import_react127.default.useState({ trail: [start2], search: initialQuery.trim() });
+  const [failed, setFailed] = import_react127.default.useState(null);
+  const [result, setResult] = import_react127.default.useState(null);
+  const [reading, setReading] = import_react127.default.useState(1);
+  const latest = import_react127.default.useRef(null);
+  const fromOlder = import_react127.default.useRef(false);
+  import_react127.default.useEffect(() => {
     if (!request) return;
     let active = true;
     const search2 = request.search;
@@ -110132,8 +110206,8 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
   const trail2 = failed?.trail ?? result?.trail ?? [];
   const page = result?.page;
   const older = result ? page?.before : start2;
-  const find3 = import_react126.default.useMemo(() => page ? indexPage(page.entries) : noMatches, [indexPage, page]);
-  import_react126.default.useLayoutEffect(() => {
+  const find3 = import_react127.default.useMemo(() => page ? indexPage(page.entries) : noMatches, [indexPage, page]);
+  import_react127.default.useLayoutEffect(() => {
     if (!page || !body.current) return;
     body.current.scrollTop = fromOlder.current ? 0 : body.current.scrollHeight;
   }, [page]);
@@ -110375,7 +110449,7 @@ function chatTurnPreview(turn) {
   }
   return { title, body };
 }
-var TurnMarker = import_react127.default.memo(function TurnMarker2({
+var TurnMarker = import_react128.default.memo(function TurnMarker2({
   turn,
   identity,
   index: index3,
@@ -110442,8 +110516,8 @@ function LiveTranscriptFind({
   onClose,
   onEarlier
 }) {
-  const [query, setQuery] = import_react127.default.useState("");
-  const find3 = import_react127.default.useCallback((text18) => transcriptFindMatches(messages, text18), [messages]);
+  const [query, setQuery] = import_react128.default.useState("");
+  const find3 = import_react128.default.useCallback((text18) => transcriptFindMatches(messages, text18), [messages]);
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
     TranscriptFindBar,
     {
@@ -110827,9 +110901,9 @@ function CopyInlineButton({
   label: label2,
   className = ""
 }) {
-  const [outcome, setOutcome] = import_react127.default.useState("idle");
-  const resetTimer = import_react127.default.useRef(null);
-  import_react127.default.useEffect(
+  const [outcome, setOutcome] = import_react128.default.useState("idle");
+  const resetTimer = import_react128.default.useRef(null);
+  import_react128.default.useEffect(
     () => () => {
       if (resetTimer.current) clearTimeout(resetTimer.current);
     },
@@ -110932,7 +111006,7 @@ function MessageHeader({ message: m3, copyLabel }) {
     copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
   ] });
 }
-var MessageRow = import_react127.default.memo(function MessageRow2({
+var MessageRow = import_react128.default.memo(function MessageRow2({
   message: m3,
   suppressWorked,
   workGraphActions,
@@ -110941,7 +111015,7 @@ var MessageRow = import_react127.default.memo(function MessageRow2({
   countRender("MessageRow");
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
 }, messageRowPropsEqual);
-var ChatTeamNotLoadedContext = import_react127.default.createContext(null);
+var ChatTeamNotLoadedContext = import_react128.default.createContext(null);
 function McpAppNotLoaded({ team, toolCallId, fallback }) {
   const name2 = team.name || "This agent's team";
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
@@ -110965,10 +111039,10 @@ function imagesLimitedReason(agentLabel, launchTeamName) {
   return "Images cannot be attached for ".concat(agentLabel, " yet. For now they work with agents of ").concat(where, " only.");
 }
 var IMAGES_NOT_OFFERED_FACT = "images not available for this team yet";
-var ChatAppsUnavailableContext = import_react127.default.createContext(null);
+var ChatAppsUnavailableContext = import_react128.default.createContext(null);
 function McpAppRow({ message: m3 }) {
-  const teamNotLoaded = import_react127.default.useContext(ChatTeamNotLoadedContext);
-  const appsUnavailable = import_react127.default.useContext(ChatAppsUnavailableContext);
+  const teamNotLoaded = import_react128.default.useContext(ChatTeamNotLoadedContext);
+  const appsUnavailable = import_react128.default.useContext(ChatAppsUnavailableContext);
   const entry = m3.mcpAppEntry;
   if (!entry?.mcpApp) return null;
   const fallback = m3.text ?? "Tool result";
@@ -111006,7 +111080,7 @@ function MessageRowBody({
     ] })
   ] });
 }
-var TranscriptTurn = import_react127.default.memo(function TranscriptTurn2({
+var TranscriptTurn = import_react128.default.memo(function TranscriptTurn2({
   turn,
   turnIndex,
   identity,
@@ -111024,8 +111098,8 @@ var TranscriptTurn = import_react127.default.memo(function TranscriptTurn2({
   parkedHeight
 }) {
   countRender("TranscriptTurn");
-  const turnRef = import_react127.default.useRef(null);
-  import_react127.default.useLayoutEffect(() => {
+  const turnRef = import_react128.default.useRef(null);
+  import_react128.default.useLayoutEffect(() => {
     const element2 = turnRef.current;
     if (!element2) return;
     if (parkedHeight === void 0) {
@@ -111071,11 +111145,11 @@ var TranscriptTurn = import_react127.default.memo(function TranscriptTurn2({
       tabIndex: -1,
       children: [
         groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
-          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_react127.default.Fragment, { children: [
+          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_react128.default.Fragment, { children: [
             daySeparator(m3),
             /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
-          return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(import_react127.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
+          return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(import_react128.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
         }),
         /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
       ]
@@ -111090,7 +111164,7 @@ function precedingDays(turns) {
     return before;
   });
 }
-var EarlierMessages = import_react127.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
+var EarlierMessages = import_react128.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
   const { turns } = extendChatMessages(null, entries, { resolvePeerLabel });
   const days = precedingDays(turns);
   const now3 = /* @__PURE__ */ new Date();
@@ -111111,7 +111185,7 @@ var EarlierMessages = import_react127.default.memo(function EarlierMessages2({ e
     turn.id
   )) });
 });
-var TranscriptView = import_react127.default.memo(function TranscriptView2({
+var TranscriptView = import_react128.default.memo(function TranscriptView2({
   identity,
   agentLabel,
   canSend,
@@ -111141,9 +111215,9 @@ var TranscriptView = import_react127.default.memo(function TranscriptView2({
   onTranscriptKeyDown
 }) {
   countRender("TranscriptView");
-  const approvalIdsRef = import_react127.default.useRef(/* @__PURE__ */ new Map());
+  const approvalIdsRef = import_react128.default.useRef(/* @__PURE__ */ new Map());
   const hasRequests = Boolean(approvalSnapshot?.requests.length);
-  const approvalInteractions = import_react127.default.useMemo(() => {
+  const approvalInteractions = import_react128.default.useMemo(() => {
     if (!hasRequests) return [];
     const next = approvalInteractionIdsByTurn(windowedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])));
     const interned = /* @__PURE__ */ new Map();
@@ -111159,13 +111233,13 @@ var TranscriptView = import_react127.default.memo(function TranscriptView2({
   }, [hasRequests, windowedTurns]);
   const closed = useQuestionSetsView()?.snapshot?.closed;
   const receiptTurns = closed?.some((entry) => entry.set.origin.identity === identity) ? turns : NO_TURNS;
-  const turnStartsMs = import_react127.default.useMemo(() => receiptTurns.map((turn) => {
+  const turnStartsMs = import_react128.default.useMemo(() => receiptTurns.map((turn) => {
     const at = Date.parse(turn.messages[0]?.createdAt ?? "");
     return Number.isFinite(at) ? at : null;
   }), [receiptTurns]);
   const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
   const todayKey = transcriptDayKey((/* @__PURE__ */ new Date()).toISOString());
-  const dayLabelNow = import_react127.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
+  const dayLabelNow = import_react128.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
@@ -111315,7 +111389,7 @@ var TranscriptView = import_react127.default.memo(function TranscriptView2({
     }
   );
 });
-var ComposerTextarea = import_react127.default.memo(function ComposerTextarea2({
+var ComposerTextarea = import_react128.default.memo(function ComposerTextarea2({
   identity,
   agentLabel,
   agentRole,
@@ -111339,17 +111413,17 @@ var ComposerTextarea = import_react127.default.memo(function ComposerTextarea2({
   onSubmit
 }) {
   countRender("ComposerTextarea");
-  const [value, setValue] = import_react127.default.useState(initialValue);
-  const [appliedExternal, setAppliedExternal] = import_react127.default.useState(null);
+  const [value, setValue] = import_react128.default.useState(initialValue);
+  const [appliedExternal, setAppliedExternal] = import_react128.default.useState(null);
   if (externalValue && appliedExternal !== externalValue.at) {
     setAppliedExternal(externalValue.at);
     setValue(externalValue.value);
   }
-  const textareaRef = import_react127.default.useRef(null);
+  const textareaRef = import_react128.default.useRef(null);
   const sendDisabled = readOnly || sendWithheld || !value.trim() && stagedCount === 0 || stagedCount > 0 && (!canAttachImages || sending);
-  const inputRef = import_react127.default.useRef(null);
-  const measureRef = import_react127.default.useRef(null);
-  import_react127.default.useLayoutEffect(() => {
+  const inputRef = import_react128.default.useRef(null);
+  const measureRef = import_react128.default.useRef(null);
+  import_react128.default.useLayoutEffect(() => {
     const input = inputRef.current;
     const measure = measureRef.current;
     if (!input || !measure || typeof ResizeObserver === "undefined") return void 0;
@@ -111470,7 +111544,7 @@ var ComposerTextarea = import_react127.default.memo(function ComposerTextarea2({
 });
 function SideChatSourceName({ id, label: label2 }) {
   const navigation = useConsoleNavigation();
-  const directory = import_react127.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
+  const directory = import_react128.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
   if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(import_jsx_runtime148.Fragment, { children: label2 });
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
 }
@@ -111549,19 +111623,19 @@ function ChatPane({
   peerLabels = null
 }) {
   countRender("ChatPane");
-  const [quoteError, setQuoteError] = import_react127.default.useState(null);
-  const quoteErrorRef = import_react127.default.useRef(quoteError);
+  const [quoteError, setQuoteError] = import_react128.default.useState(null);
+  const quoteErrorRef = import_react128.default.useRef(quoteError);
   quoteErrorRef.current = quoteError;
-  import_react127.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     setQuoteError(null);
   }, [submittedRowId, identity, conversationId, viewportKey?.authority, viewportKey?.pane]);
-  const liveDraftRef = import_react127.default.useRef(draft);
-  const liveDraftRevisionRef = import_react127.default.useRef(0);
-  const lastPublishedDraftRef = import_react127.default.useRef(draft);
-  const publishDraftTimerRef = import_react127.default.useRef(null);
-  const onDraftChangeRef = import_react127.default.useRef(onDraftChange);
+  const liveDraftRef = import_react128.default.useRef(draft);
+  const liveDraftRevisionRef = import_react128.default.useRef(0);
+  const lastPublishedDraftRef = import_react128.default.useRef(draft);
+  const publishDraftTimerRef = import_react128.default.useRef(null);
+  const onDraftChangeRef = import_react128.default.useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
-  const publishDraft = import_react127.default.useCallback(() => {
+  const publishDraft = import_react128.default.useCallback(() => {
     if (publishDraftTimerRef.current !== null) {
       window.clearTimeout(publishDraftTimerRef.current);
       publishDraftTimerRef.current = null;
@@ -111571,8 +111645,8 @@ function ChatPane({
     lastPublishedDraftRef.current = value;
     onDraftChangeRef.current(value);
   }, []);
-  const [liveDraftTick, setLiveDraftTick] = import_react127.default.useState(0);
-  const onLiveChange = import_react127.default.useCallback(
+  const [liveDraftTick, setLiveDraftTick] = import_react128.default.useState(0);
+  const onLiveChange = import_react128.default.useCallback(
     (value) => {
       if (quoteErrorRef.current !== null) setQuoteError(null);
       liveDraftRef.current = value;
@@ -111585,16 +111659,16 @@ function ChatPane({
     },
     [publishDraft]
   );
-  const externalSeqRef = import_react127.default.useRef(0);
-  const [externalValue, setExternalValue] = import_react127.default.useState(null);
-  import_react127.default.useEffect(() => {
+  const externalSeqRef = import_react128.default.useRef(0);
+  const [externalValue, setExternalValue] = import_react128.default.useState(null);
+  import_react128.default.useEffect(() => {
     if (draft === lastPublishedDraftRef.current) return;
     lastPublishedDraftRef.current = draft;
     liveDraftRef.current = draft;
     externalSeqRef.current += 1;
     setExternalValue({ value: draft, at: externalSeqRef.current });
   }, [draft]);
-  const setDraft = import_react127.default.useCallback(
+  const setDraft = import_react128.default.useCallback(
     (value) => {
       liveDraftRef.current = value;
       externalSeqRef.current += 1;
@@ -111603,48 +111677,46 @@ function ChatPane({
     },
     [publishDraft]
   );
-  import_react127.default.useEffect(() => () => publishDraft(), [publishDraft]);
-  const bodyRef = import_react127.default.useRef(null);
-  const activeTurnFrameRef = import_react127.default.useRef(0);
-  const [visibleTurnIndexes, setVisibleTurnIndexes] = import_react127.default.useState([]);
-  const visibleLiveSpeech = import_react127.default.useMemo(
+  import_react128.default.useEffect(() => () => publishDraft(), [publishDraft]);
+  const bodyRef = import_react128.default.useRef(null);
+  const visibleLiveSpeech = import_react128.default.useMemo(
     () => uncommittedLiveSpeech(entries, liveSpeech, activeVoiceScope),
     [entries, liveSpeech, activeVoiceScope]
   );
-  const onApprovalDecisionRef = import_react127.default.useRef(onApprovalDecision);
+  const onApprovalDecisionRef = import_react128.default.useRef(onApprovalDecision);
   onApprovalDecisionRef.current = onApprovalDecision;
-  const stableApprovalDecision = import_react127.default.useCallback(
+  const stableApprovalDecision = import_react128.default.useCallback(
     (pendingId, action) => onApprovalDecisionRef.current?.(pendingId, action),
     []
   );
-  const presentationLabels = import_react127.default.useMemo(
+  const presentationLabels = import_react128.default.useMemo(
     () => displayLabels ?? { peers: peerLabels ?? void 0 },
     [displayLabels, peerLabels]
   );
-  const resolvePeerLabel = import_react127.default.useMemo(
+  const resolvePeerLabel = import_react128.default.useMemo(
     () => peerLabels ? (alias) => peerLabels.get(alias) ?? null : null,
     [peerLabels]
   );
-  const chatMessagesRef = import_react127.default.useRef(null);
-  const { messages, turns } = import_react127.default.useMemo(() => {
+  const chatMessagesRef = import_react128.default.useRef(null);
+  const { messages, turns } = import_react128.default.useMemo(() => {
     const next = extendChatMessages(chatMessagesRef.current, entries, { resolvePeerLabel });
     chatMessagesRef.current = next;
     return next;
   }, [entries, resolvePeerLabel]);
-  const [revealedFrom, setRevealedFrom] = import_react127.default.useState(null);
+  const [revealedFrom, setRevealedFrom] = import_react128.default.useState(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity ? revealedFrom : null;
   const windowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
     (id) => turns.findIndex((turn) => turn.id === id)
   );
-  const revealedTurns = import_react127.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
-  const previousDays = import_react127.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
-  const turnRenderKey = import_react127.default.useCallback(
+  const revealedTurns = import_react128.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
+  const previousDays = import_react128.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
+  const turnRenderKey = import_react128.default.useCallback(
     (turn, index3) => measurementKey(turn, previousDays[index3]),
     [previousDays]
   );
-  const actionableTurnIds = import_react127.default.useMemo(() => {
+  const actionableTurnIds = import_react128.default.useMemo(() => {
     if (!approvalSnapshot?.requests.length) return NO_TURN_IDS;
     const indexes = pendingApprovalTurns(
       revealedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])),
@@ -111653,7 +111725,7 @@ function ChatPane({
     return indexes.length > 0 ? new Set(indexes.map((index3) => revealedTurns[index3].id)) : NO_TURN_IDS;
   }, [approvalSnapshot, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
-  const revealScrollAnchorRef = import_react127.default.useRef(() => false);
+  const revealScrollAnchorRef = import_react128.default.useRef(() => false);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef,
     viewportKey,
@@ -111667,7 +111739,7 @@ function ChatPane({
     },
     revealAnchor: (rowId) => revealScrollAnchorRef.current(rowId)
   });
-  const revealTurnsFrom = import_react127.default.useCallback(
+  const revealTurnsFrom = import_react128.default.useCallback(
     (firstIndex) => {
       const target = Math.max(0, firstIndex);
       scroll.captureBeforePrepend();
@@ -111676,16 +111748,15 @@ function ChatPane({
     },
     [identity, turns, scroll.captureBeforePrepend]
   );
-  const revealEarlier = import_react127.default.useCallback(() => {
+  const revealEarlier = import_react128.default.useCallback(() => {
     revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, windowStart]);
-  const lastAgentMessageId = import_react127.default.useMemo(() => {
+  const lastAgentMessageId = import_react128.default.useMemo(() => {
     for (let i2 = messages.length - 1; i2 >= 0; i2 -= 1) {
       if (messages[i2].kind === "agent" && messages[i2].source?.kind === "assistant") return messages[i2].id;
     }
     return null;
   }, [messages]);
-  const lastMessage = messages.at(-1);
   revealScrollAnchorRef.current = (rowId) => {
     const index3 = turns.findIndex((turn) => turn.messages.some((message) => (message.scrollRowId ?? message.id) === rowId));
     if (index3 < 0) return false;
@@ -111694,114 +111765,39 @@ function ChatPane({
     setRevealedFrom({ identity, turnId, mountedTurns: turns.length - index3 });
     return true;
   };
-  const updateActiveTurn = import_react127.default.useCallback(() => {
-    activeTurnFrameRef.current = 0;
-    const body = bodyRef.current;
-    if (!body || turns.length <= 1) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-    const turnNodes = [];
-    for (const child of Array.from(body.children)) {
-      if (child instanceof HTMLElement && Number.isFinite(Number(child.dataset.chatTurnIndex ?? NaN))) {
-        turnNodes.push(child);
-      }
-    }
-    if (turnNodes.length === 0) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-    const bodyRect = body.getBoundingClientRect();
-    const visibleTop = bodyRect.top;
-    const visibleBottom = bodyRect.bottom;
-    const targetY = bodyRect.top + Math.min(128, Math.max(48, bodyRect.height * 0.24));
-    const rects = /* @__PURE__ */ new Map();
-    const rectAt = (position3) => {
-      let rect = rects.get(position3);
-      if (!rect) {
-        rect = turnNodes[position3].getBoundingClientRect();
-        rects.set(position3, rect);
-      }
-      return rect;
-    };
-    const firstWhere = (predicate) => {
-      let lo = 0;
-      let hi = turnNodes.length;
-      while (lo < hi) {
-        const mid = lo + hi >>> 1;
-        if (predicate(mid)) hi = mid;
-        else lo = mid + 1;
-      }
-      return lo;
-    };
-    const indexAt = (position3) => Number(turnNodes[position3].dataset.chatTurnIndex);
-    const afterTarget = firstWhere((position3) => rectAt(position3).top > targetY);
-    const nextIndex = afterTarget > 0 ? indexAt(afterTarget - 1) : 0;
-    const nextVisibleIndexes = [];
-    for (let position3 = firstWhere((at) => rectAt(at).bottom >= visibleTop); position3 < turnNodes.length; position3 += 1) {
-      if (rectAt(position3).top > visibleBottom) break;
-      nextVisibleIndexes.push(indexAt(position3));
-    }
-    const nextIndexes = nextVisibleIndexes.length > 0 ? nextVisibleIndexes : [nextIndex];
-    setVisibleTurnIndexes((current) => {
-      if (current.length === nextIndexes.length && current.every((value, index3) => value === nextIndexes[index3])) {
-        return current;
-      }
-      return nextIndexes;
-    });
-  }, [turns.length]);
-  const scheduleActiveTurnUpdate = import_react127.default.useCallback(() => {
-    if (activeTurnFrameRef.current) {
-      return;
-    }
-    activeTurnFrameRef.current = window.requestAnimationFrame(updateActiveTurn);
-  }, [updateActiveTurn]);
-  import_react127.default.useEffect(() => {
-    scheduleActiveTurnUpdate();
-  }, [scheduleActiveTurnUpdate, identity, lastMessage, phase2, turnWindow.slots]);
-  import_react127.default.useEffect(() => {
-    updateActiveTurn();
-    window.addEventListener("resize", scheduleActiveTurnUpdate);
-    return () => {
-      if (activeTurnFrameRef.current) {
-        window.cancelAnimationFrame(activeTurnFrameRef.current);
-        activeTurnFrameRef.current = 0;
-      }
-      window.removeEventListener("resize", scheduleActiveTurnUpdate);
-    };
-  }, [scheduleActiveTurnUpdate, updateActiveTurn]);
+  const visibleTurnIndexes = useVisibleTurns(bodyRef, turns.length > 1, turnWindow.slots);
   function scrollToTurn(turnIndex) {
     const message = turns[turnIndex]?.messages[0];
     const rowId = message?.scrollRowId ?? message?.id;
     if (rowId) scroll.jumpToRow(rowId);
   }
-  const onLoadOlderRef = import_react127.default.useRef(onLoadOlder);
+  const onLoadOlderRef = import_react128.default.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
-  const requestOlderHistory = import_react127.default.useCallback((by) => {
+  const requestOlderHistory = import_react128.default.useCallback((by) => {
     scroll.captureBeforePrepend();
     onLoadOlderRef.current?.(by);
   }, [scroll.captureBeforePrepend]);
-  const manuallyLoadHistory = import_react127.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
-  const [historyQuery, setHistoryQuery] = import_react127.default.useState(null);
-  const browseEarlier = import_react127.default.useCallback(() => setHistoryQuery(""), []);
-  const earlierIndex = import_react127.default.useCallback((page) => {
+  const manuallyLoadHistory = import_react128.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
+  const [historyQuery, setHistoryQuery] = import_react128.default.useState(null);
+  const browseEarlier = import_react128.default.useCallback(() => setHistoryQuery(""), []);
+  const earlierIndex = import_react128.default.useCallback((page) => {
     const rows2 = buildChatMessages(page, { resolvePeerLabel });
     return (query) => transcriptFindMatches(rows2, query);
   }, [resolvePeerLabel]);
-  import_react127.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     setHistoryQuery(null);
   }, [identity, conversationId, viewportKey?.authority]);
-  const hasOlderHistoryRef = import_react127.default.useRef(hasOlderHistory);
-  const loadingOlderHistoryRef = import_react127.default.useRef(loadingOlderHistory);
+  const hasOlderHistoryRef = import_react128.default.useRef(hasOlderHistory);
+  const loadingOlderHistoryRef = import_react128.default.useRef(loadingOlderHistory);
   loadingOlderHistoryRef.current = loadingOlderHistory;
-  const windowStartRef = import_react127.default.useRef(windowStart);
+  const windowStartRef = import_react128.default.useRef(windowStart);
   windowStartRef.current = windowStart;
-  const revealEarlierRef = import_react127.default.useRef(revealEarlier);
+  const revealEarlierRef = import_react128.default.useRef(revealEarlier);
   revealEarlierRef.current = revealEarlier;
-  const [findOpen, setFindOpen] = import_react127.default.useState(false);
+  const [findOpen, setFindOpen] = import_react128.default.useState(false);
   hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed && !findOpen && historyQuery === null;
-  const beforeFind = import_react127.default.useRef(null);
-  const openFind = import_react127.default.useCallback(() => {
+  const beforeFind = import_react128.default.useRef(null);
+  const openFind = import_react128.default.useCallback(() => {
     const body = bodyRef.current;
     const input = body?.parentElement?.querySelector(".conv__find input");
     if (input) {
@@ -111813,15 +111809,15 @@ function ChatPane({
     beforeFind.current = focused instanceof HTMLElement && body?.parentElement?.contains(focused) ? focused : null;
     setFindOpen(true);
   }, []);
-  const closeFind = import_react127.default.useCallback(() => {
+  const closeFind = import_react128.default.useCallback(() => {
     setFindOpen(false);
     const previous3 = beforeFind.current;
     (previous3?.isConnected ? previous3 : bodyRef.current)?.focus({ preventScroll: true });
     beforeFind.current = null;
   }, []);
-  const copySource = import_react127.default.useRef(messages);
+  const copySource = import_react128.default.useRef(messages);
   copySource.current = messages;
-  const transcriptTools = import_react127.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__tools", children: [
+  const transcriptTools = import_react128.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__tools", children: [
     /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
       IconButton,
       {
@@ -111842,11 +111838,11 @@ function ChatPane({
     )
   ] }), [identity, openFind]);
   const jumpToFound = scroll.jumpToRow;
-  const turnsRefForKeys = import_react127.default.useRef(turns);
+  const turnsRefForKeys = import_react128.default.useRef(turns);
   turnsRefForKeys.current = turns;
-  const turnWindowRef = import_react127.default.useRef(turnWindow);
+  const turnWindowRef = import_react128.default.useRef(turnWindow);
   turnWindowRef.current = turnWindow;
-  const onTranscriptKeyDown = import_react127.default.useCallback((event) => {
+  const onTranscriptKeyDown = import_react128.default.useCallback((event) => {
     const target = event.target;
     if (!target.matches?.("[data-conversation-turn-id]") || event.altKey || event.metaKey || event.shiftKey) return;
     if (event.ctrlKey && event.key === "End") {
@@ -111863,12 +111859,11 @@ function ChatPane({
     if (next < windowStartRef.current) revealEarlierRef.current();
     turnWindowRef.current.focusTurn(all2[next].id);
   }, []);
-  const onBodyScroll = import_react127.default.useCallback(
+  const onBodyScroll = import_react128.default.useCallback(
     (event) => {
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
-      scheduleActiveTurnUpdate();
       if (event.currentTarget.scrollTop > 32) return;
       if (windowStartRef.current > 0) {
         revealEarlierRef.current();
@@ -111878,10 +111873,10 @@ function ChatPane({
         requestOlderHistory(AUTOMATIC);
       }
     },
-    [requestOlderHistory, scheduleActiveTurnUpdate]
+    [requestOlderHistory]
   );
   const state = (agent?.state || "").trim().toLowerCase();
-  const runningTool = import_react127.default.useMemo(
+  const runningTool = import_react128.default.useMemo(
     () => phase2 === "tool-executing" ? runningToolOf(entries) : null,
     [phase2, entries]
   );
@@ -111889,15 +111884,15 @@ function ChatPane({
   const imagesNotOffered = !readOnly && modelSeesImages && Boolean(imagesUnavailableReason);
   const sendWithheld = accessEnforcing && agent?.affordances?.can_send_message === false;
   const canAttachImages = !readOnly && !sendWithheld && modelSeesImages && !imagesUnavailableReason;
-  const fileInputRef = import_react127.default.useRef(null);
-  const uploading = import_react127.default.useRef(false);
-  const [dragActive, setDragActive] = import_react127.default.useState(false);
-  const [attachmentError, setAttachmentError] = import_react127.default.useState(null);
-  const resolvedDraftBlobRefs = import_react127.default.useRef("");
-  const railRef = import_react127.default.useRef(null);
-  const [railHeight, setRailHeight] = import_react127.default.useState(null);
-  const [touchRail, setTouchRail] = import_react127.default.useState(false);
-  import_react127.default.useEffect(() => {
+  const fileInputRef = import_react128.default.useRef(null);
+  const uploading = import_react128.default.useRef(false);
+  const [dragActive, setDragActive] = import_react128.default.useState(false);
+  const [attachmentError, setAttachmentError] = import_react128.default.useState(null);
+  const resolvedDraftBlobRefs = import_react128.default.useRef("");
+  const railRef = import_react128.default.useRef(null);
+  const [railHeight, setRailHeight] = import_react128.default.useState(null);
+  const [touchRail, setTouchRail] = import_react128.default.useState(false);
+  import_react128.default.useEffect(() => {
     const nav = railRef.current;
     const body = bodyRef.current;
     const pane = body?.parentElement;
@@ -111929,8 +111924,8 @@ function ChatPane({
       coarse?.removeEventListener?.("change", updatePointer);
     };
   }, [turns.length > 1, scroll.awayFromEnd]);
-  const [transcriptOverflows, setTranscriptOverflows] = import_react127.default.useState(null);
-  import_react127.default.useEffect(() => {
+  const [transcriptOverflows, setTranscriptOverflows] = import_react128.default.useState(null);
+  import_react128.default.useEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
     const measure = () => setTranscriptOverflows(body.scrollHeight > body.clientHeight + 1);
@@ -112060,7 +112055,7 @@ function ChatPane({
       return current.filter((item) => item.id !== id);
     });
   }
-  import_react127.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     if (!canAttachImages) return;
     const refs = consoleBlobReferencesFromText(liveDraftRef.current);
     if (refs.length === 0) {
@@ -112096,9 +112091,9 @@ function ChatPane({
       window.clearTimeout(timer3);
     };
   }, [canAttachImages, liveDraftTick, publishDraft, setDraft]);
-  const submitComposerRef = import_react127.default.useRef(async () => {
+  const submitComposerRef = import_react128.default.useRef(async () => {
   });
-  const submitComposer = import_react127.default.useCallback(() => submitComposerRef.current(), []);
+  const submitComposer = import_react128.default.useCallback(() => submitComposerRef.current(), []);
   submitComposerRef.current = async function submitComposerNow() {
     if (staged.length && (sending || uploading.current)) return;
     if (staged.length > 0 && !canAttachImages) {
@@ -112420,7 +112415,7 @@ function ChatPane({
 }
 
 // src/panels/MetaDock.tsx
-var import_react128 = __toESM(require("react"));
+var import_react129 = __toESM(require("react"));
 var import_jsx_runtime149 = require("react/jsx-runtime");
 function shortcutHint(label2, key, shift = false) {
   const apple = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform);
@@ -112442,8 +112437,8 @@ function WorkspaceTabs({
   onCreateTab
 }) {
   const strip = useTabStrip(activeId, tabs.length, true);
-  const restoreFocus = import_react128.default.useRef(false);
-  import_react128.default.useLayoutEffect(() => {
+  const restoreFocus = import_react129.default.useRef(false);
+  import_react129.default.useLayoutEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
     strip.ref.current?.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
@@ -112532,8 +112527,8 @@ function WorkspaceTabs({
   ] });
 }
 function useSplitSize(ref, split) {
-  const [size, setSize] = import_react128.default.useState(null);
-  import_react128.default.useLayoutEffect(() => {
+  const [size, setSize] = import_react129.default.useState(null);
+  import_react129.default.useLayoutEffect(() => {
     const host = ref.current;
     if (!host || !split) return;
     function update({ width, height }) {
@@ -112568,9 +112563,9 @@ function PaneSwitcher({ layout, viewState, onFocusPanel }) {
   ] });
 }
 function useSplitFocus(dock, tab2, focused) {
-  const previous3 = import_react128.default.useRef(null);
-  const openers = import_react128.default.useRef(/* @__PURE__ */ new Map());
-  import_react128.default.useLayoutEffect(() => {
+  const previous3 = import_react129.default.useRef(null);
+  const openers = import_react129.default.useRef(/* @__PURE__ */ new Map());
+  import_react129.default.useLayoutEffect(() => {
     const host = dock.current;
     const before = previous3.current;
     const ids = collectConsoleDockPanelIds(tab2?.layout);
@@ -112617,23 +112612,23 @@ function MetaDock({
   onResizeSplit,
   onOpenTargetInPanel
 }) {
-  const workspaceId = import_react128.default.useId();
-  const dockRef = import_react128.default.useRef(null);
+  const workspaceId = import_react129.default.useId();
+  const dockRef = import_react129.default.useRef(null);
   const tabs = viewState.tabs;
   const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
   const focusedId = viewState.focusedPanelId;
-  const surface = import_react128.default.useRef(null);
+  const surface = import_react129.default.useRef(null);
   const split = activeTab?.layout.kind === "split";
   const size = useSplitSize(surface, split);
-  const { sizes, min } = import_react128.default.useMemo(() => {
+  const { sizes, min } = import_react129.default.useMemo(() => {
     const sizes2 = /* @__PURE__ */ new Map();
     return { sizes: sizes2, min: activeTab ? sizeTree(activeTab.layout, sizes2) : null };
   }, [activeTab?.layout]);
   const compact3 = !!size && !!min && (size.width < min.width || size.height < min.height);
   useSplitFocus(dockRef, activeTab, focusedId);
-  const keyHandler = import_react128.default.useRef(() => {
+  const keyHandler = import_react129.default.useRef(() => {
   });
-  import_react128.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     keyHandler.current = (event) => {
       if (event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
       const modifier = event.metaKey || event.ctrlKey;
@@ -112679,7 +112674,7 @@ function MetaDock({
       }
     };
   });
-  import_react128.default.useEffect(() => {
+  import_react129.default.useEffect(() => {
     const listener = (event) => keyHandler.current(event);
     const view = dockRef.current?.ownerDocument.defaultView;
     view?.addEventListener("keydown", listener);
@@ -112730,7 +112725,7 @@ function sizeTree(node2, sizes) {
   return node2.direction === "horizontal" ? { width: first.width + second.width + 6, height: Math.max(first.height, second.height) } : { width: Math.max(first.width, second.width), height: first.height + second.height + 6 };
 }
 function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
-  const [preview3, setPreview] = import_react128.default.useState(null);
+  const [preview3, setPreview] = import_react129.default.useState(null);
   const elements = [];
   function place(branch, box) {
     if (branch.kind === "panel") {
@@ -112799,7 +112794,7 @@ function paneTargetIcon(target) {
   if (target.kind === "operator-panel") return "i-open";
   return null;
 }
-var StablePane = import_react128.default.memo(PaneView);
+var StablePane = import_react129.default.memo(PaneView);
 function PaneView({
   panelId,
   viewState,
@@ -112815,11 +112810,11 @@ function PaneView({
   onClosePanel,
   onOpenTargetInPanel
 }) {
-  const [menu, setMenu] = import_react128.default.useState(null);
+  const [menu, setMenu] = import_react129.default.useState(null);
   const menuOpen = menu !== null;
-  const browseAgents = import_react128.default.useCallback(() => setMenu("agents"), []);
-  const titleRef = import_react128.default.useRef(null);
-  const menuId = "".concat(import_react128.default.useId(), "-pane-menu");
+  const browseAgents = import_react129.default.useCallback(() => setMenu("agents"), []);
+  const titleRef = import_react129.default.useRef(null);
+  const menuId = "".concat(import_react129.default.useId(), "-pane-menu");
   const panel = viewState.panels.find((p2) => p2.id === panelId);
   if (!panel) return null;
   const isFocused = viewState.focusedPanelId === panelId;
@@ -112999,22 +112994,22 @@ function PaneMenuBody({
   onClose,
   onPick
 }) {
-  const [query, setQuery] = import_react128.default.useState("");
-  const [activeKey, setActiveKey] = import_react128.default.useState(null);
-  const pointer = import_react128.default.useRef(false);
-  const [scrollTop, setScrollTop] = import_react128.default.useState(0);
-  const [listHeight, setListHeight] = import_react128.default.useState(0);
-  const listRef = import_react128.default.useRef(null);
+  const [query, setQuery] = import_react129.default.useState("");
+  const [activeKey, setActiveKey] = import_react129.default.useState(null);
+  const pointer = import_react129.default.useRef(false);
+  const [scrollTop, setScrollTop] = import_react129.default.useState(0);
+  const [listHeight, setListHeight] = import_react129.default.useState(0);
+  const listRef = import_react129.default.useRef(null);
   const needle = query.trim().toLowerCase();
   const prompt = agentsOnly ? "Find an agent" : "Find a view or an agent";
-  const navKinds = import_react128.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
-  const operatorPanels = import_react128.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
-  const titledAgents = import_react128.default.useMemo(() => agents.map((agent) => {
+  const navKinds = import_react129.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
+  const operatorPanels = import_react129.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
+  const titledAgents = import_react129.default.useMemo(() => agents.map((agent) => {
     const title = agentDisplayTitle(agent);
     const search2 = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
     return { agent, title, search: search2 };
   }), [agents]);
-  const rows2 = import_react128.default.useMemo(() => {
+  const rows2 = import_react129.default.useMemo(() => {
     const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
     const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
     const operators = agentsOnly ? [] : operatorPanels.filter((button) => !needle || button.label.toLowerCase().includes(needle));
@@ -113032,7 +113027,7 @@ function PaneMenuBody({
     }
     return out;
   }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
-  const { options, tops, optionIndexes, byKey, total } = import_react128.default.useMemo(() => {
+  const { options, tops, optionIndexes, byKey, total } = import_react129.default.useMemo(() => {
     const options2 = [];
     const optionIndexes2 = [];
     const byKey2 = /* @__PURE__ */ new Map();
@@ -113052,7 +113047,7 @@ function PaneMenuBody({
   const activeIndex = activeKey ? byKey.get(activeKey) ?? 0 : 0;
   const setActive = (index3) => setActiveKey(options[index3]?.row.key ?? null);
   const activeOption = options[activeIndex];
-  import_react128.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5) return;
     const measure = () => setListHeight(list5.clientHeight);
@@ -113064,7 +113059,7 @@ function PaneMenuBody({
   }, []);
   const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
   const activeTop = activeOption ? tops[activeOption.index] : void 0;
-  import_react128.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5 || activeTop === void 0 || pointer.current) return;
     const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
@@ -113229,7 +113224,7 @@ function PaneMenuBody({
 }
 
 // src/panels/PendingStack.tsx
-var import_react129 = __toESM(require("react"));
+var import_react130 = __toESM(require("react"));
 var import_jsx_runtime150 = require("react/jsx-runtime");
 function sameMessage(a2, b2) {
   return a2 === b2 || a2.id === b2.id && a2.scope === b2.scope && a2.destination === b2.destination && a2.idempotencyKey === b2.idempotencyKey && a2.state === b2.state && a2.text === b2.text && a2.envelopeJson === b2.envelopeJson && JSON.stringify(a2.contexts) === JSON.stringify(b2.contexts);
@@ -113353,13 +113348,13 @@ function StackItem({
   onDragEnd
 }) {
   const isHead = position3 === 0;
-  const row = import_react129.default.useRef(null);
-  const taRef = import_react129.default.useRef(null);
-  const editButton = import_react129.default.useRef(null);
-  const wasEditing = import_react129.default.useRef(false);
-  const moveFrom = import_react129.default.useRef(null);
-  const [draft, setDraft] = import_react129.default.useState(item.text);
-  import_react129.default.useLayoutEffect(() => {
+  const row = import_react130.default.useRef(null);
+  const taRef = import_react130.default.useRef(null);
+  const editButton = import_react130.default.useRef(null);
+  const wasEditing = import_react130.default.useRef(false);
+  const moveFrom = import_react130.default.useRef(null);
+  const [draft, setDraft] = import_react130.default.useState(item.text);
+  import_react130.default.useLayoutEffect(() => {
     if (moveFrom.current !== null && moveFrom.current !== position3) {
       moveFrom.current = null;
       row.current?.focus({ preventScroll: true });
@@ -113371,7 +113366,7 @@ function StackItem({
     moveFrom.current = position3;
     onMove(direction);
   };
-  import_react129.default.useLayoutEffect(() => {
+  import_react130.default.useLayoutEffect(() => {
     if (item.editing && taRef.current) {
       taRef.current.focus();
       const len = taRef.current.value.length;
@@ -113384,7 +113379,7 @@ function StackItem({
     }
     wasEditing.current = Boolean(item.editing);
   }, [item.editing]);
-  import_react129.default.useEffect(() => {
+  import_react130.default.useEffect(() => {
     setDraft(item.text);
   }, [item.text, item.editing]);
   const handleEditKey = (e) => {
@@ -113404,7 +113399,7 @@ function StackItem({
   const settledFailure = item.state === "outcome-unknown" || item.state === "definitely-rejected";
   const canResend = item.state === "definitely-rejected" || item.state === "outcome-unknown" && resendUncertain;
   const checking = check2?.phase === "checking";
-  const previewId = import_react129.default.useId();
+  const previewId = import_react130.default.useId();
   const tone = pendingStateTone(item.state);
   const cls = [
     "stk-item",
@@ -113655,25 +113650,25 @@ function PendingStack3({
   onClearAll,
   onToggleExpand
 }) {
-  const [dragId, setDragId] = import_react129.default.useState(null);
-  const [dropTarget, setDropTarget] = import_react129.default.useState({ id: null, where: null });
-  const root4 = import_react129.default.useRef(null);
-  const [compact3, setCompact] = import_react129.default.useState(false);
-  const [collapsedChoice, setCollapsed] = import_react129.default.useState(null);
+  const [dragId, setDragId] = import_react130.default.useState(null);
+  const [dropTarget, setDropTarget] = import_react130.default.useState({ id: null, where: null });
+  const root4 = import_react130.default.useRef(null);
+  const [compact3, setCompact] = import_react130.default.useState(false);
+  const [collapsedChoice, setCollapsed] = import_react130.default.useState(null);
   const collapsed = collapsedChoice ?? compact3;
-  const [review, setReview] = import_react129.default.useState(null);
-  const firstSeenAttempting = import_react129.default.useRef(/* @__PURE__ */ new Map());
-  const [, revealTick] = import_react129.default.useReducer((n2) => n2 + 1, 0);
+  const [review, setReview] = import_react130.default.useState(null);
+  const firstSeenAttempting = import_react130.default.useRef(/* @__PURE__ */ new Map());
+  const [, revealTick] = import_react130.default.useReducer((n2) => n2 + 1, 0);
   const graceDeadlines = acceptanceGraceDeadlines(items, firstSeenAttempting.current, Date.now(), directSendIds);
   const nextReveal = graceDeadlines.size > 0 ? Math.min(...graceDeadlines.values()) : null;
-  import_react129.default.useEffect(() => {
+  import_react130.default.useEffect(() => {
     if (nextReveal === null) return void 0;
     const timer3 = window.setTimeout(revealTick, Math.max(0, nextReveal - Date.now()));
     return () => window.clearTimeout(timer3);
   }, [nextReveal]);
   const visibleItems2 = graceDeadlines.size > 0 ? items.filter((item) => !graceDeadlines.has(item.id)) : items;
   const hasRows = visibleItems2.length > 0;
-  import_react129.default.useLayoutEffect(() => {
+  import_react130.default.useLayoutEffect(() => {
     const stack = root4.current;
     const pane = stack?.closest(".conv");
     if (!stack || !pane || !hasRows) return;
@@ -113695,14 +113690,14 @@ function PendingStack3({
       }
     };
   }, [hasRows]);
-  const lastCount = import_react129.default.useRef(0);
-  import_react129.default.useLayoutEffect(() => {
+  const lastCount = import_react130.default.useRef(0);
+  import_react130.default.useLayoutEffect(() => {
     if (visibleItems2.length > lastCount.current && !root4.current?.contains(document.activeElement)) {
       setCollapsed(null);
     }
     lastCount.current = visibleItems2.length;
   }, [visibleItems2.length]);
-  import_react129.default.useLayoutEffect(() => {
+  import_react130.default.useLayoutEffect(() => {
     if (compact3 && !collapsed) root4.current?.scrollIntoView?.({ block: "nearest" });
   }, [compact3, collapsed]);
   const toggleQueue = () => {
@@ -113710,7 +113705,7 @@ function PendingStack3({
     if (!collapsed) root4.current?.querySelector(".stack__toggle")?.focus({ preventScroll: true });
   };
   const reviewCurrent = review && review.length === visibleItems2.length && review.every((item, index3) => sameMessage(item, visibleItems2[index3]));
-  import_react129.default.useEffect(() => {
+  import_react130.default.useEffect(() => {
     if (review && !reviewCurrent) setReview(null);
   }, [review, reviewCurrent]);
   const notices = delivered ?? [];
@@ -113955,14 +113950,14 @@ function buildConsoleNavigation(host, offered) {
 }
 
 // src/lib/use-question-sets.ts
-var import_react130 = __toESM(require("react"));
+var import_react131 = __toESM(require("react"));
 function useQuestionSets(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react130.default.useRef(input);
+  const calls = import_react131.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react130.default.useRef(null);
-  const [published, setPublished] = import_react130.default.useState();
-  import_react130.default.useEffect(() => {
+  const resourceRef = import_react131.default.useRef(null);
+  const [published, setPublished] = import_react131.default.useState();
+  import_react131.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createQuestionSetResource({
@@ -113983,7 +113978,7 @@ function useQuestionSets(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react130.default.useMemo(() => snapshot ? {
+  return import_react131.default.useMemo(() => snapshot ? {
     snapshot,
     onAnswer: (pendingId, answers) => resourceRef.current?.answer(pendingId, answers),
     onDismiss: (pendingId) => resourceRef.current?.dismiss(pendingId),
@@ -113992,14 +113987,14 @@ function useQuestionSets(input) {
 }
 
 // src/lib/use-alerts.ts
-var import_react131 = __toESM(require("react"));
+var import_react132 = __toESM(require("react"));
 function useAlerts(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react131.default.useRef(input);
+  const calls = import_react132.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react131.default.useRef(null);
-  const [published, setPublished] = import_react131.default.useState();
-  import_react131.default.useEffect(() => {
+  const resourceRef = import_react132.default.useRef(null);
+  const [published, setPublished] = import_react132.default.useState();
+  import_react132.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createAlertResource({
@@ -114020,7 +114015,7 @@ function useAlerts(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react131.default.useMemo(() => snapshot ? {
+  return import_react132.default.useMemo(() => snapshot ? {
     snapshot,
     onAcknowledge: (pendingId) => resourceRef.current?.acknowledge(pendingId),
     onRefresh: () => resourceRef.current?.refresh()
@@ -114030,7 +114025,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "bf25e76871da".trim() : "";
+  const named = true ? "24d32f4bbb11".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -114326,7 +114321,7 @@ function saveConsoleComposerDraft(storage2, namespace, destination, draft, compo
 }
 
 // src/lib/use-voice-controller.ts
-var import_react132 = __toESM(require("react"));
+var import_react133 = __toESM(require("react"));
 
 // ../sdk/typescript/src/live.ts
 function asRecord2(value, context) {
@@ -115899,14 +115894,14 @@ var idleSnapshot = () => IDLE;
 var idleSubscribe = () => () => {
 };
 function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
-  const [voice, setVoice] = import_react132.default.useState(null);
-  const callerScopeRef = import_react132.default.useRef(callerScope);
+  const [voice, setVoice] = import_react133.default.useState(null);
+  const callerScopeRef = import_react133.default.useRef(callerScope);
   callerScopeRef.current = callerScope;
-  const reportFailureRef = import_react132.default.useRef(reportFailure);
+  const reportFailureRef = import_react133.default.useRef(reportFailure);
   reportFailureRef.current = reportFailure;
-  const memberDoorRef = import_react132.default.useRef(memberDoor2);
+  const memberDoorRef = import_react133.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  import_react132.default.useEffect(() => {
+  import_react133.default.useEffect(() => {
     const owned = createVoiceSession(
       baseUrl,
       void 0,
@@ -115917,7 +115912,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
     setVoice(owned);
     return () => owned.dispose();
   }, [baseUrl]);
-  const state = import_react132.default.useSyncExternalStore(
+  const state = import_react133.default.useSyncExternalStore(
     voice?.subscribe ?? idleSubscribe,
     voice?.getSnapshot ?? idleSnapshot,
     idleSnapshot
@@ -115926,7 +115921,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
 }
 
 // src/lib/use-voice-readiness.ts
-var import_react133 = __toESM(require("react"));
+var import_react134 = __toESM(require("react"));
 var NO_READINESS = {};
 var READINESS_REFRESH_INTERVAL_MS = 15e3;
 var READINESS_RETRY_BASE_MS = 1e3;
@@ -115950,16 +115945,16 @@ function voiceReadinessPending(state) {
   return state === "checking" || state === "retrying";
 }
 function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, memberDoor2) {
-  const memberDoorRef = import_react133.default.useRef(memberDoor2);
+  const memberDoorRef = import_react134.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  const identities = import_react133.default.useMemo(
+  const identities = import_react134.default.useMemo(
     () => enabled ? [...new Set([focusedIdentity, voiceIdentity].filter(
       (identity) => Boolean(identity)
     ))] : [],
     [enabled, focusedIdentity, voiceIdentity]
   );
-  const [state, setState] = import_react133.default.useState({ baseUrl: "", values: NO_READINESS });
-  import_react133.default.useEffect(() => {
+  const [state, setState] = import_react134.default.useState({ baseUrl: "", values: NO_READINESS });
+  import_react134.default.useEffect(() => {
     if (!identities.length) return;
     const abort = new AbortController();
     const timers = /* @__PURE__ */ new Set();
@@ -115993,7 +115988,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
       timers.clear();
     };
   }, [baseUrl, identities]);
-  return import_react133.default.useMemo(() => {
+  return import_react134.default.useMemo(() => {
     if (!identities.length) return NO_READINESS;
     const known = state.baseUrl === baseUrl ? state.values : NO_READINESS;
     const values = {};
@@ -116380,23 +116375,23 @@ function emptyWorkGraphPanelData() {
 }
 var HOME_GATEWAY_NAME = "This gateway";
 function ConsoleApp(props) {
-  const hostKey = import_react134.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
+  const hostKey = import_react135.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
   return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConsoleAppPage, { ...props }, hostKey);
 }
 function ConsoleAppPage(props) {
-  const [listing, setListing] = import_react134.default.useState({ gateways: [], homeName: "" });
-  const [shownId, setShownId] = import_react134.default.useState(null);
-  const gatewayFocus = import_react134.default.useRef(false);
+  const [listing, setListing] = import_react135.default.useState({ gateways: [], homeName: "" });
+  const [shownId, setShownId] = import_react135.default.useState(null);
+  const gatewayFocus = import_react135.default.useRef(false);
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
-  const [listOwner] = import_react134.default.useState(() => ({}));
-  const onListed = import_react134.default.useCallback((gateways, homeName) => {
+  const [listOwner] = import_react135.default.useState(() => ({}));
+  const onListed = import_react135.default.useCallback((gateways, homeName) => {
     noteListedGateways(gateways, listOwner);
     setListing((current) => current.homeName === homeName && current.gateways.length === gateways.length && current.gateways.every((gateway, index3) => gateway.id === gateways[index3].id && gateway.name === gateways[index3].name && gateway.baseUrl === gateways[index3].baseUrl) ? current : { gateways, homeName });
   }, [listOwner]);
-  import_react134.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
+  import_react135.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
-  const [pageDisplay, setPageDisplay] = import_react134.default.useState(null);
-  const onDisplay = import_react134.default.useCallback((next) => {
+  const [pageDisplay, setPageDisplay] = import_react135.default.useState(null);
+  const onDisplay = import_react135.default.useCallback((next) => {
     setPageDisplay((current) => current && current.scope === next.scope && current.configured.theme === next.configured.theme && current.configured.variant === next.configured.variant ? current : next);
   }, []);
   const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
@@ -116411,27 +116406,27 @@ function ConsoleAppPage(props) {
     }
   ) : null;
   const scope = shown ? { baseUrl: shown.baseUrl, markdownUrlPolicy: props.markdownUrlPolicy } : props;
-  const instanceKey = import_react134.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
+  const instanceKey = import_react135.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
   return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
 }
 var SIGN_OUT_PURGE_WAIT_MS = 1500;
 function ConsoleAppAuthority(props) {
-  const observedScope = import_react134.default.useRef(null);
-  const [generation, setGeneration] = import_react134.default.useState(0);
-  const [signedOut, setSignedOut] = import_react134.default.useState(null);
-  const signedOutRef = import_react134.default.useRef(signedOut);
+  const observedScope = import_react135.default.useRef(null);
+  const [generation, setGeneration] = import_react135.default.useState(0);
+  const [signedOut, setSignedOut] = import_react135.default.useState(null);
+  const signedOutRef = import_react135.default.useRef(signedOut);
   signedOutRef.current = signedOut;
-  const [reachRefused, setReachRefused] = import_react134.default.useState(false);
-  const listedRef = import_react134.default.useRef(props.gateway.listed);
+  const [reachRefused, setReachRefused] = import_react135.default.useState(false);
+  const listedRef = import_react135.default.useRef(props.gateway.listed);
   listedRef.current = props.gateway.listed;
-  const callerRef = import_react134.default.useRef(void 0);
-  const lastCallerRef = import_react134.default.useRef(void 0);
-  const lifetimeRef = import_react134.default.useRef(null);
-  const storageScopeRef = import_react134.default.useRef(null);
-  const signingOutRef = import_react134.default.useRef(false);
-  const stagedAttachmentsReaderRef = import_react134.default.useRef(null);
-  const carriedAttachmentsRef = import_react134.default.useRef(null);
-  const retireInstance = import_react134.default.useCallback(() => {
+  const callerRef = import_react135.default.useRef(void 0);
+  const lastCallerRef = import_react135.default.useRef(void 0);
+  const lifetimeRef = import_react135.default.useRef(null);
+  const storageScopeRef = import_react135.default.useRef(null);
+  const signingOutRef = import_react135.default.useRef(false);
+  const stagedAttachmentsReaderRef = import_react135.default.useRef(null);
+  const carriedAttachmentsRef = import_react135.default.useRef(null);
+  const retireInstance = import_react135.default.useCallback(() => {
     const lifetime = lifetimeRef.current;
     if (lifetime) {
       lifetime.active = false;
@@ -116439,7 +116434,7 @@ function ConsoleAppAuthority(props) {
     }
     callerRef.current = void 0;
   }, []);
-  const forgetSignedOutUser = import_react134.default.useCallback(() => {
+  const forgetSignedOutUser = import_react135.default.useCallback(() => {
     signingOutRef.current = true;
     carriedAttachmentsRef.current = null;
     retireInstance();
@@ -116452,7 +116447,7 @@ function ConsoleAppAuthority(props) {
     }
     return namespace ? purgeConsoleSendScope(browserLocalStorage(), browserComposerStorage(), namespace) : Promise.resolve();
   }, [retireInstance]);
-  const restart = import_react134.default.useCallback((callerChanged) => {
+  const restart = import_react135.default.useCallback((callerChanged) => {
     retireInstance();
     if (callerChanged) forgetOwnSends();
     observedScope.current = null;
@@ -116461,7 +116456,7 @@ function ConsoleAppAuthority(props) {
     setReachRefused(false);
     setGeneration((current) => current + 1);
   }, [retireInstance]);
-  const observeScope = import_react134.default.useCallback((value) => {
+  const observeScope = import_react135.default.useCallback((value) => {
     const previous3 = observedScope.current;
     observedScope.current = { value };
     if (previous3 && previous3.value !== value) {
@@ -116472,7 +116467,7 @@ function ConsoleAppAuthority(props) {
     }
     return true;
   }, [retireInstance]);
-  const handlers2 = import_react134.default.useMemo(() => ({
+  const handlers2 = import_react135.default.useMemo(() => ({
     observeScope,
     onCaller: (callerScope) => {
       if (callerRef.current !== void 0 && callerRef.current !== callerScope) {
@@ -116522,7 +116517,7 @@ function ConsoleAppAuthority(props) {
       return carried?.namespace === namespace ? carried.files : null;
     }
   }), [forgetSignedOutUser, observeScope, props.baseUrl, restart, retireInstance]);
-  import_react134.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
+  import_react135.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
     if (announcement.caller === null) {
       void forgetSignedOutUser();
       setSignedOut("signed_out");
@@ -116538,7 +116533,7 @@ function ConsoleAppAuthority(props) {
     }
     if (announcement.caller !== callerRef.current) restart(true);
   }), [forgetSignedOutUser, props.baseUrl, restart]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!signedOut && !reachRefused) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") restart(false);
@@ -116548,7 +116543,7 @@ function ConsoleAppAuthority(props) {
   }, [signedOut, reachRefused, restart]);
   const listed2 = props.gateway.listed;
   const forgetListed = props.gateway.onListed;
-  import_react134.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     if (signedOut && !listed2) forgetListed([], "");
   }, [signedOut, listed2, forgetListed]);
   if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
@@ -116650,14 +116645,14 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
 }
 function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }) {
   countRender("ConsoleApp");
-  const gatewayRef = import_react134.default.useRef(gateway);
+  const gatewayRef = import_react135.default.useRef(gateway);
   gatewayRef.current = gateway;
   const listedGateway = gateway.listed !== null;
   const observeScope = callerHandlers.observeScope;
-  const callerHandlersRef = import_react134.default.useRef(callerHandlers);
+  const callerHandlersRef = import_react135.default.useRef(callerHandlers);
   callerHandlersRef.current = callerHandlers;
-  const lifetimeRef = import_react134.default.useRef({ active: true, generation: 0 });
-  import_react134.default.useLayoutEffect(() => {
+  const lifetimeRef = import_react135.default.useRef({ active: true, generation: 0 });
+  import_react135.default.useLayoutEffect(() => {
     lifetimeRef.current.active = true;
     lifetimeRef.current.generation += 1;
     callerHandlersRef.current.registerLifetime(lifetimeRef.current);
@@ -116666,15 +116661,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       lifetimeRef.current.generation += 1;
     };
   }, []);
-  const consoleFetchTimeoutMsRef = import_react134.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
-  const reportCallerFailure = import_react134.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
+  const consoleFetchTimeoutMsRef = import_react135.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
+  const reportCallerFailure = import_react135.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
     if (!lifetimeRef.current.active || lifetimeRef.current.generation !== generation) return;
     const failure2 = consoleCallerFailure(error49);
     if (failure2 === "sign_in") callerHandlersRef.current.onSignInRequired();
     else if (failure2 === "caller_changed") callerHandlersRef.current.onCallerChanged();
     else if (failure2 === "remote_reach_refused") callerHandlersRef.current.onRemoteReachRefused();
   }, []);
-  const consoleConnection = import_react134.default.useMemo(
+  const consoleConnection = import_react135.default.useMemo(
     () => {
       const source = transport ?? createHttpConsoleTransport2({
         baseUrl,
@@ -116765,29 +116760,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const consoleTransport = consoleConnection.transport;
   const instanceCaller = consoleConnection.caller;
-  const consoleController = import_react134.default.useMemo(
+  const consoleController = import_react135.default.useMemo(
     () => createMetaConsoleController2({ transport: consoleTransport }),
     [consoleTransport]
   );
-  const blobReader = import_react134.default.useMemo(
+  const blobReader = import_react135.default.useMemo(
     () => consoleTransport.readBlob ? (input) => consoleTransport.readBlob(input) : void 0,
     [consoleTransport]
   );
-  const callerForRequest = import_react134.default.useCallback(
+  const callerForRequest = import_react135.default.useCallback(
     () => instanceCaller.forChange().then((callerScope) => callerScope ?? void 0),
     [instanceCaller]
   );
-  const memberDoorForRequest = import_react134.default.useCallback(
+  const memberDoorForRequest = import_react135.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.door(identity) ?? { mobId: null, identity },
     [consoleTransport]
   );
-  const memberHeldBackForRequest = import_react134.default.useCallback(
+  const memberHeldBackForRequest = import_react135.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.heldBack(identity) === true,
     [consoleTransport]
   );
   const { voice, state: voiceState } = useVoiceController(baseUrl, callerForRequest, reportCallerFailure, memberDoorForRequest);
-  const [caller, setCaller] = import_react134.default.useState();
-  const adoptCaller = import_react134.default.useCallback((whoami) => {
+  const [caller, setCaller] = import_react135.default.useState();
+  const adoptCaller = import_react135.default.useCallback((whoami) => {
     setCaller(whoami);
     rememberOwnCallerScope(whoami?.callerScope);
     for (const [key, request] of autoDrainRequestedRef.current) {
@@ -116795,7 +116790,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (whoami?.callerScope) callerHandlersRef.current.onCaller(whoami.callerScope);
   }, []);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     let active = true;
     void instanceCaller.read().then(
       (whoami) => {
@@ -116809,41 +116804,41 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       active = false;
     };
   }, [instanceCaller, adoptCaller]);
-  const sampleVoiceWaveform = import_react134.default.useCallback(
+  const sampleVoiceWaveform = import_react135.default.useCallback(
     (source, samples) => voice?.sampleWaveform(source, samples),
     [voice]
   );
-  const [pendingChecks, setPendingChecks] = import_react134.default.useState({});
-  const [deliveredNotices, setDeliveredNotices] = import_react134.default.useState({});
-  const [experience, setExperience] = import_react134.default.useState(
+  const [pendingChecks, setPendingChecks] = import_react135.default.useState({});
+  const [deliveredNotices, setDeliveredNotices] = import_react135.default.useState({});
+  const [experience, setExperience] = import_react135.default.useState(
     null
   );
   const serverStorageScope = experience?.storage_scope?.trim() ? experience.storage_scope : void 0;
-  const runningBundle = import_react134.default.useMemo(() => runningConsoleBundle(), []);
+  const runningBundle = import_react135.default.useMemo(() => runningConsoleBundle(), []);
   const bundleIsStale = consoleBundleIsStale(runningBundle, servedConsoleBundle(experience));
-  const bundleNotice = import_react134.default.useMemo(() => consoleBundleNotice(), []);
+  const bundleNotice = import_react135.default.useMemo(() => consoleBundleNotice(), []);
   const hostStorageNamespace = storageNamespace?.trim() || null;
   const persistentSendScope = serverStorageScope ? JSON.stringify([hostStorageNamespace ?? baseUrl, serverStorageScope]) : experience && hostStorageNamespace ? hostStorageNamespace : null;
-  const savedPanelRuntimeSelection = import_react134.default.useMemo(
+  const savedPanelRuntimeSelection = import_react135.default.useMemo(
     () => loadPanelRuntimeSelection(browserLocalStorage(), persistentSendScope),
     [persistentSendScope]
   );
-  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react134.default.useState(null);
+  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react135.default.useState(null);
   const explicitPanelRuntime = panelRuntimeSelection?.scope === persistentSendScope ? panelRuntimeSelection.key : savedPanelRuntimeSelection;
   const panelRuntimeKey = selectedPanelRuntime(explicitPanelRuntime, experience?.panel_runtimes);
   const emptyPanelRegistry = experience?.panel_runtimes?.length === 0 && experience.memory?.available === false && experience.workgraph?.available === false;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!panelRuntimeKey) return;
     setPanelRuntimeSelection((current) => current?.scope === persistentSendScope && current.key === panelRuntimeKey ? current : { scope: persistentSendScope, key: panelRuntimeKey });
     savePanelRuntimeSelection(browserLocalStorage(), persistentSendScope, panelRuntimeKey);
   }, [persistentSendScope, panelRuntimeKey]);
-  const panelRuntimeKeyRef = import_react134.default.useRef(panelRuntimeKey);
-  const memoryDetailRequestRef = import_react134.default.useRef(0);
+  const panelRuntimeKeyRef = import_react135.default.useRef(panelRuntimeKey);
+  const memoryDetailRequestRef = import_react135.default.useRef(0);
   panelRuntimeKeyRef.current = panelRuntimeKey;
-  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react134.default.useState("");
-  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react134.default.useState("");
-  const [agents, setAgents] = import_react134.default.useState([]);
-  const peerLabels = import_react134.default.useMemo(() => {
+  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react135.default.useState("");
+  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react135.default.useState("");
+  const [agents, setAgents] = import_react135.default.useState([]);
+  const peerLabels = import_react135.default.useMemo(() => {
     const labels2 = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       const label2 = agentDisplayTitle(agent);
@@ -116855,47 +116850,47 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return labels2;
   }, [agents]);
-  const chatDisplayLabels = import_react134.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
-  const [draftByKey, setDraftByKey] = import_react134.default.useState(
+  const chatDisplayLabels = import_react135.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
+  const [draftByKey, setDraftByKey] = import_react135.default.useState(
     {}
   );
-  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react134.default.useState({});
-  const [sendingPanels, setSendingPanels] = import_react134.default.useState(
+  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react135.default.useState({});
+  const [sendingPanels, setSendingPanels] = import_react135.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const sendingPanelsRef = import_react134.default.useRef(sendingPanels);
+  const sendingPanelsRef = import_react135.default.useRef(sendingPanels);
   sendingPanelsRef.current = sendingPanels;
-  const [pinnedAgentIds, setPinnedAgentIds] = import_react134.default.useState(
+  const [pinnedAgentIds, setPinnedAgentIds] = import_react135.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const [inspectByIdentity, setInspectByIdentity] = import_react134.default.useState({});
-  const [routingData, setRoutingData] = import_react134.default.useState({
+  const [inspectByIdentity, setInspectByIdentity] = import_react135.default.useState({});
+  const [routingData, setRoutingData] = import_react135.default.useState({
     routes: [],
     deliveries: []
   });
-  const [routingRead, setRoutingRead] = import_react134.default.useState(emptyRoutingRead);
-  const [gatingData, setGatingData] = import_react134.default.useState({
+  const [routingRead, setRoutingRead] = import_react135.default.useState(emptyRoutingRead);
+  const [gatingData, setGatingData] = import_react135.default.useState({
     pending: [],
     audit: []
   });
-  const [accessData, setAccessData] = import_react134.default.useState({
+  const [accessData, setAccessData] = import_react135.default.useState({
     scope: "",
     loading: false,
     status: null,
     config: null,
     error: null
   });
-  const [memoryData, setMemoryData] = import_react134.default.useState(emptyMemoryPanelData);
-  const [workGraphData, setWorkGraphData] = import_react134.default.useState(emptyWorkGraphPanelData);
-  const workGraphFinishedWishesRef = import_react134.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphFinishedAskedRef = import_react134.default.useRef(false);
-  const workGraphPages = import_react134.default.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
-  const workGraphKeptItemsRef = import_react134.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphHeldIdsRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
-  const workGraphReadMemoryRef = import_react134.default.useRef(null);
-  const workGraphEventMarkRef = import_react134.default.useRef(void 0);
-  const workGraphActivityAskedRef = import_react134.default.useRef(false);
-  import_react134.default.useEffect(() => {
+  const [memoryData, setMemoryData] = import_react135.default.useState(emptyMemoryPanelData);
+  const [workGraphData, setWorkGraphData] = import_react135.default.useState(emptyWorkGraphPanelData);
+  const workGraphFinishedWishesRef = import_react135.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphFinishedAskedRef = import_react135.default.useRef(false);
+  const workGraphPages = import_react135.default.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
+  const workGraphKeptItemsRef = import_react135.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphHeldIdsRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
+  const workGraphReadMemoryRef = import_react135.default.useRef(null);
+  const workGraphEventMarkRef = import_react135.default.useRef(void 0);
+  const workGraphActivityAskedRef = import_react135.default.useRef(false);
+  import_react135.default.useEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
@@ -116908,62 +116903,62 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workGraphEventMarkRef.current = void 0;
     workGraphActivityAskedRef.current = false;
   }, [panelRuntimeKey]);
-  const [topologyQueryResult, setTopologyQueryResult] = import_react134.default.useState(null);
-  const [topologyCapabilities, setTopologyCapabilities] = import_react134.default.useState(null);
-  const [topologyOperations, setTopologyOperations] = import_react134.default.useState([]);
-  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react134.default.useState(null);
-  const [activeActivityPresetId, setActiveActivityPresetId] = import_react134.default.useState("");
-  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react134.default.useState("");
-  const [loading, setLoading] = import_react134.default.useState(true);
-  const [loadAttempt, retryLoad] = import_react134.default.useReducer((attempt) => attempt + 1, 0);
-  const [loadingHistory, setLoadingHistory] = import_react134.default.useState({});
-  const [error48, setError] = import_react134.default.useState(null);
-  const [actionError, setActionError] = import_react134.default.useState("");
-  const [runStopNotices, setRunStopNotices] = import_react134.default.useState({});
-  const [sideChatsOffered, setSideChatsOffered] = import_react134.default.useState(false);
-  const [sideChatNotices, setSideChatNotices] = import_react134.default.useState({});
-  const [forkingPanels, setForkingPanels] = import_react134.default.useState(() => /* @__PURE__ */ new Set());
-  const [scheduleOffer, setScheduleOffer] = import_react134.default.useState(NO_CONSOLE_SCHEDULES);
-  const [inboxOffered, setInboxOffered] = import_react134.default.useState(false);
-  const [workOrdersOffer, setWorkOrdersOffer] = import_react134.default.useState(NO_CONSOLE_WORK_ORDERS);
-  const [agentRecordOffered, setAgentRecordOffered] = import_react134.default.useState(false);
-  const [agentListOffered, setAgentListOffered] = import_react134.default.useState(false);
-  const [agentToolsOffered, setAgentToolsOffered] = import_react134.default.useState(false);
-  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react134.default.useState({});
-  const [transportState, setTransportState] = import_react134.default.useState({
+  const [topologyQueryResult, setTopologyQueryResult] = import_react135.default.useState(null);
+  const [topologyCapabilities, setTopologyCapabilities] = import_react135.default.useState(null);
+  const [topologyOperations, setTopologyOperations] = import_react135.default.useState([]);
+  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react135.default.useState(null);
+  const [activeActivityPresetId, setActiveActivityPresetId] = import_react135.default.useState("");
+  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react135.default.useState("");
+  const [loading, setLoading] = import_react135.default.useState(true);
+  const [loadAttempt, retryLoad] = import_react135.default.useReducer((attempt) => attempt + 1, 0);
+  const [loadingHistory, setLoadingHistory] = import_react135.default.useState({});
+  const [error48, setError] = import_react135.default.useState(null);
+  const [actionError, setActionError] = import_react135.default.useState("");
+  const [runStopNotices, setRunStopNotices] = import_react135.default.useState({});
+  const [sideChatsOffered, setSideChatsOffered] = import_react135.default.useState(false);
+  const [sideChatNotices, setSideChatNotices] = import_react135.default.useState({});
+  const [forkingPanels, setForkingPanels] = import_react135.default.useState(() => /* @__PURE__ */ new Set());
+  const [scheduleOffer, setScheduleOffer] = import_react135.default.useState(NO_CONSOLE_SCHEDULES);
+  const [inboxOffered, setInboxOffered] = import_react135.default.useState(false);
+  const [workOrdersOffer, setWorkOrdersOffer] = import_react135.default.useState(NO_CONSOLE_WORK_ORDERS);
+  const [agentRecordOffered, setAgentRecordOffered] = import_react135.default.useState(false);
+  const [agentListOffered, setAgentListOffered] = import_react135.default.useState(false);
+  const [agentToolsOffered, setAgentToolsOffered] = import_react135.default.useState(false);
+  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react135.default.useState({});
+  const [transportState, setTransportState] = import_react135.default.useState({
     phase: "connecting",
     stale: true,
     freshness: "unknown"
   });
-  const [transportRetry, setTransportRetry] = import_react134.default.useState(0);
-  const sidebarStorageScope = import_react134.default.useMemo(
+  const [transportRetry, setTransportRetry] = import_react135.default.useState(0);
+  const sidebarStorageScope = import_react135.default.useMemo(
     () => sidebarPreferencesScope(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarStorageNamespace = import_react134.default.useMemo(
+  const sidebarStorageNamespace = import_react135.default.useMemo(
     () => sidebarPreferencesNamespace(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarPinsStorageKey = import_react134.default.useMemo(
+  const sidebarPinsStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_PINS_STORAGE_PREFIX, sidebarStorageNamespace),
     [sidebarStorageNamespace]
   );
-  const sidebarPreferenceScope = import_react134.default.useMemo(
+  const sidebarPreferenceScope = import_react135.default.useMemo(
     () => encodeURIComponent(persistentSendScope || sidebarStorageScope),
     [persistentSendScope, sidebarStorageScope]
   );
-  const sidebarAgentPinsStorageKey = import_react134.default.useMemo(
+  const sidebarAgentPinsStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_AGENT_PINS_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
   const consoleMobs = experience?.topology?.live_snapshot?.mobs;
   const primaryMobId = topologyTeamKey(experience);
-  const [capabilitiesKnown, setCapabilitiesKnown] = import_react134.default.useState(() => consoleTransport.mobAddressing?.known === true);
-  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react134.default.useState(() => consoleTransport.mobAddressing?.answered === true);
-  const [wholeRoster, setWholeRoster] = import_react134.default.useState(null);
-  const capabilitiesFailedRef = import_react134.default.useRef(false);
-  const capabilitiesRetriesRef = import_react134.default.useRef(0);
-  import_react134.default.useEffect(() => {
+  const [capabilitiesKnown, setCapabilitiesKnown] = import_react135.default.useState(() => consoleTransport.mobAddressing?.known === true);
+  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react135.default.useState(() => consoleTransport.mobAddressing?.answered === true);
+  const [wholeRoster, setWholeRoster] = import_react135.default.useState(null);
+  const capabilitiesFailedRef = import_react135.default.useRef(false);
+  const capabilitiesRetriesRef = import_react135.default.useRef(0);
+  import_react135.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     setCapabilitiesKnown(addressing?.known === true);
     setCapabilitiesAnswered(addressing?.answered === true);
@@ -116980,34 +116975,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!capabilitiesKnown || !addressing.known) return false;
     return !addressing.enabled || wholeRoster !== null && wholeRoster.transport === consoleTransport && wholeRoster.document === experience;
   })();
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing || !persistentSendScope) return;
     const kept = readSeenMobs(browserLocalStorage(), mobIncarnationsStorageKey(persistentSendScope));
     addressing.rememberBehind(Object.entries(kept).map(([mobId, seen]) => [mobId, seen.door]));
   }, [consoleTransport, persistentSendScope]);
-  const mobOrdinalsRef = import_react134.default.useRef(null);
+  const mobOrdinalsRef = import_react135.default.useRef(null);
   if (!mobOrdinalsRef.current) mobOrdinalsRef.current = /* @__PURE__ */ new Map();
   const mobOrdinals = mobOrdinalsRef.current;
-  const mobTree = import_react134.default.useMemo(
+  const mobTree = import_react135.default.useMemo(
     () => consoleMobTree(consoleMobs, primaryMobId, {
       creatorName: mobCreatorNamer(agents, nestedMobIds(consoleMobs, primaryMobId)),
       ordinals: mobOrdinals
     }),
     [agents, consoleMobs, mobOrdinals, primaryMobId]
   );
-  const mobTreeRef = import_react134.default.useRef(mobTree);
+  const mobTreeRef = import_react135.default.useRef(mobTree);
   mobTreeRef.current = mobTree;
   const launchMobNode = mobTree.find((mob) => mob.mobId === primaryMobId);
   const launchMobName = launchMobNode ? mobFullName(launchMobNode) : null;
-  const mobViewStorageKey = import_react134.default.useMemo(
+  const mobViewStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(MOB_VIEW_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
-  const [storedMob, setStoredMob] = import_react134.default.useState(
+  const [storedMob, setStoredMob] = import_react135.default.useState(
     () => ({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) })
   );
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const read = () => setStoredMob({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) });
     read();
     if (typeof window === "undefined") return void 0;
@@ -117017,34 +117012,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [mobViewStorageKey]);
-  const chooseMob = import_react134.default.useCallback((mobId) => {
+  const chooseMob = import_react135.default.useCallback((mobId) => {
     writeConsoleMobView(browserLocalStorage(), mobViewStorageKey, mobId);
     setStoredMob({ key: mobViewStorageKey, mobId });
   }, [mobViewStorageKey]);
   const storedMobChoice = storedMob.key === mobViewStorageKey ? storedMob.mobId : null;
   const mobListLoaded = experience?.topology?.live_snapshot != null && rosterIsWhole;
-  const mobChoice = import_react134.default.useMemo(
+  const mobChoice = import_react135.default.useMemo(
     () => resolveConsoleMobChoice(mobTree, storedMobChoice, mobListLoaded),
     [mobListLoaded, mobTree, storedMobChoice]
   );
   const dropStoredMobChoice = mobChoice.drop;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (dropStoredMobChoice) chooseMob(null);
   }, [chooseMob, dropStoredMobChoice]);
   const chosenMobIds = mobChoice.mobIds;
   const chosenMobId = mobChoice.mobId;
-  const sidebarSectionNamespace = import_react134.default.useMemo(() => {
+  const sidebarSectionNamespace = import_react135.default.useMemo(() => {
     if (!persistentSendScope) return sidebarStorageNamespace;
     const own9 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
     adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own9);
     return own9;
   }, [experience, persistentSendScope, sidebarStorageNamespace]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     pruneStaleSidebarStorage(browserLocalStorage(), sidebarStorageScope, sidebarStorageNamespace);
     if (persistentSendScope) pruneStaleSidebarStorage(browserLocalStorage(), persistentSendScope, sidebarSectionNamespace);
   }, [persistentSendScope, sidebarSectionNamespace, sidebarStorageScope, sidebarStorageNamespace]);
   const browserPreferenceScope = experience ? sidebarPreferenceScope : null;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (browserPreferenceScope && !listedGateway) rememberPreferenceScope(browserLocalStorage(), browserPreferenceScope);
   }, [browserPreferenceScope, listedGateway]);
   const configuredTheme = normalizeConsoleTheme(experience?.console_config?.appearance?.default_theme) ?? void 0;
@@ -117054,13 +117049,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     pageDisplay ? pageDisplay.configured : { theme: configuredTheme, variant: configuredVariant },
     pageDisplay ? pageDisplay.scope : browserPreferenceScope
   );
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!listedGateway) gatewayRef.current.onDisplay({ scope: browserPreferenceScope, configured: { theme: configuredTheme, variant: configuredVariant } });
   }, [listedGateway, browserPreferenceScope, configuredTheme, configuredVariant]);
   const theme = display.settings.theme;
   const variant = display.settings.variant;
   const railVisible = experience?.console_config?.rail?.visible !== false;
-  const workspaceId = import_react134.default.useId();
+  const workspaceId = import_react135.default.useId();
   const layout = useWorkbenchLayout(
     browserPreferenceScope,
     experience?.console_config?.layout?.sidebar_collapsed === true,
@@ -117068,11 +117063,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     railVisible
   );
   const { sidebarCollapsed, railCollapsed } = layout;
-  const defaultPinnedAgentIdsKey = import_react134.default.useMemo(
+  const defaultPinnedAgentIdsKey = import_react135.default.useMemo(
     () => JSON.stringify(experience?.console_config?.agent_list?.default_pinned_agent_ids || []),
     [experience?.console_config?.agent_list?.default_pinned_agent_ids]
   );
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setPinnedAgentIds(readSidebarPins(
       browserLocalStorage(),
       sidebarAgentPinsStorageKey,
@@ -117080,7 +117075,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       experience?.console_config?.agent_list?.default_pinned_agent_ids || []
     ));
   }, [defaultPinnedAgentIdsKey, experience?.console_config?.agent_list, sidebarAgentPinsStorageKey, sidebarPinsStorageKey]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const onStorage = (event) => {
       if (event.key !== sidebarAgentPinsStorageKey) return;
       const stored = readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey);
@@ -117089,9 +117084,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [sidebarAgentPinsStorageKey]);
-  const pinnedAgentIdsRef = import_react134.default.useRef(pinnedAgentIds);
+  const pinnedAgentIdsRef = import_react135.default.useRef(pinnedAgentIds);
   pinnedAgentIdsRef.current = pinnedAgentIds;
-  const togglePinnedAgent = import_react134.default.useCallback((agent, renderedFamilyPinIds) => {
+  const togglePinnedAgent = import_react135.default.useCallback((agent, renderedFamilyPinIds) => {
     const pinId = sidebarAgentPinId2(agent);
     const next = new Set(readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey) ?? pinnedAgentIdsRef.current);
     const familyPinIds = renderedFamilyPinIds && renderedFamilyPinIds.size > 0 ? renderedFamilyPinIds : sidebarPinnedFamilyPinIds(agent, agents);
@@ -117108,12 +117103,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
     setPinnedAgentIds(next);
   }, [agents, sidebarAgentPinsStorageKey]);
-  const [, setRenderTick] = import_react134.default.useState(0);
-  const liveFramesRef = import_react134.default.useRef([]);
-  const [liveFrames, setLiveFrames] = import_react134.default.useState([]);
-  const renderScheduledRef = import_react134.default.useRef(null);
-  const liveFramesDirtyRef = import_react134.default.useRef(false);
-  const flushScheduledRender = import_react134.default.useCallback((transition = false) => {
+  const [, setRenderTick] = import_react135.default.useState(0);
+  const liveFramesRef = import_react135.default.useRef([]);
+  const [liveFrames, setLiveFrames] = import_react135.default.useState([]);
+  const renderScheduledRef = import_react135.default.useRef(null);
+  const liveFramesDirtyRef = import_react135.default.useRef(false);
+  const flushScheduledRender = import_react135.default.useCallback((transition = false) => {
     renderScheduledRef.current = null;
     countRender("LiveRenderFlush");
     const commit = () => {
@@ -117123,10 +117118,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setRenderTick((n2) => n2 + 1);
     };
-    if (transition) import_react134.default.startTransition(commit);
+    if (transition) import_react135.default.startTransition(commit);
     else commit();
   }, []);
-  const onScheduledFrame = import_react134.default.useCallback(() => {
+  const onScheduledFrame = import_react135.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || pending.kind !== "raf") return;
     pending.frames += 1;
@@ -117136,14 +117131,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     flushScheduledRender(pending.textOnly);
   }, [flushScheduledRender]);
-  const cancelScheduledRender = import_react134.default.useCallback(() => {
+  const cancelScheduledRender = import_react135.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || typeof window === "undefined") return;
     if (pending.kind === "raf") window.cancelAnimationFrame(pending.id);
     else window.clearTimeout(pending.id);
     renderScheduledRef.current = null;
   }, []);
-  const forceRender = import_react134.default.useCallback((cause = "frame") => {
+  const forceRender = import_react135.default.useCallback((cause = "frame") => {
     const pending = renderScheduledRef.current;
     if (cause === "now") {
       cancelScheduledRender();
@@ -117171,7 +117166,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       frames: 0
     };
   }, [cancelScheduledRender, flushScheduledRender, onScheduledFrame]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -117185,14 +117180,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       cancelScheduledRender();
     };
   }, [cancelScheduledRender, flushScheduledRender]);
-  const stagedAttachmentsRef = import_react134.default.useRef(stagedAttachmentsByIdentity);
-  import_react134.default.useEffect(() => {
+  const stagedAttachmentsRef = import_react135.default.useRef(stagedAttachmentsByIdentity);
+  import_react135.default.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;
   }, [stagedAttachmentsByIdentity]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     callerHandlersRef.current.registerStagedAttachments(() => stagedAttachmentsRef.current);
   }, []);
-  import_react134.default.useEffect(
+  import_react135.default.useEffect(
     () => () => {
       for (const items of Object.values(stagedAttachmentsRef.current)) {
         items.forEach((item) => URL.revokeObjectURL(item.previewUrl));
@@ -117313,12 +117308,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       launchDoor: true
     })).result;
   }
-  const identityLogRef = import_react134.default.useRef({});
-  const historyForLogs = import_react134.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
-  const timelineFetchInFlightRef = import_react134.default.useRef(
+  const identityLogRef = import_react135.default.useRef({});
+  const historyForLogs = import_react135.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
+  const timelineFetchInFlightRef = import_react135.default.useRef(
     {}
   );
-  const optimisticUserByPanelKeyRef = import_react134.default.useRef({});
+  const optimisticUserByPanelKeyRef = import_react135.default.useRef({});
   function getOrCreateLog(identity) {
     let log = identityLogRef.current[identity];
     if (!log) {
@@ -117719,7 +117714,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     };
   }
-  const loadDayHistoryRef = import_react134.default.useRef(() => Promise.resolve(false));
+  const loadDayHistoryRef = import_react135.default.useRef(() => Promise.resolve(false));
   loadDayHistoryRef.current = async (identity) => {
     const normalized = identity.trim();
     if (!normalized || identityHeldBack(normalized)) return false;
@@ -117731,13 +117726,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!page.available) return "unavailable";
     return page.exhausted === false ? "limited" : true;
   };
-  const loadDayHistory = import_react134.default.useCallback((identity) => timelineScopeRef.current?.owner === consoleController ? loadDayHistoryRef.current(identity) : Promise.resolve(false), [consoleController]);
+  const loadDayHistory = import_react135.default.useCallback((identity) => timelineScopeRef.current?.owner === consoleController ? loadDayHistoryRef.current(identity) : Promise.resolve(false), [consoleController]);
   function getSortedFrames(identity) {
     const log = identityLogRef.current[identity];
     if (!log) return [];
     return sortedEvents(log);
   }
-  const derivedTranscriptRef = import_react134.default.useRef({});
+  const derivedTranscriptRef = import_react135.default.useRef({});
   function derivedTranscriptFor(identity, panelId, agent) {
     const log = getOrCreateLog(identity);
     const cached2 = derivedTranscriptRef.current[identity];
@@ -117770,7 +117765,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     derivedTranscriptRef.current[identity] = next;
     return next;
   }
-  const panelPhaseRef = import_react134.default.useRef(/* @__PURE__ */ new WeakMap());
+  const panelPhaseRef = import_react135.default.useRef(/* @__PURE__ */ new WeakMap());
   function panelPhaseFor(log, sortedFrames, inputs) {
     if (inputs.hasLocalPhase) return inputs.localPhase ?? null;
     const cached2 = panelPhaseRef.current.get(log);
@@ -117802,11 +117797,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     liveFramesDirtyRef.current = true;
     forceRender(cause);
   }
-  const sendControllerRef = import_react134.default.useRef(consoleController);
+  const sendControllerRef = import_react135.default.useRef(consoleController);
   sendControllerRef.current = consoleController;
-  const transientSendScope = import_react134.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
+  const transientSendScope = import_react135.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
   const sendScope = persistentSendScope || "".concat(transientSendScope, ":").concat(baseUrl);
-  const [composerTabId] = import_react134.default.useState(() => {
+  const [composerTabId] = import_react135.default.useState(() => {
     try {
       return consoleComposerTabId(window.sessionStorage, createIdempotencyKey);
     } catch {
@@ -117814,18 +117809,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const composerIdFor = (panelKey) => JSON.stringify([composerTabId, panelKey]);
-  const sendScopeRef = import_react134.default.useRef(sendScope);
-  const persistentSendScopeRef = import_react134.default.useRef(persistentSendScope);
-  const pendingStackRef = import_react134.default.useRef({});
-  const pendingQuoteEditsRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
-  const autoDrainRequestedRef = import_react134.default.useRef(/* @__PURE__ */ new Map());
-  const sendRetryEpochRef = import_react134.default.useRef(0);
-  const pendingStorageErrorRef = import_react134.default.useRef({});
-  const queueStorageBannerRef = import_react134.default.useRef(null);
-  const [contextDrafts, setContextDrafts] = import_react134.default.useState({});
-  const [submittedFrames, setSubmittedFrames] = import_react134.default.useState({});
-  const loadedComposerDraftsRef = import_react134.default.useRef({});
-  const forgottenPanelKeysRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
+  const sendScopeRef = import_react135.default.useRef(sendScope);
+  const persistentSendScopeRef = import_react135.default.useRef(persistentSendScope);
+  const pendingStackRef = import_react135.default.useRef({});
+  const pendingQuoteEditsRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
+  const autoDrainRequestedRef = import_react135.default.useRef(/* @__PURE__ */ new Map());
+  const sendRetryEpochRef = import_react135.default.useRef(0);
+  const pendingStorageErrorRef = import_react135.default.useRef({});
+  const queueStorageBannerRef = import_react135.default.useRef(null);
+  const [contextDrafts, setContextDrafts] = import_react135.default.useState({});
+  const [submittedFrames, setSubmittedFrames] = import_react135.default.useState({});
+  const loadedComposerDraftsRef = import_react135.default.useRef({});
+  const forgottenPanelKeysRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
   function storedComposerDraft(identity, panelKey) {
     const namespace = persistentSendScopeRef.current;
     const key = "".concat(sendScopeRef.current, ":").concat(composerIdFor(panelKey));
@@ -117871,7 +117866,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     optimisticUserByPanelKeyRef.current = {};
   }
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setDraftByKey({});
     setContextDrafts({});
     setSubmittedFrames({});
@@ -117880,7 +117875,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setDeliveredNotices({});
   }, [sendScope]);
   persistentSendScopeRef.current = persistentSendScope;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     callerHandlersRef.current.onStorageScope(persistentSendScope);
     if (!persistentSendScope) return;
     const carried = callerHandlersRef.current.takeCarriedAttachments(persistentSendScope);
@@ -117896,7 +117891,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     setStagedAttachmentsByIdentity((current) => ({ ...restored, ...current }));
   }, [persistentSendScope]);
-  const hostOnlyQueueNamespaceRef = import_react134.default.useRef(null);
+  const hostOnlyQueueNamespaceRef = import_react135.default.useRef(null);
   hostOnlyQueueNamespaceRef.current = serverStorageScope && hostStorageNamespace ? hostStorageNamespace : null;
   const scopedDraftKey = (panelKey) => "".concat(sendScopeRef.current, ":").concat(panelKey);
   function loadPendingStack(identity) {
@@ -117970,7 +117965,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return false;
     });
   }
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const onStorage = (event) => {
       const namespace = persistentSendScopeRef.current;
       if (!namespace) return;
@@ -117994,7 +117989,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       window.removeEventListener("online", onRetryOpportunity);
     };
   }, []);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       let changed = false;
       for (const [identity, items] of Object.entries(pendingStackRef.current)) {
@@ -118008,31 +118003,31 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, []);
-  const identityBusyRef = import_react134.default.useRef({});
-  const identityLifecycleRef = import_react134.default.useRef({});
+  const identityBusyRef = import_react135.default.useRef({});
+  const identityLifecycleRef = import_react135.default.useRef({});
   const isIdentityBusy = (identity) => identityBusyRef.current[identity] === true;
-  const phaseRef = import_react134.default.useRef({});
-  const phaseValueByKey = import_react134.default.useRef({});
-  const phaseSinceByKey = import_react134.default.useRef({});
-  const phaseTimerByKey = import_react134.default.useRef({});
-  const refreshTimersRef = import_react134.default.useRef({});
-  const experienceTimerRef = import_react134.default.useRef(null);
-  const experienceLoadInFlightRef = import_react134.default.useRef(
+  const phaseRef = import_react135.default.useRef({});
+  const phaseValueByKey = import_react135.default.useRef({});
+  const phaseSinceByKey = import_react135.default.useRef({});
+  const phaseTimerByKey = import_react135.default.useRef({});
+  const refreshTimersRef = import_react135.default.useRef({});
+  const experienceTimerRef = import_react135.default.useRef(null);
+  const experienceLoadInFlightRef = import_react135.default.useRef(
     null
   );
-  const experienceLoadGenerationRef = import_react134.default.useRef(-1);
-  const agentsRef = import_react134.default.useRef([]);
-  const identityAliasesRef = import_react134.default.useRef(/* @__PURE__ */ new Map());
-  import_react134.default.useEffect(() => {
+  const experienceLoadGenerationRef = import_react135.default.useRef(-1);
+  const agentsRef = import_react135.default.useRef([]);
+  const identityAliasesRef = import_react135.default.useRef(/* @__PURE__ */ new Map());
+  import_react135.default.useEffect(() => {
     agentsRef.current = agents;
     identityAliasesRef.current = buildConsoleIdentityAliasMap(agents);
   }, [agents]);
-  const initialTargetOpened = import_react134.default.useRef(false);
-  const dockLayoutHydrated = import_react134.default.useRef(false);
-  const dockLayoutRestored = import_react134.default.useRef(false);
-  const restoredPanelsAwaitingRosterRef = import_react134.default.useRef(/* @__PURE__ */ new Map());
-  const dockLayoutRestoring = import_react134.default.useRef(false);
-  const dockLayoutWritten = import_react134.default.useRef(null);
+  const initialTargetOpened = import_react135.default.useRef(false);
+  const dockLayoutHydrated = import_react135.default.useRef(false);
+  const dockLayoutRestored = import_react135.default.useRef(false);
+  const restoredPanelsAwaitingRosterRef = import_react135.default.useRef(/* @__PURE__ */ new Map());
+  const dockLayoutRestoring = import_react135.default.useRef(false);
+  const dockLayoutWritten = import_react135.default.useRef(null);
   const dock = useConsoleDockController({
     createPanelState: ({ target }) => ({
       id: createConsoleId("panel"),
@@ -118040,16 +118035,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mode: "console"
     })
   });
-  const [maximizedPane, setMaximizedPane] = import_react134.default.useState(null);
+  const [maximizedPane, setMaximizedPane] = import_react135.default.useState(null);
   const maximized = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
-  import_react134.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     if (maximizedPane && !maximized) setMaximizedPane(null);
   }, [maximizedPane, maximized]);
-  const currentDockLayoutStorageKey = import_react134.default.useMemo(
+  const currentDockLayoutStorageKey = import_react135.default.useMemo(
     () => dockLayoutStorageKey(sendScope),
     [sendScope]
   );
-  import_react134.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     if (!experience || dockLayoutHydrated.current) return;
     dockLayoutHydrated.current = true;
     try {
@@ -118072,7 +118067,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }, [currentDockLayoutStorageKey, experience]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!experience || !dockLayoutHydrated.current) return;
     if (dockLayoutRestoring.current) {
       dockLayoutRestoring.current = false;
@@ -118183,7 +118178,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return false;
     }
   }
-  const dockRef = import_react134.default.useRef(dock);
+  const dockRef = import_react135.default.useRef(dock);
   dockRef.current = dock;
   function updatePhaseForIdentity(identity, frame2) {
     if (frame2.sourceKind === "session_history" || frame2.event === "assistant_history_snapshot" || frame2.event === "frame_updated") {
@@ -118245,7 +118240,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return changed;
   }
-  const settleIdleIdentitiesRef = import_react134.default.useRef(() => {
+  const settleIdleIdentitiesRef = import_react135.default.useRef(() => {
   });
   function settleIdleIdentities(agents2, logVersionsAtRequest) {
     let changed = false;
@@ -118292,7 +118287,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (changed) forceRender();
   }
   settleIdleIdentitiesRef.current = settleIdleIdentities;
-  const loadExperience = import_react134.default.useCallback(() => {
+  const loadExperience = import_react135.default.useCallback(() => {
     if (experienceLoadInFlightRef.current && experienceLoadGenerationRef.current === lifetimeRef.current.generation) {
       return experienceLoadInFlightRef.current;
     }
@@ -118354,7 +118349,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     experienceLoadGenerationRef.current = lifetimeRef.current.generation;
     return request;
   }, [consoleTransport, instanceCaller, adoptCaller]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     let mounted = true;
     setLoading(true);
     setError(null);
@@ -118367,7 +118362,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mounted = false;
     };
   }, [loadExperience, loadAttempt]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!error48) return;
     const retry = () => {
       void loadExperience().catch(() => {
@@ -118376,17 +118371,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
   }, [error48, loadExperience]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       void loadExperience().catch(() => {
       });
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, [loadExperience]);
-  const readListedGatewayAgain = import_react134.default.useCallback(() => {
+  const readListedGatewayAgain = import_react135.default.useCallback(() => {
     void loadExperience().catch((e) => setError({ message: errorMessage(e), status: httpStatusCode(e) }));
   }, [loadExperience]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!listedGateway || !error48) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") readListedGatewayAgain();
@@ -118394,8 +118389,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("focus", retry);
     return () => window.removeEventListener("focus", retry);
   }, [listedGateway, error48, readListedGatewayAgain]);
-  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react134.default.useState(0);
-  import_react134.default.useEffect(() => {
+  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react135.default.useState(0);
+  import_react135.default.useEffect(() => {
     const awaiting = restoredPanelsAwaitingRosterRef.current;
     if (awaiting.size === 0 || !rosterIsWhole) return;
     const addressing = consoleTransport.mobAddressing;
@@ -118422,7 +118417,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return changed ? { ...current, panels } : current;
     });
   }, [agents, consoleTransport, rosterIsWhole]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return void 0;
     let active = true;
@@ -118437,14 +118432,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       stop();
     };
   }, [consoleTransport, loadExperience]);
-  const mobDoorsKey = import_react134.default.useMemo(() => {
+  const mobDoorsKey = import_react135.default.useMemo(() => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!table4) return "";
     return [...table4.doors].filter(([mob, door]) => door !== null || table4.notLoaded.has(mob)).map(([mob, door]) => "".concat(mob, ">").concat(door ?? "").concat(table4.notLoaded.has(mob) ? "!" : "")).join("|");
   }, [consoleTransport, experience, mobAddressingEpoch]);
-  const [wakingMobIds, setWakingMobIds] = import_react134.default.useState(() => /* @__PURE__ */ new Set());
-  const openingMobIdsRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
-  const openMob = import_react134.default.useCallback((mobId) => {
+  const [wakingMobIds, setWakingMobIds] = import_react135.default.useState(() => /* @__PURE__ */ new Set());
+  const openingMobIdsRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
+  const openMob = import_react135.default.useCallback((mobId) => {
     const open = consoleTransport.openMob;
     if (!open || openingMobIdsRef.current.has(mobId)) return;
     const opening = openingMobIdsRef.current;
@@ -118470,8 +118465,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     });
   }, [consoleTransport, loadExperience]);
-  const seenMobsRef = import_react134.default.useRef(null);
-  import_react134.default.useEffect(() => {
+  const seenMobsRef = import_react135.default.useRef(null);
+  import_react135.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     const listed2 = addressing?.enabled ? addressing.listedMobs : null;
     if (!addressing || !listed2) return;
@@ -118526,13 +118521,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return () => window.clearTimeout(timer3);
   }, [consoleTransport, experience, persistentSendScope]);
   const hasMobControlSurface = experience?.runtime_id !== SHARED_CONSOLE_RUNTIME_ID;
-  const frontendReadOnly = import_react134.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
+  const frontendReadOnly = import_react135.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
   const accessEnforcing = experience?.access?.enabled === true;
   const consoleReadOnly = frontendReadOnly || experience?.console_policy?.read_only === true || !accessEnforcing && experience?.runtime_capabilities?.can_send_messages === false;
-  const consoleReadOnlyRef = import_react134.default.useRef(false);
+  const consoleReadOnlyRef = import_react135.default.useRef(false);
   consoleReadOnlyRef.current = consoleReadOnly;
   const canSpawnMembers = experience?.runtime_capabilities?.can_spawn_members === true;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!canSpawnMembers) setSideChatsOffered(false);
     let active = true;
     void Promise.resolve().then(() => consoleTransport.capabilities()).then((capabilities) => {
@@ -118584,7 +118579,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const refreshPendingIdentityRequests = identityChanges?.refreshPending;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     void refreshPendingIdentityRequests?.();
   }, [experience, refreshPendingIdentityRequests]);
   async function loadAgentRecord(name2) {
@@ -118633,7 +118628,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const pendingIdentityRequests = identityChanges?.pending;
   const withdrawIdentityRequest = identityChanges?.withdraw;
-  const ownIdentityDecisions = import_react134.default.useMemo(() => {
+  const ownIdentityDecisions = import_react135.default.useMemo(() => {
     if (!pendingIdentityRequests?.length || !withdrawIdentityRequest) return void 0;
     const requests = new Map(pendingIdentityRequests.map((entry) => [entry.decisionId, entry.requestId]));
     return {
@@ -118654,25 +118649,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [pendingIdentityRequests, withdrawIdentityRequest]);
   const resendUncertain = experience?.send_dedupe?.durable === true;
-  const resendUncertainRef = import_react134.default.useRef(false);
+  const resendUncertainRef = import_react135.default.useRef(false);
   resendUncertainRef.current = resendUncertain;
-  const [approvalSnapshot, setApprovalSnapshot] = import_react134.default.useState();
-  const [selectedApprovalId, setSelectedApprovalId] = import_react134.default.useState();
-  const [approvalOpens, setApprovalOpens] = import_react134.default.useState(0);
-  const approvalResourceRef = import_react134.default.useRef(null);
+  const [approvalSnapshot, setApprovalSnapshot] = import_react135.default.useState();
+  const [selectedApprovalId, setSelectedApprovalId] = import_react135.default.useState();
+  const [approvalOpens, setApprovalOpens] = import_react135.default.useState(0);
+  const approvalResourceRef = import_react135.default.useRef(null);
   const approvalScope = "".concat(sendScope, ":").concat(experience?.runtime_id || "loading");
   const approvalsDecidable = caller === void 0 ? void 0 : caller?.actorKind === "person";
   const signInToDecide = Boolean(caller) && caller?.actorKind !== "person";
-  const approvalViewer = import_react134.default.useMemo(
+  const approvalViewer = import_react135.default.useMemo(
     () => caller ? { decides: caller.actorKind === "person", approverIds: caller.approverIds } : void 0,
     [caller]
   );
   const workGraphClaimant = caller && caller.actorKind !== "anonymous" ? caller.principal : void 0;
   const workGraphAdmin = caller?.canAdminister === true;
   const workOrdersShown = workOrdersOffer.panel;
-  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react134.default.useState(null);
-  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react134.default.useState(null);
-  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react134.default.useState(null);
+  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react135.default.useState(null);
+  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react135.default.useState(null);
+  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react135.default.useState(null);
   const workOrderTeamList = workOrderTeams({
     runtimes: experience?.panel_runtimes,
     addressing: consoleTransport.mobAddressing?.enabled === true,
@@ -118700,12 +118695,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   };
   const workOrderTeamActHolds = workOrderTeam?.key === workOrderTeamAct;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (workOrderTeamActHolds) return;
     setWorkOrderTeamAct(null);
     setWorkOrderTeamWaking(null);
   }, [workOrderTeamActHolds, workOrderTeamAct]);
-  const workOrderWakeListsAsked = import_react134.default.useRef(null);
+  const workOrderWakeListsAsked = import_react135.default.useRef(null);
   const workOrderWakeAnswered = (waking, answered) => {
     const ended = () => setWorkOrderTeamWaking(null);
     if (!answered) return ended();
@@ -118715,10 +118710,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, () => {
     })).then(ended, ended);
   };
-  const forgetWorkOrderTeamChoice = import_react134.default.useCallback(() => {
+  const forgetWorkOrderTeamChoice = import_react135.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react134.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react135.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
     workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
   }
@@ -118738,14 +118733,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return titles;
   };
-  const signOutOfConsole = import_react134.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
+  const signOutOfConsole = import_react135.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
-  const identityChip = import_react134.default.useMemo(() => caller ? {
+  const identityChip = import_react135.default.useMemo(() => caller ? {
     ...consoleCallerWords(caller),
     ...signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}
   } : void 0, [caller, signOutHref, signOutMethod, signOutOfConsole]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setApprovalSnapshot(void 0);
     setSelectedApprovalId(void 0);
     if (!experience || !hasMobControlSurface || approvalsDecidable === void 0) return;
@@ -118785,7 +118780,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [approvalScope, Boolean(experience), hasMobControlSurface, consoleReadOnly, approvalsDecidable, signInToDecide, consoleController]);
   const listedApprovals = approvalSnapshot?.owner === consoleController && approvalSnapshot.snapshot.scopeKey === approvalScope ? approvalSnapshot.snapshot : void 0;
-  const placeHostListAgent = import_react134.default.useCallback((name2, mobId) => {
+  const placeHostListAgent = import_react135.default.useCallback((name2, mobId) => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return name2;
     if (!capabilitiesAnswered) return hostListAgentWords(name2);
@@ -118795,11 +118790,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const rowKeys2 = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
     return hostListNameAmbiguous(name2, addressing.table, rowKeys2) ? hostListAgentWords(name2) : name2;
   }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
-  const activeApprovals = import_react134.default.useMemo(
+  const activeApprovals = import_react135.default.useMemo(
     () => listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals,
     [listedApprovals, placeHostListAgent]
   );
-  const placedGatingAudit = import_react134.default.useMemo(
+  const placedGatingAudit = import_react135.default.useMemo(
     () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
     [gatingData.audit, placeHostListAgent]
   );
@@ -118822,7 +118817,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const questionSets = import_react134.default.useMemo(
+  const questionSets = import_react135.default.useMemo(
     () => listedQuestionSets ? questionSetsWithPlacedAgents(listedQuestionSets, placeHostListAgent) : listedQuestionSets,
     [listedQuestionSets, placeHostListAgent]
   );
@@ -118845,18 +118840,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const alerts = import_react134.default.useMemo(
+  const alerts = import_react135.default.useMemo(
     () => listedAlerts ? alertsWithPlacedAgents(listedAlerts, placeHostListAgent) : listedAlerts,
     [listedAlerts, placeHostListAgent]
   );
   const hostAttentionKey = JSON.stringify(experience?.console_config?.attention?.sources || []);
-  const hostAttentionSources = import_react134.default.useMemo(
+  const hostAttentionSources = import_react135.default.useMemo(
     () => JSON.parse(hostAttentionKey),
     [hostAttentionKey]
   );
-  const [hostAttentionState, setHostAttentionState] = import_react134.default.useState();
+  const [hostAttentionState, setHostAttentionState] = import_react135.default.useState();
   const hostAttention = hostAttentionState?.scope === approvalScope ? hostAttentionState.snapshot : void 0;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setHostAttentionState(void 0);
     const sources = hostAttentionSources;
     if (!sources.length) return;
@@ -118875,14 +118870,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       clearInterval: (handle2) => window.clearInterval(handle2)
     });
   }, [hostAttentionSources, approvalScope]);
-  const [consoleAttentionState, setConsoleAttentionState] = import_react134.default.useState();
+  const [consoleAttentionState, setConsoleAttentionState] = import_react135.default.useState();
   const listedAttention = consoleAttentionState?.scope === approvalScope ? consoleAttentionState.snapshot : void 0;
-  const consoleAttention = import_react134.default.useMemo(
+  const consoleAttention = import_react135.default.useMemo(
     () => listedAttention ? attentionWithPlacedAgents(listedAttention, placeHostListAgent) : listedAttention,
     [listedAttention, placeHostListAgent]
   );
-  const consoleAttentionPollingRef = import_react134.default.useRef(null);
-  import_react134.default.useEffect(() => {
+  const consoleAttentionPollingRef = import_react135.default.useRef(null);
+  import_react135.default.useEffect(() => {
     setConsoleAttentionState(void 0);
     if (!experience) return;
     const scope = approvalScope;
@@ -118939,7 +118934,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     hasVoiceHost && !consoleReadOnly && voice !== null,
     memberDoorForRequest
   );
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const target = voiceState.target;
     if (!experience || !voice || !target || !["requesting", "connecting", "active"].includes(voiceState.phase)) return;
     const voiceAgent = agents.find(
@@ -118950,7 +118945,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       void voice.close();
     }
   }, [agents, consoleReadOnly, experience, hasVoiceHost, voice, voiceReadiness, voiceState.phase, voiceState.target]);
-  const normalizedTopology = import_react134.default.useMemo(
+  const normalizedTopology = import_react135.default.useMemo(
     () => normalizeConsoleTopologyQuery(topologyQueryResult, {
       agents,
       fallbackNodes: experience?.topology?.live_snapshot?.nodes || [],
@@ -118969,7 +118964,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       topologyQueryResult
     ]
   );
-  const visibleControls = import_react134.default.useMemo(() => consoleNavControls({
+  const visibleControls = import_react135.default.useMemo(() => consoleNavControls({
     hasMobControlSurface,
     sidebar: experience?.console_config?.sidebar,
     access: experience?.access,
@@ -118988,7 +118983,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     scheduleOffer.list,
     workOrdersShown
   ]);
-  import_react134.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     if (initialTargetOpened.current || dock.focusedTarget || !experience)
       return;
     if (!dockLayoutHydrated.current) return;
@@ -119023,7 +119018,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (preset) dock.applyPreset(preset);
     dock.openTarget(target, "replace_focused");
   }, [agents, dock, experience, visibleControls]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const target = dock.focusedTarget;
     if (!target || target.kind !== "agent-chat" || agents.length === 0) return;
     const identity = target.identity || target.memberId;
@@ -119042,26 +119037,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       dock.openTarget(buildControlTarget2("roster"), "replace_focused");
     }
   }, [agents, dock.focusedTarget, rosterIsWhole]);
-  const panelRefreshFlight = import_react134.default.useMemo(() => createSingleFlight(), []);
-  const visiblePanelTargets = import_react134.default.useMemo(() => {
+  const panelRefreshFlight = import_react135.default.useMemo(() => createSingleFlight(), []);
+  const visiblePanelTargets = import_react135.default.useMemo(() => {
     const activeTab = dock.viewState.tabs.find((tab2) => tab2.id === dock.viewState.activeTabId);
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
     return dock.viewState.panels.filter((panel) => visible.has(panel.id)).map((panel) => panel.target).filter(Boolean);
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
   const accessScope = JSON.stringify([baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject]);
-  const accessScopeRef = import_react134.default.useRef(accessScope);
+  const accessScopeRef = import_react135.default.useRef(accessScope);
   accessScopeRef.current = accessScope;
-  const accessRefreshVersion = import_react134.default.useRef(0);
-  const accessSettledScope = import_react134.default.useRef(null);
-  const accessRevisionRef = import_react134.default.useRef(void 0);
+  const accessRefreshVersion = import_react135.default.useRef(0);
+  const accessSettledScope = import_react135.default.useRef(null);
+  const accessRevisionRef = import_react135.default.useRef(void 0);
   const visibleAccessData = accessData.scope === accessScope ? accessData : null;
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     accessRefreshVersion.current += 1;
     accessSettledScope.current = null;
     accessRevisionRef.current = void 0;
     setAccessData({ scope: accessScope, loading: false, status: null, config: null, error: null });
   }, [accessScope, experience?.access?.can_administer]);
-  const refreshAccessData = import_react134.default.useCallback((mode = "explicit") => {
+  const refreshAccessData = import_react135.default.useCallback((mode = "explicit") => {
     if (accessScope === accessScopeRef.current && (mode === "explicit" || accessSettledScope.current !== accessScope)) {
       if (mode === "explicit") accessRefreshVersion.current += 1;
       setAccessData((current) => ({
@@ -119112,7 +119107,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     });
   }, [panelRefreshFlight, baseUrl, accessScope]);
-  const refreshMemoryData = import_react134.default.useCallback(() => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
+  const refreshMemoryData = import_react135.default.useCallback(() => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     if (memoryNotSetUp(experience?.memory)) {
       if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
@@ -119302,16 +119297,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
-  const workGraphRefreshSequencerRef = import_react134.default.useRef(createWorkGraphRefreshSequencer());
-  const workGraphSignalRefreshRef = import_react134.default.useRef(async () => {
+  const workGraphRefreshSequencerRef = import_react135.default.useRef(createWorkGraphRefreshSequencer());
+  const workGraphSignalRefreshRef = import_react135.default.useRef(async () => {
   });
-  const workGraphRefreshScheduleRef = import_react134.default.useRef(null);
+  const workGraphRefreshScheduleRef = import_react135.default.useRef(null);
   if (!workGraphRefreshScheduleRef.current) {
     workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
       refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
   }
-  const readWorkGraphActivityData = import_react134.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
+  const readWorkGraphActivityData = import_react135.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     workGraphActivityAskedRef.current = true;
@@ -119342,7 +119337,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react134.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const refreshWorkGraphData = import_react135.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -119450,7 +119445,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
-  const readMoreWorkGraph = import_react134.default.useCallback(() => {
+  const readMoreWorkGraph = import_react135.default.useCallback(() => {
     const pages = workGraphPages.current;
     if (pages.reading) return;
     pages.reading = true;
@@ -119463,7 +119458,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkGraphData((current) => ({ ...current, readingMore: false }));
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphWantsFinished = import_react134.default.useCallback((want, pane, failures = false) => {
+  const setWorkGraphWantsFinished = import_react135.default.useCallback((want, pane, failures = false) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {
       wishes.delete(pane);
@@ -119474,14 +119469,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!asked || failures && asked === "history") void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphKeptItem = import_react134.default.useCallback((itemId2, pane) => {
+  const setWorkGraphKeptItem = import_react135.default.useCallback((itemId2, pane) => {
     const kept = workGraphKeptItemsRef.current;
     if (itemId2) kept.set(pane, itemId2);
     else kept.delete(pane);
     if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const queryMemoryRecords = import_react134.default.useCallback(
+  const queryMemoryRecords = import_react135.default.useCallback(
     async (params) => {
       try {
         return await executeHeadlessCommand(
@@ -119498,7 +119493,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey]
   );
-  const loadMemoryEvidence = import_react134.default.useCallback(
+  const loadMemoryEvidence = import_react135.default.useCallback(
     async (identity, evidence) => {
       if (!evidence.session_id) return null;
       try {
@@ -119524,7 +119519,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [consoleController, panelRuntimeKey, experience?.panel_runtimes]
   );
-  const loadMemoryRecordDetail = import_react134.default.useCallback(
+  const loadMemoryRecordDetail = import_react135.default.useCallback(
     async (realm, memoryId, preserveDetail = false) => {
       const request = ++memoryDetailRequestRef.current;
       setMemoryData((current) => ({ ...current, detail: preserveDetail ? current.detail : null, detailLoading: true, error: null }));
@@ -119555,7 +119550,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey]
   );
-  const decideMemoryQuarantine = import_react134.default.useCallback(
+  const decideMemoryQuarantine = import_react135.default.useCallback(
     async (realm, record15, verdict, rationale) => {
       const identity = record15.scope.scope === "identity" ? record15.scope.identity : void 0;
       const result = await executeHeadlessCommand(
@@ -119576,7 +119571,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const removeSharedMemoryRecord = import_react134.default.useCallback(
+  const removeSharedMemoryRecord = import_react135.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null || scope.kind === "identity") {
@@ -119595,7 +119590,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const purgeMemoryRecord = import_react134.default.useCallback(
+  const purgeMemoryRecord = import_react135.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null) {
@@ -119614,7 +119609,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const runAccessMutation = import_react134.default.useCallback(
+  const runAccessMutation = import_react135.default.useCallback(
     async (command, params, base) => {
       if (accessData.scope !== accessScope || accessData.loading || accessData.error || accessData.status?.available !== true || accessData.status.can_administer !== true || accessData.status.conditional_mutations !== "checked_v1" || typeof accessData.status.owner_instance !== "string" || !accessData.status.owner_instance || !Number.isSafeInteger(accessData.status.revision) || accessData.status.revision < 0 || typeof base.owner_instance !== "string" || !base.owner_instance || !Number.isSafeInteger(base.revision) || base.revision < 0 || experience?.access?.can_administer !== true || frontendReadOnly || experience?.console_policy?.read_only === true) return false;
       let failure2 = null;
@@ -119636,11 +119631,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
-  const [topologyRelations, setTopologyRelations] = import_react134.default.useState(EMPTY_TOPOLOGY_RELATIONS);
-  const [topologyRefreshing, setTopologyRefreshing] = import_react134.default.useState(false);
+  const [topologyRelations, setTopologyRelations] = import_react135.default.useState(EMPTY_TOPOLOGY_RELATIONS);
+  const [topologyRefreshing, setTopologyRefreshing] = import_react135.default.useState(false);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
-  const topologyBackfilledLedgerRef = import_react134.default.useRef(null);
-  const refreshTopologyData = import_react134.default.useCallback(() => panelRefreshFlight("topology", async () => {
+  const topologyBackfilledLedgerRef = import_react135.default.useRef(null);
+  const refreshTopologyData = import_react135.default.useCallback(() => panelRefreshFlight("topology", async () => {
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -119681,8 +119676,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
-  const [gatingAuditError, setGatingAuditError] = import_react134.default.useState(null);
-  const refreshGatingAudit = import_react134.default.useCallback(() => panelRefreshFlight("gating-audit", async () => {
+  const [gatingAuditError, setGatingAuditError] = import_react135.default.useState(null);
+  const refreshGatingAudit = import_react135.default.useCallback(() => panelRefreshFlight("gating-audit", async () => {
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
       setGatingData({
@@ -119697,7 +119692,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight]);
-  const [decisionRead, setDecisionRead] = import_react134.default.useState({ scope: "", cards: [] });
+  const [decisionRead, setDecisionRead] = import_react135.default.useState({ scope: "", cards: [] });
   async function readDecisionPage(after) {
     const target = controlWorkbenchTarget("gating");
     const page = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listDecisions, target, decisionPageParams(DECISION_PAGE_LIMIT, after));
@@ -119711,7 +119706,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     return { cards: decisionCardsOf(page, renderings), nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = import_react134.default.useCallback(() => panelRefreshFlight("decisions", async () => {
+  const refreshDecisions = import_react135.default.useCallback(() => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
     try {
       const first = await readDecisionPage();
@@ -119724,7 +119719,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight]);
-  const loadMoreDecisions = import_react134.default.useCallback((after) => {
+  const loadMoreDecisions = import_react135.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope ? { ...current, loadingMore: true } : current);
     void (async () => {
@@ -119741,7 +119736,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionCards = decisionRead.scope === accessScope ? decisionRead.cards : [];
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
-  const refreshRoutingData = import_react134.default.useCallback(() => panelRefreshFlight("routing", async () => {
+  const refreshRoutingData = import_react135.default.useCallback(() => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
     const routingTarget = controlWorkbenchTarget("routing");
@@ -119772,11 +119767,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }), [baseUrl, panelRefreshFlight, accessEnforcing]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react134.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
+  const refreshPanelData = import_react135.default.useCallback(async ({ access = true, afterEvents = false, workGraph = "person" } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -119802,13 +119797,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     await Promise.all(refreshes);
   }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
-  const refreshPanelDataRef = import_react134.default.useRef(refreshPanelData);
+  const refreshPanelDataRef = import_react135.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
   const canAdministerAccess = experience?.access?.can_administer;
   const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const panelRefreshMadeForRef = import_react134.default.useRef(null);
-  import_react134.default.useEffect(() => {
+  const panelRefreshMadeForRef = import_react135.default.useRef(null);
+  import_react135.default.useEffect(() => {
     const before = panelRefreshMadeForRef.current;
     const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry && before.canAdminister === canAdministerAccess;
     panelRefreshMadeForRef.current = {
@@ -119823,7 +119818,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }).catch(() => {
     });
   }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
-  const scheduleExperienceRefresh = import_react134.default.useCallback(() => {
+  const scheduleExperienceRefresh = import_react135.default.useCallback(() => {
     if (experienceTimerRef.current !== null) return;
     experienceTimerRef.current = window.setTimeout(() => {
       experienceTimerRef.current = null;
@@ -119834,7 +119829,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     }, 150);
   }, [loadExperience, panelRefreshFlight]);
-  const handleAccessChangedRef = import_react134.default.useRef(() => {
+  const handleAccessChangedRef = import_react135.default.useRef(() => {
   });
   handleAccessChangedRef.current = (revision) => {
     const known = accessRevisionRef.current;
@@ -119848,7 +119843,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     scheduleExperienceRefresh();
   };
-  const scheduleHistoryRefresh = import_react134.default.useCallback(
+  const scheduleHistoryRefresh = import_react135.default.useCallback(
     (identity) => {
       clearTimeout(refreshTimersRef.current[identity]);
       const log = getOrCreateLog(identity);
@@ -119873,7 +119868,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [baseUrl, forceRender]
   );
-  const workGraphHydrationGateRef = import_react134.default.useRef(createWorkGraphHydrationGate());
+  const workGraphHydrationGateRef = import_react135.default.useRef(createWorkGraphHydrationGate());
   async function hydrateWorkGraphCardsForIdentity(identity) {
     if (consoleTransport.mobAddressing?.heldBack(identity) === true) return;
     const shouldFetch = workGraphHydrationGateRef.current.shouldFetch(identity, {
@@ -119906,7 +119901,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     for (const panel of dock.viewState.panels) {
       const target = panel.target;
       if (!target || target.kind !== "agent-chat") continue;
@@ -119920,8 +119915,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     }
   }, [baseUrl, dock.viewState.panels, forceRender, experience?.workgraph?.available, mobDoorsKey]);
-  const identityRefreshInFlightRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
-  const repairIdentityAfterReplayGap = import_react134.default.useCallback(
+  const identityRefreshInFlightRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
+  const repairIdentityAfterReplayGap = import_react135.default.useCallback(
     async (identity) => {
       const log = getOrCreateLog(identity);
       if (log.hasServerLog === false) return false;
@@ -119965,39 +119960,39 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, forceRender]
   );
-  const repairIdentityAfterReplayGapRef = import_react134.default.useRef(repairIdentityAfterReplayGap);
+  const repairIdentityAfterReplayGapRef = import_react135.default.useRef(repairIdentityAfterReplayGap);
   repairIdentityAfterReplayGapRef.current = repairIdentityAfterReplayGap;
-  const scheduleHistoryRefreshRef = import_react134.default.useRef(scheduleHistoryRefresh);
+  const scheduleHistoryRefreshRef = import_react135.default.useRef(scheduleHistoryRefresh);
   scheduleHistoryRefreshRef.current = scheduleHistoryRefresh;
-  const scheduleExperienceRefreshRef = import_react134.default.useRef(scheduleExperienceRefresh);
+  const scheduleExperienceRefreshRef = import_react135.default.useRef(scheduleExperienceRefresh);
   scheduleExperienceRefreshRef.current = scheduleExperienceRefresh;
-  import_react134.default.useEffect(
+  import_react135.default.useEffect(
     () => consoleTransport.mobAddressing?.onUnlistedMob?.(() => scheduleExperienceRefreshRef.current()),
     [consoleTransport]
   );
-  const refreshMemoryDataRef = import_react134.default.useRef(refreshMemoryData);
+  const refreshMemoryDataRef = import_react135.default.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = import_react134.default.useRef(false);
+  const memoryPanelDockedRef = import_react135.default.useRef(false);
   memoryPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "memory");
-  const dockedChatIdentitiesRef = import_react134.default.useRef([]);
+  const dockedChatIdentitiesRef = import_react135.default.useRef([]);
   dockedChatIdentitiesRef.current = dock.viewState.panels.flatMap((panel) => {
     const target = panel.target;
     return target && target.kind === "agent-chat" ? [target.identity || target.memberId] : [];
   });
-  const memoryRefreshTimerRef = import_react134.default.useRef(null);
-  const workGraphPanelDockedRef = import_react134.default.useRef(false);
+  const memoryRefreshTimerRef = import_react135.default.useRef(null);
+  const workGraphPanelDockedRef = import_react135.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "workgraph");
-  const timelineScopeRef = import_react134.default.useRef(null);
+  const timelineScopeRef = import_react135.default.useRef(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger(), activity: new LiveActivityHistory() };
   }
   const timelineScope = timelineScopeRef.current;
-  const bufferScopeRef = import_react134.default.useRef(timelineScope);
-  const agentResolver = import_react134.default.useMemo(() => createAgentResolver(agents), [agents]);
-  import_react134.default.useEffect(() => {
+  const bufferScopeRef = import_react135.default.useRef(timelineScope);
+  const agentResolver = import_react135.default.useMemo(() => createAgentResolver(agents), [agents]);
+  import_react135.default.useEffect(() => {
     timelineScope.ledger.setResolver(agentResolver);
   }, [agentResolver, timelineScope]);
-  const ledgerPeersVersion = import_react134.default.useSyncExternalStore(
+  const ledgerPeersVersion = import_react135.default.useSyncExternalStore(
     timelineScope.ledger.subscribe,
     timelineScope.ledger.getPeersVersion,
     timelineScope.ledger.getPeersVersion
@@ -120009,7 +120004,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!addressing.enabled) return false;
     return !rosterIsWhole || [...addressing.table.doors].some(([mob, door]) => door === mob);
   })();
-  const agentDirectory = import_react134.default.useMemo(() => {
+  const agentDirectory = import_react135.default.useMemo(() => {
     const peerIds = timelineScope.ledger.peerIds();
     const directory = createAgentDirectory(agents.map((agent) => {
       const entry = agentDirectoryEntry(agent);
@@ -120018,7 +120013,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     return { ...directory, plainWords: hostListAgentWordsOf, ...namesCanBeOfSeveralTeams ? { opensKnownOnly: true } : {} };
   }, [agents, timelineScope, ledgerPeersVersion, namesCanBeOfSeveralTeams]);
-  const doorDirectories = import_react134.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
+  const doorDirectories = import_react135.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
   const agentDirectoryOfDoor = (doorMobId) => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!doorMobId || !table4) return agentDirectory;
@@ -120029,7 +120024,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return scoped;
   };
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     const scope = timelineScope;
     if (bufferScopeRef.current !== scope) {
       bufferScopeRef.current = scope;
@@ -120116,7 +120111,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       unsubscribe?.();
     };
   }, [consoleController, consoleTransport, sidebarStorageNamespace, transportRetry, mobAddressingEpoch]);
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     return () => {
       for (const timer3 of Object.values(phaseTimerByKey.current))
         window.clearTimeout(timer3);
@@ -120350,8 +120345,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return true;
   }
   const reducedMotion = typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false : false;
-  const directSendIdsRef = import_react134.default.useRef(/* @__PURE__ */ new Set());
-  const pendingDrainOwnerRef = import_react134.default.useRef(
+  const directSendIdsRef = import_react135.default.useRef(/* @__PURE__ */ new Set());
+  const pendingDrainOwnerRef = import_react135.default.useRef(
     "tab-".concat(Date.now().toString(36), "-").concat(Math.random().toString(36).slice(2, 8))
   );
   function findChatTargetFor(identity) {
@@ -120529,7 +120524,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function onStackToggleExpand(identity, id) {
     setPendingStack(identity, (previous3) => previous3.map((item) => item.id === id ? { ...item, expanded: !item.expanded } : item));
   }
-  import_react134.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     for (const identity of Object.keys(pendingStackRef.current)) {
       if (!pendingStackRef.current[identity]?.length || getOrCreateLog(identity).hasServerLog === null) continue;
       maybeDrainHead(identity);
@@ -120786,28 +120781,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const panelState = useConsolePanels(suppliedPanels, experience?.console_config?.panel_modules, baseUrl);
   const customPanels = panelState.panels;
-  const panelDockRef = import_react134.default.useRef(dock.openTarget);
+  const panelDockRef = import_react135.default.useRef(dock.openTarget);
   panelDockRef.current = dock.openTarget;
-  const panelVisibleIdentities = import_react134.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
-  const panelSelectionRef = import_react134.default.useRef(null);
+  const panelVisibleIdentities = import_react135.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
+  const panelSelectionRef = import_react135.default.useRef(null);
   if (dock.focusedTarget?.kind === "agent-chat" && panelVisibleIdentities.includes(dock.focusedTarget.identity)) {
     panelSelectionRef.current = dock.focusedTarget.identity;
   } else if (panelSelectionRef.current && !panelVisibleIdentities.includes(panelSelectionRef.current)) {
     panelSelectionRef.current = null;
   }
   const selectedPanelIdentity = panelSelectionRef.current;
-  const panelSelection = import_react134.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
-  const panelAuthority = import_react134.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
-  const panelLifetime = import_react134.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
-  import_react134.default.useLayoutEffect(() => {
+  const panelSelection = import_react135.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
+  const panelAuthority = import_react135.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
+  const panelLifetime = import_react135.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
+  import_react135.default.useLayoutEffect(() => {
     if (panelLifetime.abort.signal.aborted) panelLifetime.abort = new AbortController();
     return () => panelLifetime.abort.abort();
   }, [panelLifetime]);
-  const panelHostService = import_react134.default.useMemo(() => {
+  const panelHostService = import_react135.default.useMemo(() => {
     const service = panelService ?? createConsolePanelService(baseUrl, memberDoorForRequest);
     return (request, scope, signal) => bindConsolePanelService(service, panelLifetime.abort.signal)(request, scope, signal);
   }, [panelService, baseUrl, panelLifetime]);
-  const openCustomPanel = import_react134.default.useCallback((id, options) => {
+  const openCustomPanel = import_react135.default.useCallback((id, options) => {
     const panel = customPanels.find((panel2) => panel2.id === id);
     if (!panel) return;
     const input = typeof options === "string" ? { intent: options } : options ?? {};
@@ -120819,7 +120814,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       conversation
     }), input.intent);
   }, [customPanels, panelSelection, panelVisibleIdentities, sendScope]);
-  const panelContext = import_react134.default.useMemo(() => ({
+  const panelContext = import_react135.default.useMemo(() => ({
     baseUrl,
     readOnly: consoleReadOnly,
     experience,
@@ -120833,8 +120828,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return panelHostService(request, { authority: panelAuthority, conversation, readOnly: consoleReadOnlyRef.current }, signal);
     }
   }), [baseUrl, consoleReadOnly, experience, openCustomPanel, panelAuthority, panelSelection, panelHostService, panelVisibleIdentities, sendScope]);
-  const panelProvider = import_react134.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
-  const effectiveMcpAppsHost = import_react134.default.useMemo(() => {
+  const panelProvider = import_react135.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
+  const effectiveMcpAppsHost = import_react135.default.useMemo(() => {
     if (mcpAppsHost) return mcpAppsHost;
     const sandboxProxyUrl = experience?.console_config?.mcp_apps_sandbox_url;
     if (!sandboxProxyUrl) return void 0;
@@ -120856,7 +120851,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }, [mcpAppsHost, baseUrl, experience?.console_config?.mcp_apps_sandbox_url, experience?.runtime_id, sendScope, consoleReadOnly, callerForRequest, reportCallerFailure, memberDoorForRequest, memberHeldBackForRequest]);
   const canManageWorkGraph = experience?.workgraph?.can_manage === true && !consoleReadOnly;
-  const runWorkGraphCommand = import_react134.default.useCallback(
+  const runWorkGraphCommand = import_react135.default.useCallback(
     async (command, params, cardIdentity) => {
       if (consoleReadOnlyRef.current) return;
       const echoResultToCard = (result, failureMessage) => {
@@ -120921,7 +120916,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  const holdUnobservedWorkGraphAction = import_react134.default.useCallback(
+  const holdUnobservedWorkGraphAction = import_react135.default.useCallback(
     async (entity, cardIdentity) => {
       setActionError(WORKGRAPH_UNOBSERVED_REVISION_MESSAGE);
       if (cardIdentity) await rereadWorkGraphCard(entity, cardIdentity);
@@ -120933,7 +120928,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshWorkGraphData]
   );
-  const makeWorkGraphOperatorHandlers = import_react134.default.useCallback(
+  const makeWorkGraphOperatorHandlers = import_react135.default.useCallback(
     (cardIdentity) => {
       const dispatch2 = (revision, entity, send) => {
         void (revision === void 0 ? holdUnobservedWorkGraphAction(entity, cardIdentity) : send(revision));
@@ -121018,7 +121013,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [runWorkGraphCommand, holdUnobservedWorkGraphAction, workGraphClaimant, approvalsDecidable]
   );
-  const workGraphCardActions = import_react134.default.useCallback(
+  const workGraphCardActions = import_react135.default.useCallback(
     (cardIdentity) => {
       const onReadItem = ({ itemId: itemId2 }) => {
         if (experience?.workgraph?.available !== true) return;
@@ -121032,7 +121027,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [canManageWorkGraph, makeWorkGraphOperatorHandlers, experience?.workgraph?.available]
   );
-  const workGraphCardActionsByIdentity = import_react134.default.useMemo(
+  const workGraphCardActionsByIdentity = import_react135.default.useMemo(
     () => /* @__PURE__ */ new Map(),
     [workGraphCardActions]
   );
@@ -121042,36 +121037,36 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return workGraphCardActionsByIdentity.get(cardIdentity);
   };
-  const voiceRef = import_react134.default.useRef(voice);
+  const voiceRef = import_react135.default.useRef(voice);
   voiceRef.current = voice;
-  const closeVoice = import_react134.default.useCallback(() => void voiceRef.current?.close(), []);
-  const toggleVoiceMicrophone = import_react134.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
-  const toggleVoiceSpeaker = import_react134.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
-  const openAgentChatRef = import_react134.default.useRef(openAgentChat);
+  const closeVoice = import_react135.default.useCallback(() => void voiceRef.current?.close(), []);
+  const toggleVoiceMicrophone = import_react135.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
+  const toggleVoiceSpeaker = import_react135.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
+  const openAgentChatRef = import_react135.default.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
-  const selectSidebarAgent = import_react134.default.useCallback(
+  const selectSidebarAgent = import_react135.default.useCallback(
     (agent) => openAgentChatRef.current(agent),
     []
   );
-  const openSidebarControl = import_react134.default.useCallback((kind) => {
+  const openSidebarControl = import_react135.default.useCallback((kind) => {
     dockRef.current.openTarget(buildControlTarget2(kind), "replace_focused");
   }, []);
   const sidebarButtons = experience?.console_config?.sidebar?.buttons;
-  const openOperatorPanel = import_react134.default.useCallback((buttonId) => {
+  const openOperatorPanel = import_react135.default.useCallback((buttonId) => {
     const button = (sidebarButtons || []).find((candidate) => candidate.id === buttonId);
     if (!button || !operatorPanelPath(button.panel)) return;
     dockRef.current.openTarget(buildOperatorPanelTarget(button), "replace_focused");
   }, [sidebarButtons]);
-  const loadMemoryRecordDetailRef = import_react134.default.useRef(loadMemoryRecordDetail);
+  const loadMemoryRecordDetailRef = import_react135.default.useRef(loadMemoryRecordDetail);
   loadMemoryRecordDetailRef.current = loadMemoryRecordDetail;
-  const selectRailFrame = import_react134.default.useCallback((frame2) => {
+  const selectRailFrame = import_react135.default.useCallback((frame2) => {
     if (!frame2.event.startsWith("memory.")) return;
     dockRef.current.openTarget(buildControlTarget2("memory"), "replace_focused");
     const pivot = memoryFramePivot(frame2);
     if (pivot) void loadMemoryRecordDetailRef.current(pivot.realm, pivot.recordId);
   }, []);
   const navigationFocus = useNavigationFocusSource();
-  const navigationHostRef = import_react134.default.useRef(null);
+  const navigationHostRef = import_react135.default.useRef(null);
   navigationHostRef.current = {
     dockState: () => dockRef.current.state,
     dispatch: (action) => dockRef.current.dispatch(action),
@@ -121099,27 +121094,27 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     loadMemoryRecord: (realm, id) => void loadMemoryRecordDetailRef.current(realm, id),
     focus: navigationFocus.focus
   };
-  const consoleNavigation = import_react134.default.useMemo(
+  const consoleNavigation = import_react135.default.useMemo(
     () => buildConsoleNavigation(() => navigationHostRef.current, visibleControls),
     [visibleControls]
   );
-  const watchedIdentities = import_react134.default.useMemo(
+  const watchedIdentities = import_react135.default.useMemo(
     () => new Set(
       agents.filter((agent) => agent.watched).map((agent) => agent.identity || agent.member_id).filter((value) => Boolean(value))
     ),
     [agents]
   );
-  const sidebarAgents = import_react134.default.useMemo(
+  const sidebarAgents = import_react135.default.useMemo(
     () => sidebarAgentsWithLineage(agents, topologyQueryResult),
     [agents, topologyQueryResult]
   );
-  const sidebarOpenControls = import_react134.default.useMemo(
+  const sidebarOpenControls = import_react135.default.useMemo(
     () => visiblePanelTargets.map((target) => normalizeNavKind(target.kind)).filter((kind) => kind !== null),
     [visiblePanelTargets]
   );
   const sidebarActiveControl = normalizeNavKind(dock.focusedTarget?.kind);
   const canReviewMemory = experience?.memory?.can_review_quarantine === true && !memoryData.quarantineDenied;
-  const sidebarNavAttention = import_react134.default.useMemo(() => {
+  const sidebarNavAttention = import_react135.default.useMemo(() => {
     const attention2 = {};
     if (!workGraphData.unavailable && !workGraphData.denied) {
       const blocked = workGraphData.items.filter((item) => item.status === "blocked").length;
@@ -121137,7 +121132,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return attention2;
   }, [memoryData, workGraphData, canReviewMemory]);
   const activityFeedPresets = experience?.activity_feed?.filter_presets;
-  const railFilterPresets = import_react134.default.useMemo(
+  const railFilterPresets = import_react135.default.useMemo(
     () => experience?.console_config?.rail?.filter_presets?.length ? experience.console_config.rail.filter_presets : railPresetsFromActivityFeed(activityFeedPresets),
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets]
   );

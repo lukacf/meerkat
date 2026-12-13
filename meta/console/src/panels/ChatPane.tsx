@@ -65,6 +65,7 @@ import {
 import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-rows";
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
+import { useVisibleTurns } from "./visible-turns";
 import { ChatHeader, runningToolOf } from "./chat-header";
 import { transcriptSearchText } from "../lib/transcript-find";
 import { TranscriptFindBar, type FindJump } from "./TranscriptFindBar";
@@ -2141,8 +2142,6 @@ export function ChatPane({
   );
   React.useEffect(() => () => publishDraft(), [publishDraft]);
   const bodyRef = React.useRef<HTMLDivElement>(null);
-  const activeTurnFrameRef = React.useRef(0);
-  const [visibleTurnIndexes, setVisibleTurnIndexes] = React.useState<number[]>([]);
 
   const visibleLiveSpeech = React.useMemo(
     () => uncommittedLiveSpeech(entries, liveSpeech, activeVoiceScope),
@@ -2238,9 +2237,6 @@ export function ChatPane({
     }
     return null;
   }, [messages]);
-  // Rows are immutable. Watching the tail also covers same-length edits
-  // without serializing every block of a growing reply for its length.
-  const lastMessage = messages.at(-1);
 
   // Restoration uses stable row IDs, while the host retains its bounded
   // turn window. Revealing a saved anchor is an explicit navigation request.
@@ -2254,93 +2250,7 @@ export function ChatPane({
     return true;
   };
 
-  const updateActiveTurn = React.useCallback(() => {
-    activeTurnFrameRef.current = 0;
-    const body = bodyRef.current;
-    if (!body || turns.length <= 1) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-
-    // Turns are the body's own children, stacked top to bottom, so their
-    // geometry is monotonic: binary-search the visible band and the target
-    // line instead of selector-scanning and measuring every mounted turn
-    // after each streamed token.
-    const turnNodes: HTMLElement[] = [];
-    for (const child of Array.from(body.children)) {
-      if (child instanceof HTMLElement && Number.isFinite(Number(child.dataset.chatTurnIndex ?? NaN))) {
-        turnNodes.push(child);
-      }
-    }
-    if (turnNodes.length === 0) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-
-    const bodyRect = body.getBoundingClientRect();
-    const visibleTop = bodyRect.top;
-    const visibleBottom = bodyRect.bottom;
-    const targetY = bodyRect.top + Math.min(128, Math.max(48, bodyRect.height * 0.24));
-    const rects = new Map<number, DOMRect>();
-    const rectAt = (position: number) => {
-      let rect = rects.get(position);
-      if (!rect) {
-        rect = turnNodes[position].getBoundingClientRect();
-        rects.set(position, rect);
-      }
-      return rect;
-    };
-    const firstWhere = (predicate: (position: number) => boolean) => {
-      let lo = 0;
-      let hi = turnNodes.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (predicate(mid)) hi = mid;
-        else lo = mid + 1;
-      }
-      return lo;
-    };
-    const indexAt = (position: number) => Number(turnNodes[position].dataset.chatTurnIndex);
-    const afterTarget = firstWhere((position) => rectAt(position).top > targetY);
-    const nextIndex = afterTarget > 0 ? indexAt(afterTarget - 1) : 0;
-    const nextVisibleIndexes: number[] = [];
-    for (let position = firstWhere((at) => rectAt(at).bottom >= visibleTop); position < turnNodes.length; position += 1) {
-      if (rectAt(position).top > visibleBottom) break;
-      nextVisibleIndexes.push(indexAt(position));
-    }
-    const nextIndexes = nextVisibleIndexes.length > 0 ? nextVisibleIndexes : [nextIndex];
-    setVisibleTurnIndexes((current) => {
-      if (current.length === nextIndexes.length && current.every((value, index) => value === nextIndexes[index])) {
-        return current;
-      }
-      return nextIndexes;
-    });
-  }, [turns.length]);
-
-  const scheduleActiveTurnUpdate = React.useCallback(() => {
-    if (activeTurnFrameRef.current) {
-      return;
-    }
-    activeTurnFrameRef.current = window.requestAnimationFrame(updateActiveTurn);
-  }, [updateActiveTurn]);
-
-  // Also when the transcript window mounts other turns: the visible turns
-  // are read from the mounted ones.
-  React.useEffect(() => {
-    scheduleActiveTurnUpdate();
-  }, [scheduleActiveTurnUpdate, identity, lastMessage, phase, turnWindow.slots]);
-
-  React.useEffect(() => {
-    updateActiveTurn();
-    window.addEventListener("resize", scheduleActiveTurnUpdate);
-    return () => {
-      if (activeTurnFrameRef.current) {
-        window.cancelAnimationFrame(activeTurnFrameRef.current);
-        activeTurnFrameRef.current = 0;
-      }
-      window.removeEventListener("resize", scheduleActiveTurnUpdate);
-    };
-  }, [scheduleActiveTurnUpdate, updateActiveTurn]);
+  const visibleTurnIndexes = useVisibleTurns(bodyRef, turns.length > 1, turnWindow.slots);
 
   function scrollToTurn(turnIndex: number) {
     const message = turns[turnIndex]?.messages[0];
@@ -2445,7 +2355,6 @@ export function ChatPane({
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
-      scheduleActiveTurnUpdate();
       if (event.currentTarget.scrollTop > 32) return;
       if (windowStartRef.current > 0) {
         revealEarlierRef.current();
@@ -2458,7 +2367,7 @@ export function ChatPane({
         requestOlderHistory(AUTOMATIC);
       }
     },
-    [requestOlderHistory, scheduleActiveTurnUpdate],
+    [requestOlderHistory],
   );
   const state = (agent?.state || "").trim().toLowerCase();
   // The tool the header names while the agent runs one.

@@ -355,8 +355,18 @@ async function runLargeColonyProof({ withWorkbench }) {
     await page.keyboard.press("ArrowLeft");
     await focusAt(518);
     const chosen = await cell(518).locator(".cc-entity__hit").getAttribute("aria-label");
+    // Inspect the first frame of the slide-in, before a transient
+    // horizontal scrollbar can resize the grid and displace the focus.
+    const pauseDrawer = await page.addStyleTag({
+      content: ".roster .cc-drawer-layout__drawer { animation-play-state: paused; }",
+    });
     await page.keyboard.press("Enter");
     await id("roster-layout").locator(".cc-drawer__title").filter({ hasText: chosen }).waitFor();
+    assert.ok(await id("roster-layout").evaluate(layout => {
+      const panel = layout.closest(".cc-panel");
+      return panel.scrollWidth <= panel.clientWidth + 1;
+    }), "the drawer entrance must stay within its panel");
+    await pauseDrawer.evaluate(node => node.remove());
     await page.keyboard.press("Escape");
     await focusAt(518);
     await page.setViewportSize({ width: 390, height: 812 });

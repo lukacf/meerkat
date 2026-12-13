@@ -2476,6 +2476,9 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   min-width: 0;
   min-height: 0;
 }
+/* Keep the slide-in inside the panel. A transient horizontal scrollbar
+   changes the height of both panes while their rows are being measured. */
+.cc-drawer-layout.has-drawer > .cc-drawer-layout__inner { overflow-x: clip; }
 .cc-drawer-layout__main {
   position: relative;
   display: flex;

@@ -156,7 +156,10 @@ import {
   hasUnloadedFailures, readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
-import { createWorkGraphRefreshSchedule, type WorkGraphRefreshCause, type WorkGraphRefreshSchedule } from "./lib/workgraph-refresh";
+import {
+  createWorkGraphReadQueue, createWorkGraphRefreshSchedule, type WorkGraphReadMode,
+  type WorkGraphRefreshCause, type WorkGraphRefreshSchedule,
+} from "./lib/workgraph-refresh";
 import { createConsoleId } from "./lib/id";
 import {
   createConsoleTopologyMutationRequest,
@@ -1025,6 +1028,10 @@ function emptyMemoryPanelData(): MemoryPanelData {
   };
 }
 
+function initialWorkGraphPages() {
+  return { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
+}
+
 function emptyWorkGraphPanelData(): WorkGraphPanelData {
   return {
     items: [],
@@ -1770,7 +1777,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphFinishedAskedRef = React.useRef<false | "history" | "failed" | "complete">(false);
   // A larger history is opt-in. Extending one scope must not make
   // every other ledger fetch more pages on each signal.
-  const workGraphPages = React.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
+  const workGraphPages = React.useRef(initialWorkGraphPages());
   const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
   const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
@@ -1785,7 +1792,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
     workGraphFinishedAskedRef.current = false;
-    workGraphPages.current = { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false };
+    workGraphPages.current = initialWorkGraphPages();
     workGraphHeldIdsRef.current = new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
@@ -5110,6 +5117,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Overlapping refreshes (signals, a person's refresh, the read after their
   // own change) can resolve out of order: sequence them so a stale snapshot
   // never overwrites a fresher one.
+  const queueWorkGraphRead = React.useMemo(
+    () => createWorkGraphReadQueue(panelRefreshFlight, panelRuntimeKey),
+    [panelRefreshFlight, panelRuntimeKey],
+  );
   const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
   // What a signal owes is started by the refresh schedule (one in flight,
   // one owed, a floor between two); every refresh tells it when it ended.
@@ -5167,7 +5178,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// again as well when the last count is a minute old, for the item that
   /// was created and finished between two reads. Only Load more ("more")
   /// may continue a snapshot from the current pane's last cursor.
-  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" | "more" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  const refreshWorkGraphData = React.useCallback((mode: WorkGraphReadMode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -5239,6 +5250,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       setWorkGraphData((current) => ({
+        refreshing: current.refreshing,
+        readingMore: current.readingMore,
         items: ledger?.items ?? [],
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
@@ -5291,19 +5304,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
-  const readMoreWorkGraph = React.useCallback(() => {
+  // All open panes for this team share the request. Repeated clicks while
+  // it is pending should not queue another snapshot or an extra page.
+  const requestWorkGraphRead = React.useCallback((mode: "person" | "more") => {
     const pages = workGraphPages.current;
-    if (pages.reading) return;
-    pages.reading = true;
-    const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
-    pages[scope] += WORKGRAPH_INITIAL_PAGES;
-    setWorkGraphData(current => ({ ...current, readingMore: true }));
-    void refreshWorkGraphData("more").finally(() => {
+    const flag = mode === "more" ? "readingMore" : "refreshing";
+    if (pages[flag]) return;
+    pages[flag] = true;
+    if (mode === "more") {
+      const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
+      pages[scope] += WORKGRAPH_INITIAL_PAGES;
+    }
+    setWorkGraphData(current => ({ ...current, [flag]: true }));
+    void refreshWorkGraphData(mode).finally(() => {
       if (workGraphPages.current !== pages) return;
-      pages.reading = false;
-      setWorkGraphData(current => ({ ...current, readingMore: false }));
+      pages[flag] = false;
+      setWorkGraphData(current => ({ ...current, [flag]: false }));
     });
   }, [refreshWorkGraphData]);
 
@@ -8635,9 +8653,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           runtimeControl={runtimeControl}
           data={workGraphData}
           canManage={canManageWorkGraph}
-          onRefresh={() => void refreshWorkGraphData()}
+          onRefresh={() => requestWorkGraphRead("person")}
           onWantFinished={setWorkGraphWantsFinished}
-          onReadMore={readMoreWorkGraph}
+          onReadMore={() => requestWorkGraphRead("more")}
           onKeepItem={setWorkGraphKeptItem}
           onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}

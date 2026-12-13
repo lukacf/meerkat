@@ -183,6 +183,8 @@ export interface WorkGraphPanelData {
   more?: boolean;
   moved?: boolean;
   readingMore?: boolean;
+  /** A person requested a fresh snapshot, including the finished counts. */
+  refreshing?: boolean;
   /// Items of every status matching before the limit, when finished rows
   /// were read and the runtime reports it.
   total?: number | null;
@@ -1915,8 +1917,10 @@ export function WorkGraphPanel({
         scope={runtimeControl || undefined}
         summary={summary}
         summaryTestId="workgraph-summary"
+        refreshing={data.refreshing}
         freshness={data.denied || !loaded ? undefined : {
           at: data.capturedAt ?? undefined,
+          updating: data.refreshing,
           title: capturedLabel ? `Snapshot as of ${capturedLabel}` : undefined,
         }}
         view={{
@@ -1935,7 +1939,10 @@ export function WorkGraphPanel({
             label="Refresh work items"
             glyph="refresh"
             data-testid="workgraph-panel-refresh"
-            onClick={onRefresh}
+            aria-disabled={data.refreshing || undefined}
+            aria-busy={data.refreshing || undefined}
+            title={data.refreshing ? "Refreshing work items…" : undefined}
+            onClick={data.refreshing ? undefined : onRefresh}
           />
         )}
         menu={{

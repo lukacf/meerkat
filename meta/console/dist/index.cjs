@@ -72601,6 +72601,22 @@ function createWorkGraphRefreshSchedule(options) {
     }
   };
 }
+function createWorkGraphReadQueue(run, runtimeKey) {
+  let manual = false;
+  let restart = false;
+  let ledger = false;
+  return (mode, changed, read) => {
+    manual || (manual = mode === "person");
+    restart || (restart = mode !== "more");
+    ledger || (ledger = changed);
+    return run("workgraph:".concat(runtimeKey), () => {
+      const by = manual ? "person" : restart ? "owed" : "more";
+      const signal = ledger;
+      manual = restart = ledger = false;
+      return read(by, signal);
+    });
+  };
+}
 
 // src/lib/topology.ts
 var MUTATION_KINDS = [
@@ -104486,8 +104502,10 @@ function WorkGraphPanel({
         scope: runtimeControl || void 0,
         summary,
         summaryTestId: "workgraph-summary",
+        refreshing: data.refreshing,
         freshness: data.denied || !loaded2 ? void 0 : {
           at: data.capturedAt ?? void 0,
+          updating: data.refreshing,
           title: capturedLabel ? "Snapshot as of ".concat(capturedLabel) : void 0
         },
         view: {
@@ -104507,7 +104525,10 @@ function WorkGraphPanel({
             label: "Refresh work items",
             glyph: "refresh",
             "data-testid": "workgraph-panel-refresh",
-            onClick: onRefresh
+            "aria-disabled": data.refreshing || void 0,
+            "aria-busy": data.refreshing || void 0,
+            title: data.refreshing ? "Refreshing work items\u2026" : void 0,
+            onClick: data.refreshing ? void 0 : onRefresh
           }
         ),
         menu: {
@@ -116896,7 +116917,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1cdfcdc346da".trim() : "";
+  const named = true ? "fba7c8f2b040".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119219,6 +119240,9 @@ function emptyMemoryPanelData() {
     canPurgeMemory: false
   };
 }
+function initialWorkGraphPages() {
+  return { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
+}
 function emptyWorkGraphPanelData() {
   return {
     items: [],
@@ -119747,7 +119771,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [workGraphData, setWorkGraphData] = import_react138.default.useState(emptyWorkGraphPanelData);
   const workGraphFinishedWishesRef = import_react138.default.useRef(/* @__PURE__ */ new Map());
   const workGraphFinishedAskedRef = import_react138.default.useRef(false);
-  const workGraphPages = import_react138.default.useRef({ open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false });
+  const workGraphPages = import_react138.default.useRef(initialWorkGraphPages());
   const workGraphKeptItemsRef = import_react138.default.useRef(/* @__PURE__ */ new Map());
   const workGraphHeldIdsRef = import_react138.default.useRef(/* @__PURE__ */ new Set());
   const workGraphReadMemoryRef = import_react138.default.useRef(null);
@@ -119760,7 +119784,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setMemoryData(emptyMemoryPanelData());
     setWorkGraphData(emptyWorkGraphPanelData());
     workGraphFinishedAskedRef.current = false;
-    workGraphPages.current = { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, reading: false };
+    workGraphPages.current = initialWorkGraphPages();
     workGraphHeldIdsRef.current = /* @__PURE__ */ new Set();
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = void 0;
@@ -122164,6 +122188,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
   }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  const queueWorkGraphRead = import_react138.default.useMemo(
+    () => createWorkGraphReadQueue(panelRefreshFlight, panelRuntimeKey),
+    [panelRefreshFlight, panelRuntimeKey]
+  );
   const workGraphRefreshSequencerRef = import_react138.default.useRef(createWorkGraphRefreshSequencer());
   const workGraphSignalRefreshRef = import_react138.default.useRef(async () => {
   });
@@ -122204,7 +122232,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react138.default.useCallback((by = "person", ledgerSignal = false) => panelRefreshFlight("workgraph:".concat(panelRuntimeKey), async () => {
+  const refreshWorkGraphData = import_react138.default.useCallback((mode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -122264,6 +122292,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphEventMarkRef.current = ledger?.eventHighWaterMark;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       setWorkGraphData((current) => ({
+        refreshing: current.refreshing,
+        readingMore: current.readingMore,
         items: ledger?.items ?? [],
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
@@ -122311,19 +122341,22 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } finally {
       workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
-  const readMoreWorkGraph = import_react138.default.useCallback(() => {
+  const requestWorkGraphRead = import_react138.default.useCallback((mode) => {
     const pages = workGraphPages.current;
-    if (pages.reading) return;
-    pages.reading = true;
-    const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
-    pages[scope] += WORKGRAPH_INITIAL_PAGES;
-    setWorkGraphData((current) => ({ ...current, readingMore: true }));
-    void refreshWorkGraphData("more").finally(() => {
+    const flag = mode === "more" ? "readingMore" : "refreshing";
+    if (pages[flag]) return;
+    pages[flag] = true;
+    if (mode === "more") {
+      const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
+      pages[scope] += WORKGRAPH_INITIAL_PAGES;
+    }
+    setWorkGraphData((current) => ({ ...current, [flag]: true }));
+    void refreshWorkGraphData(mode).finally(() => {
       if (workGraphPages.current !== pages) return;
-      pages.reading = false;
-      setWorkGraphData((current) => ({ ...current, readingMore: false }));
+      pages[flag] = false;
+      setWorkGraphData((current) => ({ ...current, [flag]: false }));
     });
   }, [refreshWorkGraphData]);
   const setWorkGraphWantsFinished = import_react138.default.useCallback((want, pane, failures = false) => {
@@ -124851,9 +124884,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             runtimeControl,
             data: workGraphData,
             canManage: canManageWorkGraph,
-            onRefresh: () => void refreshWorkGraphData(),
+            onRefresh: () => requestWorkGraphRead("person"),
             onWantFinished: setWorkGraphWantsFinished,
-            onReadMore: readMoreWorkGraph,
+            onReadMore: () => requestWorkGraphRead("more"),
             onKeepItem: setWorkGraphKeptItem,
             onReadActivity: () => void readWorkGraphActivityData().catch(() => {
             }),

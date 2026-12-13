@@ -484,9 +484,34 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     assert.equal(await id("workgraph-overview-link").count(), 0);
     moving = false;
     await page.setViewportSize({ width: 1620, height: 940 });
-    await id("workgraph-panel-refresh").click();
+    // Hold the first snapshot. The user can still read the old graph
+    // and repeat Enter without a second full cursor walk.
+    const refresh = id("workgraph-panel-refresh");
+    const beforeRefresh = cursors.length;
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const pauseSnapshot = async route => {
+      if (route.request().postDataJSON().method === "meta/workgraph/snapshot") await pending;
+      await route.continue();
+    };
+    await page.route("**/console/rpc", pauseSnapshot);
+    try {
+      await refresh.press("Enter");
+      await id("workgraph-summary").filter({ hasText: "Updating" }).waitFor();
+      assert.equal(await refresh.getAttribute("aria-busy"), "true");
+      assert.equal(await refresh.getAttribute("aria-disabled"), "true");
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Space");
+      assert.ok(await notice.isVisible());
+      assert.ok(await id("workgraph-overview").isVisible());
+    } finally {
+      release();
+    }
     await notice.waitFor({ state: "hidden" });
-    assert.deepEqual(cursors.slice(-2), ["from-1000", "from-2000"]);
+    await page.locator('[data-testid="workgraph-panel-refresh"]:not([aria-busy])').waitFor();
+    await page.unroute("**/console/rpc", pauseSnapshot);
+    assert.ok(await refresh.evaluate(button => button === document.activeElement));
+    assert.deepEqual(cursors.slice(beforeRefresh), ["from-1000", "from-2000"]);
     assert.equal(await id("workgraph-overview-link").count(), 2);
     await id("workgraph-glance-failures").press("Enter");
     assert.equal(await id("workgraph-filter:failed").getAttribute("aria-pressed"), "true");

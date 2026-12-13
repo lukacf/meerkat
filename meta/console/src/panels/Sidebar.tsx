@@ -365,6 +365,7 @@ const SIDEBAR_ROW_HEIGHT = {
 const SIDEBAR_COMPACT_AGENT_ROW_HEIGHT = 32;
 
 const SIDEBAR_OVERSCAN_PX = 360;
+const ROSTER_PULSE_LIMIT = 12;
 const PINNED_SECTION_NAME = "Pinned";
 const PINNED_SECTION_KEY = "section:__meta_pinned";
 /** The roster's one section when it is not grouped by category. */
@@ -2039,8 +2040,7 @@ interface AgentRowRender {
   lastActivityMs?: number;
   /** What the agent did in the last 15 minutes, a count a minute (the activity ledger). */
   activity: readonly number[];
-  /** The ledger saw a run of the agent start and not end. */
-  openRun: boolean;
+  status: AgentRowStatus;
   reorder?: AgentRowReorder;
   shortActions: boolean;
   branches: number;
@@ -2091,7 +2091,7 @@ function renderAgentRow({
   familyPinIds,
   lastActivityMs,
   activity,
-  openRun,
+  status,
   reorder,
   shortActions,
   branches,
@@ -2109,7 +2109,6 @@ function renderAgentRow({
   ) : null;
   const badges = configuredAgentBadges(agent, grouping);
   const pinned = isAgentPinned(agent, pinnedAgentIds);
-  const status = agentRowStatus(agent, openRun);
   // The name for people; the raw identity is the tooltip and the copy action.
   const title = sidebarAgentTitle(agent);
   const movable = reorder?.enabled === true;
@@ -3502,6 +3501,12 @@ export const Sidebar = React.memo(function Sidebar({
     );
   }
 
+  // Count live marks in the mounted window only. Read each agent's
+  // status once, including health problems that supersede a live mark.
+  const statuses = visibleRows.map(row => row.kind === "agent"
+    ? agentRowStatus(row.row.agent, agentOpenRun(ledger, row.row.agent)) : null);
+  const liveMarks = statuses.reduce((count, status) => count + Number(status?.tone === "live"), 0);
+
   return (
     <aside className="sidebar" aria-label="Navigation and roster" tabIndex={-1} inert={inactive} data-testid="sidebar-root" data-density={density}>
       <div
@@ -3814,7 +3819,11 @@ export const Sidebar = React.memo(function Sidebar({
             ) : null}
           </div>
         ) : null}
-        <div className="sidebar__virtual-space" style={{ height: `${virtualOffsets.total}px` }}>
+        <div
+          className="sidebar__virtual-space"
+          data-many-live={liveMarks > ROSTER_PULSE_LIMIT || undefined}
+          style={{ height: `${virtualOffsets.total}px` }}
+        >
           {visibleRows.map((row, index) => {
             const rowIndex = visibleRange.start + index;
             const top = virtualOffsets.offsets[rowIndex] || 0;
@@ -3927,7 +3936,7 @@ export const Sidebar = React.memo(function Sidebar({
                     familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
                     lastActivityMs: liveActivity.get(row.row.agent.member_id),
                     activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
-                    openRun: agentOpenRun(ledger, row.row.agent),
+                    status: statuses[index]!,
                     reorder: {
                       container: row.container,
                       enabled: agentReorderBlocked === null && (agentSiblingCounts.get(row.container) || 0) > 1,

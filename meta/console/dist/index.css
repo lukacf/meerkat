@@ -16949,6 +16949,10 @@ svg[data-svg=fit],
 .agent__mark {
   justify-self: center;
 }
+.sidebar__virtual-space[data-many-live] .agent-row:not(:hover, :focus-within) .agent:not(.is-active) .agent__mark[data-tone=live]::after {
+  animation: none;
+  opacity: .38;
+}
 .agent__dot {
   width: 7px;
   height: 7px;

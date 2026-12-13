@@ -421,10 +421,28 @@ describe("Roster rows (B14)", () => {
     expect(view.getByTestId("sidebar-agent-detail:idle").textContent).toBe("Router · idle");
     expect(view.getByTestId("sidebar-agent:idle").querySelector("time")?.textContent).toBe("5m ago");
     expect((view.getByTestId("sidebar-root").textContent || "").includes("nknown")).toBe(false);
-    // Working shows exactly the rows whose mark pulses.
+    // Working shows exactly the rows with a live mark.
     fireEvent.click(view.getByTestId("sidebar-view-menu"));
     fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
     expect(rows(view.container)).toEqual(["busy"]);
+  });
+
+  it("keeps live marks steady only when many mounted rows are working", () => {
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(650);
+    try {
+      const roster = (start: number) => Array.from({ length: 100 }, (_, i) =>
+        agent("a" + i, "Agent " + String(i).padStart(3, "0"), { response_phase: i === 0 || i >= start ? "generating" : null }));
+      const view = render(<Sidebar {...props} agents={roster(0)} />);
+      const space = () => view.container.querySelector(".sidebar__virtual-space")!;
+      expect(space().hasAttribute("data-many-live")).toBe(true);
+      expect(space().querySelectorAll('.agent__mark[data-tone="live"]').length).toBeGreaterThan(12);
+      // The busy agents below this window do not silence a lone live mark.
+      view.rerender(<Sidebar {...props} agents={roster(30)} />);
+      expect(space().hasAttribute("data-many-live")).toBe(false);
+      expect(space().querySelectorAll('.agent__mark[data-tone="live"]').length).toBe(1);
+    } finally {
+      height.mockRestore();
+    }
   });
 
   it("lays rows out at 44 px, and at 32 px on one line in compact density", () => {

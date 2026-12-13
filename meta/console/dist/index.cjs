@@ -107059,6 +107059,7 @@ var SIDEBAR_ROW_HEIGHT = {
 };
 var SIDEBAR_COMPACT_AGENT_ROW_HEIGHT = 32;
 var SIDEBAR_OVERSCAN_PX = 360;
+var ROSTER_PULSE_LIMIT = 12;
 var PINNED_SECTION_NAME = "Pinned";
 var PINNED_SECTION_KEY = "section:__meta_pinned";
 var FLAT_SECTION_NAME = "All agents";
@@ -108262,7 +108263,7 @@ function renderAgentRow({
   familyPinIds,
   lastActivityMs,
   activity: activity2,
-  openRun,
+  status,
   reorder,
   shortActions,
   branches
@@ -108281,7 +108282,6 @@ function renderAgentRow({
   ] }) : null;
   const badges = configuredAgentBadges(agent, grouping);
   const pinned = isAgentPinned2(agent, pinnedAgentIds);
-  const status = agentRowStatus(agent, openRun);
   const title = sidebarAgentTitle(agent);
   const movable = reorder?.enabled === true;
   return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
@@ -109477,6 +109477,8 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
       }
     );
   }
+  const statuses = visibleRows.map((row) => row.kind === "agent" ? agentRowStatus(row.row.agent, agentOpenRun(ledger, row.row.agent)) : null);
+  const liveMarks = statuses.reduce((count3, status) => count3 + Number(status?.tone === "live"), 0);
   return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("aside", { className: "sidebar", "aria-label": "Navigation and roster", tabIndex: -1, inert: inactive, "data-testid": "sidebar-root", "data-density": density, children: [
     /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
       "div",
@@ -109813,136 +109815,144 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
               ) : null
             ] })
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "sidebar__virtual-space", style: { height: "".concat(virtualOffsets.total, "px") }, children: visibleRows.map((row, index3) => {
-            const rowIndex = visibleRange.start + index3;
-            const top = virtualOffsets.offsets[rowIndex] || 0;
-            const height = virtualRowHeight(row, density);
-            return /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
-              "div",
-              {
-                className: "sidebar__virtual-row sidebar__virtual-row--".concat(row.kind),
-                "data-roster-index": rowIndex,
-                style: {
-                  transform: "translateY(".concat(top, "px)"),
-                  height: "".concat(height, "px"),
-                  ...row.kind === "agent" && mobIndentByBucket.get(row.bucket) ? { "--sidebar-mob-indent": "".concat(mobIndentByBucket.get(row.bucket), "px") } : {}
-                },
-                children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+            "div",
+            {
+              className: "sidebar__virtual-space",
+              "data-many-live": liveMarks > ROSTER_PULSE_LIMIT || void 0,
+              style: { height: "".concat(virtualOffsets.total, "px") },
+              children: visibleRows.map((row, index3) => {
+                const rowIndex = visibleRange.start + index3;
+                const top = virtualOffsets.offsets[rowIndex] || 0;
+                const height = virtualRowHeight(row, density);
+                return /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
                   "div",
                   {
-                    className: "sidebar__section",
-                    "data-collapsed": row.collapsed ? "true" : void 0,
-                    "data-pinned": row.pinned ? "true" : void 0,
-                    "data-drag-over": dragOverOrder?.kind === "section" && dragOverOrder.id === row.bucket ? dragOverOrder.where : void 0,
-                    children: /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+                    className: "sidebar__virtual-row sidebar__virtual-row--".concat(row.kind),
+                    "data-roster-index": rowIndex,
+                    style: {
+                      transform: "translateY(".concat(top, "px)"),
+                      height: "".concat(height, "px"),
+                      ...row.kind === "agent" && mobIndentByBucket.get(row.bucket) ? { "--sidebar-mob-indent": "".concat(mobIndentByBucket.get(row.bucket), "px") } : {}
+                    },
+                    children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+                      "div",
+                      {
+                        className: "sidebar__section",
+                        "data-collapsed": row.collapsed ? "true" : void 0,
+                        "data-pinned": row.pinned ? "true" : void 0,
+                        "data-drag-over": dragOverOrder?.kind === "section" && dragOverOrder.id === row.bucket ? dragOverOrder.where : void 0,
+                        children: /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+                          "button",
+                          {
+                            type: "button",
+                            className: "sidebar__sec-head sidebar__sec-head--button cc-reveal-host ".concat(row.reorderable ? "sidebar__order-target" : ""),
+                            "aria-expanded": !row.collapsed,
+                            "aria-keyshortcuts": row.reorderable ? "Alt+ArrowUp Alt+ArrowDown" : void 0,
+                            "data-sidebar-order-kind": row.reorderable ? "section" : void 0,
+                            "data-sidebar-order-id": row.reorderable ? row.bucket : void 0,
+                            "data-reorderable": row.reorderable ? "true" : void 0,
+                            onPointerDown: row.reorderable ? (event) => beginPointerOrderDrag(event, { kind: "section", id: row.bucket }) : void 0,
+                            onKeyDown: row.reorderable ? (event) => handleSectionOrderKeyDown(event, row.bucket) : void 0,
+                            onClick: () => {
+                              if (suppressOrderClickRef.current) return;
+                              const collapseKey = row.collapseKey ?? row.bucket;
+                              setCollapsedSections((current) => {
+                                const next = new Set(current);
+                                if (next.has(collapseKey)) next.delete(collapseKey);
+                                else next.add(collapseKey);
+                                writeSidebarStringSet(localSidebarStorage(), sectionCollapseStorageKey, next);
+                                return next;
+                              });
+                            },
+                            "data-testid": "sidebar-section-toggle:".concat(row.bucket),
+                            children: [
+                              /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
+                              /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
+                              /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-spacer" }),
+                              /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+                                "span",
+                                {
+                                  className: "sidebar__sec-chevron cc-reveal",
+                                  "aria-hidden": "true",
+                                  "data-testid": "sidebar-section-collapse:".concat(row.bucket),
+                                  children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Icon, { name: "i-chevron" })
+                                }
+                              )
+                            ]
+                          }
+                        )
+                      }
+                    ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
+                      row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
+                      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
+                    ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
                       "button",
                       {
                         type: "button",
-                        className: "sidebar__sec-head sidebar__sec-head--button cc-reveal-host ".concat(row.reorderable ? "sidebar__order-target" : ""),
+                        className: "sidebar__subgroup sidebar__subgroup--button ".concat(row.reorderable ? "sidebar__order-target" : ""),
+                        "data-collapsed": row.collapsed ? "true" : void 0,
+                        "data-drag-over": dragOverOrder?.kind === "subgroup" && dragOverOrder.id === row.storageKey ? dragOverOrder.where : void 0,
                         "aria-expanded": !row.collapsed,
                         "aria-keyshortcuts": row.reorderable ? "Alt+ArrowUp Alt+ArrowDown" : void 0,
-                        "data-sidebar-order-kind": row.reorderable ? "section" : void 0,
-                        "data-sidebar-order-id": row.reorderable ? row.bucket : void 0,
+                        "data-sidebar-order-kind": row.reorderable ? "subgroup" : void 0,
+                        "data-sidebar-order-id": row.reorderable ? row.storageKey : void 0,
+                        "data-sidebar-order-bucket": row.reorderable ? row.bucket : void 0,
                         "data-reorderable": row.reorderable ? "true" : void 0,
-                        onPointerDown: row.reorderable ? (event) => beginPointerOrderDrag(event, { kind: "section", id: row.bucket }) : void 0,
-                        onKeyDown: row.reorderable ? (event) => handleSectionOrderKeyDown(event, row.bucket) : void 0,
+                        "data-testid": "sidebar-subgroup-toggle:".concat(row.bucket, ":").concat(row.label),
+                        onPointerDown: row.reorderable ? (event) => beginPointerOrderDrag(event, { kind: "subgroup", id: row.storageKey, bucket: row.bucket }) : void 0,
+                        onKeyDown: row.reorderable ? (event) => handleSubgroupOrderKeyDown(event, row.storageKey, row.bucket) : void 0,
                         onClick: () => {
                           if (suppressOrderClickRef.current) return;
-                          const collapseKey = row.collapseKey ?? row.bucket;
-                          setCollapsedSections((current) => {
+                          setCollapsedSubgroups((current) => {
                             const next = new Set(current);
-                            if (next.has(collapseKey)) next.delete(collapseKey);
-                            else next.add(collapseKey);
-                            writeSidebarStringSet(localSidebarStorage(), sectionCollapseStorageKey, next);
+                            if (next.has(row.storageKey)) next.delete(row.storageKey);
+                            else next.add(row.storageKey);
+                            writeSidebarStringSet(localSidebarStorage(), subgroupCollapseStorageKey, next);
                             return next;
                           });
                         },
-                        "data-testid": "sidebar-section-toggle:".concat(row.bucket),
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
-                          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
+                          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: row.label }),
                           /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-spacer" }),
-                          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
-                            "span",
-                            {
-                              className: "sidebar__sec-chevron cc-reveal",
-                              "aria-hidden": "true",
-                              "data-testid": "sidebar-section-collapse:".concat(row.bucket),
-                              children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Icon, { name: "i-chevron" })
-                            }
-                          )
+                          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-count", children: row.count })
                         ]
                       }
-                    )
-                  }
-                ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
-                  row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
-                ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
-                  "button",
-                  {
-                    type: "button",
-                    className: "sidebar__subgroup sidebar__subgroup--button ".concat(row.reorderable ? "sidebar__order-target" : ""),
-                    "data-collapsed": row.collapsed ? "true" : void 0,
-                    "data-drag-over": dragOverOrder?.kind === "subgroup" && dragOverOrder.id === row.storageKey ? dragOverOrder.where : void 0,
-                    "aria-expanded": !row.collapsed,
-                    "aria-keyshortcuts": row.reorderable ? "Alt+ArrowUp Alt+ArrowDown" : void 0,
-                    "data-sidebar-order-kind": row.reorderable ? "subgroup" : void 0,
-                    "data-sidebar-order-id": row.reorderable ? row.storageKey : void 0,
-                    "data-sidebar-order-bucket": row.reorderable ? row.bucket : void 0,
-                    "data-reorderable": row.reorderable ? "true" : void 0,
-                    "data-testid": "sidebar-subgroup-toggle:".concat(row.bucket, ":").concat(row.label),
-                    onPointerDown: row.reorderable ? (event) => beginPointerOrderDrag(event, { kind: "subgroup", id: row.storageKey, bucket: row.bucket }) : void 0,
-                    onKeyDown: row.reorderable ? (event) => handleSubgroupOrderKeyDown(event, row.storageKey, row.bucket) : void 0,
-                    onClick: () => {
-                      if (suppressOrderClickRef.current) return;
-                      setCollapsedSubgroups((current) => {
-                        const next = new Set(current);
-                        if (next.has(row.storageKey)) next.delete(row.storageKey);
-                        else next.add(row.storageKey);
-                        writeSidebarStringSet(localSidebarStorage(), subgroupCollapseStorageKey, next);
-                        return next;
-                      });
-                    },
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: row.label }),
-                      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-spacer" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__sec-count", children: row.count })
-                    ]
-                  }
-                ) : renderAgentRow({
-                  row: row.row,
-                  shortActions,
-                  branches: branches[rowIndex],
-                  selectedMemberId,
-                  grouping,
-                  pinnedAgentIds,
-                  onSelect: selectUnlessDropped,
-                  onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
-                    pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
-                    onTogglePinnedAgent(agent, familyIds);
-                  }),
-                  familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
-                  lastActivityMs: liveActivity.get(row.row.agent.member_id),
-                  activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
-                  openRun: agentOpenRun(ledger, row.row.agent),
-                  reorder: {
-                    container: row.container,
-                    enabled: agentReorderBlocked === null && (agentSiblingCounts.get(row.container) || 0) > 1,
-                    dragging: draggingOrder?.kind === "agent" && draggingOrder.container === row.container && draggingOrder.id === sidebarAgentOrderKey(row.row.agent),
-                    dragOver: dragOverOrder?.kind === "agent" && dragOverOrder.indicatorId === row.key ? dragOverOrder.where : void 0,
-                    onGripPointerDown: (event) => beginPointerOrderDrag(event, {
-                      kind: "agent",
-                      id: sidebarAgentOrderKey(row.row.agent),
-                      container: row.container
-                    }),
-                    onKeyDown: (event) => handleAgentOrderKeyDown(event, row)
-                  }
-                })
-              },
-              row.key
-            );
-          }) })
+                    ) : renderAgentRow({
+                      row: row.row,
+                      shortActions,
+                      branches: branches[rowIndex],
+                      selectedMemberId,
+                      grouping,
+                      pinnedAgentIds,
+                      onSelect: selectUnlessDropped,
+                      onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                        pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
+                        onTogglePinnedAgent(agent, familyIds);
+                      }),
+                      familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
+                      lastActivityMs: liveActivity.get(row.row.agent.member_id),
+                      activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
+                      status: statuses[index3],
+                      reorder: {
+                        container: row.container,
+                        enabled: agentReorderBlocked === null && (agentSiblingCounts.get(row.container) || 0) > 1,
+                        dragging: draggingOrder?.kind === "agent" && draggingOrder.container === row.container && draggingOrder.id === sidebarAgentOrderKey(row.row.agent),
+                        dragOver: dragOverOrder?.kind === "agent" && dragOverOrder.indicatorId === row.key ? dragOverOrder.where : void 0,
+                        onGripPointerDown: (event) => beginPointerOrderDrag(event, {
+                          kind: "agent",
+                          id: sidebarAgentOrderKey(row.row.agent),
+                          container: row.container
+                        }),
+                        onKeyDown: (event) => handleAgentOrderKeyDown(event, row)
+                      }
+                    })
+                  },
+                  row.key
+                );
+              })
+            }
+          )
         ]
       }
     ),
@@ -116279,7 +116289,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "96b803b92cf8".trim() : "";
+  const named = true ? "ae0bdb4c0227".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

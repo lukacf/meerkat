@@ -6,13 +6,14 @@
 
 import React from "react";
 
-import { estimateLaneLabelWidth } from "../layout/geometry";
-import type { ClusterBundle, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
+import { ITEM_TITLE_LINE, estimateLaneLabelWidth } from "../layout/geometry";
+import { CLUSTERS } from "../layout/clusters";
+import type { ClusterBundle, LayoutBounds, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
 import { bundleWidth } from "./edge-geometry";
-import type { LabelPlacement } from "./labels";
+import { fitGroupLabel, type LabelPlacement } from "./labels";
 import { FlagGlyph, MarkGlyph, ProgressRingShape, StatusSquareShape, chevronPath, itemStatusOf } from "./marks";
 import type { GlyphState } from "./marks";
-import type { GraphClassNames, VizAttributes, VizEdge, VizMemoryState, VizNode, VizNodeBox, VizProgress, VizViewport } from "./types";
+import type { GraphClassNames, GraphViewProps, VizAttributes, VizEdge, VizMemoryState, VizNode, VizNodeBox, VizProgress, VizViewport } from "./types";
 
 function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
@@ -32,7 +33,7 @@ export interface NodeViewProps {
   box: VizNodeBox;
   testId?: string;
   ariaName: string;
-  tabStop: boolean;
+  tabStopRef?: React.RefCallback<SVGGElement>;
   selected: boolean;
   lit: boolean;
   /** Chain highlight: downstream of the hovered node (mid emphasis). */
@@ -50,10 +51,13 @@ export interface NodeViewProps {
   dot: number;
   classNames?: GraphClassNames;
   title: string;
+  secondTitle?: string;
   meta: string;
   /** Goal nodes: the header's parts, laid out (x from the header's left edge). */
   goal?: GoalHeaderLayout;
   decor?: React.ReactNode;
+  offscreen?: boolean;
+  glyphScale?: number;
 }
 
 /** A goal header, laid out: title, progress ring, meta, and the right-aligned trailer. */
@@ -107,14 +111,15 @@ export function itemCardGeometry(w: number, h: number, twoLines: boolean): {
   const left = -w / 2;
   const top = -h / 2;
   const comfortable = h >= 44;
+  const overview = !twoLines && w < 200;
   const titleY = twoLines ? top + (comfortable ? 19.5 : 15) : 4.5;
   return {
     left,
     top,
-    square: { x: left + 15, y: twoLines ? titleY - 4.5 : 0 },
-    titleX: left + 28,
+    square: { x: left + (overview ? 11 : 15), y: twoLines ? titleY - 4.5 : 0 },
+    titleX: left + (overview ? 21 : 28),
     titleY,
-    metaY: top + (comfortable ? 37 : 29.5),
+    metaY: top + (comfortable ? h - 11 : 29.5),
   };
 }
 
@@ -123,8 +128,8 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
   const w = box.w;
   const h = box.h;
   const status = itemStatusOf(node.status);
-  const twoLines = Boolean(props.meta);
-  const { left, top, square, titleY, metaY } = itemCardGeometry(w, h, twoLines);
+  const twoLines = Boolean(props.meta || props.secondTitle);
+  const { left, top, square, titleX, titleY, metaY } = itemCardGeometry(w, h, twoLines);
   return (
     <>
       <rect className="cc-viz-card" x={left} y={top} width={w} height={h} rx={4} />
@@ -132,10 +137,11 @@ function ItemCardBody({ props }: { props: NodeViewProps }): React.JSX.Element {
       <g transform={`translate(${square.x} ${square.y})`}>
         <StatusSquareShape status={status} live={props.live} />
       </g>
-      <text className={cx("cc-viz-card__title", props.classNames?.itemTitle)} x={left + 28} y={titleY}>
+      <text className={cx("cc-viz-card__title", props.classNames?.itemTitle)} x={titleX} y={titleY}>
         {props.title}
+        {props.secondTitle ? <tspan x={titleX} dy={ITEM_TITLE_LINE}>{props.secondTitle}</tspan> : null}
       </text>
-      {twoLines ? (
+      {props.meta ? (
         <>
           {node.avatar ? (
             <g className="cc-viz-card__avatar" transform={`translate(${left + 17} ${metaY - 3.6})`}>
@@ -205,6 +211,7 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
   const interactive = !props.exiting;
   return (
     <g
+      ref={props.tabStopRef}
       className={nodeClass(props)}
       transform={`translate(${Math.round(box.x * 10) / 10} ${Math.round(box.y * 10) / 10})`}
       data-node-id={node.id}
@@ -214,14 +221,14 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
       data-selected={props.selected ? "true" : undefined}
       data-testid={props.testId}
       role={interactive ? "button" : undefined}
-      tabIndex={interactive ? (props.tabStop ? 0 : -1) : undefined}
+      tabIndex={interactive ? (props.tabStopRef ? 0 : -1) : undefined}
       aria-label={interactive ? props.ariaName : undefined}
       aria-pressed={interactive ? props.selected : undefined}
       aria-hidden={interactive ? undefined : true}
       {...attributesOf(node.attributes)}
     >
-      {card ? (
-        <g className="cc-viz-glyph cc-viz-glyph--card">
+      {props.offscreen ? null : card ? (
+        <g className="cc-viz-glyph cc-viz-glyph--card" transform={props.glyphScale && props.glyphScale !== 1 ? `scale(${props.glyphScale})` : undefined}>
           {node.kind === "item" ? <ItemCardBody props={props} /> : <GoalHeaderBody props={props} />}
           {props.decor}
         </g>
@@ -400,6 +407,7 @@ export interface FrameViewProps {
   frame: PlacedFrame;
   /** The goal node draws the header itself. */
   hasHeaderNode: boolean;
+  labelScale: number;
   label: string;
   testId?: string;
   className?: string;
@@ -407,7 +415,7 @@ export interface FrameViewProps {
 }
 
 /** A frame: a dashed rectangle, its label inside the top left unless a goal node is its header. */
-export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, label, testId, className, attributes }: FrameViewProps): React.JSX.Element {
+export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, labelScale, label, testId, className, attributes }: FrameViewProps): React.JSX.Element {
   return (
     <g
       className={cx("cc-viz-frame", frame.collapsed && "is-collapsed", `is-depth-${frame.depth}`, className)}
@@ -417,7 +425,8 @@ export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, l
     >
       <rect className="cc-viz-frame__box" x={frame.x} y={frame.y} width={frame.w} height={frame.h} rx={6} />
       {hasHeaderNode ? null : (
-        <text className="cc-viz-frame__label" x={frame.x + 14} y={frame.y + frame.header / 2 + 3.6}>
+        <text className="cc-viz-frame__label" y={3.6}
+          transform={`translate(${frame.x + 14} ${frame.y + frame.header / 2}) scale(${labelScale})`}>
           {label}
         </text>
       )}
@@ -425,61 +434,138 @@ export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, l
   );
 });
 
-/** Clusters: one line per group pair, then each group's label and count under its rings. */
-export function ClustersLayer({ clusters, bundles, hot }: {
-  clusters: readonly PlacedCluster[];
-  bundles: readonly ClusterBundle[];
-  hot: ReadonlySet<string>;
-}): React.JSX.Element {
-  const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
+function bundlePath(bundle: ClusterBundle) {
   const at = (value: number) => Math.round(value * 10) / 10;
+  const { x0, y0, cx, cy, x1, y1, bowed } = bundle.route;
+  return bowed ? `M${at(x0)} ${at(y0)}Q${at(cx)} ${at(cy)} ${at(x1)} ${at(y1)}` : `M${at(x0)} ${at(y0)}L${at(x1)} ${at(y1)}`;
+}
+
+// No hit targets on bundle strokes. In dense maps keep the world transform
+// cheap to pan by combining paths of similar weight into at most nine strokes.
+const BundleStrokes = React.memo(function BundleStrokes({ bundles, dense, active }: {
+  bundles: readonly ClusterBundle[]; dense: boolean; active?: boolean;
+}) {
+  const className = cx("cc-viz-bundle", active && "is-hot");
+  if (!dense) return <>{bundles.map(bundle => (
+    <path key={bundle.id} className={className} d={bundlePath(bundle)}
+      style={{ strokeWidth: bundleWidth(bundle.count) }}
+      data-bundle={`${bundle.from}:${bundle.to}`} data-count={bundle.count} />
+  ))}</>;
+  const paths = new Map<number, string[]>();
+  for (const bundle of bundles) {
+    const width = Math.round(bundleWidth(bundle.count) * 4) / 4;
+    const list = paths.get(width) ?? [];
+    list.push(bundlePath(bundle));
+    paths.set(width, list);
+  }
+  return <>{Array.from(paths, ([strokeWidth, lines]) => (
+    <path key={strokeWidth} className={className} style={{ strokeWidth }} d={lines.join("")} data-pairs={lines.length} />
+  ))}</>;
+});
+
+type ClusterDrawing = {
+  clusters: readonly PlacedCluster[];
+  bounds: LayoutBounds;
+  bundles: readonly ClusterBundle[];
+  hot?: string;
+};
+
+const ClusterLinks = React.memo(function ClusterLinks({ clusters, bounds, bundles, hot, showAll }: ClusterDrawing & { showAll: boolean }) {
+  const clipId = React.useId();
+  // Canvas dots sit under the SVG, so an opaque backdrop would erase them.
+  // Cut the rings out of the link layer itself in both renderers.
+  const clip = React.useMemo(() => {
+    const { x, y, w, h } = bounds;
+    return `M${x} ${y}h${w}v${h}h${-w}Z` + clusters.map(({ cx, cy, r }) =>
+      `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`).join("");
+  }, [bounds, clusters]);
+  const dense = bundles.length > CLUSTERS.densePairs;
+  const focused = React.useMemo(() => hot == null ? [] :
+    bundles.filter(bundle => bundle.from === hot || bundle.to === hot), [hot, bundles]);
+  const peers = new Set(focused.map(link => link.from === hot ? link.to : link.from));
   return (
-    <g className="cc-viz-clusters">
-      {bundles.map((bundle) => {
-        const a = byId.get(bundle.from);
-        const b = byId.get(bundle.to);
-        if (!a || !b) return null;
-        // Touching groups need no line.
-        if (Math.hypot(b.cx - a.cx, b.cy - a.cy) <= a.r + b.r + 8) return null;
-        const { x0, y0, cx: qx, cy: qy, x1, y1, bowed } = bundle.route;
+    <g aria-hidden="true" pointerEvents="none">
+      <defs><clipPath id={clipId}><path clipRule="evenodd" d={clip} /></clipPath></defs>
+      <g clipPath={`url(#${clipId})`}>
+        {showAll && <BundleStrokes bundles={bundles} dense={dense} />}
+        {focused.length > 0 && <BundleStrokes bundles={focused} dense active />}
+      </g>
+      {hot != null && clusters.map(group => group.id === hot || peers.has(group.id) ? (
+        <circle key={group.id} className={cx("cc-viz-cluster__halo", group.id === hot && "is-hot")}
+          cx={group.cx} cy={group.cy} r={group.r} />
+      ) : null)}
+    </g>
+  );
+});
+
+/** One line per group pair, then each group's label and count under its rings. */
+export const ClustersLayer = React.memo(function ClustersLayer({ clusters, bundles, bounds, hot: active, scale, measure, clusterFocus }: ClusterDrawing & {
+  clusterFocus?: GraphViewProps["clusterFocus"];
+  scale: number;
+  measure: (text: string) => number;
+}): React.JSX.Element {
+  const [hover, setHover] = React.useState<string | null>(null);
+  const hot = hover != null && clusters.some(group => group.id === hover) ? hover : active;
+  return (
+    <g className={cx("cc-viz-clusters", bundles.length > CLUSTERS.densePairs && "is-dense", hot != null && "has-focus")}>
+      {bundles.length > 0 && <ClusterLinks clusters={clusters} bundles={bundles} bounds={bounds} hot={hot} showAll={clusterFocus?.showAll ?? true} />}
+      {clusters.map((cluster, index) => {
+        // Clusters are in row order. Their labels keep a fixed font size
+        // through zoom, so fit each between its neighbours in screen px.
+        const prev = clusters[index - 1];
+        const next = clusters[index + 1];
+        const room = Math.min(
+          prev?.cy === cluster.cy ? cluster.cx - prev.cx : Infinity,
+          next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
+          // The outer captions may use up to 20 screen px of fit padding.
+          2 * (cluster.r + 36 + 20 / scale),
+        ) * scale;
+        if (room < 20 || scale < 0.28) return null;
+        const full = cluster.label.toUpperCase();
+        const label = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 12)), measure);
+        const count = cluster.count.toLocaleString();
+        const twoLines = scale >= 0.56;
+        const plate = Math.max(measure(label), twoLines ? 8 * count.length : 0) + (twoLines ? 10 : 6);
+        const pinned = clusterFocus?.id === cluster.id;
+        const pick = () => clusterFocus?.onChange(pinned ? null : cluster.id);
         return (
-          <path
-            key={bundle.id}
-            className={cx("cc-viz-bundle", (hot.has(bundle.from) || hot.has(bundle.to)) && "is-hot")}
-            d={bowed ? `M${at(x0)} ${at(y0)}Q${at(qx)} ${at(qy)} ${at(x1)} ${at(y1)}` : `M${at(x0)} ${at(y0)}L${at(x1)} ${at(y1)}`}
-            style={{ strokeWidth: bundleWidth(bundle.count) }}
-            data-bundle={`${bundle.from}:${bundle.to}`}
-            data-count={bundle.count}
-          />
-        );
-      })}
-      {clusters.map((cluster) => {
-        const label = cluster.label ? cluster.label.toUpperCase() : "";
-        // A plate in the background colour: bundles pass under the label, not through it.
-        const plate = Math.max(estimateLaneLabelWidth(label), 8 * String(cluster.count).length) + 12;
-        return (
-          <g key={cluster.id} className="cc-viz-cluster" transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 14)})`}>
+          <g key={cluster.id} className={cx("cc-viz-cluster", hot === cluster.id && "is-hot")}
+            {...(clusterFocus && {
+              role: "button", tabIndex: -1, "aria-label": "Focus group " + cluster.label, "aria-pressed": pinned,
+              onPointerEnter: (event: React.PointerEvent) => { if (event.pointerType !== "touch") setHover(cluster.id); },
+              onPointerLeave: () => setHover(null),
+              onClick: pick,
+              onKeyDown: (event: React.KeyboardEvent) => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(); }
+              },
+            })}
+            transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 12 / scale)})`}>
+            <title>{cluster.label} · {count}</title>
             <g className="cc-viz-k">
-              <rect className="cc-viz-cluster__plate" x={-plate / 2} y={-11} width={plate} height={30} rx={3} />
+              <rect className="cc-viz-cluster__plate" x={-plate / 2} y={-11} width={plate} height={twoLines ? 29 : 16} rx={3} />
               <text className="cc-viz-cluster__label" textAnchor="middle" y={0}>
                 {label}
               </text>
-              <text className="cc-viz-cluster__count" textAnchor="middle" y={13}>
-                {cluster.count}
-              </text>
+              {twoLines && (
+                <text className="cc-viz-cluster__count" textAnchor="middle" y={13}>
+                  {count}
+                </text>
+              )}
             </g>
           </g>
         );
       })}
     </g>
   );
-}
+});
 
 /**
  * Lane rules across the frame (drawn under the picture) or the lane labels
  * pinned to its left edge (drawn over it), in screen space.
  */
-export function LanesLayer({ part, lanes, viewport, width, compact, testIdOf }: {
+export function LanesLayer({ part, lanes, viewport, width, compact, inset, measure = estimateLaneLabelWidth, testIdOf }: {
+  inset?: number;
+  measure?: (text: string) => number;
   part: "rules" | "labels";
   lanes: readonly PlacedLane[];
   viewport: VizViewport;
@@ -509,7 +595,7 @@ export function LanesLayer({ part, lanes, viewport, width, compact, testIdOf }: 
         const y = compact ? top + 14 : lane.labelY * viewport.scale + viewport.ty + 3.5;
         return (
           <text key={lane.id} className="cc-viz-lane__label" x={16} y={Math.round(y)}>
-            {lane.label.toUpperCase()}
+            {inset ? fitGroupLabel(lane.label.toUpperCase(), Math.max(28, inset - 22), measure) : lane.label.toUpperCase()}
           </text>
         );
       })}

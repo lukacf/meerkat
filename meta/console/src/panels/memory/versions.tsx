@@ -49,7 +49,8 @@ export function versionsModel(
 ): VersionsModel {
   const nodes: VizNode[] = [];
   const edges: VizEdge[] = [];
-  const sources = derivedFrom.filter((id, index) => id !== openId && derivedFrom.indexOf(id) === index && !chain.some((record) => record.id === id));
+  const versionIds = new Set(chain.map(record => record.id));
+  const sources = [...new Set(derivedFrom)].filter(id => id !== openId && !versionIds.has(id));
   const openIndex = Math.max(0, chain.findIndex((record) => record.id === openId));
   // Sources sit one column before the open record; the chain moves right
   // when the open record is the first version.
@@ -138,8 +139,10 @@ export function VersionsGraph({
   openId,
   onOpen,
   testId,
+  range,
 }: {
   model: VersionsModel;
+  range?: { start: number; end: number };
   openId: string;
   onOpen: (realm: string, id: string) => void;
   testId?: string;
@@ -156,6 +159,27 @@ export function VersionsGraph({
     plural(model.versions, "version"),
     model.sources > 0 ? `${plural(model.sources, "record")} merged in` : null,
   );
+  // A layered graph with many ranks shrinks its text or crops the open
+  // record. In a long history, align a row of marks with the paged list.
+  if (range) {
+    return (
+      <div className="memory-versions memory-versions--strip" data-testid={testId} role="group" aria-label={`Versions: ${summary}`}>
+        {model.nodes.slice(range.start, range.end).map(node => (
+          <button
+            key={node.id} type="button" className="memory-versions__step"
+            data-testid={`memory-versions-node:${node.id}`}
+            data-current={node.id === openId || undefined}
+            data-kind={node.kind} data-tone={node.tone}
+            aria-label={node.ariaLabel} aria-pressed={node.id === openId}
+            title={node.title} onClick={() => open(node.id)}
+          >
+            <span className="memory-versions__dot" aria-hidden="true" />
+            {node.label}
+          </button>
+        ))}
+      </div>
+    );
+  }
   return (
     <div className="memory-versions" data-testid={testId}>
       <GraphView

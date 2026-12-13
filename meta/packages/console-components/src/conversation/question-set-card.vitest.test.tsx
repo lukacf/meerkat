@@ -850,6 +850,68 @@ describe("QuestionSetList", () => {
     "Europe", "United States", "Tonight", "q-region", "q-start", "c-eu", "c-night",
   ];
 
+  it("keeps a reply local to the same pane and open request across pages and searches", () => {
+    const sets = Array.from({ length: 520 }, (_, i) => questions({ pending_id: "ask-" + i, title: "Release " + (i + 1) }));
+    const snapshot = listSnapshot({ sets, slots: Object.fromEntries(sets.map((set, i) => [set.pendingId, i])) });
+    const view = render(<>{list(snapshot)}{list(snapshot, IDENTITY, "chat")}</>);
+    const inbox = within(view.getByTestId("list"));
+    const chat = within(view.getByTestId("chat"));
+    const cards = () => inbox.queryAllByTestId(/^question-set:/);
+    expect(cards().length).toBe(4);
+    const search = inbox.getByLabelText("Search question sets");
+    const first = () => within(within(view.getByTestId("list")).getByTestId("question-set:ask-0"));
+    fireEvent.click(first().getByRole("radio", { name: "Europe Recommended" }));
+    fireEvent.click(first().getByRole("radio", { name: "Write my own reply" }));
+    fireEvent.change(first().getByRole("textbox"), { target: { value: "Private draft" } });
+    fireEvent.click(inbox.getByLabelText("Next question sets"));
+    expect(cards()[0].dataset.testid).toBe("question-set:ask-4");
+    fireEvent.change(search, { target: { value: "release 520" } });
+    expect(cards().map(el => el.dataset.testid)).toEqual(["question-set:ask-519"]);
+    fireEvent.change(search, { target: { value: "Private draft" } });
+    expect(cards().length).toBe(0);
+    fireEvent.change(search, { target: { value: "" } });
+    expect((first().getByRole("textbox") as HTMLTextAreaElement).value).toBe("Private draft");
+    expect((first().getByRole("radio", { name: "Europe Recommended" }) as HTMLInputElement).checked).toBe(true);
+    expect(within(chat.getByTestId("question-set:ask-0")).queryByRole("textbox")).toBeNull();
+    fireEvent.click(inbox.getByLabelText("Next question sets"));
+    const update = (next: QuestionSetSnapshot) => view.rerender(<>{list(next)}{list(snapshot, IDENTITY, "chat")}</>);
+    update({ ...snapshot, sets: sets.slice(1) });
+    update(snapshot);
+    fireEvent.click(inbox.getByLabelText("Previous question sets"));
+    expect(first().queryByRole("textbox")).toBeNull();
+    fireEvent.click(first().getByRole("radio", { name: "Europe Recommended" }));
+    fireEvent.click(inbox.getByLabelText("Next question sets"));
+    update({ ...snapshot, scopeKey: "another caller" });
+    expect((first().getByRole("radio", { name: "Europe Recommended" }) as HTMLInputElement).checked).toBe(false);
+  });
+
+  it("does not restore replies for a reused ID or changed question", () => {
+    const set = questions();
+    const initial = listSnapshot({ sets: [set], slots: { [set.pendingId]: 7 } });
+    const view = render(list(initial));
+    const choice = () => view.getByRole("radio", { name: "Europe Recommended" }) as HTMLInputElement;
+    fireEvent.click(choice());
+    view.rerender(list({ ...initial, slots: { [set.pendingId]: 8 } }));
+    expect(choice().checked).toBe(false);
+    fireEvent.click(choice());
+    const changed = questions({ subject_digest: "sha256:" + "4".repeat(64) });
+    view.rerender(list({ ...initial, sets: [changed], slots: { [set.pendingId]: 8 } }));
+    expect(choice().checked).toBe(false);
+  });
+
+  it("keeps the focused answer mounted when earlier requests change its page", () => {
+    const sets = Array.from({ length: 8 }, (_, i) => questions({ pending_id: "q" + i }));
+    const initial = listSnapshot({ sets });
+    const view = render(list(initial));
+    const choice = within(view.getByTestId("question-set:q3")).getByRole("radio", { name: "Europe Recommended" });
+    choice.focus();
+    fireEvent.click(choice);
+    view.rerender(list({ ...initial, sets: [billing(), ...sets] }));
+    expect(document.activeElement === choice).toBe(true);
+    expect((choice as HTMLInputElement).checked).toBe(true);
+    expect(view.queryByTestId("question-set:q0")).toBeNull();
+  });
+
   it("takes the card of a set that left along and leaves one neutral line that names nothing of it", () => {
     const view = render(list(listSnapshot()));
     expect(view.getByTestId(`question-set:${PENDING_ID}`)).toBeTruthy();

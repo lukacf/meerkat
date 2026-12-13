@@ -1,4 +1,5 @@
 import * as React from "react";
+import { usePendingPages } from "./pending-pages";
 import {
   ALERT_REFUSAL_WORDS,
   alertEntries,
@@ -9,6 +10,7 @@ import type {
   AlertDecisionState,
   AlertNoticeKind,
   AlertSnapshot,
+  AlertEntry,
 } from "../../../console-core/src/pending-alerts";
 import {
   AgentAvatar,
@@ -212,7 +214,7 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
     if (card && place !== undefined && tell && typeof document !== "undefined" && card.contains(document.activeElement)) tell(place);
   }, []);
   return (
-    <article ref={cardRef} className="cc-approval cc-question-set cc-alert" data-state={state} data-testid={`alert:${alert.pendingId}`}>
+    <article ref={cardRef} data-inbox-card={alert.pendingId} className="cc-approval cc-question-set cc-alert" data-state={state} data-testid={`alert:${alert.pendingId}`}>
       <header className="cc-approval__header">
         <div className="cc-approval__heading">
           <strong className="cc-approval__title">{title}</strong>
@@ -289,12 +291,22 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
   );
 }
 
+const alertOf = (entry: AlertEntry) => entry.alert;
+const describeAlert = (alert: Alert) => alert.text;
+
 /** The cards of a snapshot, for the inbox (every agent) or one agent. A
  * gateway without alerts, a denied read and a read that has not answered
  * yet show nothing. A card whose alert the gateway no longer lists is gone,
  * and where this list showed it one neutral line stays for a while: the
  * newest, when several cards left. */
-export function AlertList({ view, identity, readOnly = false, className, testId, onContent }: {
+export function AlertList(props: AlertListProps): React.JSX.Element | null {
+  // A different viewer or agent starts with a fresh list, including
+  // its visited cards, search and any unsubmitted input.
+  const scope = JSON.stringify([props.view?.snapshot.scopeKey, props.identity]);
+  return <ScopedAlertList key={scope} {...props} />;
+}
+
+type AlertListProps = {
   view?: AlertsView;
   /** Only the alerts this agent raised. */
   identity?: string;
@@ -306,20 +318,17 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
    *  failed first read), whenever that changes: a host lays out what is
    *  beside the list by what the list shows, not by what the snapshot holds. */
   onContent?(shows: boolean): void;
-}): React.JSX.Element | null {
-  // The places of the cards this list has shown: numbers the console
-  // counts, so the list can tell which lines are for cards it showed
-  // without keeping anything of an alert.
-  const shown = React.useRef(new Set<number>());
-  const entries = view ? alertEntries(view.snapshot, identity) : [];
-  const notices = view?.snapshot.notices;
-  React.useEffect(() => {
-    const places = new Set<number>();
-    for (const entry of entries) if (entry.slot !== undefined) places.add(entry.slot);
-    for (const line of notices ?? []) if (shown.current.has(line.slot)) places.add(line.slot);
-    shown.current = places;
+};
+
+function ScopedAlertList({ view, identity, readOnly = false, className, testId, onContent }: AlertListProps): React.JSX.Element | null {
+  const snapshot = view?.snapshot;
+  const entries = React.useMemo(() => snapshot
+    ? alertEntries(snapshot, identity)
+    : [], [snapshot, identity]);
+  const page = usePendingPages(entries, snapshot?.notices, alertOf, describeAlert, {
+    size: 6, label: "alerts", testId: "alert-search",
   });
-  const notice = view?.snapshot.notices.find((line) => shown.current.has(line.slot));
+  const notice = view?.snapshot.notices.find((line) => page.shown.current.has(line.slot));
   // The first read failed: nothing was ever listed. The inbox's list says so
   // once, with a way to try again.
   const unread = view !== undefined && identity === undefined && view.snapshot.status === "unavailable" && view.snapshot.error !== undefined;
@@ -336,7 +345,7 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
   // shows, or to the list itself where the host gave it an element; never
   // to the page.
   const lineRef = React.useRef<HTMLDivElement | null>(null);
-  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = page.section;
   const leftFocused = React.useRef(false);
   React.useEffect(() => {
     const left = leftFocused.current;
@@ -344,9 +353,8 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (left && (active === null || active === document.body)) (lineRef.current ?? listRef.current)?.focus();
   });
-  if (!view || !shows) return null;
-  const { snapshot } = view;
-  const cards = entries.map((entry) => (
+  if (!view || !snapshot || !shows) return null;
+  const cards = page.visible.map((entry) => (
     <AlertCard
       key={entry.alert.pendingId}
       alert={entry.alert}
@@ -374,7 +382,16 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
       The alerts agents raised could not be loaded. The Console keeps trying; you can also try now.
     </Notice>
   ) : null;
-  return className || testId ? <div ref={listRef} tabIndex={-1} className={className} data-testid={testId}>{failed}{line}{cards}</div> : <>{failed}{line}{cards}</>;
+  return (
+    <div {...page.container} tabIndex={-1} data-testid={testId} data-search-scope={identity ? "" : undefined} role="region" aria-label="Alerts"
+      className={[(className || "cc-pending-pages"), page.filters && "record-pages"].filter(Boolean).join(" ")}>
+      {failed}{line}
+      {page.filters}
+      {page.visible.length === 0 && entries.length > 0 ? (
+        <p className="cc-question-set__hint">No alerts match this search.</p>
+      ) : cards}
+    </div>
+  );
 }
 
 /** The alerts the conversation's agent raised, from the provider: placed

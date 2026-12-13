@@ -18,6 +18,21 @@ const asKeys = (agent: string) => agent;
 const sentence = (f: ConsoleFrame) => frameSentence(classifyFrame(f), asKeys);
 
 describe("the classifier speaks Today's words", () => {
+  it("distinguishes a skipped compaction from a refusal that prevents progress", () => {
+    const refused = (preserved_history: string) => classifyFrame(frame("compaction_failed", {
+      reason: { kind: "projection_handoff_refused", preserved_history, message: "private detail" },
+    }));
+    const blocked = refused("over_window");
+    expect(blocked.severity).toBe("crit");
+    expect(blocked.snippet).toContain("cannot continue");
+    expect(refused("still_fits").severity).toBe("warn");
+    expect(refused("unclassified").snippet).toBe("The runtime kept the original history.");
+    const skipped = classifyFrame(frame("requested_compaction_skipped", { reason: "nothing_to_fold" }));
+    expect(skipped.family).toBe("turn");
+    expect(isProblemFrame(skipped)).toBe(false);
+    expect(skipped.snippet).toBe("There are no earlier messages to summarize.");
+  });
+
   it("gives the sentence, tone and excerpt Today shows for the events it names", () => {
     rememberOwnSend("classifier-own-send");
     const corpus: ConsoleFrame[] = [

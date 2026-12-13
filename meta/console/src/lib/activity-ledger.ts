@@ -37,8 +37,6 @@ export type LedgerMetric = "turnsStarted" | "turnsFinished" | "failures" | "tool
 
 export type LedgerCounts = Record<LedgerMetric, number>;
 
-const METRICS: readonly LedgerMetric[] = ["turnsStarted", "turnsFinished", "failures", "toolCalls", "messagesSent", "events"];
-
 function emptyCounts(): LedgerCounts {
   return { turnsStarted: 0, turnsFinished: 0, failures: 0, toolCalls: 0, messagesSent: 0, events: 0 };
 }
@@ -150,11 +148,22 @@ export interface ActivityLedgerOptions {
 
 interface IdentityRecord {
   buckets: Map<number, LedgerCounts>;
+  // One bounded summary of each kind per busy agent. A change to another
+  // agent, a filter, or a new identity alias leaves these counts intact.
+  hourly?: { first: number; events: number[]; turnsStarted: number[] };
+  total?: { first: number; end: number; counts: LedgerCounts };
   lastMs: number;
+  /** Lower bound on the timestamps that can expire at the next sweep. */
+  oldestMs: number;
   runs: Map<string, LedgerRunSpan>;
   runByInteraction: Map<string, string>;
+  // Undefined means a span changed. Null is a known idle agent.
+  openRun?: LedgerRunSpan | null;
+  openTool?: LedgerToolSpan | null;
   tools: Map<string, LedgerToolSpan>;
   openModelCalls: Map<string, number>;
+  /** Latest model completion per run, including ends received before starts. */
+  endedModelCalls: Map<string, number>;
   /** When the agent was retired, respawned, reset or deleted, oldest first. */
   lifecycleEnds: number[];
 }
@@ -191,9 +200,8 @@ interface CountedMessage {
   atMs: number;
 }
 
-/** The counted messages and each agent's sends per minute, derived once per version. */
+/** Counted messages and each agent's sends per minute. */
 interface DerivedMessages {
-  version: number;
   messages: CountedMessage[];
   sent: Map<string, Map<number, number>>;
 }
@@ -210,6 +218,57 @@ function textValue(value: unknown): string {
 
 function minuteOf(ms: number): number {
   return Math.floor(ms / LEDGER_BUCKET_MS);
+}
+
+/** Minute keys in [first, end). A 15-minute chart should not walk a
+ * whole day for each agent. For sparse or unbounded reads it is cheaper
+ * to visit the recorded minutes, which can arrive out of order. */
+function visitMinutes<T>(
+  buckets: ReadonlyMap<number, T>, first: number, end: number,
+  visit: (value: T, minute: number) => void, bounds?: IdentityRecord,
+): void {
+  if (!buckets.size || end <= first) return;
+  if (bounds && (minuteOf(bounds.lastMs) < first || minuteOf(bounds.oldestMs) >= end)) return;
+  if (end - first < buckets.size && Number.isSafeInteger(first) && Number.isSafeInteger(end)) {
+    for (let minute = first; minute < end; minute++) {
+      const bucket = buckets.get(minute);
+      if (bucket !== undefined) visit(bucket, minute);
+    }
+    return;
+  }
+  for (const [minute, value] of buckets) {
+    if (minute >= first && minute < end) visit(value, minute);
+  }
+}
+
+function invalidateCounts(record: IdentityRecord): void {
+  record.hourly = undefined;
+  record.total = undefined;
+}
+
+/** The roster and its drawers read both 24-hour series together. Their
+ * bins shift by whole minutes, so the first included minute is a complete
+ * key even when the clock is partway through a minute. */
+function hourlyCounts(record: IdentityRecord, first: number) {
+  if (record.hourly?.first === first) return record.hourly;
+  const events = new Array<number>(24).fill(0);
+  const turnsStarted = new Array<number>(24).fill(0);
+  visitMinutes(record.buckets, first, first + MAX_BUCKETS, (counts, minute) => {
+    const index = Math.floor((minute - first) / 60);
+    events[index] += counts.events;
+    turnsStarted[index] += counts.turnsStarted;
+  }, record);
+  record.hourly = { first, events, turnsStarted };
+  return record.hourly;
+}
+
+function addCounts(out: LedgerCounts, counts: LedgerCounts): void {
+  // Message counts come from resolved pairs, independent of the buckets.
+  out.turnsStarted += counts.turnsStarted;
+  out.turnsFinished += counts.turnsFinished;
+  out.failures += counts.failures;
+  out.toolCalls += counts.toolCalls;
+  out.events += counts.events;
 }
 
 function lastPathSegment(value: string): string {
@@ -254,6 +313,8 @@ export function createAgentResolver(
   return (reference) => {
     const trimmed = reference.trim();
     if (!trimmed) return undefined;
+    const match = exact.get(trimmed);
+    if (match) return match;
     const lookup = memberReferenceKeys(trimmed, nested);
     if (lookup.nested) {
       for (const key of lookup.keys) {
@@ -360,11 +421,63 @@ function commsBlocksOf(data: Data): Data[] {
   return blocks;
 }
 
+type TimedSpan = LedgerRunSpan | LedgerToolSpan;
+
+function spanStart(span: TimedSpan): number {
+  return span.startMs ?? span.endMs ?? 0;
+}
+
+/** Today reads the colony in time order on every live update. Keep one
+ * chronological index of the ledger's own spans, never of the returned
+ * copies. Most updates change only an outcome or append at the live end. */
+class SpanOrder<T extends TimedSpan> {
+  private ordered?: T[];
+
+  clear(): void {
+    this.ordered = undefined;
+  }
+
+  update(span: T, previous: number | undefined): void {
+    if (!this.ordered || previous === spanStart(span)) return;
+    const tail = this.ordered.at(-1);
+    // Ties belong in record order, even when frames arrive out of order.
+    if (previous === undefined && (!tail || spanStart(span) > spanStart(tail))) {
+      this.ordered.push(span);
+    } else {
+      this.clear();
+    }
+  }
+
+  all(records: Iterable<IdentityRecord>, spansOf: (record: IdentityRecord) => Iterable<T>): T[] {
+    if (!this.ordered) {
+      const spans: T[] = [];
+      for (const record of records) for (const span of spansOf(record)) spans.push(span);
+      this.ordered = spans.sort((a, b) => spanStart(a) - spanStart(b));
+    }
+    return this.ordered;
+  }
+}
+
+function newestOpen<T extends TimedSpan>(spans: Map<string, T>): T | null {
+  let latest: T | null = null;
+  for (const span of spans.values()) {
+    if (span.endMs !== undefined || span.startMs === undefined) continue;
+    if (!latest || span.startMs > latest.startMs!) latest = span;
+  }
+  return latest;
+}
+
 class Ledger implements ActivityLedger {
   version = 0;
+  private readonly runOrder = new SpanOrder<LedgerRunSpan>();
+  private readonly toolOrder = new SpanOrder<LedgerToolSpan>();
   private identityRecords = new Map<string, IdentityRecord>();
+  // Lookup occurs for each live mark, chart row and agent card. Keep an
+  // index of references, so changes inside a record need no invalidation.
+  private recordsByName: Map<string, IdentityRecord[]> | null = null;
   /** Messages by key, and the keys of their other ends. */
   private messages = new Map<string, MessageRecord>();
+  private oldestMessageMs = Infinity;
   private messageAliases = new Map<string, string>();
   private derived: DerivedMessages | null = null;
   /** What send calls' results said, kept for a call that lands later: tied to its envelope, or refused. */
@@ -373,6 +486,8 @@ class Ledger implements ActivityLedger {
   private peerNames = new Map<string, string>();
   private peersVersion = 0;
   private seen = new Set<string>();
+  private seenOrder: string[] = [];
+  private seenIndex = 0;
   private resolver: LedgerResolver | null = null;
   private listeners = new Set<() => void>();
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -399,18 +514,27 @@ class Ledger implements ActivityLedger {
 
   setResolver(resolver: LedgerResolver | null): void {
     this.resolver = resolver;
+    this.derived = null;
+    this.recordsByName = null;
     this.peersVersion += 1;
     this.changed();
   }
 
   reset(): void {
     this.identityRecords.clear();
+    this.runOrder.clear();
+    this.toolOrder.clear();
+    this.recordsByName = null;
     this.messages.clear();
+    this.oldestMessageMs = Infinity;
+    this.derived = null;
     this.messageAliases.clear();
     this.callResults.clear();
     this.peerNames.clear();
     this.peersVersion += 1;
     this.seen.clear();
+    this.seenOrder.length = 0;
+    this.seenIndex = 0;
     this.changed();
   }
 
@@ -443,7 +567,10 @@ class Ledger implements ActivityLedger {
     const identity = this.canonical(frame.identity);
     changed = this.applySpan(classified, identity, atMs, frame.event) || changed;
     // Messages merge by their own keys, whichever copy of a frame shows them.
-    changed = this.applyMessages(frame, data, identity, atMs) || changed;
+    if (this.applyMessages(frame, data, identity, atMs)) {
+      this.derived = null;
+      changed = true;
+    }
     if (this.seen.has(classified.eventKey)) return changed;
     this.remember(classified.eventKey);
     if (identity) changed = this.count(identity, classified, frame, atMs) || changed;
@@ -451,8 +578,13 @@ class Ledger implements ActivityLedger {
   }
 
   private remember(key: string): void {
+    // A new Set iterator has to skip every previously deleted slot.
+    // Keep insertion order in a ring so eviction stays O(1) past 50k.
+    const oldest = this.seenOrder[this.seenIndex];
+    if (oldest !== undefined) this.seen.delete(oldest);
     this.seen.add(key);
-    if (this.seen.size > MAX_SEEN_EVENTS) this.seen.delete(this.seen.values().next().value!);
+    this.seenOrder[this.seenIndex] = key;
+    this.seenIndex = (this.seenIndex + 1) % MAX_SEEN_EVENTS;
   }
 
   private canonical(reference: string | undefined | null): string {
@@ -474,10 +606,15 @@ class Ledger implements ActivityLedger {
     let record = this.identityRecords.get(identity);
     if (!record) {
       if (this.identityRecords.size >= MAX_IDENTITIES) this.evictOldestIdentity();
-      record = { buckets: new Map(), lastMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(), openModelCalls: new Map(), lifecycleEnds: [] };
+      record = {
+        buckets: new Map(), lastMs: atMs, oldestMs: atMs, runs: new Map(), runByInteraction: new Map(), tools: new Map(),
+        openModelCalls: new Map(), endedModelCalls: new Map(), lifecycleEnds: [],
+      };
       this.identityRecords.set(identity, record);
+      this.recordsByName = null;
     }
     if (atMs > record.lastMs) record.lastMs = atMs;
+    if (atMs < record.oldestMs) record.oldestMs = atMs;
     return record;
   }
 
@@ -486,7 +623,11 @@ class Ledger implements ActivityLedger {
     for (const [identity, record] of this.identityRecords) {
       if (!oldest || record.lastMs < oldest[1]) oldest = [identity, record.lastMs];
     }
-    if (oldest) this.identityRecords.delete(oldest[0]);
+    if (oldest) {
+      this.identityRecords.delete(oldest[0]);
+      this.runOrder.clear();
+      this.toolOrder.clear();
+    }
   }
 
   /** Learn peer ids' names: from the `peers` tool's results, and from every
@@ -523,6 +664,7 @@ class Ledger implements ActivityLedger {
   private learnPeer(reference: string, name: string): boolean {
     if (this.peerNames.get(reference) === name) return false;
     this.peerNames.set(reference, name);
+    this.derived = null;
     this.peersVersion += 1;
     return true;
   }
@@ -536,6 +678,7 @@ class Ledger implements ActivityLedger {
       record.buckets.set(minute, counts);
       if (record.buckets.size > MAX_BUCKETS) {
         record.buckets.delete(Math.min(...record.buckets.keys()));
+        invalidateCounts(record);
       }
     }
     let changed = false;
@@ -549,22 +692,19 @@ class Ledger implements ActivityLedger {
       const open = this.newestOpenRun(record);
       if (open) open.toolCalls += 1;
     }
+    if (changed) invalidateCounts(record);
     return changed;
   }
 
   private newestOpenRun(record: IdentityRecord): LedgerRunSpan | null {
-    let newest: LedgerRunSpan | null = null;
-    for (const run of record.runs.values()) {
-      if (run.endMs !== undefined || run.startMs === undefined) continue;
-      if (!newest || run.startMs > newest.startMs!) newest = run;
-    }
-    return newest;
+    if (record.openRun === undefined) record.openRun = newestOpen(record.runs);
+    return record.openRun;
   }
 
   private applySpan(classified: ClassifiedFrame, identity: string, atMs: number, event: string): boolean {
     if (!identity) return false;
     if (LIFECYCLE_ENDS.has(event)) {
-      // A retire, respawn, reset or delete ends the runs and model calls that
+      // A retire, respawn, reset or delete ends the runs, tools and calls that
       // started before it and are still open. What started after it belongs
       // to what came next: history can land after live frames, so an old
       // lifecycle change never ends a live run.
@@ -580,6 +720,14 @@ class Ledger implements ActivityLedger {
         if (run.endMs !== undefined || run.startMs === undefined || run.startMs >= atMs) continue;
         run.endMs = atMs;
         run.outcome = "cancelled";
+        record.openRun = undefined;
+        changed = true;
+      }
+      for (const tool of record.tools.values()) {
+        if (tool.endMs !== undefined || tool.startMs === undefined || tool.startMs >= atMs) continue;
+        tool.endMs = atMs;
+        tool.outcome = "cancelled";
+        record.openTool = undefined;
         changed = true;
       }
       for (const [key, startMs] of record.openModelCalls) {
@@ -596,10 +744,10 @@ class Ledger implements ActivityLedger {
       let key = span.runId ? `run:${identity}:${span.runId}` : span.key;
       if (!span.runId && span.interactionId) key = record.runByInteraction.get(span.interactionId) ?? key;
       let run = record.runs.get(key);
+      const previous = run && spanStart(run);
       if (!run) {
         run = { key, identity, toolCalls: 0 };
         record.runs.set(key, run);
-        if (record.runs.size > MAX_RUNS_PER_IDENTITY) this.trimSpans(record.runs, MAX_RUNS_PER_IDENTITY);
       }
       if (span.runId) run.runId = span.runId;
       if (span.interactionId) {
@@ -620,20 +768,31 @@ class Ledger implements ActivityLedger {
         if (run.endMs === atMs && run.outcome === outcome) return false;
         run.endMs = atMs;
         run.outcome = outcome;
-        record.openModelCalls.delete(`turn:${identity}:${span.runId ?? ""}`);
+        this.endModelCall(record, run.runId ?? run.interactionId ?? "", atMs);
+        if (run.runId && run.interactionId) this.endModelCall(record, run.interactionId, atMs);
       }
+      this.runOrder.update(run, previous);
+      record.openRun = undefined;
+      // A new span has no timestamp until the edge above is applied.
+      // Evicting earlier would always discard the new run as the oldest.
+      if (record.runs.size > MAX_RUNS_PER_IDENTITY) this.dropRun(record, this.oldestSpan(record.runs));
       return true;
     }
     if (span.kind === "tool") {
       let tool = record.tools.get(span.key);
+      const previous = tool && spanStart(tool);
       if (!tool) {
         tool = { key: span.key, identity };
         record.tools.set(span.key, tool);
-        if (record.tools.size > MAX_TOOLS_PER_IDENTITY) this.trimSpans(record.tools, MAX_TOOLS_PER_IDENTITY);
       }
       const before = `${tool.startMs}:${tool.endMs}:${tool.outcome}:${tool.durationMs}`;
       if (span.edge === "start") {
         tool.startMs = tool.startMs === undefined ? atMs : Math.min(tool.startMs, atMs);
+        const ended = tool.endMs === undefined ? this.lifecycleEndAfter(record, tool.startMs) : undefined;
+        if (ended !== undefined) {
+          tool.endMs = ended;
+          tool.outcome = "cancelled";
+        }
       } else {
         tool.endMs = atMs;
         tool.outcome = span.outcome;
@@ -642,16 +801,34 @@ class Ledger implements ActivityLedger {
           tool.startMs ??= atMs - classified.durationMs;
         }
       }
+      this.toolOrder.update(tool, previous);
+      record.openTool = undefined;
+      if (record.tools.size > MAX_TOOLS_PER_IDENTITY) this.dropTool(record, this.oldestSpan(record.tools));
       return before !== `${tool.startMs}:${tool.endMs}:${tool.outcome}:${tool.durationMs}`;
     }
-    // A model call: open until its end, or a lifecycle change after its start.
+    // A late history frame can precede a completed call, a later turn
+    // of the same run or a reset. Keep the newest live call in each run.
+    const call = span.runId ?? "";
     if (span.edge === "start") {
-      if (record.openModelCalls.get(span.key) === atMs) return false;
-      if (this.lifecycleEndAfter(record, atMs) !== undefined) return false;
-      record.openModelCalls.set(span.key, atMs);
+      if ((record.openModelCalls.get(call) ?? -Infinity) >= atMs
+        || (record.endedModelCalls.get(call) ?? -Infinity) >= atMs
+        || this.lifecycleEndAfter(record, atMs) !== undefined) return false;
+      record.openModelCalls.set(call, atMs);
       return true;
     }
-    return record.openModelCalls.delete(span.key);
+    return this.endModelCall(record, call, atMs);
+  }
+
+  private endModelCall(record: IdentityRecord, call: string, atMs: number): boolean {
+    const started = record.openModelCalls.get(call);
+    if ((started !== undefined && started > atMs) || (record.endedModelCalls.get(call) ?? -Infinity) >= atMs) return false;
+    record.endedModelCalls.delete(call);
+    record.endedModelCalls.set(call, atMs);
+    // A run can be named by both its run ID and its interaction ID.
+    if (record.endedModelCalls.size > 2 * MAX_RUNS_PER_IDENTITY) {
+      record.endedModelCalls.delete(record.endedModelCalls.keys().next().value!);
+    }
+    return record.openModelCalls.delete(call);
   }
 
   /** The first retire, respawn, reset or delete of the agent after `startMs`. */
@@ -659,18 +836,38 @@ class Ledger implements ActivityLedger {
     return record.lifecycleEnds.find((endMs) => endMs > startMs);
   }
 
-  /** Drop the oldest spans past `max`: ended ones first, then the oldest open ones. */
-  private trimSpans<T extends { startMs?: number; endMs?: number }>(spans: Map<string, T>, max: number): void {
-    const ordered = [...spans.entries()].sort(([, a], [, b]) => (a.endMs ?? a.startMs ?? 0) - (b.endMs ?? b.startMs ?? 0));
-    for (const [key, span] of ordered) {
-      if (spans.size <= max) return;
-      if (span.endMs === undefined && span.startMs !== undefined) continue;
-      spans.delete(key);
+  /** Each edge can exceed the limit by one. Select one victim in a
+   * single pass, preferring closed work to an older, still-live span. */
+  private oldestSpan<T extends TimedSpan>(spans: Map<string, T>): T {
+    let ended: T | undefined;
+    let open: T | undefined;
+    for (const span of spans.values()) {
+      if (span.endMs !== undefined) {
+        if (!ended || span.endMs < ended.endMs!) ended = span;
+      } else if (!open || span.startMs! < open.startMs!) {
+        open = span;
+      }
     }
-    for (const [key] of ordered) {
-      if (spans.size <= max) return;
-      spans.delete(key);
+    return ended ?? open!;
+  }
+
+  private dropRun(record: IdentityRecord, run: LedgerRunSpan): void {
+    record.runs.delete(run.key);
+    // Capacity eviction can leave older aliases for this run to clear.
+    record.oldestMs = -Infinity;
+    this.runOrder.clear();
+    record.openRun = undefined;
+    if (run.interactionId && record.runByInteraction.get(run.interactionId) === run.key) {
+      record.runByInteraction.delete(run.interactionId);
+      record.openModelCalls.delete(run.interactionId);
     }
+    if (run.runId) record.openModelCalls.delete(run.runId);
+  }
+
+  private dropTool(record: IdentityRecord, tool: LedgerToolSpan): void {
+    record.tools.delete(tool.key);
+    this.toolOrder.clear();
+    record.openTool = undefined;
   }
 
   /** The ends of messages this frame shows: a send call, a send's receipt
@@ -763,6 +960,7 @@ class Ledger implements ActivityLedger {
   private recordMessage(fact: MessageFact): boolean {
     const key = this.messageKey(fact.key);
     const record = { ...fact.record };
+    this.oldestMessageMs = Math.min(this.oldestMessageMs, record.atMs);
     // A send's result may land before the call it answers.
     const result = this.callResults.get(key);
     if (result) record[result] = true;
@@ -826,13 +1024,13 @@ class Ledger implements ActivityLedger {
     return resolved ? this.canonical(reference) || reference : this.peerIdentity(reference);
   }
 
-  /** The messages the ledger counts, rebuilt when the ledger changed: every
-   * record whose send went out, its ends read now (a name the roster learned
-   * since counts with its agent). A send call no receipt tied to its envelope
+  /** Count messages again only when a message or the identity of one of
+   * its ends changes. Normal activity and tokens can outnumber handoffs
+   * by orders of magnitude. A send call no receipt tied to its envelope
    * and a delivery no send was tied to are one message when they share a
    * pair and lie within a minute, paired one to one in time order. */
   private derivedMessages(): DerivedMessages {
-    if (this.derived && this.derived.version === this.version) return this.derived;
+    if (this.derived) return this.derived;
     const messages: CountedMessage[] = [];
     const loose = new Map<string, { calls: CountedMessage[]; deliveries: CountedMessage[] }>();
     for (const message of this.messages.values()) {
@@ -888,26 +1086,59 @@ class Ledger implements ActivityLedger {
       }
       byMinute.set(minute, (byMinute.get(minute) ?? 0) + 1);
     }
-    this.derived = { version: this.version, messages, sent };
+    this.derived = { messages, sent };
     return this.derived;
   }
 
   private prune(nowMs: number): void {
-    const oldestMinute = minuteOf(nowMs - LEDGER_WINDOW_MS);
+    const cutoff = nowMs - LEDGER_WINDOW_MS;
+    const oldestMinute = minuteOf(cutoff);
     for (const [identity, record] of this.identityRecords) {
-      for (const minute of record.buckets.keys()) if (minute < oldestMinute) record.buckets.delete(minute);
-      for (const [key, run] of record.runs) {
-        if ((run.endMs ?? run.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record.runs.delete(key);
+      // A history page can trigger several sweeps. Skip agents whose
+      // entire history is still in the window, including late arrivals.
+      if (record.oldestMs >= cutoff) continue;
+      let next = Infinity;
+      const expired = (atMs: number) => {
+        if (atMs < cutoff) return true;
+        next = Math.min(next, atMs);
+        return false;
+      };
+      for (const minute of record.buckets.keys()) {
+        if (minute < oldestMinute) {
+          record.buckets.delete(minute);
+          invalidateCounts(record);
+        } else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
       }
-      for (const [key, tool] of record.tools) {
-        if ((tool.endMs ?? tool.startMs ?? 0) < nowMs - LEDGER_WINDOW_MS) record.tools.delete(key);
+      for (const run of record.runs.values()) {
+        if (expired(run.endMs ?? run.startMs ?? 0)) this.dropRun(record, run);
       }
-      if (record.buckets.size === 0 && record.runs.size === 0 && record.lastMs < nowMs - LEDGER_WINDOW_MS) {
+      for (const [interaction, key] of record.runByInteraction) {
+        if (!record.runs.has(key)) record.runByInteraction.delete(interaction);
+      }
+      for (const [key, startMs] of record.openModelCalls) {
+        if (expired(startMs)) record.openModelCalls.delete(key);
+      }
+      for (const [key, endMs] of record.endedModelCalls) {
+        if (expired(endMs)) record.endedModelCalls.delete(key);
+      }
+      for (const tool of record.tools.values()) {
+        if (expired(tool.endMs ?? tool.startMs ?? 0)) this.dropTool(record, tool);
+      }
+      if (record.buckets.size === 0 && record.runs.size === 0 && expired(record.lastMs)) {
         this.identityRecords.delete(identity);
+        this.recordsByName = null;
       }
+      record.oldestMs = next;
     }
+    if (this.oldestMessageMs >= cutoff) return;
+    this.oldestMessageMs = Infinity;
     for (const [key, message] of this.messages) {
-      if (message.atMs < nowMs - LEDGER_WINDOW_MS) this.messages.delete(key);
+      if (message.atMs < cutoff) {
+        this.messages.delete(key);
+        this.derived = null;
+      } else {
+        this.oldestMessageMs = Math.min(this.oldestMessageMs, message.atMs);
+      }
     }
   }
 
@@ -945,21 +1176,30 @@ class Ledger implements ActivityLedger {
   }
 
   identities(): string[] {
-    return [...this.identityRecords.entries()]
+    const ordered = [...this.identityRecords.entries()]
       .sort(([, a], [, b]) => b.lastMs - a.lastMs)
-      .map(([identity]) => this.canonical(identity) || identity)
-      .filter((identity, index, all) => all.indexOf(identity) === index);
+      .map(([identity]) => this.canonical(identity) || identity);
+    return [...new Set(ordered)];
   }
 
   /** The records an identity's reads cover: its own, and any kept under another name that now resolves to it. */
   private recordsFor(identity: string | null): IdentityRecord[] {
     if (identity === null) return [...this.identityRecords.values()];
-    const canonical = this.canonical(identity) || identity;
-    const out: IdentityRecord[] = [];
-    for (const [key, record] of this.identityRecords) {
-      if (key === identity || key === canonical || this.canonical(key) === canonical) out.push(record);
+    if (!this.recordsByName) {
+      const index = new Map<string, IdentityRecord[]>();
+      const add = (name: string, record: IdentityRecord) => {
+        const group = index.get(name);
+        if (group) group.push(record);
+        else index.set(name, [record]);
+      };
+      for (const [key, record] of this.identityRecords) {
+        add(key, record);
+        const resolved = this.canonical(key);
+        if (resolved && resolved !== key) add(resolved, record);
+      }
+      this.recordsByName = index;
     }
-    return out;
+    return this.recordsByName.get(this.canonical(identity) || identity) ?? [];
   }
 
   series(identity: string | null, metric: LedgerMetric, window: LedgerSeriesWindow): number[] {
@@ -969,17 +1209,27 @@ class Ledger implements ActivityLedger {
     const out = new Array<number>(bins).fill(0);
     if (bins === 0) return out;
     const startMs = endMs - bins * binMs;
-    const add = (minute: number, n: number) => {
+    // Series place each minute by its starting timestamp, exclusive of
+    // the right edge. A partial first minute belongs to the previous bin.
+    const first = Math.ceil(startMs / LEDGER_BUCKET_MS);
+    const end = Math.ceil(endMs / LEDGER_BUCKET_MS);
+    const add = (n: number, minute: number) => {
       const atMs = minute * LEDGER_BUCKET_MS;
-      if (atMs < startMs || atMs >= endMs) return;
       out[Math.min(bins - 1, Math.floor((atMs - startMs) / binMs))] += n;
     };
     if (metric === "messagesSent") {
-      for (const byMinute of this.sentFor(identity)) for (const [minute, n] of byMinute) add(minute, n);
-      return out;
-    }
-    for (const record of this.recordsFor(identity)) {
-      for (const [minute, counts] of record.buckets) add(minute, counts[metric]);
+      for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, add);
+    } else {
+      const count = (counts: LedgerCounts, minute: number) => add(counts[metric], minute);
+      const hourly = bins === 24 && binMs === 60 * LEDGER_BUCKET_MS;
+      for (const record of this.recordsFor(identity)) {
+        if (hourly && record.buckets.size >= 60 && (metric === "events" || metric === "turnsStarted")) {
+          const values = hourlyCounts(record, first)[metric];
+          for (let i = 0; i < bins; i++) out[i] += values[i];
+        } else {
+          visitMinutes(record.buckets, first, end, count, record);
+        }
+      }
     }
     return out;
   }
@@ -997,19 +1247,26 @@ class Ledger implements ActivityLedger {
     const sinceMs = window.sinceMs ?? Number.NEGATIVE_INFINITY;
     const untilMs = window.untilMs ?? Number.POSITIVE_INFINITY;
     const out = emptyCounts();
-    const inWindow = (minute: number) => {
-      const atMs = minute * LEDGER_BUCKET_MS;
-      return atMs >= minuteOf(sinceMs) * LEDGER_BUCKET_MS && atMs <= untilMs;
-    };
+    // Totals include the minute containing each endpoint.
+    const first = minuteOf(sinceMs);
+    const end = minuteOf(untilMs) + 1;
+    const add = (counts: LedgerCounts) => addCounts(out, counts);
     for (const record of this.recordsFor(identity)) {
-      for (const [minute, counts] of record.buckets) {
-        if (!inWindow(minute)) continue;
-        for (const metric of METRICS) if (metric !== "messagesSent") out[metric] += counts[metric];
+      if (record.buckets.size < 60 || end - first < 60) {
+        visitMinutes(record.buckets, first, end, add, record);
+        continue;
       }
+      // Reading today's total again a minute later is free for an idle agent.
+      const stop = Math.min(end, minuteOf(record.lastMs) + 1);
+      if (record.total?.first !== first || record.total.end !== stop) {
+        const counts = emptyCounts();
+        visitMinutes(record.buckets, first, stop, value => addCounts(counts, value), record);
+        record.total = { first, end: stop, counts };
+      }
+      add(record.total.counts);
     }
-    for (const byMinute of this.sentFor(identity)) {
-      for (const [minute, n] of byMinute) if (inWindow(minute)) out.messagesSent += n;
-    }
+    const sent = (n: number) => { out.messagesSent += n; };
+    for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, sent);
     return out;
   }
 
@@ -1021,10 +1278,9 @@ class Ledger implements ActivityLedger {
     for (const record of this.recordsFor(identity)) {
       const run = this.newestOpenRun(record);
       if (run && (!openRun || run.startMs! > openRun.startMs!)) openRun = run;
-      for (const tool of record.tools.values()) {
-        if (tool.endMs !== undefined || tool.startMs === undefined) continue;
-        if (!openTool || tool.startMs > openTool.startMs!) openTool = tool;
-      }
+      if (record.openTool === undefined) record.openTool = newestOpen(record.tools);
+      const tool = record.openTool;
+      if (tool && (!openTool || tool.startMs! > openTool.startMs!)) openTool = tool;
       if (record.openModelCalls.size > 0) callingModel = true;
       if (record.lastMs && (lastActivityMs === undefined || record.lastMs > lastActivityMs)) lastActivityMs = record.lastMs;
     }
@@ -1036,30 +1292,50 @@ class Ledger implements ActivityLedger {
   }
 
   runSpans(identity: string | null, window: LedgerWindow = {}): LedgerRunSpan[] {
-    return this.spansIn(identity, window, (record) => record.runs.values());
+    return this.spansIn(identity, window, this.runOrder, (record) => record.runs.values());
   }
 
   toolSpans(identity: string | null, window: LedgerWindow = {}): LedgerToolSpan[] {
-    return this.spansIn(identity, window, (record) => record.tools.values());
+    return this.spansIn(identity, window, this.toolOrder, (record) => record.tools.values());
   }
 
-  private spansIn<T extends { identity: string; startMs?: number; endMs?: number }>(
+  private spansIn<T extends TimedSpan>(
     identity: string | null,
     window: LedgerWindow,
+    order: SpanOrder<T>,
     spansOf: (record: IdentityRecord) => Iterable<T>,
   ): T[] {
     const sinceMs = window.sinceMs ?? Number.NEGATIVE_INFINITY;
     const untilMs = window.untilMs ?? Number.POSITIVE_INFINITY;
     const out: T[] = [];
+    if (identity === null) {
+      const names = new Map<string, string>();
+      for (const span of order.all(this.identityRecords.values(), spansOf)) {
+        const start = spanStart(span);
+        if (start > untilMs) break;
+        if (span.endMs !== undefined && span.endMs < sinceMs) continue;
+        const copy = { ...span };
+        if (this.resolver) {
+          let name = names.get(span.identity);
+          if (!name) {
+            name = this.canonical(span.identity) || span.identity;
+            names.set(span.identity, name);
+          }
+          copy.identity = name;
+        }
+        out.push(copy);
+      }
+      return out;
+    }
     for (const record of this.recordsFor(identity)) {
+      let name: string | undefined;
       for (const span of spansOf(record)) {
-        const start = span.startMs ?? span.endMs ?? 0;
-        const end = span.endMs ?? Number.POSITIVE_INFINITY;
-        if (end < sinceMs || start > untilMs) continue;
-        out.push({ ...span, identity: this.canonical(span.identity) || span.identity });
+        if ((span.endMs ?? Infinity) < sinceMs || spanStart(span) > untilMs) continue;
+        name ??= this.canonical(span.identity) || span.identity;
+        out.push({ ...span, identity: name });
       }
     }
-    return out.sort((a, b) => (a.startMs ?? a.endMs ?? 0) - (b.startMs ?? b.endMs ?? 0));
+    return out.sort((a, b) => spanStart(a) - spanStart(b));
   }
 
   traffic(window: LedgerWindow = {}): LedgerTraffic[] {
@@ -1101,6 +1377,8 @@ export interface ActivityLedgerView extends ActivityLedgerReader {
 }
 
 export interface UseActivityLedgerOptions {
+  /** A hidden view reads the empty ledger without a timer or live subscription. */
+  paused?: boolean;
   /** Re-read on this interval too, so series slide with time (ms). */
   tickMs?: number;
 }
@@ -1111,10 +1389,11 @@ export interface UseActivityLedgerOptions {
  * that clock. Without a provider it reads an empty ledger.
  */
 export function useActivityLedger(options: UseActivityLedgerOptions = {}): ActivityLedgerView {
-  const ledger = React.useContext(ActivityLedgerContext);
+  const source = React.useContext(ActivityLedgerContext);
+  const ledger = options.paused ? EMPTY_LEDGER : source;
   const version = React.useSyncExternalStore(ledger.subscribe, ledger.getVersion, ledger.getVersion);
   const [nowMs, setNowMs] = React.useState(() => Date.now());
-  const tickMs = options.tickMs;
+  const tickMs = options.paused ? undefined : options.tickMs;
   React.useEffect(() => {
     if (!tickMs || tickMs <= 0) return undefined;
     const timer = setInterval(() => setNowMs(Date.now()), tickMs);

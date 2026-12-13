@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 import {
@@ -6,14 +7,12 @@ import {
   Button,
   EmptyState,
   FilterBar,
-  IconButton,
+  GlanceStrip,
   KitGlyph,
-  NewItemsPill,
   PanelHeader,
   PanelShell,
   SelectField,
   StatusMark,
-  StatusPill,
   TechnicalDetails,
   TechnicalId,
   agentDisplayName,
@@ -33,10 +32,9 @@ import {
 } from "../../../packages/console-components/src/panel-kit";
 import { SeverityStrip, severityBins, type TimeRange } from "../../../packages/console-components/src/viz/charts/severity-strip";
 import {
-  buildActivityEntries,
-  entryMatches,
+  createActivityProjection,
+  createEntrySearch,
   entrySentence,
-  mergeFrameSources,
   type ActivityEntry,
 } from "./activity/activity-model";
 import {
@@ -53,16 +51,20 @@ import {
   type LogGroup,
   type LogLevel,
 } from "./activity/logs-model";
-import { useVirtualRows } from "./activity/use-virtual-rows";
-import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
+import { useMeasuredWidth } from "../lib/use-element-width";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
+import { VirtualRows, type VirtualRowsApi } from "../../../packages/console-components/src/panel-kit/virtual-rows";
+import { ActivityAgentPicker } from "./activity/agent-picker";
+import { historyFact, historyHint } from "./activity/history-coverage";
+import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 
 export { isLogFrameVisible, logIdentityLabel, sanitizeLogFrameData, summarizeLogFrame } from "./activity/logs-model";
 
 interface LogsPanelProps {
   /** The console's live activity buffer, newest first. */
   frames: ConsoleFrame[];
-  /** The agents' loaded history logs, in any order. */
-  historyFrames?: readonly ConsoleFrame[];
+  /** Only request streaming fragments while inspecting internal events. */
+  historyFrames?: readonly ConsoleFrame[] | ((includeDeltas: boolean) => readonly ConsoleFrame[]);
   /** Resolves identity keys to display names; keys show without their kind
    * prefix when absent. */
   agentDirectory?: AgentDirectory;
@@ -79,9 +81,18 @@ interface LogsPanelProps {
 
 type LevelFilter = "all" | LogLevel;
 
+// Internal boundaries belong to the following bar. Only the end of the
+// last bar is inclusive. Remember that end even while live time advances.
+type LogRange = TimeRange & { includeEnd: boolean };
+
+function inLogRange(ms: number, range: LogRange): boolean {
+  return ms >= range.start && (ms < range.end || (range.includeEnd && ms === range.end));
+}
+
 const LEVEL_TONE: Readonly<Record<LogLevel, Tone>> = { info: "neutral", warn: "warn", error: "crit" };
 const STRIP_BINS = 60;
 const ROW_HEIGHT = { comfortable: 30, compact: 24 } as const;
+const NARROW_ROW_HEIGHT = { comfortable: 44, compact: 36 } as const;
 
 type ListItem =
   | { kind: "row"; key: string; entry: ActivityEntry; group?: LogGroup }
@@ -127,52 +138,80 @@ function DetailFacts({ entry, directory }: { entry: ActivityEntry; directory: Ag
   );
 }
 
-export function LogsPanel({
+/** The source already has a column. Keep other speakers and recipients
+ * in the sentence, including an operator asking the source to act. */
+function logWords(entry: ActivityEntry, actor: string | null, sentence: string, nameOf: (id: string) => string) {
+  const subject = entry.segments[0];
+  if (!actor || !subject || typeof subject === "string" || subject.agent !== actor) return sentence;
+  const predicate = sentence.slice(nameOf(actor).length);
+  return predicate.startsWith(" ") && predicate.trim() ? predicate.trimStart() : sentence;
+}
+
+// Resolve the requested projection outside the expensive panel. When a
+// neighbouring chat streams, its hidden text fragments do not render Logs.
+export function LogsPanel({ historyFrames: source, ...props }: LogsPanelProps) {
+  const [internal, setInternal] = usePanelPreference<"on" | "off">("meta-console-logs-internal", "off", ["on", "off"]);
+  const historyFrames = typeof source === "function" ? source(internal === "on") : source;
+  return <LogEvents {...props} historyFrames={historyFrames} source={source} internal={internal} setInternal={setInternal} />;
+}
+
+const LogEvents = React.memo(function LogEvents({
   frames,
   historyFrames,
+  source,
+  internal,
+  setInternal,
   agentDirectory = EMPTY_AGENT_DIRECTORY,
   agents,
   loadHistory,
   loadedMobs,
   onOpenAgent,
-}: LogsPanelProps): React.JSX.Element {
+}: Omit<LogsPanelProps, "historyFrames"> & {
+  historyFrames?: readonly ConsoleFrame[];
+  source: LogsPanelProps["historyFrames"];
+  internal: "on" | "off";
+  setInternal: (value: "on" | "off") => void;
+}): React.JSX.Element {
   const navigation = useConsoleNavigation();
-  // The record of the day: the agents' history joins the live buffer.
-  const history = useHistoryBackfill(agents, loadHistory, loadedMobs);
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference<"on" | "off">("meta-console-logs-group", "off", ["on", "off"]);
-  const [internal, setInternal] = usePanelPreference<"on" | "off">("meta-console-logs-internal", "off", ["on", "off"]);
   const [query, setQuery] = React.useState("");
   const [level, setLevel] = React.useState<LevelFilter>("all");
   const [agent, setAgent] = React.useState("");
-  const [range, setRange] = React.useState<TimeRange | null>(null);
+  const [range, setRange] = React.useState<LogRange | null>(null);
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
   const [openGroups, setOpenGroups] = React.useState<Set<string>>(() => new Set());
   const [target, setTarget] = React.useState<string | null>(null);
-  // Paused keeps the frames shown when the operator paused, so rows stop
-  // moving while they read; following live shows every new frame.
-  const [paused, setPaused] = React.useState<{ frames: ConsoleFrame[]; history?: readonly ConsoleFrame[] } | null>(null);
+  // A paused list keeps its rows even when the live log corrects the
+  // same event. Keep the unfiltered snapshot for "Show internal events".
+  const [paused, setPaused] = React.useState<{
+    frames: ConsoleFrame[];
+    history?: readonly ConsoleFrame[];
+    entries: ActivityEntry[];
+    internal: "on" | "off";
+  } | null>(null);
+  const history = useHistoryBackfill(agents, paused ? undefined : loadHistory, loadedMobs, agent);
+  const apiRef = React.useRef<VirtualRowsApi>(null);
+  const scrolled = React.useRef(false);
+  const [reading, setReading] = React.useState<readonly ActivityEntry[] | null>(null);
   const streamRef = React.useRef<HTMLDivElement | null>(null);
+  const followRef = React.useRef<HTMLButtonElement | null>(null);
   const nameOf = React.useCallback((key: string) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
 
-  const liveFrames = paused?.frames ?? frames;
-  const liveHistory = paused ? paused.history : historyFrames;
-  const merged = React.useMemo(
-    () => mergeFrameSources(liveFrames, liveHistory).filter(isLogFrameVisible),
-    [liveFrames, liveHistory],
+  const project = React.useMemo(
+    () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
+    [agentDirectory, internal],
   );
-  const entries = React.useMemo(
-    () => buildActivityEntries(merged, { directory: agentDirectory, includeInternal: internal === "on" }),
-    [merged, agentDirectory, internal],
-  );
-  // While paused, the events that arrived since, for the "N new" pill.
-  const newWhilePaused = React.useMemo(() => {
-    if (!paused) return 0;
-    const newest = entries[0]?.atMs ?? 0;
-    const current = mergeFrameSources(frames, historyFrames).filter((frame) => isLogFrameVisible(frame) && (frame.timestampMs ?? 0) > newest);
-    return buildActivityEntries(current, { directory: agentDirectory, includeInternal: internal === "on" }).length;
-  }, [paused, entries, frames, historyFrames, agentDirectory, internal]);
+  const live = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  const frozen = React.useMemo(() => {
+    if (!paused) return null;
+    if (paused.internal === internal) return paused.entries;
+    return createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible)(
+      paused.frames, paused.history,
+    );
+  }, [paused, internal, agentDirectory]);
+  const entries = frozen ?? live;
 
   const loaded = React.useMemo(() => {
     if (!entries.length) return null;
@@ -181,24 +220,37 @@ export function LogsPanel({
     return { start: oldest, end: Math.max(newest, oldest + 60_000) };
   }, [entries, paused]);
 
-  const agentOptions = React.useMemo(() => {
+  const activityCounts = React.useMemo(() => {
     const seen = new Map<string, number>();
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
       if (key && key !== "_system") seen.set(key, (seen.get(key) ?? 0) + 1);
+      const actor = entry.actor;
+      if (actor && actor !== key && actor !== "_system") seen.set(actor, (seen.get(actor) ?? 0) + 1);
     }
-    return [...seen.entries()].sort(([a], [b]) => nameOf(a).localeCompare(nameOf(b)));
-  }, [entries, nameOf]);
+    return seen;
+  }, [entries]);
+  const searchAgents = Math.max(activityCounts.size, agents?.length ?? 0) > BACKFILL_AGENTS;
+  const activityKeys = React.useMemo(() => {
+    const keys = Array.from(activityCounts.keys());
+    // A selected agent can age out of the live window. Keep its zero
+    // count rather than letting a native select fall back to "All agents".
+    if (agent && !activityCounts.has(agent)) keys.push(agent);
+    // The large picker merges in the roster and sorts once, on opening.
+    if (!searchAgents) keys.sort((a, b) => compareDisplayNames(nameOf(a), nameOf(b)));
+    return keys;
+  }, [activityCounts, agent, nameOf, searchAgents]);
 
   // Filters before the level: the level chips count within them, and the
   // strip draws them.
-  const scoped = React.useMemo(() => entries.filter((entry) => {
+  const needle = query.trim().toLowerCase();
+  const search = React.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
+  const scoped = React.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
     if (agent && entry.frame.identity !== agent && entry.actor !== agent) return false;
-    if (query && !entryMatches(entry, query, nameOf) && !summarizeLogFrame(entry.frame).toLowerCase().includes(query.trim().toLowerCase())) return false;
-    return true;
-  }), [entries, agent, query, nameOf]);
+    return !needle || search(entry, needle);
+  }), [entries, agent, needle, search]);
   const inRange = React.useMemo(
-    () => (range ? scoped.filter((entry) => entry.atMs >= range.start && entry.atMs <= range.end) : scoped),
+    () => (range ? scoped.filter((entry) => inLogRange(entry.atMs, range)) : scoped),
     [scoped, range],
   );
   const counts = React.useMemo(() => levelCounts(inRange), [inRange]);
@@ -206,11 +258,36 @@ export function LogsPanel({
     () => (level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level)),
     [inRange, level],
   );
-  const totals = React.useMemo(() => levelCounts(entries), [entries]);
+  // Arrival order can differ from event time. Corrections and duplicate
+  // live/history copies share a logical key. A live reader away from the
+  // top only needs to know about arrivals that match the current filters.
+  const baseline = frozen ?? reading;
+  const known = React.useMemo(() => baseline && new Set(baseline.map(entry => entry.key)), [baseline]);
+  const current = frozen ? live : rows;
+  const arrivals = React.useMemo(() => {
+    if (!known || current === baseline) return 0;
+    let count = 0;
+    for (const entry of current) if (!known.has(entry.key)) count++;
+    return count;
+  }, [known, baseline, current]);
+  const newWhilePaused = paused ? arrivals : 0;
+  const resume = () => {
+    if (streamRef.current) streamRef.current.scrollTop = 0;
+    scrolled.current = false;
+    setReading(null);
+    setPaused(null);
+    followRef.current?.focus({ preventScroll: true });
+  };
+  const totals = React.useMemo(() => level === "all" ? counts : levelCounts(rows), [counts, rows, level]);
   const bins = React.useMemo(() => (loaded
     ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level)
       .map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded.start, loaded.end, STRIP_BINS)
     : []), [scoped, loaded, level]);
+  const stripCounts = React.useMemo(() => bins.reduce((counts, bin) => ({
+    events: counts.events + bin.info + bin.warn + bin.crit,
+    warn: counts.warn + bin.warn,
+    error: counts.error + bin.crit,
+  }), { events: 0, warn: 0, error: 0 }), [bins]);
 
   const items = React.useMemo<ListItem[]>(() => {
     if (grouped !== "on") return rows.map((entry) => ({ kind: "row" as const, key: entry.rowKey, entry }));
@@ -228,16 +305,17 @@ export function LogsPanel({
     return list;
   }, [rows, grouped, openGroups]);
 
-  const rowHeight = ROW_HEIGHT[density];
-  const virtual = useVirtualRows({
-    count: items.length,
-    keyAt: (index) => items[index].key,
-    estimate: (index) => {
-      const item = items[index];
-      return item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight;
-    },
-    scrollRef: streamRef,
-  });
+  const [measureBody, width] = useMeasuredWidth<HTMLDivElement>();
+  const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
+  const estimate = React.useCallback((item: ListItem) =>
+    item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
+
+  React.useLayoutEffect(() => {
+    if (!scrolled.current || !streamRef.current) return;
+    streamRef.current.scrollTop = 0;
+    scrolled.current = false;
+    setReading(null);
+  }, [needle, agent, level, range, grouped, internal]);
 
   React.useEffect(() => {
     if (!target) return undefined;
@@ -245,6 +323,18 @@ export function LogsPanel({
     return () => clearTimeout(timer);
   }, [target]);
 
+  // A group or detail at the bottom can be taller than the viewport.
+  // Align its header before expanding so it keeps focus as rows mount.
+  const makeRoom = (item: ListItem, button: HTMLButtonElement) => {
+    const stream = streamRef.current;
+    if (!stream || !apiRef.current) return;
+    const viewport = stream.getBoundingClientRect();
+    const row = button.getBoundingClientRect();
+    const needed = item.kind === "group" ? Math.min(3, item.group.entries.length) * rowHeight : 180;
+    if (row.top >= viewport.top && row.bottom + needed <= viewport.bottom) return;
+    const index = items.indexOf(item);
+    if (index >= 0) apiRef.current.scrollToIndex(index);
+  };
   const toggle = (key: string) =>
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -267,13 +357,13 @@ export function LogsPanel({
   const showBin = (index: number) => {
     const bin = bins[index];
     if (!bin) return;
-    const position = items.findIndex((item) => {
-      const entry = item.kind === "row" ? item.entry : item.group.entries[0];
-      return entry.atMs >= bin.start && entry.atMs < bin.end + 1;
-    });
+    const times = { ...bin, includeEnd: index === bins.length - 1 };
+    const position = items.findIndex((item) => item.kind === "row"
+      ? inLogRange(item.entry.atMs, times)
+      : !openGroups.has(item.group.key) && item.group.entries.some(entry => inLogRange(entry.atMs, times)));
     if (position < 0) return;
     setTarget(items[position].key);
-    virtual.scrollToIndex(position, "center");
+    apiRef.current?.scrollToIndex(position, "center");
   };
   const clearFilters = () => {
     setQuery("");
@@ -317,7 +407,7 @@ export function LogsPanel({
       interaction_id: entry.interactionId ?? null,
       frame_id: entry.frame.id,
     })),
-    onRefresh: loadHistory ? history.refresh : undefined,
+    onRefresh: loadHistory && !paused ? history.refresh : undefined,
     testIdPrefix: "logs",
   });
 
@@ -333,7 +423,6 @@ export function LogsPanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
         className={[
           "logline",
           `logline--${rowLevel}`,
@@ -346,7 +435,10 @@ export function LogsPanel({
         <button
           type="button"
           className="logline__row"
-          onClick={() => toggle(item.key)}
+          onClick={event => {
+            if (!isOpen) makeRoom(item, event.currentTarget);
+            toggle(item.key);
+          }}
           aria-expanded={isOpen}
           data-testid={`log-line:${lineId}:toggle`}
         >
@@ -358,11 +450,11 @@ export function LogsPanel({
           </span>
           <span className="cc-agent logline__src" title={identity || undefined}>
             {identity && identity !== "_system" ? <AgentAvatar name={nameOf(identity)} size={18} /> : null}
-            <span className="cc-agent__name">{identity && identity !== "_system" ? nameOf(identity) : "System"}</span>
+            <span className="cc-agent__name"><NumberedName>{identity && identity !== "_system" ? nameOf(identity) : "System"}</NumberedName></span>
           </span>
           <span className="logline__fam" title={frame.event}>{entry.familyWord}</span>
           <span className="logline__msg" title={entry.snippet ? `${sentence}: ${entry.snippet}` : sentence}>
-            <span className="logline__sentence">{sentence}</span>
+            <span className="logline__sentence">{logWords(entry, identity, sentence, nameOf)}</span>
             {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
             {hasStructuredOutput(frame) ? <span className="logline__badge" title="Carries structured output">structured</span> : null}
           </span>
@@ -412,11 +504,13 @@ export function LogsPanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
         className={["logs__group", `logs__group--${group.level}`, open ? "is-open" : "", target === item.key ? "is-target" : ""].filter(Boolean).join(" ")}
         data-testid={`logs-group:${group.interactionId ?? group.key}`}
       >
-        <button type="button" className="logs__group-row" aria-expanded={open} onClick={() => toggleGroup(group.key)}>
+        <button type="button" className="logs__group-row" aria-expanded={open} onClick={event => {
+          if (!open) makeRoom(item, event.currentTarget);
+          toggleGroup(group.key);
+        }}>
           <span className="logline__chevron" aria-hidden="true" />
           <span className="logline__t">{formatLogTime(group.endMs)}</span>
           <span className={`logline__lvl logline__lvl--${group.level}`}>
@@ -425,10 +519,10 @@ export function LogsPanel({
           </span>
           <span className="cc-agent logline__src">
             {actor ? <AgentAvatar name={nameOf(actor)} size={18} /> : null}
-            <span className="cc-agent__name">{actor ? nameOf(actor) : "System"}</span>
+            <span className="cc-agent__name"><NumberedName>{actor ? nameOf(actor) : "System"}</NumberedName></span>
           </span>
           <span className="logs__group-words">
-            {entrySentence(lead, nameOf)}
+            {logWords(lead, actor, entrySentence(lead, nameOf), nameOf)}
           </span>
           <span className="logs__group-meta">
             {plural(group.entries.length, "event")}
@@ -439,13 +533,15 @@ export function LogsPanel({
     );
   };
 
+  const timeLabel = range && formatTimeRange(range);
   const summaryFacts = [
     { key: "events", text: filtered ? `${rows.length.toLocaleString()} of ${plural(entries.length, "event")}` : plural(entries.length, "event") },
+    historyFact(history.coverage, agent, nameOf),
     totals.warn ? { key: "warn", text: plural(totals.warn, "warning"), tone: "warn" as const } : null,
     totals.error ? { key: "error", text: plural(totals.error, "error"), tone: "crit" as const } : null,
     {
       key: "follow",
-      text: follow ? "Live" : newWhilePaused ? `Paused, ${plural(newWhilePaused, "new event")}` : "Paused",
+      text: follow ? "Live" : "Paused",
       tone: follow ? ("live" as const) : undefined,
       announce: false,
     },
@@ -459,38 +555,91 @@ export function LogsPanel({
         summaryTestId="logs-summary"
         refreshing={history.loading}
         actions={(
-          <Button
-            size="sm"
-            className="logs__follow"
-            aria-pressed={follow}
-            onClick={() => setPaused((current) => (current ? null : { frames, history: historyFrames }))}
-            data-testid="logs-follow"
-          >
-            <StatusMark tone={follow ? "live" : "neutral"} />
-            Follow live
-          </Button>
+          <>
+            {timeLabel ? (
+              <Button
+                size="sm"
+                className="logs__range"
+                data-testid="logs-range"
+                title={`Clear the time range ${timeLabel}`}
+                aria-label={`Clear the time range ${timeLabel}`}
+                onClick={() => setRange(null)}
+              >
+                <span>{timeLabel}</span>
+                <KitGlyph name="close" />
+              </Button>
+            ) : null}
+            {follow && reading && arrivals > 0 ? (
+              <Button
+                size="sm"
+                className="logs__jump"
+                aria-label={`Jump to latest, ${plural(arrivals, "new event")}`}
+                title="Jump to the latest matching event"
+                onClick={resume}
+                data-testid="logs-new"
+              >
+                <KitGlyph name="arrow-right" />
+                {arrivals.toLocaleString()} new
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              className="logs__follow"
+              ref={followRef}
+              title={follow ? "Pause here while new events arrive" : "Resume following new events"}
+              aria-label={follow ? "Pause live updates" : newWhilePaused ? `Resume live updates, ${plural(newWhilePaused, "new event")}` : "Resume live updates"}
+              onClick={() => {
+                if (paused) resume();
+                else setPaused({ frames, history: typeof source === "function" ? source(true) : source, entries, internal });
+              }}
+              data-testid="logs-follow"
+            >
+              <StatusMark tone={follow ? "live" : "neutral"} />
+              {follow ? "Pause" : "Resume"}
+              {!follow && newWhilePaused ? <span className="cc-count">{newWhilePaused.toLocaleString()} new</span> : null}
+            </Button>
+          </>
         )}
         menu={{ label: "More actions for Logs", items: menuItems, triggerTestId: "logs-menu" }}
       />
       {loaded ? (
-        <div className="logs__strip">
+        <GlanceStrip className="logs__strip" ariaLabel="Activity by time" disclosureLabel="chart">
           <SeverityStrip
             bins={bins}
             start={loaded.start}
             end={loaded.end}
             now={follow ? loaded.end : undefined}
             range={range}
-            onRange={setRange}
+            onRange={next => setRange(next && { ...next, includeEnd: next.end === loaded.end })}
             onBinActivate={(index) => showBin(index)}
-            label={`${plural(scoped.length, "event")} over ${formatTimeRange(loaded)}, ${plural(levelCounts(scoped).warn, "warning")}, ${plural(levelCounts(scoped).error, "error")}. Drag to pick a time range.`}
+            label={`${plural(stripCounts.events, "event")} over ${formatTimeRange(loaded)}, ${plural(stripCounts.warn, "warning")}, ${plural(stripCounts.error, "error")}. Drag to pick a time range.`}
             testIdPrefix="logs"
           />
-        </div>
+        </GlanceStrip>
       ) : null}
       <FilterBar
         className="logs__toolbar"
         ariaLabel="Filter logs"
         search={{ label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" }}
+        afterSearch={searchAgents ? (
+          <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
+            nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)}
+            coverage={history.coverage} />
+        ) : (
+          <SelectField
+            label="Agent"
+            showLabel={false}
+            variant="chip"
+            className={agent ? "logs__agent is-pressed" : "logs__agent"}
+            value={agent}
+            onChange={(value) => setAgent(value)}
+            testId="logs-agent-filter"
+            options={[
+              { value: "", label: "All agents" },
+              ...activityKeys.map(key => ({ value: key, label: `${nameOf(key)} (${activityCounts.get(key) ?? 0})` })),
+            ]}
+          />
+        )}
         chips={[
           { label: "All", count: inRange.length, pressed: level === "all", onToggle: () => setLevel("all"), testId: "logs-level:all" },
           { label: "Info", count: counts.info, pressed: level === "info", onToggle: (on) => setLevel(on ? "info" : "all"), testId: "logs-level:info" },
@@ -499,49 +648,34 @@ export function LogsPanel({
         ]}
         modified={filtered}
         onClear={clearFilters}
-        clearLabel="Clear filters"
-      >
-        {range ? (
-          <span className="logs__range" data-testid="logs-range">
-            <StatusPill tone="live" variant="outline">{formatTimeRange(range)}</StatusPill>
-            <IconButton size="sm" glyph="close" label="Clear the time range" onClick={() => setRange(null)} />
-          </span>
-        ) : null}
-        <SelectField
-          label="Agent"
-          showLabel={false}
-          variant="chip"
-          className="logs__agent"
-          value={agent}
-          onChange={(value) => setAgent(value)}
-          testId="logs-agent-filter"
-          options={[
-            { value: "", label: "All agents" },
-            ...agentOptions.map(([key, count]) => ({ value: key, label: `${nameOf(key)} (${count})` })),
-          ]}
-        />
-      </FilterBar>
-      <div className="logs__body">
-        <div className="logs__stream" ref={streamRef} role="list" aria-label="Events, newest first">
-          {follow ? null : (
-            <NewItemsPill count={newWhilePaused} onClick={() => setPaused(null)} testId="logs-new" />
-          )}
+      />
+      <div className="logs__body" ref={measureBody}>
+        <div className="logs__stream" ref={streamRef} onScroll={event => {
+          const away = event.currentTarget.scrollTop > 0;
+          if (away === scrolled.current) return;
+          scrolled.current = away;
+          setReading(away ? rows : null);
+        }}>
           {items.length > 0 ? (
-            <>
-              <div className="logs__pad" style={{ height: virtual.padTop }} aria-hidden="true" />
-              {items.slice(virtual.start, virtual.end).map((item) => (
-                <div role="listitem" key={item.key} className="logs__item">
-                  {item.kind === "row" ? renderRow(item) : renderGroup(item)}
+            <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef} preserveAnchor>
+              {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+                <div className="logs__list" role="list" aria-label="Events, newest first" style={{ minHeight }}>
+                  <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />
+                  {items.slice(start, end).map((item, index) => (
+                    <div role="listitem" key={item.key} ref={measureRef(item.key)} className="logs__item" aria-posinset={start + index + 1} aria-setsize={items.length}>
+                      {item.kind === "row" ? renderRow(item) : renderGroup(item)}
+                    </div>
+                  ))}
+                  <div className="logs__pad" style={{ height: padBottom }} aria-hidden="true" />
                 </div>
-              ))}
-              <div className="logs__pad" style={{ height: virtual.padBottom }} aria-hidden="true" />
-            </>
+              )}
+            </VirtualRows>
           ) : filtered ? (
             <EmptyState
               kind="filtered"
               illustration="search"
               title="No matching events"
-              body="Nothing in the log matches these filters."
+              body={historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters."}
               action={<Button size="sm" onClick={clearFilters}>Clear filters</Button>}
             />
           ) : (
@@ -555,4 +689,4 @@ export function LogsPanel({
       </div>
     </PanelShell>
   );
-}
+});

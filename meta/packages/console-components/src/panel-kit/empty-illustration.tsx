@@ -5,6 +5,7 @@ import { cx } from "./cx";
 export type IllustrationName =
   | "agents"
   | "connections"
+  | "conversation"
   | "work"
   | "memory"
   | "approvals-clear"
@@ -25,6 +26,16 @@ const ART: Record<IllustrationName, JSX.Element> = {
       <circle className="cc-illus__line cc-illus__plate" cx="32" cy="40" r="7" />
       <circle className="cc-illus__ink" cx="60" cy="40" r="8" />
       <circle className="cc-illus__line cc-illus__plate" cx="88" cy="40" r="7" />
+    </>
+  ),
+  conversation: (
+    <>
+      <path className="cc-illus__line cc-illus__plate" d="M24 12h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H36l-8 8v-8h-4a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4Z" />
+      <path className="cc-illus__line" d="M32 21h24m-24 6h12" />
+      <path className="cc-illus__line cc-illus__plate" d="M56 32h40a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4h-4v8l-8-8H56a4 4 0 0 1-4-4V36a4 4 0 0 1 4-4Z" />
+      <circle className="cc-illus__ink" cx="68" cy="44" r="2" />
+      <circle className="cc-illus__ink" cx="76" cy="44" r="2" />
+      <circle className="cc-illus__accent" cx="84" cy="44" r="2" />
     </>
   ),
   connections: (

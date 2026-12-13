@@ -6,6 +6,7 @@ import {
   frameUnderRowKey,
   hostListAgentWords,
   hostListNameAmbiguous,
+  hostListNameCheck,
   listedMobsOf,
   memberDoor,
   memberMobId,
@@ -357,6 +358,24 @@ describe("a bare name in one of the host's lists, which carry no mob", () => {
   // Every hosted mob loaded: the launch mob and `support`, each with a `reviewer`.
   const LOADED = mobDoorTable(MOBS.filter((mob) => mob.state === "running"), "ops", true);
   const ROWS = ["reviewer", "planner", "research/scout", "support/reviewer", "support/triage", "lab/tester"];
+
+  it("reads each roster once for all the names in a large host list", () => {
+    let reads = 0;
+    function* rows() {
+      for (let i = 0; i < 520; i++) {
+        reads++;
+        yield i < 100 ? "operator-" + i : "support/operator-" + i;
+      }
+    }
+    const check = hostListNameCheck(LOADED, rows());
+    for (let i = 0; i < 1560; i++) expect(check("operator-" + i % 520)).toBe(i % 520 >= 100);
+    expect(reads).toBe(520);
+    const sleeping = hostListNameCheck(TABLE, rows());
+    expect(sleeping("operator-7")).toBe(true);
+    expect(sleeping("")).toBe(false);
+    expect(hostListNameCheck(NO_MOB_DOORS, rows())("operator-519")).toBe(false);
+    expect(reads).toBe(520);
+  });
 
   it("is ambiguous when a listed member behind a door of its own is known to its door by that name", () => {
     expect(hostListNameAmbiguous("reviewer", LOADED, ROWS)).toBe(true);

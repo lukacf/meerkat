@@ -1,17 +1,23 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithRef,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
 
-import { Button } from "./button";
+import { CopyButton } from "../copy-button";
+import { Button, IconButton } from "./button";
+import { Popover } from "./popover";
+import { useOverflowStrip } from "./overflow-strip";
+import { StripSteps } from "./strip-steps";
 import { Count } from "./chip";
 import { cx } from "./cx";
 import { OverflowMenu, type MenuEntry } from "./menu";
@@ -30,6 +36,13 @@ export interface PanelOptions {
    * Technical details disclosure. */
   showTechnicalIds: boolean;
 }
+
+// Only the nearest panel's menu can take over a dismissed refresh error.
+// Keep the id here, not the gateway message or the panel's data.
+const NoticeContext = createContext<{
+  minimized: string | null;
+  setMinimized: (id: string | null) => void;
+} | null>(null);
 
 const PanelOptionsContext = createContext<PanelOptions>({ density: "comfortable", showTechnicalIds: false });
 
@@ -60,6 +73,8 @@ export function PanelShell({
   showTechnicalIds?: boolean;
   children?: ReactNode;
 }) {
+  const [minimized, setMinimized] = useState<string | null>(null);
+  const notices = useMemo(() => ({ minimized, setMinimized }), [minimized]);
   const section = (
     <section
       className={cx("cc-panel", className)}
@@ -67,7 +82,7 @@ export function PanelShell({
       aria-label={ariaLabel}
       data-density={density === "compact" ? "compact" : undefined}
     >
-      {children}
+      <NoticeContext.Provider value={notices}>{children}</NoticeContext.Provider>
     </section>
   );
   if (density === undefined && showTechnicalIds === undefined) return section;
@@ -105,11 +120,13 @@ export function PanelTabPanel({
  * the tab that controls it).
  */
 export function PanelBody({
+  scrollRef,
   className,
   testId,
   tabPanel,
   children,
 }: {
+  scrollRef?: Ref<HTMLDivElement>;
   className?: string;
   testId?: string;
   /** The PanelTabs `idBase` and the active tab. */
@@ -119,6 +136,7 @@ export function PanelBody({
   const ids = tabPanel ? panelTabIds(tabPanel.idBase, tabPanel.tab) : null;
   return (
     <div
+      ref={scrollRef}
       className={cx("cc-panel__body", className)}
       data-testid={testId}
       role={ids ? "tabpanel" : undefined}
@@ -307,6 +325,7 @@ export function PanelHeader({
   actions,
   scope,
   summary,
+  summaryScope,
   summaryTestId,
   freshness,
   refreshing,
@@ -325,6 +344,8 @@ export function PanelHeader({
   /** The scope chip next to the title (a SelectField variant="chip"). */
   scope?: ReactNode;
   summary?: ReadonlyArray<SummaryFact | null | false | undefined>;
+  /** Reset queued announcements when the figures belong to a new scope. */
+  summaryScope?: string;
   summaryTestId?: string;
   freshness?: PanelFreshness;
   refreshing?: boolean;
@@ -338,6 +359,7 @@ export function PanelHeader({
   className?: string;
   testId?: string;
 }) {
+  const notice = useContext(NoticeContext);
   const Heading = headingLevel === 3 ? "h3" : "h2";
   const facts = (summary ?? []).filter((fact): fact is SummaryFact => Boolean(fact));
   const hasSummary = facts.length > 0 || Boolean(freshness && (freshness.updating || freshness.at !== undefined));
@@ -366,7 +388,7 @@ export function PanelHeader({
           heading
         )}
         {subtitle ? <div className="cc-panel-head__sub">{subtitle}</div> : null}
-        {hasSummary ? <PanelSummary facts={facts} freshness={freshness} testId={summaryTestId} /> : null}
+        {hasSummary ? <PanelSummary key={summaryScope} facts={facts} freshness={freshness} testId={summaryTestId} /> : null}
       </div>
       {hasRight ? (
         <div className="cc-panel-head__actions">
@@ -384,8 +406,13 @@ export function PanelHeader({
           {tools ? <span className="cc-panel-head__tools cc-reveal">{tools}</span> : null}
           {menu ? (
             <OverflowMenu
-              label={menu.label}
-              items={menu.items}
+              label={notice?.minimized ? `${menu.label}, refresh failed` : menu.label}
+              badge={Boolean(notice?.minimized)}
+              items={notice?.minimized ? [
+                { kind: "item", id: "refresh-error", glyph: "alert", label: "Show refresh error", onSelect: () => notice.setMinimized(null) },
+                { kind: "separator" },
+                ...menu.items,
+              ] : menu.items}
               quiet
               testId={menu.testId}
               triggerTestId={menu.triggerTestId}
@@ -399,8 +426,28 @@ export function PanelHeader({
   );
 }
 
-/** The edge fade of a scrolling tab strip, in px. */
-const TAB_FADE = 24;
+/** Shared overflow, roving focus and keyboard navigation for panel and
+ * workspace tabs. A data-tab-item wraps a tab with its close action. */
+export function useTabStrip(active: string | undefined, count: number, activateOnFocus = false) {
+  const strip = useOverflowStrip<HTMLDivElement>(count, active, '[role="tab"][aria-selected="true"]');
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const buttons = Array.from(strip.ref.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []);
+    const current = buttons.findIndex((button) => button === event.target);
+    if (current < 0 || !buttons.length) return;
+    event.preventDefault();
+    const next =
+      event.key === "Home" ? 0
+        : event.key === "End" ? buttons.length - 1
+          : event.key === "ArrowRight" ? (current + 1) % buttons.length
+            : (current - 1 + buttons.length) % buttons.length;
+    buttons[next]?.focus({ preventScroll: true });
+    if (activateOnFocus) buttons[next]?.click();
+  };
+  return { ...strip, onKeyDown };
+}
 
 export interface PanelTab<Id extends string = string> {
   id: Id;
@@ -445,101 +492,45 @@ export function PanelTabs<Id extends string>({
   tabClassName?: string;
   testId?: string;
 }) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const [fade, setFade] = useState({ start: false, end: false });
-  const updateFade = useCallback(() => {
-    const list = listRef.current;
-    if (!list) return;
-    const max = list.scrollWidth - list.clientWidth;
-    const next = { start: max > 1 && list.scrollLeft > 1, end: max > 1 && list.scrollLeft < max - 1 };
-    setFade((previous) => (previous.start === next.start && previous.end === next.end ? previous : next));
-  }, []);
-  // Scrolls the strip (never the page) so the active tab is wholly in view,
-  // clear of the edge fade.
-  const revealActive = useCallback(() => {
-    const list = listRef.current;
-    if (!list) return;
-    const tab = list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
-    if (tab && list.scrollWidth > list.clientWidth + 1) {
-      const box = list.getBoundingClientRect();
-      const rect = tab.getBoundingClientRect();
-      const left = rect.left - box.left + list.scrollLeft;
-      const right = left + rect.width;
-      const view = list.clientWidth;
-      if (left - TAB_FADE < list.scrollLeft) list.scrollLeft = Math.max(0, left - TAB_FADE);
-      else if (right + TAB_FADE > list.scrollLeft + view) list.scrollLeft = Math.min(list.scrollWidth - view, right + TAB_FADE - view);
-    }
-    updateFade();
-  }, [updateFade]);
-  useLayoutEffect(() => {
-    revealActive();
-  }, [active, tabs.length, revealActive]);
-  useEffect(() => {
-    const list = listRef.current;
-    if (!list) return undefined;
-    const view = list.ownerDocument.defaultView;
-    list.addEventListener("scroll", updateFade, { passive: true });
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => revealActive()) : null;
-    if (observer) observer.observe(list);
-    else view?.addEventListener("resize", revealActive);
-    return () => {
-      list.removeEventListener("scroll", updateFade);
-      observer?.disconnect();
-      view?.removeEventListener("resize", revealActive);
-    };
-  }, [revealActive, updateFade]);
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const keys = ["ArrowRight", "ArrowLeft", "Home", "End"];
-    if (!keys.includes(event.key)) return;
-    const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? []);
-    const current = buttons.findIndex((button) => button === event.target);
-    if (current < 0 || !buttons.length) return;
-    event.preventDefault();
-    const next =
-      event.key === "Home" ? 0
-        : event.key === "End" ? buttons.length - 1
-          : event.key === "ArrowRight" ? (current + 1) % buttons.length
-            : (current - 1 + buttons.length) % buttons.length;
-    buttons[next]?.focus();
-  };
+  const strip = useTabStrip(active, tabs.length);
   return (
-    <div
-      ref={listRef}
-      role="tablist"
-      aria-label={ariaLabel}
-      className={cx("cc-tabs", className)}
-      onKeyDown={onKeyDown}
-      data-testid={testId}
-      data-fade-start={fade.start ? "" : undefined}
-      data-fade-end={fade.end ? "" : undefined}
-    >
-      {tabs.map((tab) => {
-        const selected = tab.id === active;
-        const ids = idBase ? panelTabIds(idBase, tab.id) : null;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={ids?.tabId}
-            aria-controls={ids?.panelId}
-            aria-selected={selected}
-            aria-label={tab.ariaLabel}
-            tabIndex={selected ? 0 : -1}
-            className={cx("cc-tab", selected && "is-active", tabClassName, tab.className)}
-            data-testid={tab.testId}
-            onClick={() => onSelect(tab.id)}
-          >
-            {tab.label}
-            {tab.count !== null && tab.count !== undefined && tab.count !== "" ? (
-              <>
-                {" "}
-                <Count value={tab.count} />
-              </>
-            ) : null}
-          </button>
-        );
-      })}
+    <div className="cc-strip cc-strip--tabs">
+      <div
+        {...strip}
+        role="tablist"
+        aria-label={ariaLabel}
+        className={cx("cc-tabs", className)}
+        data-testid={testId}
+      >
+        {tabs.map((tab) => {
+          const selected = tab.id === active;
+          const ids = idBase ? panelTabIds(idBase, tab.id) : null;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              id={ids?.tabId}
+              aria-controls={ids?.panelId}
+              aria-selected={selected}
+              aria-label={tab.ariaLabel}
+              tabIndex={selected ? 0 : -1}
+              className={cx("cc-tab", selected && "is-active", tabClassName, tab.className)}
+              data-testid={tab.testId}
+              onClick={() => onSelect(tab.id)}
+            >
+              {tab.label}
+              {tab.count !== null && tab.count !== undefined && tab.count !== "" ? (
+                <>
+                  {" "}
+                  <Count value={tab.count} />
+                </>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <StripSteps strip={strip} kind="tabs" />
     </div>
   );
 }
@@ -550,16 +541,7 @@ export function PanelTabs<Id extends string>({
  * crit mark, the error in a role="alert" span (the panel's one alert), how
  * old the shown data is, and Retry.
  */
-export function StatusToast({
-  error,
-  errorTestId,
-  updatedAt,
-  updatedTitle,
-  onRetry,
-  retryLabel = "Retry",
-  className,
-  testId,
-}: {
+type StatusToastProps = {
   error?: string | null;
   errorTestId?: string;
   /** When the data still shown was read: "Showing data from 3m ago." */
@@ -569,29 +551,97 @@ export function StatusToast({
   retryLabel?: string;
   className?: string;
   testId?: string;
-}) {
-  if (!error) return null;
+};
+
+export function StatusToast({ error, ...props }: StatusToastProps) {
+  // A new failure gets its own announcement and a fresh disclosure.
+  return error ? <RefreshError key={error} error={error} {...props} /> : null;
+}
+
+function RefreshError({
+  error, errorTestId, updatedAt, updatedTitle, onRetry, retryLabel = "Retry", className, testId,
+}: StatusToastProps & { error: string }) {
+  const panel = useContext(NoticeContext);
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const minimized = panel?.minimized === id;
+  const setMinimized = panel?.setMinimized;
+  const wasMinimized = useRef(false);
+
+  useLayoutEffect(() => {
+    if (wasMinimized.current && !minimized) trigger.current?.focus({ preventScroll: true });
+    wasMinimized.current = minimized;
+    if (minimized) return () => setMinimized?.(null);
+  }, [minimized, setMinimized]);
+
+  if (minimized) return null;
+  const age = updatedAt != null ? (
+    <span className="cc-status-toast__stale">
+      {" Showing data from "}
+      <RelativeTime value={updatedAt} title={updatedTitle} />.
+    </span>
+  ) : null;
   return (
     <div className={cx("cc-status-toast-anchor", className)} data-testid={testId}>
       <div className="cc-status-toast">
         <StatusMark tone="crit" className="cc-status-toast__mark" />
-        <span className="cc-status-toast__text">
-          <span className="cc-status-row__error cc-status-toast__error" role="alert" title={error} data-testid={errorTestId}>
-            {error}
-          </span>
-          {updatedAt !== null && updatedAt !== undefined ? (
-            <span className="cc-status-toast__stale">
-              {" Showing data from "}
-              <RelativeTime value={updatedAt} title={updatedTitle} />.
+        <div className="cc-status-toast__summary">
+          <span className="cc-status-toast__text">
+            <span className="cc-status-row__error cc-status-toast__error" role="alert" title={error} data-testid={errorTestId}>
+              {error}
             </span>
-          ) : null}
-        </span>
+            {age}
+          </span>
+          <IconButton
+            ref={trigger}
+            size="sm"
+            glyph="expand"
+            label="Show refresh error details"
+            className="cc-status-toast__expand"
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            aria-controls={open ? id : undefined}
+            onClick={() => setOpen(current => !current)}
+          />
+        </div>
         {onRetry ? (
           <Button size="sm" onClick={onRetry} className="cc-status-toast__retry">
             {retryLabel}
           </Button>
         ) : null}
+        {panel ? (
+          <IconButton
+            className="cc-status-toast__dismiss"
+            size="sm"
+            label="Move error to panel menu"
+            glyph="close"
+            onClick={() => {
+              const menu = trigger.current?.closest(".cc-panel")?.querySelector<HTMLButtonElement>(".cc-panel-head__menu");
+              if (!menu) return;
+              menu.focus({ preventScroll: true });
+              setOpen(false);
+              panel.setMinimized(id);
+            }}
+          />
+        ) : null}
       </div>
+      <Popover
+        id={id} open={open} anchorRef={trigger} role="dialog" ariaLabel="Refresh error"
+        onClose={() => setOpen(false)} width={420} maxWidth={420} className="cc-status-detail"
+        initialFocus={node => node.querySelector(".cc-status-detail__message")}
+      >
+        <div className="cc-status-detail__head">
+          <strong>Refresh failed</strong>
+          <CopyButton text={error} label="Copy error" />
+          <IconButton size="sm" glyph="close" label="Close error details" onClick={() => {
+            setOpen(false);
+            trigger.current?.focus({ preventScroll: true });
+          }} />
+        </div>
+        {age}
+        <div className="cc-status-detail__message" role="region" aria-label="Error message" tabIndex={0}>{error}</div>
+      </Popover>
     </div>
   );
 }

@@ -1009,6 +1009,19 @@ export function splitConsoleDockPanel<TTarget extends ConsoleDockTarget>(
   };
 }
 
+/** When two branches merge, stay in the branch that filled the gap.
+ * Prefer the adjacent edge of that branch in keyboard reading order. */
+function neighbourOfPanel(node: ConsoleDockNode, id: string): string | null {
+  if (node.kind === "panel") return null;
+  if (node.first.kind === "panel" && node.first.panelId === id) return findConsoleDockFirstPanelId(node.second);
+  if (node.second.kind === "panel" && node.second.panelId === id) {
+    let last = node.first;
+    while (last.kind === "split") last = last.second;
+    return last.panelId;
+  }
+  return neighbourOfPanel(node.first, id) ?? neighbourOfPanel(node.second, id);
+}
+
 export function closeConsoleDockPanel<TTarget extends ConsoleDockTarget>(
   state: ConsoleDockState<TTarget>,
   panelId: string,
@@ -1021,7 +1034,9 @@ export function closeConsoleDockPanel<TTarget extends ConsoleDockTarget>(
     return normalized;
   }
 
-  if (collectConsoleDockPanelIds(activeTab.layout).length <= 1) {
+  const ids = collectConsoleDockPanelIds(activeTab.layout);
+  if (!ids.includes(panelId)) return normalized;
+  if (ids.length <= 1) {
     return {
       ...normalized,
       panels: normalized.panels.map((entry) => (
@@ -1052,7 +1067,9 @@ export function closeConsoleDockPanel<TTarget extends ConsoleDockTarget>(
         : tab
     )),
     panels: normalized.panels.filter((entry) => entry.id !== panelId),
-    focusedPanelId: findConsoleDockFirstPanelId(nextLayout),
+    focusedPanelId: normalized.focusedPanelId && normalized.focusedPanelId !== panelId && ids.includes(normalized.focusedPanelId)
+      ? normalized.focusedPanelId
+      : neighbourOfPanel(activeTab.layout, panelId) ?? findConsoleDockFirstPanelId(nextLayout),
   };
 }
 

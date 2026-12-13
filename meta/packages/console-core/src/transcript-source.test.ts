@@ -187,6 +187,21 @@ describe("transcript entry source classification", () => {
     expect(source.sentence).toBe("Budget warning.");
   });
 
+  test("compaction outcomes use the reported counts and causes without exposing provider details", () => {
+    const text = (kind: string, data: unknown) => runtimeEventText(runtimeEventFromFrame(kind, data));
+    expect(text("compaction_completed", { messages_before: 8, messages_after: 1 }))
+      .toBe("Compaction completed. The context now holds 1 message (previously 8).");
+    expect(text("compaction_completed", { messages_before: -1, messages_after: 8 })).toBe("Compaction completed.");
+    expect(text("compaction_failed", { reason: { kind: "llm_failed", message: "private service detail" } }))
+      .toBe("Compaction failed. The model could not summarize the conversation.");
+    expect(text("compaction_failed", { reason: { kind: "future_reason", message: "private service detail" } }))
+      .toBe("Compaction failed.");
+    expect(text("requested_compaction_skipped", { reason: "first_model_request" }))
+      .toContain("The first model request hasn't started yet.");
+    expect(text("requested_compaction_skipped", { reason: "nothing_to_fold" }))
+      .toContain("There are no earlier messages to summarize.");
+  });
+
   test("a runtime event's typed message field becomes its detail", () => {
     const runtimeEvent = runtimeEventFromFrame("interaction_failed", { error: "peer response undeliverable" });
     expect(runtimeEventText(runtimeEvent)).toBe("Interaction failed: peer response undeliverable");

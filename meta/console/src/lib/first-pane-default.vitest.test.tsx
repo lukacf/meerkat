@@ -49,7 +49,7 @@ describe("the first pane of a first load", () => {
   it("opens Today when no layout is saved and the config names no first view", async () => {
     render(<ConsoleApp baseUrl="" storageNamespace={namespace} transport={transport()} />);
     await screen.findByTestId("timeline-panel");
-    expect(screen.queryByText("Nothing to show here")).toBeNull();
+    expect(screen.queryByText("Browse views and agents")).toBeNull();
   });
 
   it("keeps a first view the config names", async () => {

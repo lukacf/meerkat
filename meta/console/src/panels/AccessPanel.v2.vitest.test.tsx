@@ -3,6 +3,8 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 
 import { AccessPanel, type AccessPreviewResult } from "./AccessPanel";
+import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
+import { familiesFor } from "./access-model";
 import type { ConsoleAccessConfig } from "../types";
 
 // The seeded preview's access: enforced, an anonymous console that manages
@@ -66,13 +68,55 @@ describe("the access matrix", () => {
     const first = screen.getByTestId("access-matrix-cell:admins:view");
     expect(first.getAttribute("tabindex")).toBe("0");
     expect(screen.getByTestId("access-matrix-cell:admins:message").getAttribute("tabindex")).toBe("-1");
-    first.focus();
+    act(() => first.focus());
     fireEvent.keyDown(first, { key: "ArrowRight" });
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:admins:message");
     fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:group:contractors:message");
     fireEvent.keyDown(document.activeElement!, { key: "End" });
     expect(document.activeElement?.getAttribute("data-testid")).toBe("access-matrix-cell:group:contractors:admin");
+  });
+
+  it("keeps a single keyboard stop across 520 people, searches off-page rows and checks the right person", async () => {
+    const subjects = Array.from({ length: 520 }, (_, i) => `user-${i.toString().padStart(3, "0")}`);
+    const rules = [{ id: "shared", effect: "allow" as const, actions: ["agent.send"], subjects },
+      { id: "blocked", effect: "deny" as const, actions: ["agent.send"], groups: ["contractors"] }];
+    const input = props({ readOnly: true, config: { ...CONFIG, rules,
+      groups: { contractors: { members: [subjects[519]!, subjects[519]!] } } } });
+    render(<AccessPanel {...input} />);
+    const table = screen.getByRole("grid");
+    expect(table.getAttribute("aria-rowcount")).toBe("524");
+    const cells = () => table.querySelectorAll("button[data-cell]");
+    const first = screen.getByTestId("access-matrix-cell:admins:view");
+    expect(cells().length).toBe(12 * familiesFor(ACTIONS).length);
+    act(() => first.focus());
+    const key = (key: string, ctrlKey = false) => {
+      fireEvent.keyDown(document.activeElement!, { key, ctrlKey });
+      expect(table.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
+      return document.activeElement?.getAttribute("data-testid");
+    };
+    expect(key("PageDown")).toBe("access-matrix-cell:person:user-010:view");
+    expect(key("ArrowUp")).toBe("access-matrix-cell:person:user-009:view");
+    expect(key("ArrowDown")).toBe("access-matrix-cell:person:user-010:view");
+    expect(key("End", true)).toBe("access-matrix-cell:everyone:admin");
+    expect(document.activeElement?.closest("tr")?.getAttribute("aria-rowindex")).toBe("524");
+    expect(key("Home", true)).toBe("access-matrix-cell:admins:view");
+
+    const search = screen.getByTestId("access-matrix-search");
+    fireEvent.change(search, { target: { value: "user-519" } });
+    const target = screen.getByTestId("access-matrix-cell:person:user-519:message");
+    expect(target.getAttribute("data-state")).toBe("denied");
+    expect(table.getAttribute("aria-rowcount")).toBe("2");
+    expect(table.textContent).toContain("in contractors");
+    await act(async () => { target.focus(); fireEvent.click(target); });
+    expect(input.onPreview).toHaveBeenCalledWith("user-519", "agent.send", undefined);
+    fireEvent.click(screen.getByTestId("access-check-close"));
+    expect(document.activeElement).toBe(target);
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(cells()).toHaveLength(0);
+    expect(screen.getByText("No matching people or groups")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(table.querySelectorAll('button[tabindex="0"]')).toHaveLength(1);
   });
 
   it("checks a cell with the runtime as someone the row stands for, and shows the verified answers", async () => {
@@ -90,6 +134,67 @@ describe("the access matrix", () => {
     expect(within(drawer).getByText('Denied by "Mobpack deploys run only from the release pipeline"')).toBeTruthy();
     fireEvent.click(within(drawer).getByTestId("access-check-close"));
     expect(screen.queryByTestId("access-check") === null).toBe(true);
+  });
+
+  it("checks once across host renders and uses the latest callback on demand", async () => {
+    const input = props();
+    const view = render(<AccessPanel {...input} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:group:contractors:admin")); });
+    const onPreview = vi.fn(async () => ({ allowed: false }));
+    const next = { ...input, status: { ...input.status!, actions: [...ACTIONS] }, config: { ...CONFIG }, onPreview };
+    view.rerender(<AccessPanel {...next} />);
+    view.rerender(<AccessPanel {...next} loading />);
+    expect(screen.queryAllByText("verified")).toHaveLength(0);
+    view.rerender(<AccessPanel {...next} />);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(input.onPreview).toHaveBeenCalledTimes(3);
+    expect(screen.getAllByText("verified")).toHaveLength(3);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-check-run")); });
+    expect(onPreview).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("access-check-answer:access.admin").getAttribute("data-allowed")).toBe("false");
+  });
+
+  it("rechecks the current group member after a policy update and ignores a late result", async () => {
+    let finish!: (result: AccessPreviewResult) => void;
+    const pending = new Promise<AccessPreviewResult>(resolve => { finish = resolve; });
+    const input = props({ onPreview: vi.fn(() => pending) });
+    const view = render(<AccessPanel {...input} />);
+    fireEvent.click(screen.getByTestId("access-matrix-cell:group:contractors:message"));
+    expect(input.onPreview).toHaveBeenCalledWith("temp1@example.com", "agent.send", undefined);
+    const onPreview = vi.fn(async () => ({ allowed: false }));
+    const next = { ...input, status: { ...input.status!, revision: 6 }, onPreview,
+      config: { ...CONFIG, groups: { contractors: { members: ["reassigned"] } } } };
+    await act(async () => { view.rerender(<AccessPanel {...next} />); });
+    expect(onPreview).toHaveBeenCalledWith("reassigned", "agent.send", undefined);
+    await act(async () => { finish({ allowed: true }); });
+    expect(screen.getByTestId("access-check-answer:agent.send").getAttribute("data-allowed")).toBe("false");
+    view.rerender(<AccessPanel {...next} config={{ ...CONFIG, groups: {} }} />);
+    expect(screen.queryByTestId("access-check")).toBeNull();
+    view.rerender(<AccessPanel {...next} />);
+    expect(screen.queryByTestId("access-check")).toBeNull();
+  });
+
+  it("never shows an agent's answer against a missing or silently reset selection", async () => {
+    const input = props();
+    const view = render(<AccessPanel {...input} />);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-matrix-cell:everyone:message")); });
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("access-check-agent"), { target: { value: "billing" } });
+    });
+    expect(input.onPreview).toHaveBeenLastCalledWith("", "agent.send", "billing");
+    view.rerender(<AccessPanel {...input} agents={[]} />);
+    expect(screen.queryByText("verified")).toBeNull();
+    expect((screen.getByTestId("access-check-agent") as HTMLSelectElement).value).toBe("billing");
+    expect((screen.getByTestId("access-check-run") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId("access-tab:preview"));
+    view.rerender(<AccessPanel {...input} />);
+    fireEvent.change(screen.getByTestId("access-preview-subject"), { target: { value: "person" } });
+    fireEvent.change(screen.getByTestId("access-preview-agent"), { target: { value: "billing" } });
+    await act(async () => { fireEvent.click(screen.getByTestId("access-preview-run")); });
+    expect(screen.getByTestId("access-preview-result")).toBeTruthy();
+    view.rerender(<AccessPanel {...input} agents={[]} />);
+    expect(screen.queryByTestId("access-preview-result")).toBeNull();
+    expect((screen.getByTestId("access-preview-run") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("checks the everyone row as someone not signed in", async () => {
@@ -148,6 +253,126 @@ describe("rules, groups and the rule editor", () => {
     expect(screen.getByTestId("access-rule-unknown-actions").textContent).toBe("This runtime does not list custom.retired.action. Remove it to save the rule.");
     fireEvent.click(screen.getByTestId("access-rule-action:custom.retired.action"));
     expect((screen.getByTestId("access-rule-save") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("finds remote targets and people by name, keeps the full rule in the editor and restores focus", async () => {
+    const agents = Array.from({ length: 520 }, (_, i) => "worker-" + (i + 1));
+    const directory = createAgentDirectory(agents.map((id, i) => ({ id, label: "Logistics " + (i + 1) })));
+    const subjects = agents.map(id => id + "@example.test");
+    const wide = { id: "wide", agents, subjects, actions: ["agent.view"], effect: "allow" as const };
+    const rules = [...agents.map(id => ({ id, agents: [id], actions: ["agent.send"], effect: "deny" as const })), wide];
+    const options = props({ config: { ...CONFIG, rules } });
+    render(<AgentDirectoryProvider directory={directory}><AccessPanel {...options} /></AgentDirectoryProvider>);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    const search = screen.getByTestId("access-rules-search") as HTMLInputElement;
+    expect(screen.getAllByTestId(/^access-rule:/)).toHaveLength(12);
+    expect(screen.queryByTestId("access-rule:wide")).toBeNull();
+    fireEvent.change(search, { target: { value: "Logistics 520" } });
+    const card = within(screen.getByTestId("access-rule:wide"));
+    expect(card.getByText("Logistics 520")).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "Browse 520 targets for wide" }));
+    expect(card.getByText("Logistics 12")).toBeTruthy();
+    fireEvent.change(card.getByLabelText("Select range of targets for wide"), { target: { value: "43" } });
+    expect(card.getByText("Logistics 520")).toBeTruthy();
+    fireEvent.change(search, { target: { value: "worker-511@example.test view agents" } });
+    expect(card.getByText("worker-511@example.test")).toBeTruthy();
+    expect(screen.getAllByTestId(/^access-rule:/)).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("access-rule-edit:wide"));
+    const description = screen.getByTestId("access-rule-description");
+    expect(document.activeElement).toBe(description);
+    fireEvent.change(description, { target: { value: "Saved description" } });
+    fireEvent.change(search, { target: { value: "worker-1 deny" } });
+    expect(screen.queryByTestId("access-rule-edit:worker-1")).toBeNull();
+    expect(screen.getByTestId("access-rule-description")).toBe(description);
+    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
+    expect(options.onUpsertRule).toHaveBeenCalledWith({ ...wide, description: "Saved description" }, expect.anything());
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("checks filtered cards against all rules and pages long explanations on read-only connections", () => {
+    const rules = [
+      { id: "base", effect: "allow" as const, actions: ["agent.view"] },
+      ...Array.from({ length: 26 }, (_, i) => ({
+        id: "block-" + i, description: "Block number " + i, actions: ["agent.view"], effect: "deny" as const,
+      })),
+    ];
+    render(<AccessPanel {...props({ config: { ...CONFIG, rules }, readOnly: true })} />);
+    fireEvent.click(screen.getByTestId("access-tab:rules"));
+    const search = screen.getByTestId("access-rules-search");
+    expect(search.matches(":disabled")).toBe(false);
+    fireEvent.change(search, { target: { value: "base" } });
+    const coverage = within(screen.getByTestId("access-rule-coverage:base"));
+    expect(coverage.getByText("Grants nothing")).toBeTruthy();
+    fireEvent.click(coverage.getByRole("button", { name: "26 deny rules" }));
+    expect(coverage.getAllByRole("listitem")).toHaveLength(6);
+    fireEvent.change(coverage.getByLabelText("Select range of deny rules for base"), { target: { value: "4" } });
+    expect(coverage.getByText(/Block number 25/)).toBeTruthy();
+    expect(screen.queryByTestId("access-rule-new")).toBeNull();
+    expect(screen.queryByTestId("access-rule-edit:base")).toBeNull();
+  });
+
+  it("finds members across ranges and edits the full group without losing the filter or the draft", async () => {
+    const members = Array.from({ length: 520 }, (_, i) => "member-" + (i + 1) + "@example.test");
+    const config = { ...CONFIG, groups: { contractors: { description: "Seasonal", members } } };
+    const options = props({ config });
+    render(<AccessPanel {...options} />);
+    const groups = () => fireEvent.click(screen.getByTestId("access-tab:groups"));
+    groups();
+    expect(screen.getAllByRole("button", { name: /^Inspect access/ })).toHaveLength(12);
+    const filter = () => screen.getByTestId("access-groups-search") as HTMLInputElement;
+    fireEvent.change(filter(), { target: { value: "Seasonal MEMBER-520" } });
+    expect(screen.getAllByRole("button", { name: /^Inspect access/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Inspect access for " + members[519] }));
+    expect((screen.getByTestId("access-preview-subject") as HTMLInputElement).value).toBe(members[519]);
+    expect(options.onPreview).not.toHaveBeenCalled();
+    groups();
+    expect(filter().value).toBe("Seasonal MEMBER-520");
+    fireEvent.click(screen.getByTestId("access-group-edit:contractors"));
+    const editor = screen.getByTestId("access-group-members") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(editor);
+    expect(editor.value.split("\n")).toEqual(members);
+    fireEvent.change(editor, { target: { value: editor.value + "\nextra, final" } });
+    fireEvent.change(filter(), { target: { value: "different group" } });
+    expect(screen.getByText("No matching groups or members")).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByTestId("access-group-save")); });
+    expect(options.onSaveGroup).toHaveBeenCalledWith("contractors", {
+      description: "Seasonal", members: [...members, "extra", "final"],
+    }, expect.objectContaining({ config }));
+    expect(document.activeElement).toBe(filter());
+  });
+
+  it("does not turn a new group draft into an overwrite, including across a refresh", () => {
+    const options = props();
+    const view = render(<AccessPanel {...options} />);
+    fireEvent.click(screen.getByTestId("access-tab:groups"));
+    const input = screen.getByTestId("access-group-name");
+    const save = screen.getByTestId("access-group-save") as HTMLButtonElement;
+    fireEvent.change(input, { target: { value: "  contractors " } });
+    expect(save.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "ops" } });
+    expect(save.disabled).toBe(false);
+    view.rerender(<AccessPanel {...options} config={{ ...CONFIG, groups: { ops: { members: ["amy"] } } }} />);
+    expect(save.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "contractors" } });
+    expect(save.disabled).toBe(true);
+    fireEvent.click(save);
+    expect(options.onSaveGroup).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByTestId("access-group-edit:ops")).toBeTruthy();
+  });
+
+  it("keeps admin and approver searches available in read-only mode", () => {
+    const admins = Array.from({ length: 18 }, (_, i) => "desk-" + i);
+    const approvers = Object.fromEntries(admins.map(id => ["role:" + id, { subjects: [id] }]));
+    const config = { ...CONFIG, admins, approvers };
+    render(<AccessPanel {...props({ config, readOnly: true })} />);
+    for (const list of ["admins", "approvers"]) {
+      const field = screen.getByTestId("access-" + list + "-search") as HTMLInputElement;
+      expect(field.matches(":disabled")).toBe(false);
+      fireEvent.change(field, { target: { value: "desk-17" } });
+    }
+    expect(within(screen.getByTestId("access-approvers")).getByText("role:desk-17")).toBeTruthy();
+    expect(screen.queryByTestId("access-edit-admins")).toBeNull();
   });
 
   it("lists group members as chips that inspect their access, and the rules that use the group", () => {

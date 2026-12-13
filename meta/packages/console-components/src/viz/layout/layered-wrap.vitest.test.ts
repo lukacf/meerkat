@@ -46,6 +46,60 @@ function overlapping(boxes: ReadonlyMap<string, VizNodeBox>, ids: readonly strin
 const range = (count: number, prefix: string) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(2, "0")}`);
 
 describe("layered layout, wrapped", () => {
+  it.each(["comfortable", "compact"] as const)("keeps %s rows legible when more columns fit at low zoom", (density) => {
+    const ids = range(196, "loose-");
+    const nodes = [goal("g"), ...ids.map((id) => card(id, "g"))];
+    const scale = 0.25;
+    const layout = computeGraphLayout({
+      nodes, edges: [], layout: "layered", width: 1000 / scale, density, wrapLoose: true, looseScale: scale,
+    });
+    const boxes = ids.map(id => layout.nodes.get(id)!);
+    const first = boxes.filter(box => box.y === boxes[0].y);
+    const last = first[first.length - 1];
+    expect(first.length).toBeGreaterThan(5);
+    expect((last.x + last.w / 2 - layout.bounds.x) * scale).toBeGreaterThan(980);
+    expect(first[0].w * scale).toBeGreaterThanOrEqual(128);
+    expect(first[0].h * scale).toBeGreaterThanOrEqual(24);
+    expect(layout.frames[0].header * scale).toBeGreaterThanOrEqual(22);
+    expect(overlapping(layout.nodes, ["g", ...ids])).toEqual([]);
+  });
+
+  it("sizes linked pairs for the grid without stretching a chain past the pane", () => {
+    const ids = range(200, "t");
+    const nodes = ids.map(id => card(id));
+    const input = { nodes, width: 1000 / 0.25, layout: "layered" as const, wrapLoose: true };
+    for (const length of [2, 6, 9, 20]) {
+      const edges = ids.slice(1, length).map((id, i) => blocks(ids[i], id));
+      const { routes, wrappedCards, bounds, nodes: boxes } = computeGraphLayout({ ...input, edges, looseScale: 0.25 });
+      expect(wrappedCards).toBe(200 - length);
+      expect(routes.size).toBe(length - 1);
+      expect(overlapping(boxes, ids)).toEqual([]);
+      expect(bounds.w).toBeLessThanOrEqual(Math.max(input.width, computeGraphLayout({ ...input, edges }).bounds.w));
+      for (const edge of edges) {
+        const a = boxes.get(edge.from)!;
+        const b = boxes.get(edge.to)!;
+        expect(a.y).toBe(b.y);
+        expect(a.x + a.w / 2).toBeLessThan(b.x - b.w / 2);
+        expect(a.h * 0.25).toBeGreaterThanOrEqual(24);
+        if (length <= 6) expect(a.w * 0.25).toBeGreaterThanOrEqual(128);
+      }
+    }
+  });
+
+  it("lets a short chain share a row with one neighboring task when zoomed out", () => {
+    const nodes = [goal("g1"), card("a", "g1"), card("b", "g1"), card("c", "g1"),
+      goal("g2"), card("d", "g2"), ...range(196, "loose-").map(id => card(id))];
+    const layout = computeGraphLayout({
+      layout: "layered", nodes, edges: [blocks("a", "b")], width: 1000 / 0.25,
+      wrapLoose: true, wrapSmallFrames: true, looseScale: 0.25,
+    });
+    const [left, right] = layout.frames;
+    expect(left.y).toBe(right.y);
+    expect(left.x + left.w).toBeLessThan(right.x);
+    expect(layout.wrappedCards).toBe(198);
+    expect(overlapping(layout.nodes, nodes.map(node => node.id))).toEqual([]);
+  });
+
   it("wraps cards that depend on nothing into a grid at the layout's width", () => {
     const ids = range(12, "loose-");
     const nodes = [goal("g"), ...ids.map((id) => card(id, "g"))];
@@ -117,6 +171,48 @@ describe("layered layout, wrapped", () => {
     expect(new Set(ids.map((id) => Math.round(layout.nodes.get(id)!.x))).size).toBe(4);
   });
 
+  it("gives a narrow single column its full width and grows only rows needing another line", () => {
+    const nodes = [goal("g"), card("a", "g"), card("b", "g"), card("c", "g")];
+    const input = {
+      nodes, edges: [], layout: "layered" as const, width: 324, wrapLoose: true,
+      measureItemTitle: (value: string) => value === "b" ? 280 : 220,
+    };
+    const layout = computeGraphLayout(input);
+    const cards = ["a", "b", "c"].map(id => layout.nodes.get(id)!);
+    expect(cards.map(box => [box.w, box.h])).toEqual([[292, 48], [292, 64], [292, 48]]);
+    expect(overlapping(layout.nodes, ["a", "b", "c"])).toEqual([]);
+    const dense = computeGraphLayout({ ...input, density: "compact" });
+    expect(dense.nodes.get("b")).toMatchObject({ w: 168, h: 36 });
+    const wide = computeGraphLayout({ ...input, width: 880 });
+    expect(wide.nodes.get("b")).toMatchObject({ w: 272, h: 64 });
+    expect(wide.nodes.get("a")!.y).toBe(wide.nodes.get("b")!.y);
+  });
+
+  it("packs adjacent single-item goals in reading order without crowding the next row", () => {
+    const input = {
+      layout: "layered" as const, wrapLoose: true, wrapSmallFrames: true,
+      nodes: [goal("g1"), card("a", "g1"), goal("g2"), card("b", "g2"), goal("g3"), card("c", "g3"),
+        goal("last"), card("d", "last"), card("e", "last")],
+      edges: [blocks("a", "b")], measureItemTitle: (text: string) => text === "a" ? 400 : 100,
+    };
+    const wide = computeGraphLayout({ ...input, width: 996 });
+    const [left, right, third, last] = wide.frames;
+    expect(wide.frames.map(frame => frame.id)).toEqual(["g1", "g2", "g3", "last"]);
+    expect(right).toMatchObject({ y: left.y, h: left.h, x: left.x + left.w + 16, w: 490 });
+    expect(wide.nodes.get("a")!.y).toBe(wide.nodes.get("b")!.y);
+    expect(third).toMatchObject({ y: left.y + left.h + 16, x: left.x, w: 490 });
+    expect(last).toMatchObject({ y: third.y + third.h + 16, x: left.x, w: 996 });
+    expect(overlapping(wide.nodes, ["a", "b", "c", "d", "e"])).toEqual([]);
+    expect(wide.routes.has("blocks:a:b")).toBe(true);
+    for (const width of [390, 719]) {
+      const narrow = computeGraphLayout({ ...input, width });
+      expect(narrow.frames.every(frame => frame.w === width)).toBe(true);
+      narrow.frames.slice(1).forEach((frame, i) => {
+        expect(frame.y).toBe(narrow.frames[i].y + narrow.frames[i].h + 16);
+      });
+    }
+  });
+
   it("wraps inside a nested frame at the narrower width the nesting leaves", () => {
     const outer = range(8, "outer-");
     const inner = range(8, "inner-");
@@ -153,6 +249,34 @@ describe("layered layout, links", () => {
     // Unasked, the three share a row, as every layered picture did.
     const plain = computeGraphLayout({ nodes, edges, layout: "layered", width: 1200 });
     expect(new Set(["a", "b", "c"].map((id) => plain.nodes.get(id)!.y)).size).toBe(1);
+  });
+
+  it("reserves each row through its last crossing, including reverse links, then makes it available again", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g"];
+    const edges = ids.slice(1).map((id, i) => blocks(ids[i], id));
+    edges.push(related("e", "a"), blocks("a", "c"), related("e", "g"));
+    const layout = computeGraphLayout({
+      layout: "layered", nodes: ids.map(id => card(id)), edges, clearSkippedRows: true,
+    });
+    const row = (id: string) => layout.nodes.get(id)!.y;
+    for (const id of ["b", "c", "d", "f"]) expect(row(id)).not.toBe(row("a"));
+    expect(row("e")).toBe(row("a"));
+    expect(row("g")).toBe(row("a"));
+  });
+
+  it("folds deep descendants into the right frame even when its parent is part of a cycle", () => {
+    const frames: VizFrame[] = Array.from({ length: 1_000 }, (_, i) => ({
+      id: "f" + i, label: "Group " + i, parent: "f" + (i === 999 ? 998 : i + 1),
+    }));
+    const layout = computeGraphLayout({
+      layout: "layered", frames, nodes: [card("deep", "f0"), card("shallow", "f997"), card("other", "f999")],
+      edges: [blocks("deep", "shallow"), blocks("shallow", "other")], wrapLoose: true,
+    });
+    expect(layout.frames.map(f => [f.id, f.depth, f.parent, f.itemCount])).toEqual([
+      ["f998", 1, undefined, 2], ["f999", 1, undefined, 1], ["f997", 2, "f998", 2],
+    ]);
+    expect(layout.nodes.get("deep")!.x).toBeLessThan(layout.nodes.get("shallow")!.x);
+    expect(layout.routes.size).toBe(2);
   });
 
   it("places every card once with no overlap in a layer, across frames, nested frames, chains and loose cards", () => {

@@ -46,7 +46,7 @@ describe("an agent's details and the changes of its record", () => {
     } as unknown as IdentityChangesApi;
     const identityChanges = { api, controls: { edit: true, archive: true, remove: true } };
     const pane = (identity: string, displayName: string) => (
-      <AgentDetailsPanel identity={identity} inspect={inspect(identity, displayName)} stateLabel="active" actions={{}} identityChanges={identityChanges} />
+      <AgentDetailsPanel identity={identity} agent={undefined} inspect={inspect(identity, displayName)} stateLabel="active" actions={{}} identityChanges={identityChanges} />
     );
     const view = render(pane("warden", "The warden"));
     fireEvent.click(view.getByTestId("inspect-menu:warden"));

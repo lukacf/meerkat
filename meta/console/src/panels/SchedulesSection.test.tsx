@@ -116,6 +116,46 @@ function section(
 }
 
 describe("SchedulesSection", () => {
+  it("pages a busy list and counts dense repeats beyond the drawing limit", async () => {
+    const { run } = gateway(Array.from({ length: 25 }, (_, i) => item({
+      name: `Schedule ${i}`, schedule_id: `s-${i}`, content: `Send message ${i}`,
+      trigger: { type: "interval", start_at_utc: "2029-01-01T00:00:00Z", every_seconds: 600 },
+    })));
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:s-0")).toBe(true));
+    expect(view.container.querySelectorAll(".console-schedules__item")).toHaveLength(12);
+    const strip = view.getByTestId("schedules-strip:alpha");
+    const bars = strip.querySelector("svg")!;
+    expect(bars.querySelectorAll("rect").length).toBe(28);
+    expect(bars.getAttribute("aria-label")).toBe(`Next 7 days, ${(25 * 1008).toLocaleString()} planned runs`);
+    fireEvent.focus(bars);
+    expect(strip.querySelector(".cc-chart-tip")?.textContent?.startsWith("900 runs")).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of schedules"), { target: { value: "2" } });
+    expect(view.container.querySelectorAll(".console-schedules__item")).toHaveLength(1);
+    expect(present(view, "schedule:s-24")).toBe(true);
+    fireEvent.change(view.getByTestId("agent-schedules-search"), { target: { value: "message 17" } });
+    const opener = view.getByTestId("schedule-edit:s-17");
+    fireEvent.click(opener);
+    const name = view.getByTestId("schedule-form-name");
+    expect(document.activeElement === name).toBe(true);
+    fireEvent.keyDown(name, { key: "Escape", isComposing: true });
+    expect(present(view, "schedule-form:alpha")).toBe(true);
+    fireEvent.keyDown(name, { key: "Escape" });
+    expect(document.activeElement === opener).toBe(true);
+    expect(present(view, "schedule-form:alpha")).toBe(false);
+  });
+
+  it("clears the previous owner's edit, list and actions on an identity change", async () => {
+    const { run } = gateway([item()]);
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:sch_1")).toBe(true));
+    fireEvent.click(view.getByTestId("schedule-edit:sch_1"));
+    const pending = () => new Promise<unknown>(() => {});
+    view.rerender(<SchedulesSection identity="beta" editing={{ canChange: true, note: null }} run={pending} />);
+    expect(present(view, "schedule-form:beta")).toBe(false);
+    expect(present(view, "schedule:sch_1")).toBe(false);
+  });
+
   it("lists an agent's schedules read-only for a viewer who may not change them", async () => {
     const { run, state } = gateway([
       item(),
@@ -286,6 +326,13 @@ describe("SchedulesSection", () => {
 
     expect(view.getByTestId("schedule-form-error").textContent).toBe("Write the message to send.");
     expect(view.getByTestId("schedule-form-error").getAttribute("role")).toBe("alert");
+    const message = view.getByTestId("schedule-form-content");
+    expect(document.activeElement).toBe(message);
+    expect(message.getAttribute("aria-invalid")).toBe("true");
+    expect(message.getAttribute("aria-describedby")).toBe(view.getByTestId("schedule-form-error").id);
+    fireEvent.change(message, { target: { value: "Check the queue" } });
+    expect(message.hasAttribute("aria-invalid")).toBe(false);
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
     expect(state.calls.some((call) => call.command === "createSchedule")).toBe(false);
   });
 
@@ -363,6 +410,22 @@ describe("SchedulesSection", () => {
     ]);
   });
 
+  it("does not resurrect a sender confirmation after the submitted editor closes", async () => {
+    const { run } = gateway([item({ sender: "erin@example.test", revision: 2 })]);
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:sch_1")).toBe(true));
+    fireEvent.click(view.getByTestId("schedule-edit:sch_1"));
+    let reject!: (error: Error) => void;
+    run.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "First draft" } });
+    fireEvent.submit(view.getByTestId("schedule-form:alpha"));
+    expect(view.getByTestId("schedule-form-content")).toBeDisabled();
+    fireEvent.click(view.getByTestId("schedule-form-cancel"));
+    reject(rpcError(-32009, { kind: "sender_takeover_required", sender: "erin@example.test" }));
+    await waitFor(() => expect(view.getByTestId("schedules-new:alpha")).toBeEnabled());
+    expect(view.queryByTestId("schedules-takeover:alpha")).toBeNull();
+  });
+
   it("asks before an edit takes over a schedule another caller sends as", async () => {
     const { run, state } = gateway([item({ sender: "erin@example.test", revision: 2 })]);
     state.fail = (call) =>
@@ -383,6 +446,8 @@ describe("SchedulesSection", () => {
     expect(view.getByTestId("schedule:sch_1").textContent).toContain("Post the standup summary");
     expect(present(view, "schedule-form:alpha")).toBe(true);
 
+    expect(state.calls.at(-1)?.command).toBe("updateSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm:alpha")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm:alpha"));
     await waitFor(() => expect(view.getByTestId("schedule:sch_1").textContent).toContain("Post it now"));
     expect(present(view, "schedules-takeover:alpha")).toBe(false);

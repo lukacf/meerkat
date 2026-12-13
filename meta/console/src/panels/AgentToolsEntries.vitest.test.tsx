@@ -547,6 +547,63 @@ describe("mock: the tools of a family one by one, in the Edit agent form", () =>
     expect(control(section, "web_search")?.textContent).toBe("Add for this agent");
   });
 
+  it("finds a tool past the first page without changing the draft and follows a refusal back to it", async () => {
+    lay({ entries: Array.from({ length: 520 }, (_, i) => entry(`tool_${i + 1}`, { title: `Delivery ${i + 1}` })) });
+    const { view, section } = await editing(family());
+    const rows = within(section);
+    const familyTools = rows.getByTestId("identity-tool-entries:builtins") as HTMLDetailsElement;
+    const visible = () => familyTools.querySelectorAll(".identity-tools__entry").length;
+    expect(visible()).toBe(12);
+    expect(control(section, "tool_520")).toBeNull();
+    const find = (text: string) => {
+      fireEvent.click(rows.getByRole("button", { name: "Find a tool" }));
+      const input = view.getByRole("combobox", { name: "Search tools" });
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    };
+    find("tool_520");
+    expect(document.activeElement === toolRow(section, "tool_520")).toBe(true);
+    expect(visible()).toBe(4);
+    expect(laid.sent.length).toBe(0);
+    press(section, "tool_520");
+    const range = rows.getByRole("combobox", { name: "Select range of Built-in tools" });
+    fireEvent.change(range, { target: { value: "0" } });
+    expect(visible()).toBe(12);
+    expect(control(section, "tool_520")).toBeNull();
+    // Repeating the same search must still navigate.
+    find("Delivery 520");
+    expect(rows.getByTestId("identity-tool-entry-unsaved:tool_520").textContent).toContain("Not saved yet");
+    fireEvent.change(range, { target: { value: "0" } });
+    fireEvent.click(familyTools.querySelector("summary")!);
+    expect(familyTools.open).toBe(false);
+    laid.refuseNext = { kind: "unsupported", field: "set.tool_overrides.tools[0]", feature: "tool_grant_required" };
+    save(view);
+    const refused = await rows.findByTestId("identity-tool-entry-error:tool_520");
+    expect(familyTools.open).toBe(true);
+    expect(refused.textContent).toContain("no grant");
+    expect(document.activeElement === control(section, "tool_520")).toBe(true);
+    expect((laid.sent[0].set as Wire).tool_overrides).toEqual({ families: {}, tools: ["tool_520"] });
+    fireEvent.change(range, { target: { value: "0" } });
+    fireEvent.click(rows.getByRole("button", { name: /Review Delivery 520/ }));
+    expect(rows.getByTestId("identity-tool-entry-error:tool_520").textContent).toContain("no grant");
+  });
+
+  it("opens a read-only family on the matching tool without submitting the form", async () => {
+    lay({ entries: Array.from({ length: 25 }, (_, i) => entry(`lookup_${i}`, { add: { allowed: false } })) });
+    const { view, section } = await editing(family());
+    const details = within(section).getByTestId("identity-tool-entries:builtins") as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.querySelectorAll(".identity-tools__entry").length).toBe(0);
+    fireEvent.click(within(section).getByRole("button", { name: "Find a tool" }));
+    const input = view.getByRole("combobox", { name: "Search tools" });
+    fireEvent.change(input, { target: { value: "lookup_24" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(details.open).toBe(true);
+    expect(document.activeElement === toolRow(section, "lookup_24")).toBe(true);
+    expect(control(section, "lookup_24")).toBeNull();
+    expect(laid.sent.length).toBe(0);
+  });
+
   it("mock: shows a refusal that names one tool at that tool's row, in the reason's one sentence", async () => {
     lay();
     const { view, section } = await editing(family());

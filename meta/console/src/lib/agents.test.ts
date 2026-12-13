@@ -3,6 +3,23 @@ import test from "node:test";
 
 import { agentDirectoryEntry, agentDisplayTitle, agentKindLabel, canonicalConsoleIdentity, normalizeAgents } from "./agents";
 
+test("the roster marks members held for repair without copying the repair commands", () => {
+  const identity = "steward";
+  const status = {
+    identity, state: "dormant", addressability: "addressable", display_name: "Steward", labels: {},
+    session_repair: { session_id: "s1", hold: "repair", diagnose_command: "diagnose s1", apply_command: "repair s1" },
+  };
+  const identity_status = { schema_version: "1", refresh: { mode: "poll", interval_ms: 5000 }, rows: [status] };
+  for (const agents of [[], [{ identity }], [{ identity: "another" }]]) {
+    const roster = normalizeAgents({ identity_status, agent_sidebar: { live_snapshot: { agents } } }, []);
+    const held = roster.find(agent => agent.identity === identity);
+    assert.equal(held?.state, "needs_repair");
+    assert.doesNotMatch(JSON.stringify(held), /diagnose_command|apply_command/);
+  }
+  const short = normalizeAgents({ identity_status: { ...identity_status, rows: [{ ...status, session_repair: { hold: "repair" } }] } }, []);
+  assert.equal(short[0]?.state, "dormant");
+});
+
 test("normalizeAgents preserves identity-status summary fields without invention", () => {
   const agents = normalizeAgents(
     {

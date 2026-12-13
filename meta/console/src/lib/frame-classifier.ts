@@ -11,6 +11,7 @@ import { agentDisplayName, type AgentDirectory } from "../../../packages/console
 import { humanizeEnum } from "../../../packages/console-components/src/panel-kit/format";
 import { MEMBER_KICKOFF_FRAME_KIND, memberKickoffNotice, memberKickoffPhaseLabel, memberKickoffRecord } from "../../../packages/console-core/src/member-kickoff";
 import { memberReferenceKeys } from "../../../packages/console-core/src/member-ref";
+import { compactionDetail } from "../../../packages/console-core/src/transcript-source";
 import { skillResolutionFailureWords } from "../../../packages/console-core/src/skill-resolution-failure";
 import { stripPeerTransportScaffold } from "./adapters";
 import { describeFailure, summarizeFailureData } from "./failure-summary";
@@ -593,15 +594,24 @@ function classifyTurn(frame: ConsoleFrame, data: Data, who: FrameSegment): Parts
       snippet: share !== undefined ? `${Math.round(share * 100)}% used` : undefined,
     };
   }
+  if (event === "requested_compaction_skipped") {
+    return {
+      family: "turn", tone: "neutral", title: "Requested compaction skipped",
+      verb: "skipped a compaction request", segments: [who, " skipped a compaction request"],
+      snippet: snippetOf(compactionDetail(event, data) ?? textValue(data.reason)),
+    };
+  }
   if (event === "compaction_started" || event === "compaction_completed" || event === "compaction_failed") {
     const failed = event === "compaction_failed";
+    const reason = recordOf(data.reason);
+    const blocked = failed && reason.kind === "projection_handoff_refused" && reason.preserved_history === "over_window";
     return {
       family: "turn",
-      tone: failed ? "warn" : event === "compaction_completed" ? "ok" : "neutral",
+      tone: blocked ? "crit" : failed ? "warn" : event === "compaction_completed" ? "ok" : "neutral",
       title: failed ? "Compaction failed" : event === "compaction_completed" ? "Conversation compacted" : "Compacting the conversation",
       verb: failed ? "could not compact its conversation" : event === "compaction_completed" ? "compacted its conversation" : "is compacting its conversation",
       segments: [who, failed ? " could not compact its conversation" : event === "compaction_completed" ? " compacted its conversation" : " is compacting its conversation"],
-      snippet: failed ? snippetOf(textOf(data.reason) || describeFailure(data, "")) : undefined,
+      snippet: snippetOf(compactionDetail(event, data) ?? (failed ? textOf(data.reason) || describeFailure(data, "") : "")),
     };
   }
   if (event === "stream_truncated") {

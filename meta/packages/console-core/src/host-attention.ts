@@ -244,13 +244,13 @@ export interface HostAttentionPollingEnvironment {
 /** Read the sources now, every `intervalMs` while visible and when the page
  *  becomes visible again, publishing each completed load. A load that a newer
  *  one superseded is never published: its aborted sources are not failures.
- *  Returns the stop function. */
+ *  The stop function also exposes an explicit read for the inbox. */
 export function startHostAttentionPolling(
   sources: readonly HostAttentionSourceConfig[],
   publish: (snapshot: HostAttentionSnapshot) => void,
   environment: HostAttentionPollingEnvironment,
   intervalMs = 30_000,
-): () => void {
+): (() => void) & { refresh(): Promise<void> } {
   let stopped = false;
   let current: AbortController | null = null;
   const load = async () => {
@@ -264,10 +264,11 @@ export function startHostAttentionPolling(
   void load();
   const timer = environment.setInterval(() => void load(), intervalMs);
   const stopVisible = environment.onVisible(() => void load());
-  return () => {
+  const stop = () => {
     stopped = true;
     current?.abort();
     environment.clearInterval(timer);
     stopVisible();
   };
+  return Object.assign(stop, { refresh: load });
 }

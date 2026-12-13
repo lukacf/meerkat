@@ -6,6 +6,7 @@
 import React from "react";
 
 import type { ConversationTimelineEntry } from "@console-core";
+import { errorMessage } from "../../lib/errors";
 import type {
   ConsoleFrame,
   MemoryAuditVerdictEntry,
@@ -33,7 +34,7 @@ import {
   HoldingsLoading,
   InProgress,
   Landscape,
-  holdingsRows,
+  useHoldings,
 } from "./holdings";
 import {
   DrawerLayout,
@@ -73,7 +74,9 @@ import {
   sortOverviewScopes,
   visibleForScopeKinds,
   visibleOverviewScopes,
+  quarantinedCount,
   type LatticeWalkResult,
+  type MemoryPageProblem,
   type MemoryPagedState,
   type MemoryRecordDetail,
   type MemoryRecordsFilter,
@@ -87,6 +90,7 @@ import { RecordsTab, type RecordsView } from "./records";
 import {
   NO_REFINEMENT,
   dreamDecisions,
+  dreamKey,
   loadedTotals,
   mergeReadRecords,
   storeTotals,
@@ -108,6 +112,7 @@ export interface MemoryPanelProps {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading?: boolean;
+  refreshing?: boolean;
   canReviewQuarantine?: boolean;
   /// Memory is not set up on this runtime (no memory store): the panel
   /// shows the not-set-up state instead of empty sections.
@@ -223,6 +228,7 @@ export function MemoryPanel({
   dreams,
   detail,
   detailLoading = false,
+  refreshing: refreshingOverview = false,
   canReviewQuarantine = false,
   unavailable = false,
   error,
@@ -266,16 +272,49 @@ export function MemoryPanel({
   const pendingPromotions = visibleForScopeKinds(allPendingPromotions, deniedKinds);
   const [tab, setTab] = React.useState<MemoryTab>("holdings");
   const tabIds = React.useId();
+  // The review shortcut should take a person straight to the first
+  // actionable queue, even with many pages of proposals above it.
+  const reviewRef = React.useRef<HTMLElement>(null);
+  const reviewRequested = React.useRef(false);
+  function revealReview(): void {
+    reviewRequested.current = false;
+    const queue = reviewRef.current;
+    queue?.focus({ preventScroll: true });
+    queue?.scrollIntoView?.({ block: "start" });
+  }
+  React.useLayoutEffect(() => {
+    if (tab === "pipeline" && reviewRequested.current) revealReview();
+  }, [tab]);
+  function openReview(): void {
+    if (tab === "pipeline") revealReview();
+    else {
+      reviewRequested.current = true;
+      setTab("pipeline");
+    }
+  }
   const [density, setDensity] = usePanelDensity("memory");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("memory");
   // The outcome of the last quarantine decision, shown on the Biography it
   // navigated to (the released record after a release, the origin otherwise).
   const [decisionNotice, setDecisionNotice] = React.useState<QuarantineNotice | null>(null);
+  // A slow decision can land after the reader closed the drawer or
+  // opened another record. It must not navigate away from the new one.
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const detailEpoch = React.useRef(0);
+  React.useLayoutEffect(() => () => { detailEpoch.current++; }, [
+    detail?.realm, detail?.record.id, detail?.record.content_hash,
+  ]);
   const decideQuarantine = onDecideQuarantine
     ? async (record: MemoryFullRecord, verdict: MemoryQuarantineVerdict, rationale: string | undefined): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         const result = await onDecideQuarantine(realm, record, verdict, rationale);
+        if (!refreshAfterWrite(epoch)) return;
         setDecisionNotice(quarantineDecisionSummary(result));
         onSelectRecord(realm, result.successor?.memory_id ?? record.id);
       }
@@ -286,7 +325,9 @@ export function MemoryPanel({
     ? async (record: MemoryFullRecord): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         await onRemoveSharedRecord(realm, record);
+        if (!refreshAfterWrite(epoch)) return;
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -294,7 +335,9 @@ export function MemoryPanel({
     ? async (record: MemoryFullRecord): Promise<void> => {
         if (!detail) return;
         const realm = detail.realm;
+        const epoch = detailEpoch.current;
         await onPurgeRecord(realm, record);
+        if (!refreshAfterWrite(epoch)) return;
         onSelectRecord(realm, record.id);
       }
     : undefined;
@@ -303,7 +346,8 @@ export function MemoryPanel({
   const [recordsView, setRecordsView] = React.useState<RecordsView>("list");
   const [refinement, setRefinement] = React.useState<RecordsRefinement>(NO_REFINEMENT);
   const [paged, setPaged] = React.useState<MemoryPagedState | null>(null);
-  const [pageLoading, setPageLoading] = React.useState(false);
+  const [pageProblem, setPageProblem] = React.useState<MemoryPageProblem | null>(null);
+  const [pageRequest, setPageRequest] = React.useState<"replace" | "append" | null>(null);
   const queryRecordsRef = React.useRef(onQueryRecords);
   queryRecordsRef.current = onQueryRecords;
   // Names people can type in the records search: each agent scope key the
@@ -332,12 +376,14 @@ export function MemoryPanel({
     pagerRef.current = createMemoryRecordsPager({
       query: (params) => (queryRecordsRef.current ? queryRecordsRef.current(params) : Promise.resolve(null)),
       setPaged,
-      setLoading: setPageLoading,
+      setProblem: setPageProblem,
+      setLoading: (loading, appending) => setPageRequest(loading ? (appending ? "append" : "replace") : null),
       resolveKey: (text) => resolveRecordsSearchKey(text, searchCandidatesRef.current),
     });
   }
   const pager = pagerRef.current;
   const [lattice, setLattice] = React.useState<LatticeWalkResult | null>(null);
+  const [latticeError, setLatticeError] = React.useState<string | null>(null);
   const [latticeRunning, setLatticeRunning] = React.useState(false);
   const [knowledgeIdentity, setKnowledgeIdentity] = React.useState<string>("");
 
@@ -358,6 +404,7 @@ export function MemoryPanel({
     if (latticeRanForRef.current === fingerprint) return;
     latticeRanForRef.current = fingerprint;
     setLatticeRunning(true);
+    setLatticeError(null);
     let cancelled = false;
     let covered = false;
     void runLatticeWalk((params) => onQueryRecords(params), {
@@ -373,8 +420,10 @@ export function MemoryPanel({
         covered = result !== null;
         setLattice(result);
       })
-      .catch(() => {
-        if (!cancelled) setLattice(null);
+      .catch(error => {
+        if (cancelled) return;
+        setLattice(null);
+        setLatticeError(errorMessage(error));
       })
       .finally(() => {
         if (!cancelled) setLatticeRunning(false);
@@ -410,6 +459,7 @@ export function MemoryPanel({
         : null,
     [overview, operatorScopeDenied, mobScopeDenied],
   );
+  const holdings = useHoldings(overviewScopes, records);
   const tiles = React.useMemo(
     () =>
       computeVerdictTiles({
@@ -447,9 +497,12 @@ export function MemoryPanel({
   }, [readRecords, detail]);
   const annotatedInjections = React.useMemo(() => annotateInjectionDups(injections), [injections]);
   const dreamSheets = React.useMemo(() => dreamRunsNewestFirst(dreamRuns), [dreamRuns]);
-  const sheetPartitions = React.useMemo(() => new Map(dreamRuns.map((run) => [run.run_id, run.partition])), [dreamRuns]);
+  const sheetPartitions = React.useMemo(() => new Map(dreamRuns.map((run) => [dreamKey(run.realm, run.run_id), run.partition])), [dreamRuns]);
   const dedupedVerdicts = React.useMemo(() => dedupeAuditVerdicts(auditVerdicts), [auditVerdicts]);
-  const identities = React.useMemo(() => identityOptions(records), [records]);
+  const identities = React.useMemo(
+    () => recordsDenied ? [] : identityOptions(readRecords, overviewScopes),
+    [readRecords, overviewScopes, recordsDenied],
+  );
   const selectedIdentity = identities.includes(knowledgeIdentity) ? knowledgeIdentity : identities[0] || "";
   const memoryFrames = React.useMemo(() => liveFrames.filter((frame) => frame.event.startsWith("memory.")), [liveFrames]);
   const totals = React.useMemo(
@@ -457,6 +510,9 @@ export function MemoryPanel({
     [overviewScopes, records],
   );
   const multiRealm = realms.length > 1;
+  const quarantined = React.useMemo(() => canReviewQuarantine
+    ? quarantinedCount(quarantineRecords.length, recordsDenied ? null : overviewScopes)
+    : 0, [canReviewQuarantine, quarantineRecords.length, recordsDenied, overviewScopes]);
 
   function applyFilter(next: MemoryRecordsFilter): void {
     setFilter(next);
@@ -469,7 +525,22 @@ export function MemoryPanel({
     void pager.loadMore({ filter, paged, baseRecords: records, baseCursor: nextCursor });
   }
 
+  function refreshAfterWrite(epoch: number): boolean {
+    if (!mounted.current) return false;
+    // The host refreshes the overview and first page after a write. Retire
+    // older search results and reload the current filter, which may have
+    // changed while the write was in flight.
+    setLattice(null);
+    latticeRanForRef.current = null;
+    void pager.applyFilter(pager.appliedFilter());
+    return epoch === detailEpoch.current;
+  }
+
   function openRecordsFiltered(next: MemoryRecordsFilter): void {
+    // Following an explicit scope must not inherit a text, kind or trust
+    // refinement from a different agent.
+    setRefinement(NO_REFINEMENT);
+    setRecordsView("list");
     setTab("records");
     onClearDetail();
     applyFilter(next);
@@ -481,19 +552,34 @@ export function MemoryPanel({
   }
 
   function closeDetail(): void {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onClearDetail();
   }
 
   function selectRecord(realm: string | undefined, memoryId: string): void {
+    detailEpoch.current++;
     setDecisionNotice(null);
     onSelectRecord(realm, memoryId);
   }
 
+  React.useEffect(() => {
+    if (!recordsDenied) return;
+    setLattice(null);
+    latticeRanForRef.current = null;
+    setFilter({});
+    void pager.applyFilter({});
+  }, [recordsDenied, pager]);
+
+  const listView = React.useMemo(
+    () => buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode }),
+    [records, paged, nextCursor, filter, sortMode],
+  );
   if (unavailable) return <MemoryNotSetUp runtimeControl={runtimeControl} />;
 
-  const listView = buildRecordsListView({ records, paged, baseCursor: nextCursor, filter, sortMode });
-  const quarantineCount = quarantineRecords.length + pendingPromotions.length;
+  const quarantineCount = canReviewQuarantine ? quarantined + pendingPromotions.length : 0;
+  const browseQuarantine = canReviewQuarantine && onQueryRecords && !recordsDenied
+    ? () => openRecordsFiltered({ status: "quarantined" }) : undefined;
   const tabs: Array<PanelTab<MemoryTab>> = MEMORY_TABS.map((candidate) => ({
     id: candidate,
     label: memoryTabLabel(candidate),
@@ -505,7 +591,11 @@ export function MemoryPanel({
           : null,
     testId: `memory-tab:${candidate}`,
   }));
+  const partialRecords = overviewScopes
+    ? readRecords.length < totals.total
+    : Boolean(nextCursor && !lattice?.complete);
   const glanceInputs: GlanceInputs = {
+    partialRecords,
     loaded,
     recordsDenied,
     totals,
@@ -514,7 +604,7 @@ export function MemoryPanel({
     multiRealm,
     realmCount: realms.length,
     canReviewQuarantine,
-    quarantined: quarantineRecords.length,
+    quarantined,
     waiting: pendingPromotions.length,
     injections,
     injectionsDenied,
@@ -522,11 +612,21 @@ export function MemoryPanel({
     tiles,
     now,
   };
-  const refresh = () =>
-    onRefresh(tab === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
+  const readingRecords = tab === "records";
+  const refreshing = readingRecords && (detail || detailLoading)
+    ? detailLoading
+    : refreshingOverview || (readingRecords && pageRequest !== null);
+  const refresh = () => {
+    if (refreshing) return;
+    // Refreshing only the unfiltered first page leaves a paged or filtered
+    // listing in front of it with the old rows and cursor.
+    if (readingRecords && !detail && onQueryRecords && !recordsDenied) {
+      void pager.applyFilter(pager.appliedFilter());
+    }
+    onRefresh(readingRecords && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
+  };
 
   function renderHoldings(): React.JSX.Element {
-    const rows = holdingsRows(overviewScopes, records);
     return (
       <div className="memory-tab memory-holdings" data-testid="memory-holdings">
         <ChecksStrip tiles={tiles} recordTitles={recordTitles} onOpen={openTile} onOpenRecord={selectRecord} />
@@ -536,7 +636,7 @@ export function MemoryPanel({
           <HoldingsLoading />
         ) : (
           <Landscape
-            rows={rows}
+            holdings={holdings}
             records={readRecords}
             readComplete={Boolean(lattice?.complete) || (!nextCursor && !lattice)}
             readCount={readRecords.length}
@@ -555,7 +655,7 @@ export function MemoryPanel({
           dreamsDenied={dreamsDenied}
           dreamsWithheld={dreamsWithheld}
           canReviewQuarantine={canReviewQuarantine}
-          quarantineRecords={quarantineRecords}
+          quarantined={quarantined}
           pendingPromotions={pendingPromotions}
           proposals={proposals}
           proposalsDenied={proposalsDenied}
@@ -603,7 +703,7 @@ export function MemoryPanel({
         label: "Quarantine",
         split: true,
         stages: [
-          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantineRecords.length) },
+          { key: "quarantined", mark: "quarantined", label: "Quarantined", value: review(quarantined), onOpen: browseQuarantine },
           { key: "released", mark: "released", label: "Released", value: recordsDenied ? "no access" : released },
           { key: "discarded", mark: "discarded", label: "Discarded", value: recordsDenied ? "no access" : totals.tombstoned },
         ],
@@ -620,7 +720,7 @@ export function MemoryPanel({
   }
 
   const main = (
-    <PanelBody className="memory-panel__body" tabPanel={{ idBase: tabIds, tab }}>
+    <PanelBody key={tab} className="memory-panel__body" tabPanel={{ idBase: tabIds, tab }}>
       {tab === "holdings" ? renderHoldings() : null}
       {tab === "records" ? (
         <RecordsTab
@@ -642,7 +742,10 @@ export function MemoryPanel({
           onRefinement={setRefinement}
           realms={realms}
           loaded={loaded}
-          pageLoading={pageLoading}
+          pageProblem={recordsDenied ? null : pageProblem}
+          pageLoading={pageRequest === "replace"}
+          appending={pageRequest === "append"}
+          readComplete={Boolean(lattice?.complete)}
           recordsDenied={recordsDenied}
           canQuery={Boolean(onQueryRecords)}
           detail={detail}
@@ -653,7 +756,9 @@ export function MemoryPanel({
       ) : null}
       {tab === "knowledge" ? (
         <KnowledgeTab
-          records={records}
+          records={readRecords}
+          overviewScopes={overviewScopes}
+          partial={partialRecords && !overviewScopes}
           identities={identities}
           selectedIdentity={selectedIdentity}
           onSelectIdentity={setKnowledgeIdentity}
@@ -673,6 +778,9 @@ export function MemoryPanel({
           proposalsDenied={proposalsDenied}
           pendingPromotions={pendingPromotions}
           quarantineRecords={quarantineRecords}
+          quarantined={quarantined}
+          onBrowseQuarantine={browseQuarantine}
+          reviewRef={reviewRef}
           canReviewQuarantine={canReviewQuarantine}
           canDecideQuarantine={Boolean(onDecideQuarantine)}
           auditVerdicts={dedupedVerdicts}
@@ -703,6 +811,7 @@ export function MemoryPanel({
 
   const drawer = detail ? (
     <Biography
+      key={JSON.stringify([detail.realm, detail.record.id, detail.record.content_hash])}
       detail={detail}
       dreams={dreams}
       auditVerdicts={auditVerdicts}
@@ -727,9 +836,10 @@ export function MemoryPanel({
         title="Memory"
         scope={runtimeControl || undefined}
         summary={memorySummaryFacts(glanceInputs)}
-        freshness={loaded && updatedAt ? { at: updatedAt } : undefined}
+        refreshing={refreshing}
+        freshness={loaded && updatedAt ? { at: updatedAt, updating: refreshing } : undefined}
         divider={false}
-        tools={<IconButton label="Refresh memory" glyph="refresh" data-testid="memory-refresh" onClick={refresh} />}
+        tools={<IconButton label="Refresh memory" glyph="refresh" busy={refreshing} data-testid="memory-refresh" onClick={refresh} />}
         menu={{
           label: "More actions for Memory",
           triggerTestId: "memory-menu",
@@ -740,6 +850,7 @@ export function MemoryPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ records, realms, overview, quarantineRecords, pendingPromotions, dreams, dreamRuns, proposals, injections, harvests, auditVerdicts, detail }),
             onRefresh: refresh,
+            refreshing,
             testIdPrefix: "memory",
           }),
         }}
@@ -747,7 +858,7 @@ export function MemoryPanel({
       <MemoryGlance
         inputs={glanceInputs}
         onOpenRecords={() => setTab("records")}
-        onOpenReview={() => setTab("pipeline")}
+        onOpenReview={openReview}
         onOpenGiven={() => setTab("knowledge")}
         onOpenChecks={() => setTab("holdings")}
       />
@@ -768,7 +879,13 @@ export function MemoryPanel({
       </button>
       {/* The status toast overlays the body: a refresh error or its recovery
           never moves the tabs or the body under a click. */}
-      <StatusRow mode="toast" error={error} errorTestId="memory-error" updatedAt={updatedAt ?? undefined} onRetry={refresh} />
+      <StatusRow
+        mode="toast"
+        error={error ?? (tab === "holdings" && !recordsDenied ? latticeError : null)}
+        errorTestId="memory-error"
+        updatedAt={updatedAt ?? undefined}
+        onRetry={refresh}
+      />
       <DrawerLayout
         className="memory-stage"
         main={main}

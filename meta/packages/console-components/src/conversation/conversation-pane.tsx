@@ -343,7 +343,7 @@ export function ConversationPane({
           </ol>
         </nav>
       ) : null}
-      <section ref={scrollRef} tabIndex={0} aria-label="Conversation transcript" className={clsx("cc-conversation-pane__scroll", scrollClassName)}>
+      <section ref={scrollRef} data-record-scroll="" tabIndex={0} aria-label="Conversation transcript" className={clsx("cc-conversation-pane__scroll", scrollClassName)}>
         <div ref={contentRef} className={clsx("cc-conversation-pane__body", bodyClassName)}>
           {showEmptyState && viewState.emptyState ? (
             <ConversationEmptyState Icon={Icon} onApplySuggestion={onApplySuggestion} state={viewState.emptyState} />

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.9.24
+
+### Changed
+
+- Match the paired Meta gateway release. No TypeScript API changes.
+
 ## 0.9.23
 
 ### Added

@@ -6,6 +6,8 @@
 import React from "react";
 
 import type { MemoryDreamRun, MemoryDreamRunSheet } from "../../types";
+import { Popover } from "../../../../packages/console-components/src/panel-kit/popover";
+import { useRecordPages } from "../record-pages";
 import {
   Chip,
   EmptyState,
@@ -26,7 +28,7 @@ import {
 } from "./kit";
 import { DREAMS_WITHHELD, normalizeDreamRunDetail } from "./model";
 import { MetaLine, RecordLink, useMeasuredWidth, useNameOf } from "./parts";
-import { DAY_MS, dreamTimeline, type DreamBar } from "./viz-model";
+import { DAY_MS, dreamKey, dreamTimeline, groupDreamBars, type DreamBar, type DreamGroup } from "./viz-model";
 import { dreamOpKindsDisplay, dreamVerdictChips, partitionName, realmSpaceName } from "./words";
 
 const WEEK = 7;
@@ -71,7 +73,79 @@ function dayTicks(start: number, end: number, width: number): Array<{ x: number;
   return ticks;
 }
 
-/// The week of dream runs: one row per space, a bar per run.
+/** A single mark jumps straight to its run. Crowded marks open a choice
+ * of the underlying runs with their own time, scope and warning state. */
+function DreamMark({ group, now, onOpenRun }: {
+  group: DreamGroup;
+  now: number;
+  onOpenRun: (bar: DreamBar) => void;
+}) {
+  const nameOf = useNameOf();
+  const anchor = React.useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = React.useState(false);
+  const id = React.useId();
+  const { bars, left, right, inkLeft, inkRight } = group;
+  const first = bars[0]!;
+  const grouped = bars.length > 1;
+  const quarantined = bars.reduce((sum, bar) => sum + bar.quarantined, 0);
+  const title = (bar: DreamBar) => {
+    const who = partitionName(bar.partition, nameOf);
+    return who ? `Dream for ${who}` : "Dream run";
+  };
+  const details = (bar: DreamBar) => joinMeta(
+    formatRelativeTime(bar.end, now),
+    bar.ops !== null ? plural(bar.ops, "change") : null,
+    bar.quarantined > 0 ? `${bar.quarantined} quarantined` : null,
+  );
+  const summary = grouped
+    ? joinMeta(plural(bars.length, "run"), quarantined > 0 ? `${quarantined} quarantined` : null)
+    : joinMeta(title(first), details(first));
+  const label = joinMeta(summary, realmSpaceName(first.realm));
+  return (
+    <>
+      <button
+        ref={anchor}
+        type="button" className="memory-week__bar"
+        style={{ left, width: right - left }}
+        data-testid={grouped ? `memory-dreams-group:${first.runId}` : `memory-dreams-bar:${first.runId}`}
+        aria-label={label} title={label}
+        data-edge={inkLeft - left > right - inkRight + 10 ? "end" : right - inkRight > inkLeft - left + 10 ? "start" : undefined}
+        aria-haspopup={grouped ? "dialog" : undefined}
+        aria-controls={open ? id : undefined}
+        aria-expanded={grouped ? open : undefined}
+        onClick={() => grouped ? setOpen(current => !current) : onOpenRun(first)}
+      >
+        <span className="memory-week__bar-label" aria-hidden="true">
+          {grouped ? plural(bars.length, "run") : first.ops === null ? "" : first.ops > 99999 ? "99k+" : first.ops}
+        </span>
+        <span className="memory-week__ink" style={{ left: inkLeft - left, width: inkRight - inkLeft }}>
+          {quarantined > 0 ? <span className="memory-week__bar-q" aria-hidden="true" /> : null}
+        </span>
+      </button>
+      {grouped && open ? (
+        <Popover
+          id={id} open anchorRef={anchor} onClose={() => setOpen(false)}
+          role="dialog" ariaLabel={label} width={340} className="memory-week__runs"
+          testId="memory-dream-choices"
+        >
+          <SectionHeader label={realmSpaceName(first.realm)} count={bars.length} />
+          <RowList>
+            {bars.slice().reverse().map(bar => (
+              <ListRow
+                key={bar.runId} title={title(bar)} subtitle={details(bar)}
+                titleAttr={joinMeta(formatAbsoluteTime(bar.end), bar.runId)}
+                testId={`memory-dreams-choice:${bar.runId}`}
+                onActivate={() => { setOpen(false); onOpenRun(bar); }}
+              />
+            ))}
+          </RowList>
+        </Popover>
+      ) : null}
+    </>
+  );
+}
+
+/// The week of dream runs, one row per visible space.
 function DreamsTimeline({
   sheets,
   runs,
@@ -88,9 +162,11 @@ function DreamsTimeline({
   withheld: boolean;
   onOpenRun: (bar: DreamBar) => void;
 }): React.JSX.Element {
-  const nameOf = useNameOf();
   const timeline = React.useMemo(() => dreamTimeline(sheets, runs, now, WEEK), [sheets, runs, now]);
   const [axisRef, axisWidth] = useMeasuredWidth<HTMLSpanElement>(640);
+  const spaces = useRecordPages(timeline.rows, row => row.realm, {
+    label: "spaces", size: 8, testId: "memory-dream-spaces-search",
+  });
   const ticks = React.useMemo(() => dayTicks(timeline.start, timeline.end, axisWidth), [timeline.start, timeline.end, axisWidth]);
   const count = timeline.rows.reduce((sum, row) => sum + row.bars.length, 0);
   return (
@@ -106,7 +182,9 @@ function DreamsTimeline({
       ) : count === 0 ? (
         <EmptyState inline title="No dream ran this week." body="The memory steward dreams on its schedule; runs show here as bars." />
       ) : (
-        <div className="memory-week">
+        <div className="memory-week record-pages" ref={spaces.section}>
+          {spaces.filters}
+          {!spaces.visible.length ? <EmptyState inline title="No matching spaces." /> : null}
           <div className="memory-week__axis" aria-hidden="true">
             <span className="memory-week__axis-label" />
             <span className="memory-week__axis-days" ref={axisRef}>
@@ -120,47 +198,23 @@ function DreamsTimeline({
               <span className="memory-week__now">now</span>
             </span>
           </div>
-          {timeline.rows.map((row) => (
+          {spaces.visible.map((row) => (
             <div className="memory-week__row" key={row.realm}>
               <span className="memory-week__row-label" title={multiRealm ? `Realm ${row.realm}` : undefined}>
                 {multiRealm ? realmSpaceName(row.realm) : "Dreams"}
               </span>
-              <span className="memory-week__track">
+              <div className="memory-week__track">
                 {ticks.map((tick) => (
                   <span key={tick.key} className="memory-week__gridline" style={{ left: `${tick.x * 100}%` }} aria-hidden="true" />
                 ))}
-                {row.bars.map((bar) => {
-                  const who = partitionName(bar.partition, nameOf);
-                  const when = formatRelativeTime(bar.end, now);
-                  const label = joinMeta(
-                    who ? `Dream for ${who}` : "Dream",
-                    bar.ops !== null ? plural(bar.ops, "change") : null,
-                    bar.quarantined > 0 ? `${bar.quarantined} quarantined` : null,
-                    when,
-                  );
-                  return (
-                    <button
-                      key={bar.runId}
-                      type="button"
-                      className={cx("memory-week__bar", bar.quarantined > 0 && "has-quarantine")}
-                      style={{ left: `${bar.x0 * 100}%`, width: `max(6px, ${(bar.x1 - bar.x0) * 100}%)` }}
-                      data-testid={`memory-dreams-bar:${bar.runId}`}
-                      aria-label={label}
-                      title={label}
-                      onClick={() => onOpenRun(bar)}
-                    >
-                      <span className="memory-week__bar-label" aria-hidden="true">
-                        {bar.ops !== null ? bar.ops : ""}
-                      </span>
-                      {bar.quarantined > 0 ? <span className="memory-week__bar-q" aria-hidden="true" /> : null}
-                    </button>
-                  );
-                })}
-              </span>
+                {groupDreamBars(row.bars, axisWidth).map(group => (
+                  <DreamMark key={group.bars[0]!.runId} group={group} now={now} onOpenRun={onOpenRun} />
+                ))}
+              </div>
             </div>
           ))}
           <div className="memory-week__foot" aria-hidden="true">
-            <span className="memory-legend" data-part="active">a run, with the changes it committed</span>
+            <span className="memory-legend" data-part="active">changes per run</span>
             <span className="memory-legend" data-part="quarantined">quarantined changes</span>
           </div>
         </div>
@@ -172,6 +226,7 @@ function DreamsTimeline({
 /// The steward's phases as a short connected strip: each phase a dot.
 function PhaseStrip({ phases }: { phases: Array<[string, string]> }): React.JSX.Element | null {
   if (phases.length === 0) return null;
+  if (phases.length > 5) return <span className="memory-count">{plural(phases.length, "phase")}</span>;
   return (
     <span className="memory-phase-strip" aria-label={`Phases: ${phases.map(([name]) => humanizeEnum(name).toLowerCase()).join(", ")}`} role="img">
       {phases.map(([name], index) => (
@@ -186,10 +241,12 @@ function PhaseStrip({ phases }: { phases: Array<[string, string]> }): React.JSX.
 
 function DreamRunRow({
   run,
+  multiRealm,
   expanded,
   onToggle,
 }: {
   run: MemoryDreamRunSheet;
+  multiRealm: boolean;
   expanded: boolean;
   onToggle: () => void;
 }): React.JSX.Element {
@@ -200,7 +257,7 @@ function DreamRunRow({
   const duration = run.started_at_ms && run.completed_at_ms ? formatDuration(run.completed_at_ms - run.started_at_ms) : "";
   const chips = dreamVerdictChips(detail.verdicts);
   return (
-    <div className={cx("memory-dream-run", expanded && "is-open")} data-testid={`memory-dream-run:${run.run_id}`} id={`memory-dream-run-${run.run_id}`}>
+    <div className={cx("memory-dream-run", expanded && "is-open")} data-testid={`memory-dream-run:${run.run_id}`}>
       <ListRow
         className="memory-dream-run__head"
         testId={`memory-dream-run-toggle:${run.run_id}`}
@@ -211,6 +268,7 @@ function DreamRunRow({
         subtitle={
           <MetaLine
             parts={[
+              multiRealm ? realmSpaceName(run.realm) : null,
               at ? <RelativeTime value={at} /> : null,
               duration,
               typeof run.ops_committed === "number" ? plural(run.ops_committed, "change") : null,
@@ -274,11 +332,13 @@ function DreamRunRow({
 
 function AuditRunRow({
   run,
+  multiRealm,
   partition,
   recordTitles,
   onOpenRecord,
 }: {
   run: MemoryDreamRun;
+  multiRealm: boolean;
   partition: string | undefined;
   recordTitles: ReadonlyMap<string, string>;
   onOpenRecord: (realm: string | undefined, memoryId: string) => void;
@@ -301,6 +361,7 @@ function AuditRunRow({
       subtitle={
         <MetaLine
           parts={[
+            multiRealm ? realmSpaceName(run.realm) : null,
             at ? <RelativeTime value={at} /> : null,
             span,
             typeof run.ops === "number" ? plural(run.ops, "change") : null,
@@ -377,21 +438,45 @@ export function DreamsTab({
   now: number;
   onSelectRecord: (realm: string | undefined, memoryId: string) => void;
 }): React.JSX.Element {
+  const nameOf = useNameOf();
   const [expandedRuns, setExpandedRuns] = React.useState<Record<string, boolean>>({});
-  const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const [jump, setJump] = React.useState<{ sheet: boolean; key: string } | null>(null);
+  const target = React.useRef<HTMLDivElement>(null);
+  const keyOf = (run: MemoryDreamRun | MemoryDreamRunSheet) => dreamKey(run.realm, run.run_id);
+  const sheets = useRecordPages(dreamSheets, run => [
+    run.run_id, run.realm, run.partition, partitionName(run.partition, nameOf),
+    ...dreamVerdictChips(normalizeDreamRunDetail(run.detail).verdicts).map(chip => chip.label),
+  ].join(" "), { size: 10, label: "dream runs", testId: "memory-dream-runs-search" });
+  const audit = useRecordPages(dreams, run => [
+    run.run_id, run.realm, partitionName(sheetPartitions.get(keyOf(run)), nameOf),
+    dreamOpKindsDisplay(run.op_kinds), run.quarantined_ops ? "quarantined" : "",
+    ...(run.rationales ?? []), ...(run.memory_ids ?? []).map(id => `${id} ${recordTitles.get(id) ?? ""}`),
+  ].join(" "), { size: 10, label: "audit entries", testId: "memory-dream-audit-search" });
+
   const openRun = (bar: DreamBar) => {
-    if (bar.sheet) setExpandedRuns((current) => ({ ...current, [bar.runId]: true }));
-    const target = rootRef.current?.querySelector<HTMLElement>(
-      bar.sheet ? `[data-testid="memory-dream-run:${CSS.escape(bar.runId)}"]` : `[data-testid="memory-dream:${CSS.escape(bar.runId)}"]`,
-    );
-    target?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    const key = dreamKey(bar.realm, bar.runId);
+    const index = (bar.sheet ? dreamSheets : dreams).findIndex(run => keyOf(run) === key);
+    if (index < 0) return;
+    if (bar.sheet) setExpandedRuns(current => ({ ...current, [key]: true }));
+    (bar.sheet ? sheets : audit).reveal(index);
+    setJump({ key, sheet: bar.sheet });
   };
+  // Resolve the target after React has cleared that list's filter and
+  // mounted the right page. Keyboard focus follows the visible result.
+  React.useLayoutEffect(() => {
+    if (!jump) return;
+    const row = target.current;
+    const toggle = jump.sheet ? row?.querySelector<HTMLButtonElement>("button") : null;
+    (toggle ?? row)?.focus({ preventScroll: true });
+    row?.scrollIntoView?.({ block: "start" });
+    setJump(null);
+  }, [jump]);
   return (
-    <div className="memory-tab memory-dreams" ref={rootRef}>
+    <div className="memory-tab memory-dreams">
       {dreamRunsDenied && dreamsDenied ? null : (
         <DreamsTimeline
           sheets={dreamRunsDenied ? [] : dreamSheets}
-          runs={dreams}
+          runs={dreamsDenied ? [] : dreams}
           now={now}
           multiRealm={multiRealm}
           withheld={dreamsWithheld || dreamRunsWithheld}
@@ -411,40 +496,61 @@ export function DreamsTab({
         ) : dreamSheets.length === 0 ? (
           <EmptyState inline title="No dream run is recorded yet." body="Older runs may still appear in the audit log below." />
         ) : (
-          <RowList>
-            {dreamSheets.map((run) => (
-              <DreamRunRow
-                key={run.run_id}
-                run={run}
-                expanded={expandedRuns[run.run_id] === true}
-                onToggle={() => setExpandedRuns((current) => ({ ...current, [run.run_id]: !current[run.run_id] }))}
-              />
-            ))}
-          </RowList>
+          <div className="record-pages" ref={sheets.section}>
+            {sheets.filters}
+            {!sheets.visible.length ? <EmptyState inline title="No matching dream runs." /> : null}
+            <RowList>
+              {sheets.visible.map(run => {
+                const key = keyOf(run);
+                return (
+                  <div key={key} tabIndex={-1} ref={jump?.sheet && jump.key === key ? target : undefined}>
+                    <DreamRunRow
+                      run={run}
+                      multiRealm={multiRealm}
+                      expanded={expandedRuns[key] === true}
+                      onToggle={() => setExpandedRuns(current => ({ ...current, [key]: !current[key] }))}
+                    />
+                  </div>
+                );
+              })}
+            </RowList>
+          </div>
         )}
       </section>
       <section className="memory-block" aria-labelledby="memory-audit-runs-head">
-        <SectionHeader id="memory-audit-runs-head" label="Earlier runs, from the audit log" count={dreams.length > 0 ? dreams.length : null} />
+        <SectionHeader id="memory-audit-runs-head" label="Dream audit log" count={!dreamsDenied && dreams.length > 0 ? dreams.length : null} />
         {dreams.length === 0 && dreamsWithheld && !dreamsDenied ? (
           <WithheldState testId="memory-dreams-withheld" />
-        ) : dreams.length === 0 ? (
+        ) : dreamsDenied || dreams.length === 0 ? (
           <EmptyState
             inline
             kind={dreamsDenied ? "no-access" : "empty"}
             title={dreamsDenied ? "Dream audit: no access." : "No dream runs recorded yet."}
           />
         ) : (
-          <RowList>
-            {dreams.map((run) => (
-              <AuditRunRow
-                key={run.run_id}
-                run={run}
-                partition={sheetPartitions.get(run.run_id)}
-                recordTitles={recordTitles}
-                onOpenRecord={onSelectRecord}
-              />
-            ))}
-          </RowList>
+          <div className="record-pages" ref={audit.section}>
+            {audit.filters}
+            {!audit.visible.length ? <EmptyState inline title="No matching audit entries." /> : null}
+            <RowList>
+              {audit.visible.map(run => {
+                const key = keyOf(run);
+                return (
+                  <div
+                    key={key} tabIndex={-1} className="memory-dream-audit-entry"
+                    ref={jump && !jump.sheet && jump.key === key ? target : undefined}
+                  >
+                    <AuditRunRow
+                      run={run}
+                      multiRealm={multiRealm}
+                      partition={sheetPartitions.get(key)}
+                      recordTitles={recordTitles}
+                      onOpenRecord={onSelectRecord}
+                    />
+                  </div>
+                );
+              })}
+            </RowList>
+          </div>
         )}
       </section>
     </div>

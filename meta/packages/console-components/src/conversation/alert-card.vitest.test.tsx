@@ -200,6 +200,41 @@ describe("AlertCard", () => {
 });
 
 describe("AlertList", () => {
+  it("leaves a notice only for a card on a page this list showed", () => {
+    const alerts = Array.from({ length: 10 }, (_, i) => alertOf({ pending_id: "alert-" + i }));
+    const feed = (remaining: typeof alerts, slot?: number) => (
+      <AlertList view={{ snapshot: snapshotOf({
+        alerts: remaining, slots: Object.fromEntries(remaining.map((item, i) => [item.pendingId, i + 1])),
+        notices: slot ? [{ slot, kind: "gone", atMs: Date.now() }] : [],
+      }), onAcknowledge: vi.fn() }} />
+    );
+    const view = render(feed(alerts));
+    view.rerender(feed(alerts.slice(0, 9), 10));
+    expect(view.queryByTestId("alert-notice")).toBeNull();
+    fireEvent.click(view.getByLabelText("Next alerts"));
+    expect(view.getByTestId("alert:alert-8")).toBeTruthy();
+    fireEvent.click(view.getByLabelText("Previous alerts"));
+    view.rerender(feed(alerts.slice(0, 8), 9));
+    expect(view.getByTestId("alert-notice").textContent).toBe("This alert is no longer listed here.");
+  });
+
+  it("pages a large feed and acknowledges only the selected search result", () => {
+    const alerts = Array.from({ length: 520 }, (_, i) => alertOf({
+      pending_id: "alert-" + i, text: "Check the report " + (i + 1),
+    }));
+    const { view, onAcknowledge } = list(snapshotOf({ alerts }));
+    const feed = view.getByTestId("alert-list");
+    expect(feed.querySelectorAll("article").length).toBe(6);
+    fireEvent.change(view.getByLabelText("Select range of alerts"), { target: { value: "86" } });
+    expect(feed.querySelectorAll("article").length).toBe(4);
+    const search = view.getByLabelText("Search alerts");
+    fireEvent.change(search, { target: { value: "planner 520" } });
+    expect(feed.querySelectorAll("article").length).toBe(1);
+    expect(onAcknowledge).not.toHaveBeenCalled();
+    fireEvent.click(view.getByTestId("alert-acknowledge:alert-519"));
+    expect(onAcknowledge.mock.calls).toEqual([["alert-519"]]);
+  });
+
   it("shows one card per open alert and then the ones acknowledged here, and tells its host that it shows something", () => {
     const second = normalizeAlert({ ...wire(), pending_id: OTHER_ID, text: "Disk is nearly full." })!;
     const { view, onAcknowledge, onContent } = list(snapshotOf({

@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TimelinePanel, describeTodayFrame } from "./TimelinePanel";
@@ -131,14 +131,114 @@ describe("Today v2", () => {
     );
   }
 
+  it("updates approval deadlines as the clock advances without replacing unrelated events", () => {
+    const ledger = createActivityLedger({ notifyMs: 0 });
+    const approvals = [
+      { pendingId: "later", action: "Publish", actorId: "identity:billing", createdAtMs: at(9), deadlineAtMs: NOW + 1000 },
+      { pendingId: "first", action: "Dispatch", actorId: "identity:shipping", createdAtMs: at(3), deadlineAtMs: NOW },
+    ];
+    const view = render(
+      <ActivityLedgerProvider ledger={ledger}>
+        <TimelinePanel frames={frames} approvals={approvals} />
+      </ActivityLedgerProvider>,
+    );
+    const tone = (id: string) => view.container.querySelector(`[data-testid$="mark:approval:${id}"]`)?.getAttribute("data-tone");
+    expect(tone("later")).toBe("warn");
+    expect(tone("first")).toBe("warn");
+    for (const ms of [50, 1000, 1200]) {
+      vi.setSystemTime(NOW + ms);
+      act(() => { ledger.ingest(userInput("tick" + ms, { content: "Check" })); });
+      expect(tone("first")).toBe("crit");
+      expect(tone("later")).toBe(ms <= 1000 ? "warn" : "crit");
+    }
+  });
+
   it("draws the day's lanes: an agent per lane, its turns as spans the ledger paired", () => {
     const view = renderToday();
     expect(view.getByTestId("timeline-swimlanes")).toBeTruthy();
     expect(view.getByTestId("timeline-lane:identity:billing")).toBeTruthy();
-    expect(view.getByTestId("timeline-span:run-a").getAttribute("data-state")).toBe("done");
-    expect(view.getByTestId("timeline-span:run-b").getAttribute("data-state")).toBe("failed");
+    expect(view.getByTestId("timeline-span:run:identity:billing:run-a").getAttribute("data-state")).toBe("done");
+    expect(view.getByTestId("timeline-span:run:identity:shipping:run-b").getAttribute("data-state")).toBe("failed");
     // The failure lines up on the problems lane.
     expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
+  });
+
+  it("fits just the chart to a burst, preserves totals and resets when changing the time window", () => {
+    const view = renderToday();
+    const fit = view.getByTestId("timeline-fit-time");
+    const counts = view.getByTestId("timeline-glance:turns").textContent;
+    const row = view.container.querySelector(".today__row");
+    const position = () => view.getByTestId("timeline-span:run:identity:billing:run-a").querySelector("rect")!.getAttribute("x");
+    const original = position();
+    fireEvent.click(fit);
+    expect(fit.getAttribute("aria-pressed")).toBe("true");
+    expect(position()).not.toBe(original);
+    expect(view.getByTestId("timeline-glance:turns").textContent).toBe(counts);
+    expect(view.container.querySelector(".today__row")).toBe(row);
+    expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
+    fireEvent.click(fit);
+    expect(position()).toBe(original);
+    fireEvent.click(fit);
+    fireEvent.click(view.getByTestId("timeline-view:1h"));
+    expect(view.getByTestId("timeline-fit-time").getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("folds a single page of lanes without losing an open turn or the story", () => {
+    const view = renderToday();
+    const toggle = view.getByRole("button", { name: "Agent activity" });
+    fireEvent.click(view.getByTestId("timeline-span:run:identity:shipping:run-b"));
+    const drawer = view.getByTestId("timeline-drawer");
+    expect(drawer.textContent).toContain("The provider timed out.");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(view.queryByTestId("timeline-swimlanes")).toBeNull();
+    expect(view.getByTestId("timeline-drawer")).toBe(drawer);
+    expect(drawer.textContent).toContain("The provider timed out.");
+    expect(view.container.querySelector(".today__row")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(view.getByTestId("timeline-span:run:identity:shipping:run-b")).toBeTruthy();
+  });
+
+  it("finds a message in a burst without mounting every option and returns focus to its position", () => {
+    const burst: ConsoleFrame[] = Array.from({ length: 520 }, (_, i) => ({
+      id: `msg-${i}`, identity: `identity:worker-${i}`, timestampMs: at(1),
+      event: "tool_call_requested", interactionId: `turn-${i}`,
+      data: { id: `send-${i}`, name: "send_message", args: { to: `identity:worker-${(i + 1) % 520}`, body: `Handoff ${i} prepared` } },
+    }));
+    const view = render(<TimelinePanel frames={burst} />);
+    fireEvent.click(view.container.querySelector(".cc-lanes__volume")!);
+    const picker = view.getByTestId("timeline-nearby-picker");
+    expect(picker.textContent).toContain("of 520");
+    expect(view.container.querySelector(".today__nearby option")).toBeNull();
+    fireEvent.click(picker);
+    const input = view.getByRole("combobox", { name: "Search messages" });
+    expect(view.getAllByRole("option").length).toBeLessThan(50);
+    fireEvent.change(input, { target: { value: "Handoff 51" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByTestId("timeline-drawer").textContent).toContain("Handoff 51 prepared");
+    expect(picker).toHaveFocus();
+    fireEvent.click(picker);
+    fireEvent.change(view.getByRole("combobox"), { target: { value: "520" } });
+    fireEvent.keyDown(view.getByRole("combobox"), { key: "Enter" });
+    expect(picker.textContent).toContain("520 of 520");
+    expect(view.getByRole("button", { name: "Next message" }).getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("opens the right agent even when two lanes reuse a run ID, including a one-event turn", () => {
+    const shared = frames.map(item => item.runId === "run-b" ? { ...item, runId: "run-a" } : item);
+    const ledger = createActivityLedger({ notifyMs: 0 });
+    ledger.ingestMany(shared);
+    const view = render(
+      <ActivityLedgerProvider ledger={ledger}>
+        <TimelinePanel frames={[...shared].reverse()} />
+      </ActivityLedgerProvider>,
+    );
+    fireEvent.click(view.getByTestId("timeline-span:run:identity:shipping:run-a"));
+    const drawer = view.getByTestId("timeline-drawer");
+    expect(drawer.textContent).toContain("Shipping");
+    expect(drawer.textContent).toContain("Failed");
+    expect(drawer.textContent).toContain("The provider timed out.");
+    expect(drawer.textContent).not.toContain("Refund");
   });
 
   it("tells the day as rows, a turn as one, and filters to problems", () => {

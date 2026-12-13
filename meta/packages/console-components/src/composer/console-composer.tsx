@@ -204,6 +204,7 @@ export function ConsoleComposer({
           className="cc-composer__textarea"
           disabled={disabled}
           id={inputId}
+          aria-label={placeholder || "Message"}
           aria-describedby={inputDescriptionId}
           placeholder={placeholder}
           value={value}

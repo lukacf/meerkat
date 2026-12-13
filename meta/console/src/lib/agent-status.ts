@@ -7,6 +7,14 @@
 import type { Tone } from "../../../packages/console-components/src/panel-kit/tone";
 import type { ConsoleAgent } from "../types";
 
+/** Keep a useful group name, without repeating a role or section in the
+ * singular or plural ("Lead · Leads"). Preserve distinct longer names. */
+export function distinctAgentGroup(role: string, group: string, section?: string): string {
+  const stem = (value: string) => value.trim().toLowerCase().replace(/s$/, "");
+  const key = stem(group);
+  return key && key !== stem(role) && (!section || key !== stem(section)) ? group : "";
+}
+
 /** The agent fields the status rules read. */
 export type AgentStatusFields = Pick<ConsoleAgent, "state" | "response_phase" | "progress" | "labels" | "unobserved">;
 
@@ -24,6 +32,26 @@ export function agentStateWord(agent: Pick<AgentStatusFields, "state">): string 
 /** Retired, retiring, stopped or completed: the agent no longer works for the team. */
 export function isAgentRetired(agent: Pick<AgentStatusFields, "state">): boolean {
   return RETIRED_STATES.has(agentStateWord(agent));
+}
+
+/** Membership in the team, independent of an agent's current activity. */
+export const AGENT_TYPE_NAMES = {
+  all: "All agents",
+  "long-lived": "Long-lived",
+  helpers: "Helpers",
+  retired: "Retired",
+} as const;
+export type AgentTypeFilter = keyof typeof AGENT_TYPE_NAMES;
+
+/** Prefer the owner of the side chat. Use reported lineage, never a guess
+ * from a name, role or wire, to decide whether an agent is a helper. */
+export function agentParentReference(agent: ConsoleAgent, spawnedBy = agent.labels?.spawned_by): string {
+  return agent.side_chat_of?.trim() || agent.labels?.side_chat_of?.trim() || spawnedBy?.trim() || "";
+}
+
+export function agentMembership(agent: ConsoleAgent): Exclude<AgentTypeFilter, "all"> {
+  if (isAgentRetired(agent)) return "retired";
+  return agentParentReference(agent) ? "helpers" : "long-lived";
 }
 
 /** Whether the owner reports a response phase in which the agent is doing something. */
@@ -45,9 +73,10 @@ export function responsePhaseActivity(agent: Pick<AgentStatusFields, "response_p
   return hasActiveResponsePhase(agent) ? "working" : "unknown";
 }
 
-/** Stuck: broken, or stalled (its run is open but nothing moves). Stuck is not working. */
-function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
-  return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
+/** A broken member, a session held for repair or a stalled run cannot make progress. */
+export function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
+  const state = agentStateWord(agent);
+  return state === "broken" || state === "needs_repair" || agent.progress?.health === "wedged";
 }
 
 export interface AgentWorkingOptions {
@@ -116,7 +145,7 @@ const HEALTH: Readonly<Record<AgentHealthKind, AgentHealth>> = {
 /**
  * The one health rule, from the member state, the owner's progress health
  * and the console's degraded label: retired and retiring agents first, then
- * broken, stalled (`progress.health` "wedged"), needs repair, degraded
+ * broken, needs repair, stalled (`progress.health` "wedged"), degraded
  * (`progress.health` "degraded", a `console_degraded` label or a degraded
  * state). The team runtime cannot judge a busy member's health and reports
  * it `unknown`: a working agent then reads Working (never "Unknown"), and
@@ -128,8 +157,8 @@ export function agentHealth(agent: AgentStatusFields, options: AgentWorkingOptio
   if (state === "retiring") return HEALTH.retiring;
   if (isAgentRetired(agent)) return HEALTH.retired;
   if (state === "broken") return HEALTH.broken;
-  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (state === "needs_repair") return HEALTH.needs_repair;
+  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (
     agent.progress?.health === "degraded"
     || agent.labels?.console_degraded === "true"

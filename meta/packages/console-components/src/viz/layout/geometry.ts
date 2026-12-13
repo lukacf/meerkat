@@ -45,6 +45,10 @@ export function itemCardSize(density: Density): { w: number; h: number } {
   return density === "compact" ? { w: 168, h: 36 } : { w: 216, h: 48 };
 }
 
+/** 28 px before the title, 10 px after it. */
+export const ITEM_TITLE_INSET = 38;
+export const ITEM_TITLE_LINE = 16;
+
 /** Height of a frame's header strip (the goal's own row). */
 export function frameHeaderHeight(density: Density): number {
   return density === "compact" ? 28 : 34;

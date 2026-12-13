@@ -1,6 +1,7 @@
 // Layout model shared by every layout. Coordinates are layout space: CSS
 // pixels at zoom 1, y down. A placed node's x and y are its centre.
 
+import { compareDisplayNames } from "../../../../console-core/src/display-order";
 import type { VizLayoutKind, VizNodeBox, VizNodeKind, VizRelation } from "../graph/types";
 
 /** A node as the layouts see it: identity, grouping and the room it needs. */
@@ -19,6 +20,8 @@ export interface LayoutNode {
   h: number;
   /** The label's width at 11 px; spacing and collision use it. */
   labelWidth: number;
+  /** Width of an item title when this view allows a second line. */
+  itemTitleWidth?: number;
 }
 
 export interface LayoutEdge {
@@ -134,6 +137,8 @@ export interface GraphLayout {
   frames: PlacedFrame[];
   clusters: PlacedCluster[];
   bundles: ClusterBundle[];
+  /** Layered: number of cards placed in independent rows. */
+  wrappedCards?: number;
   /** Routed edges (layered); other edges are straight centre to centre. */
   routes: Map<string, EdgeRoute>;
   /** Radial: the centre node and each peer's angle (labels sit outward). */
@@ -153,6 +158,10 @@ export interface LayoutOptions {
    * grid at `width`, instead of stacking in the block's first column.
    */
   wrapLoose?: boolean;
+  /** Settled zoom for an independent card grid. Reserve room for readable labels. */
+  looseScale?: number;
+  /** Layered: let adjacent small goal frames share a row on wide screens. */
+  wrapSmallFrames?: boolean;
   /**
    * Layered: a link that skips ranks runs straight along its lower end's
    * row, and the ranks between leave that row free, so the link does not
@@ -201,11 +210,9 @@ export function unionBounds(a: LayoutBounds, b: LayoutBounds): LayoutBounds {
 }
 
 /** One collator: localeCompare with options builds one per call. */
-const LABELS = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
-
 /** Compares labels the way people read them ("Agent 2" before "Agent 10", case aside). */
 export function compareLabels(a: string, b: string): number {
-  return LABELS.compare(a, b);
+  return compareDisplayNames(a, b);
 }
 
 /** Manual order first, then the label, then the id: every layout sorts alike. */
@@ -213,7 +220,7 @@ export function compareNodes(a: LayoutNode, b: LayoutNode): number {
   const ao = a.order ?? Number.POSITIVE_INFINITY;
   const bo = b.order ?? Number.POSITIVE_INFINITY;
   if (ao !== bo) return ao < bo ? -1 : 1;
-  const byLabel = LABELS.compare(a.label, b.label);
+  const byLabel = compareLabels(a.label, b.label);
   if (byLabel !== 0) return byLabel;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }

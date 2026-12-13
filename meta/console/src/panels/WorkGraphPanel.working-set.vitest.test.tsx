@@ -59,6 +59,7 @@ function workingSet(overrides: Partial<WorkGraphPanelData> = {}): WorkGraphPanel
 function mount(snapshot: WorkGraphPanelData) {
   const onWantFinished = vi.fn();
   const onKeepItem = vi.fn();
+  const onReadMore = vi.fn();
   const onReadActivity = vi.fn();
   const element = (next: WorkGraphPanelData) => (
     <WorkGraphPanel
@@ -67,12 +68,13 @@ function mount(snapshot: WorkGraphPanelData) {
       onRefresh={() => {}}
       onWantFinished={onWantFinished}
       onKeepItem={onKeepItem}
+      onReadMore={onReadMore}
       onReadActivity={onReadActivity}
     />
   );
   const view = render(element(snapshot));
   fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
-  return { view, onWantFinished, onKeepItem, onReadActivity, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
+  return { view, onWantFinished, onKeepItem, onReadActivity, onReadMore, update: (next: WorkGraphPanelData) => view.rerender(element(next)) };
 }
 
 type View = ReturnType<typeof mount>["view"];
@@ -129,6 +131,42 @@ describe("WorkGraph panel over the working set", () => {
     expect(text(view, "workgraph-panel-item:ship")).toContain("1 of 4 done");
     rest(view);
     expect(wants(onWantFinished)).toBe(false);
+  });
+
+  it("never describes a partially loaded goal as complete after hiding finished work", () => {
+    const { view, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    const partial = workingSet({
+      items: [LIVE[0], FINISHED[0]], edges: [parent("notes", "ship")], readyItemIds: [],
+      finishedHeld: true, finishedCounts: { total: 2, failed: 1 }, truncated: true,
+      more: true, liveComplete: true, total: 3, liveTotal: 1,
+    });
+    update(partial);
+    expect(text(view, "workgraph-truncated")).toContain("1 failure is outside this page");
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(text(view, "workgraph-panel-item:ship")).not.toContain("1 of 1 done");
+    expect(text(view, "workgraph-goal-finished:ship")).toBe("Show finished items");
+    fireEvent.click(view.getByTestId("workgraph-goal-open:ship"));
+    expect(text(view, "workgraph-graph-detail")).not.toContain("1 of 1 done");
+    expect(text(view, "workgraph-drawer:progress")).not.toContain("1 done");
+    expect(text(view, "workgraph-drawer:progress")).toContain("history is incomplete");
+    // The same loaded rows now cover the whole ledger. The projection must
+    // invalidate even when no item's revision changed.
+    update({ ...partial, truncated: false, more: false, total: 2, finishedCounts: null });
+    expect(text(view, "workgraph-panel-item:ship")).toContain("1 of 1 done");
+    expect(text(view, "workgraph-graph-detail")).toContain("1 of 1 done");
+    rest(view);
+  });
+
+  it("shows a count, not currency, when work both finished today and failed", () => {
+    const { view } = mount(workingSet({
+      items: [...LIVE, { ...FINISHED[0], terminal_at: new Date().toISOString() }, item("fault", 16, { status: "failed" })],
+      finishedHeld: true, finishedCounts: null,
+    }));
+    expect(text(view, "workgraph-glance:done")).toContain("1 failed");
+    expect(text(view, "workgraph-glance:done")).toContain("+1 today");
+    rest(view);
   });
 
   it("offers a goal's finished items without a count, and asks for the rows", () => {
@@ -188,10 +226,63 @@ describe("WorkGraph panel over the working set", () => {
     expect(view.getByTestId("workgraph-show-finished")).toBeTruthy();
   });
 
+  it("exposes the same status controls on the tiles and can read failures from the count", () => {
+    const { view, onWantFinished, update } = mount(workingSet());
+    for (const status of ["in_progress", "ready", "blocked"]) {
+      const tile = view.getByTestId("workgraph-glance:" + status);
+      const chip = view.getByTestId("workgraph-filter:" + status);
+      fireEvent.click(tile);
+      expect(chip.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(chip);
+      expect(tile.getAttribute("aria-pressed")).toBe("false");
+    }
+    const failures = view.getByTestId("workgraph-glance-failures");
+    fireEvent.click(failures);
+    expect(wants(onWantFinished)).toBe(true);
+    update(workingSet({ finishedHeld: true, items: [...LIVE, ...FINISHED, item("fault", 10, { status: "failed" })] }));
+    expect(view.getByTestId("workgraph-filter:failed").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("workgraph-panel-item:fault")).toBeTruthy();
+    expect(view.queryByTestId("workgraph-panel-item:notes")).toBeNull();
+    rest(view);
+  });
+
+  it("offers a continuation only for verified cursors and keeps the loaded set searchable", () => {
+    const partial = workingSet({ truncated: true, liveTotal: 1500, liveComplete: false, more: true });
+    const { view, onReadMore, update } = mount(partial);
+    expect(text(view, "workgraph-summary")).toContain("12 of 1,507 items");
+    const more = view.getByTestId("workgraph-load-more");
+    more.focus();
+    fireEvent.click(more);
+    expect(onReadMore).toHaveBeenCalledTimes(1);
+    update({ ...partial, readingMore: true });
+    expect(more.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(more);
+    expect(onReadMore).toHaveBeenCalledTimes(1);
+    update({ ...partial, moved: true });
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(text(view, "workgraph-truncated")).toContain("Refresh");
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-search"));
+    update(workingSet());
+    expect(view.queryByTestId("workgraph-truncated")).toBeNull();
+  });
+
+  it("keeps the original total when a partial page contains no finished rows", () => {
+    const { view, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    update(workingSet({ finishedHeld: true, finishedCounts: null, truncated: true, total: 1738, liveTotal: 5, liveComplete: true, more: true }));
+    expect(text(view, "workgraph-summary")).toContain("5 of 1,738 items");
+    expect(text(view, "workgraph-truncated")).toContain("Only open items loaded");
+    expect(scope(view)).toContain("5 items loaded");
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    expect(scope(view)).toContain("1,733 finished items hidden");
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(view.getByTestId("workgraph-show-finished")).toBeTruthy();
+  });
+
   it("says how many open items it holds when more are open than one read returns", () => {
     const { view } = mount(workingSet({ truncated: true, liveTotal: 1500, liveComplete: false }));
     expect(text(view, "workgraph-truncated")).toBe(
-      "Showing 5 of 1500 open items: more are open than one read returns. The figures count the ones shown.",
+      "Showing 5 of 1,500 open items. Counts and search cover loaded items.",
     );
   });
 });
@@ -408,6 +499,31 @@ describe("WorkGraph panel activity", () => {
     expect(view.getByTestId("workgraph-activity").textContent).toContain("Tag the commit");
     // Read again is the person's to ask.
     expect(view.getByTestId("workgraph-activity-reread")).toBeTruthy();
+  });
+
+  it("keeps the previous page and marks it stale on a failed refresh", () => {
+    const events = Array.from({ length: 60 }, (_, i) => event(60 - i, i % 2 ? "tag" : "build"));
+    const activity = { state: "read", cut: false, readAt: Date.now() } as const;
+    const { view, update } = mount(workingSet({ events, activity }));
+    const rows = () => view.getByTestId("workgraph-activity").querySelectorAll(".workgraph-event");
+    expect(rows()).toHaveLength(20);
+    fireEvent.change(view.getByLabelText("Search work events"), { target: { value: "commit" } });
+    fireEvent.click(view.getByLabelText("Next work events"));
+    expect(rows()).toHaveLength(10);
+    expect(rows()[0].getAttribute("data-seq")).toBe("19");
+    update(workingSet({ events, activity: { ...activity, state: "failed" } }));
+    expect(view.container.textContent).toContain("Refresh failed");
+    expect(rows()[0].getAttribute("data-seq")).toBe("19");
+    fireEvent.click(rows()[0]);
+    const drawer = view.getByTestId("workgraph-drawer");
+    expect(drawer.textContent).toContain("Refresh failed");
+    fireEvent.click(view.getByText("Show all 30"));
+    fireEvent.change(view.getByLabelText("Search item events"), { target: { value: "absent" } });
+    expect(drawer.textContent).toContain("No matching activity");
+    fireEvent.click(view.getByText("Show fewer"));
+    expect(drawer.querySelectorAll(".workgraph-event")).toHaveLength(5);
+    update(workingSet({ events, activity }));
+    expect(view.container.textContent).not.toContain("Refresh failed");
   });
 
   it("never says no activity for a read that was cut", () => {

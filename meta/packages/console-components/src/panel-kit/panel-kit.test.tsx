@@ -88,6 +88,8 @@ describe("formatRelativeTime buckets", () => {
     expect(formatRelativeTime(0, NOW)).toBe("");
     expect(formatRelativeTime(null, NOW)).toBe("");
     expect(toEpochMs(-5)).toBe(null);
+    expect(toEpochMs(Number.MAX_VALUE)).toBe(null);
+    expect(formatRelativeTime(Number.MAX_VALUE, NOW)).toBe("");
     expect(toEpochMs("2026-10-30T12:00:00Z")).toBe(NOW);
   });
 });
@@ -111,6 +113,9 @@ describe("copy helpers", () => {
   it("rounds short durations down so a minute never reads as 60 s", () => {
     expect(formatDuration(59_600)).toBe("59 s");
     expect(formatDuration(60_000)).toBe("1 min");
+    expect(formatDuration(HOUR - 31 * SECOND)).toBe("59 min");
+    expect(formatDuration(HOUR - 30 * SECOND)).toBe("1 h");
+    expect(formatDuration(2 * HOUR - SECOND)).toBe("2 h");
     expect(formatDuration(4 * 60_000 + 20_000)).toBe("4 min");
   });
 
@@ -308,6 +313,31 @@ describe("TechnicalDetails", () => {
     expect(view.getByTestId("details").querySelectorAll("dd").length).toBe(4);
   });
 
+  it("pages hundreds of IDs and copies the full record from the last page", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      const items = Array.from({ length: 520 }, (_, i) => ({ label: "Binding", value: "agent-" + i }));
+      const view = render(<TechnicalDetails items={items} testId="details" />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(0);
+      const details = view.getByTestId("details") as HTMLDetailsElement;
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+      expect(details.querySelectorAll(".cc-tech-id")).toHaveLength(24);
+      fireEvent.change(view.getByLabelText("Select range of technical fields"), { target: { value: "21" } });
+      expect(details.querySelectorAll(".cc-tech-id")).toHaveLength(16);
+      expect(details.textContent).toContain("agent-519");
+      await act(async () => fireEvent.click(view.getByText("Copy all")));
+      expect(writeText).toHaveBeenCalledWith(items.map(item => "Binding: " + item.value).join("\n"));
+      view.rerender(<TechnicalDetails items={items} inline />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(16);
+      view.rerender(<TechnicalDetails items={items.slice(0, 5)} inline />);
+      expect(view.container.querySelectorAll(".cc-tech-id")).toHaveLength(5);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders nothing when every value is empty", () => {
     const view = render(<div data-testid="host"><TechnicalDetails items={[{ label: "Session", value: null }]} /></div>);
     expect(view.getByTestId("host").childElementCount).toBe(0);
@@ -378,6 +408,17 @@ describe("RelativeTime", () => {
 });
 
 describe("panel frame", () => {
+  it("groups large numeric tab counts and preserves caller-supplied count labels", () => {
+    const view = render(
+      <PanelTabs active="requests" onSelect={() => {}} tabs={[
+        { id: "requests", label: "Pending", count: 1214 },
+        { id: "logs", label: "Logs", count: "1000+" },
+      ]} />,
+    );
+    const labels = view.getAllByRole("tab").map(tab => tab.querySelector(".cc-count")?.textContent);
+    expect(labels).toEqual([(1214).toLocaleString(), "1000+"]);
+  });
+
   it("gives the panel one heading, a subtitle and actions", () => {
     const view = render(
       <PanelHeader title="Memory" subtitle="12 records" actions={<Button>Refresh</Button>} className="memory-head" />,

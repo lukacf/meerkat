@@ -4,6 +4,7 @@
 // store. Connect to... turns the drawer into the connection editor for that
 // agent.
 
+import { compareDisplayNames } from "../../../console-core/src/display-order";
 import React from "react";
 
 import {
@@ -99,7 +100,10 @@ export function topologyNowLine(
   openTool: { name: string; startedAtMs: number } | null,
   now: number,
 ): TopologyNowLine {
-  if (status?.retired) return { text: "Retired", live: false };
+  const { word } = topologyStatusPresentation(status || { working: false }, agent.state);
+  if (status?.retired) return { text: word, live: false };
+  if (word === "Needs repair") return { text: "Its saved session needs repair", live: false };
+  if (status?.health === "crit") return { text: word === "Stalled" ? "The open run has stopped making progress" : word, live: false };
   if (status?.working) {
     const phase = agent.responsePhase ? PHASE_WORDS[agent.responsePhase] : undefined;
     if (openTool) {
@@ -111,11 +115,10 @@ export function topologyNowLine(
     }
     return { text: phase || "Working on a turn", live: true };
   }
-  if (status?.health === "crit") return { text: status.healthWord === "Broken" ? "Broken" : "Stuck: its run makes no progress", live: false };
   // When it last moved: the runtime's own progress clock.
   const lastMs = agent.agent?.progress?.last_progress_at_ms;
   const since = typeof lastMs === "number" && lastMs > 0 ? formatRelativeTime(lastMs, now) : "";
-  return { text: "Idle", ...(since ? { detail: `last active ${since}` } : {}), live: false };
+  return { text: word, ...(since ? { detail: `last active ${since}` } : {}), live: false };
 }
 
 function label(graph: TopoGraph, id: string): string {
@@ -195,16 +198,17 @@ function connectionRows(
   }
   return Array.from(rows.values()).sort((left, right) => {
     const kind = (row: ConnectionRow) => row.edges.some((edge) => edge.relation === "wired" || edge.relation === "cross") ? 0 : row.peerKind === "source" ? 2 : 1;
-    return kind(left) - kind(right) || label(graph, left.peer).localeCompare(label(graph, right.peer));
+    return kind(left) - kind(right) || compareDisplayNames(label(graph, left.peer), label(graph, right.peer));
   });
 }
 
 function AgentDrawer(props: TopologyDrawerProps & { agent: TopoAgent }): React.JSX.Element {
   const { agent, graph, management, onRequestMutation, now } = props;
   const status = props.statusOf(agent.id);
-  const presentation = topologyStatusPresentation(status || { working: false });
+  const presentation = topologyStatusPresentation(status || { working: false }, agent.state);
   const nowLine = props.nowOf(agent);
   const activity = props.activityOf(agent);
+  const activityUnit = activity?.unit === "messages" ? "message" : "turn";
   const memory = props.memoryOf(agent);
   const memoryGivenAt = props.memoryGivenOf?.(agent) ?? null;
   const rows = connectionRows(graph, agent, props.window, management, Boolean(onRequestMutation));
@@ -262,13 +266,14 @@ function AgentDrawer(props: TopologyDrawerProps & { agent: TopoAgent }): React.J
             </DrawerSection>
           ) : null}
           {activity ? (
-            <DrawerSection label="Activity · 24h" action={<span className="topo-drawer__aside">{plural(activity.total, activity.unit === "messages" ? "message" : "turn")}</span>}>
+            <DrawerSection label="Activity · 24h" action={<span className="topo-drawer__aside">{plural(activity.total, activityUnit)}</span>}>
               <ActivityBars
                 values={activity.values}
                 end={now}
                 live={Boolean(status?.working)}
-                unit="turns"
-                label={`${agent.label}: ${plural(activity.total, "turn")} in the last 24 hours`}
+                width="auto"
+                unit={`${activityUnit}s`}
+                label={`${agent.label}: ${plural(activity.total, activityUnit)} in the last 24 hours`}
               />
             </DrawerSection>
           ) : null}

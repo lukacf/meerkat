@@ -8,7 +8,7 @@
 // With `wrapLoose`, cards that have no link to another card of their block
 // wrap into a grid at the layout's width, under the block's linked cards.
 
-import { frameHeaderHeight, itemCardSize } from "./geometry";
+import { ITEM_TITLE_INSET, ITEM_TITLE_LINE, frameHeaderHeight, itemCardSize } from "./geometry";
 import type {
   EdgeRoute,
   GraphLayout,
@@ -40,11 +40,14 @@ export const LAYERED = {
   wrapTop: 16,
   /** Columns of wrapped cards when the layout is given no width. */
   wrapColumns: 4,
+  /** Comfortable reading width of a single wrapped card. */
+  maxLooseWidth: 320,
 } as const;
 
 interface Block {
   /** Centres relative to the block's top-left. */
-  centres: Map<string, LayoutPoint>;
+  centres: Map<string, VizNodeBox>;
+  wrappedCards?: number;
   w: number;
   h: number;
 }
@@ -125,10 +128,10 @@ export function orderRanks(
     (succs.get(lo) ?? succs.set(lo, []).get(lo)!).push(hi);
   }
   const position = new Map<string, number>();
-  const index = () => {
-    for (const layer of layers) layer.forEach((node, i) => position.set(node.id, i / Math.max(1, layer.length)));
+  const index = (layer: LayoutNode[]) => {
+    layer.forEach((node, i) => position.set(node.id, i / layer.length));
   };
-  index();
+  layers.forEach(index);
   const sweep = (layer: LayoutNode[], neighbours: Map<string, string[]>) => {
     const keyed = layer.map((node, i) => {
       const list = neighbours.get(node.id) ?? [];
@@ -141,17 +144,30 @@ export function orderRanks(
     return keyed.map((entry) => entry.node);
   };
   for (let r = 1; r < layers.length; r += 1) {
+    if (layers[r].length < 2) continue;
     layers[r] = sweep(layers[r], preds);
-    index();
+    index(layers[r]);
   }
   for (let r = layers.length - 2; r >= 0; r -= 1) {
+    if (layers[r].length < 2) continue;
     layers[r] = sweep(layers[r], succs);
-    index();
+    index(layers[r]);
   }
   return layers.map((layer) => layer.map((node) => node.id));
 }
 
 const isCard = (node: LayoutNode) => node.kind === "item" || node.kind === "goal";
+
+function cardHeight(node: LayoutNode, width: number = node.w): number {
+  return node.itemTitleWidth !== undefined && node.itemTitleWidth > width - ITEM_TITLE_INSET
+    ? node.h + ITEM_TITLE_LINE : node.h;
+}
+
+interface GridSize {
+  width: number;
+  minW: number;
+  minH: number;
+}
 
 /**
  * The linked part of a block: ranks left to right, rows following the
@@ -159,14 +175,24 @@ const isCard = (node: LayoutNode) => node.kind === "item" || node.kind === "goal
  * along its lower end's row: the node it leads to follows that end, and the
  * ranks between leave that row free.
  */
-function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[], clearSkips: boolean): Block {
+function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[], clearSkips: boolean, grid?: GridSize): Block {
   if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
   const rank = rankItems(items, edges);
   const layers = orderRanks(items, edges, rank);
+  // A short dependency chain above the grid can use the same label
+  // size. Never make a long chain wider than it was to achieve that.
+  if (grid) {
+    const room = Math.floor((grid.width + LAYERED.rankGap) / layers.length) - LAYERED.rankGap;
+    const minW = Math.min(grid.minW, room);
+    items = items.map(node => isCard(node)
+      ? { ...node, w: Math.max(node.w, minW), h: Math.max(node.h, grid.minH) }
+      : node);
+  }
   const byId = new Map(items.map((node) => [node.id, node]));
   const preds = new Map<string, string[]>();
-  /** For each rank, the lower ends of the links that pass over it. */
-  const passing = new Map<number, string[]>();
+  // All links leaving one card reserve the same row. Record only the
+  // furthest destination, even when a link crosses hundreds of columns.
+  const furthest = new Map<string, number>();
   for (const edge of edges) {
     if (!byId.has(edge.from) || !byId.has(edge.to) || edge.from === edge.to) continue;
     const a = rank.get(edge.from) ?? 0;
@@ -174,20 +200,13 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
     if (a === b) continue;
     const [lo, hi] = a < b ? [edge.from, edge.to] : [edge.to, edge.from];
     (preds.get(hi) ?? preds.set(hi, []).get(hi)!).push(lo);
-    if (!clearSkips) continue;
-    for (let between = Math.min(a, b) + 1; between < Math.max(a, b); between += 1) {
-      (passing.get(between) ?? passing.set(between, []).get(between)!).push(lo);
-    }
+    if (clearSkips && Math.abs(a - b) > 1) furthest.set(lo, Math.max(a, b, furthest.get(lo) ?? 0));
   }
   // Rows: follow the mean row of the predecessors (of the ones furthest
   // back, when links that skip ranks are kept clear), keeping the rank's order.
   const row = new Map<string, number>();
+  const reservedUntil = new Map<number, number>();
   layers.forEach((layer, r) => {
-    const reserved = new Set<number>();
-    for (const lo of passing.get(r) ?? []) {
-      const value = row.get(lo);
-      if (value !== undefined) reserved.add(value);
-    }
     let previous = -1;
     for (const id of layer) {
       let placed = (preds.get(id) ?? []).filter((pred) => row.has(pred));
@@ -200,8 +219,10 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
         ? Math.round(placed.reduce((sum, pred) => sum + row.get(pred)!, 0) / placed.length)
         : previous + 1;
       let value = Math.max(desired, previous + 1);
-      while (reserved.has(value)) value += 1;
+      while ((reservedUntil.get(value) ?? 0) > r) value += 1;
       row.set(id, value);
+      const until = furthest.get(id);
+      if (until !== undefined) reservedUntil.set(value, until);
       previous = value;
     }
   });
@@ -211,14 +232,14 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
       return isCard(node) ? node.w : node.w + LAYERED.markLabelGap + node.labelWidth;
     })),
   );
-  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node) => node.h));
+  const rowHeight = Math.max(LAYERED.minMarkRow, ...items.map((node) => cardHeight(node)));
   const colX: number[] = [];
   let x = 0;
   for (let r = 0; r < layers.length; r += 1) {
     colX.push(x);
     x += colWidth[r] + (r < layers.length - 1 ? LAYERED.rankGap : 0);
   }
-  const centres = new Map<string, LayoutPoint>();
+  const centres = new Map<string, VizNodeBox>();
   let maxRow = 0;
   layers.forEach((layer, r) => {
     for (const id of layer) {
@@ -226,6 +247,7 @@ function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[]
       const rowIndex = row.get(id) ?? 0;
       maxRow = Math.max(maxRow, rowIndex);
       centres.set(id, {
+        id, w: node.w, h: cardHeight(node),
         x: colX[r] + node.w / 2,
         y: rowIndex * (rowHeight + LAYERED.rowGap) + rowHeight / 2,
       });
@@ -245,6 +267,7 @@ function layoutBlock(
   edges: readonly LayoutEdge[],
   wrapWidth: number | null,
   clearSkips: boolean,
+  scale: number,
 ): Block {
   if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
   if (wrapWidth === null) return layoutLinked(items, edges, clearSkips);
@@ -257,27 +280,45 @@ function layoutBlock(
   }
   const stays = (node: LayoutNode) => linked.has(node.id) || !isCard(node) || typeof node.rank === "number";
   const loose = items.filter((node) => !stays(node)).sort(compareNodes);
-  const block = layoutLinked(items.filter(stays), edges, clearSkips);
+  // As more columns fit, stop shrinking a title at the width of
+  // a short name and keep a clickable target at the smallest zoom.
+  const grid = scale < 1 ? { width: wrapWidth, minW: Math.ceil(128 / scale), minH: Math.ceil(24 / scale) } : undefined;
+  const block = layoutLinked(items.filter(stays), edges, clearSkips, grid);
   if (loose.length === 0) return block;
-  const cellW = Math.max(...loose.map((node) => node.w));
-  const cellH = Math.max(LAYERED.minMarkRow, ...loose.map((node) => node.h));
-  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (cellW + LAYERED.wrapGap)));
-  const top = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
-  const centres = new Map(block.centres);
-  loose.forEach((node, index) => {
-    const column = index % columns;
-    const line = Math.floor(index / columns);
-    centres.set(node.id, {
-      x: column * (cellW + LAYERED.wrapGap) + node.w / 2,
-      y: top + line * (cellH + LAYERED.rowGap) + cellH / 2,
-    });
-  });
+  const minimum = Math.max(grid?.minW ?? 0, ...loose.map((node) => node.w));
+  const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
-  const lines = Math.ceil(loose.length / columns);
+  // A phone often fits a single card. Spend any spare space on its
+  // title before deciding whether the row needs a second line.
+  const fluid = scale < 1 || loose.every(node => node.itemTitleWidth !== undefined);
+  const cellW = fluid
+    ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth / scale, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
+    : minimum;
+  const centres = new Map(block.centres);
+  let y = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
+  const fixedH = fluid ? grid?.minH ?? 0 : Math.max(LAYERED.minMarkRow, ...loose.map(node => node.h));
+  for (let first = 0; first < loose.length; first += columns) {
+    const end = Math.min(first + columns, loose.length);
+    let cellH = fixedH;
+    if (fluid) {
+      for (let i = first; i < end; i++) cellH = Math.max(cellH, cardHeight(loose[i], cellW));
+    }
+    for (let i = first; i < end; i++) {
+      const node = loose[i];
+      const w = fluid ? cellW : node.w;
+      centres.set(node.id, {
+        id: node.id, w, h: fluid ? cellH : node.h,
+        x: (i - first) * (cellW + LAYERED.wrapGap) + w / 2,
+        y: y + cellH / 2,
+      });
+    }
+    y += cellH + LAYERED.rowGap;
+  }
   return {
     centres,
+    wrappedCards: loose.length,
     w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
-    h: top + lines * cellH + (lines - 1) * LAYERED.rowGap,
+    h: y - LAYERED.rowGap,
   };
 }
 
@@ -286,13 +327,14 @@ interface FrameTree {
   depth: number;
   children: FrameTree[];
   items: LayoutNode[];
+  edges: LayoutEdge[];
 }
 
 interface FrameBox {
   w: number;
   h: number;
-  /** Lays the frame out with its top-left at (x, y) and the given width. */
-  place: (x: number, y: number, width: number) => void;
+  /** Adjacent short frames share a row height. */
+  place: (x: number, y: number, width: number, rowHeight?: number) => void;
 }
 
 /** A cubic route between two boxes: side to side when apart, else bottom to top. */
@@ -334,7 +376,8 @@ export function layoutLayered(
 ): GraphLayout {
   const layout = emptyLayout("layered");
   if (nodes.length === 0) return layout;
-  const header = frameHeaderHeight(options.density);
+  const scale = options.looseScale && options.looseScale > 0 && options.looseScale < 1 ? options.looseScale : 1;
+  const header = Math.max(frameHeaderHeight(options.density), Math.ceil(22 / scale));
   const card = itemCardSize(options.density);
   const clearSkips = options.clearSkippedRows === true;
   /**
@@ -359,32 +402,33 @@ export function layoutLayered(
     const parent = inputs.get(id)?.parent;
     return parent !== undefined && parent !== id && inputs.has(parent) ? parent : undefined;
   };
-  /** The parent, unless following parents comes back to `id` (a cycle makes it a root). */
-  const parentOf = (id: string): string | undefined => {
-    const parent = declaredParent(id);
-    const seen = new Set([id]);
-    for (let current = parent; current !== undefined; current = declaredParent(current)) {
-      if (seen.has(current)) return current === id ? undefined : parent;
-      seen.add(current);
+  // Resolve each chain once. A cycle makes each of its members a
+  // root, while a child entering the cycle keeps its declared parent.
+  const placements = new Map<string, { drawn: string; depth: number }>();
+  for (const start of inputs.keys()) {
+    if (placements.has(start)) continue;
+    const path: string[] = [];
+    const visited = new Map<string, number>();
+    let id: string | undefined = start;
+    while (id !== undefined && !placements.has(id)) {
+      const cycle = visited.get(id);
+      if (cycle !== undefined) {
+        for (const root of path.splice(cycle)) placements.set(root, { drawn: root, depth: 1 });
+        break;
+      }
+      visited.set(id, path.length);
+      path.push(id);
+      id = declaredParent(id);
     }
-    return parent;
-  };
-  const chainOf = (id: string): string[] => {
-    const chain = [id];
-    const seen = new Set(chain);
-    let current = parentOf(id);
-    while (current !== undefined && !seen.has(current)) {
-      chain.push(current);
-      seen.add(current);
-      current = parentOf(current);
+    let previous = id === undefined ? undefined : placements.get(id);
+    for (let i = path.length - 1; i >= 0; i--) {
+      const current = path[i];
+      if (!previous || previous.depth < LAYERED.maxDepth) {
+        previous = { drawn: current, depth: (previous?.depth ?? 0) + 1 };
+      }
+      placements.set(current, previous);
     }
-    return chain.reverse();
-  };
-  /** The drawn frame an id resolves to (itself, or its depth-2 ancestor). */
-  const drawnFrame = (id: string): string => {
-    const chain = chainOf(id);
-    return chain[Math.min(chain.length, LAYERED.maxDepth) - 1];
-  };
+  }
   const trees = new Map<string, FrameTree>();
   const roots: FrameTree[] = [];
   const sortFrames = (a: FrameTree, b: FrameTree) => {
@@ -394,38 +438,38 @@ export function layoutLayered(
     return frameIndex.get(a.frame.id)! - frameIndex.get(b.frame.id)!;
   };
   for (const id of inputs.keys()) {
-    if (drawnFrame(id) !== id) continue;
-    trees.set(id, { frame: inputs.get(id)!, depth: chainOf(id).length, children: [], items: [] });
+    const { drawn, depth } = placements.get(id)!;
+    if (drawn === id) trees.set(id, { frame: inputs.get(id)!, depth, children: [], items: [], edges: [] });
   }
   for (const tree of trees.values()) {
-    const parent = parentOf(tree.frame.id);
-    const parentTree = parent !== undefined ? trees.get(parent) : undefined;
-    if (parentTree && tree.depth > 1) parentTree.children.push(tree);
-    else {
-      tree.depth = 1;
-      roots.push(tree);
-    }
+    if (tree.depth > 1) trees.get(tree.frame.parent!)!.children.push(tree);
+    else roots.push(tree);
   }
-  const fixDepth = (tree: FrameTree, depth: number) => {
-    tree.depth = depth;
-    tree.children.sort(sortFrames);
-    for (const child of tree.children) fixDepth(child, depth + 1);
-  };
   roots.sort(sortFrames);
-  for (const tree of roots) fixDepth(tree, 1);
+  for (const tree of trees.values()) tree.children.sort(sortFrames);
 
   // Items: goal nodes are frame headers; everything else sits in its frame.
   const rootItems: LayoutNode[] = [];
+  const rootEdges: LayoutEdge[] = [];
+  const frameOf = new Map<string, FrameTree>();
   const headers = new Map<string, LayoutNode>();
   for (const node of nodes) {
     if (node.kind === "goal" && trees.has(node.id)) {
       headers.set(node.id, node);
       continue;
     }
-    const frameId = node.frame !== undefined && inputs.has(node.frame) ? drawnFrame(node.frame) : undefined;
+    const frameId = node.frame !== undefined ? placements.get(node.frame)?.drawn : undefined;
     const tree = frameId !== undefined ? trees.get(frameId) : undefined;
-    if (tree) tree.items.push(node);
-    else rootItems.push(node);
+    if (tree) {
+      tree.items.push(node);
+      frameOf.set(node.id, tree);
+    } else rootItems.push(node);
+  }
+  // Cross-frame edges are routed after placement. Each block needs
+  // only its own edges to decide which cards connect and which wrap.
+  for (const edge of edges) {
+    const frame = frameOf.get(edge.from);
+    if (frame === frameOf.get(edge.to)) (frame?.edges ?? rootEdges).push(edge);
   }
 
   const boxes = new Map<string, VizNodeBox>();
@@ -455,7 +499,7 @@ export function layoutLayered(
             id: tree.frame.id,
             label: tree.frame.label,
             meta: tree.frame.meta,
-            parent: tree.depth > 1 ? parentOf(tree.frame.id) : undefined,
+            parent: tree.depth > 1 ? tree.frame.parent : undefined,
             depth: tree.depth,
             collapsed: true,
             x,
@@ -468,7 +512,8 @@ export function layoutLayered(
         },
       };
     }
-    const block = layoutBlock(tree.items, edges, wrapWidthAt(tree.depth), clearSkips);
+    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips, scale);
+    if (block.wrappedCards) layout.wrappedCards = (layout.wrappedCards ?? 0) + block.wrappedCards;
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -478,14 +523,12 @@ export function layoutLayered(
     return {
       w: Math.max(minWidth, contentW + 2 * LAYERED.padX),
       h,
-      place: (x, y, width) => {
+      place: (x, y, width, rowHeight = h) => {
         const innerX = x + LAYERED.padX;
         const innerW = width - 2 * LAYERED.padX;
-        const top = y + header;
-        const byId = new Map(tree.items.map((item) => [item.id, item]));
-        for (const [id, centre] of block.centres) {
-          const node = byId.get(id)!;
-          boxes.set(id, { id, x: innerX + centre.x, y: top + centre.y, w: node.w, h: node.h });
+        const top = y + header + (rowHeight - h) / 2;
+        for (const [id, box] of block.centres) {
+          boxes.set(id, { ...box, x: innerX + box.x, y: top + box.y });
         }
         let childY = top + block.h + gap;
         tree.children.forEach((_, index) => {
@@ -496,13 +539,13 @@ export function layoutLayered(
           id: tree.frame.id,
           label: tree.frame.label,
           meta: tree.frame.meta,
-          parent: tree.depth > 1 ? parentOf(tree.frame.id) : undefined,
+          parent: tree.depth > 1 ? tree.frame.parent : undefined,
           depth: tree.depth,
           collapsed: false,
           x,
           y,
           w: width,
-          h,
+          h: rowHeight,
           header,
           itemCount: countItems(tree),
         });
@@ -510,21 +553,41 @@ export function layoutLayered(
     };
   };
 
-  const rootBlock = layoutBlock(rootItems, edges, wrapWidthAt(0), clearSkips);
+  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips, scale);
+  if (rootBlock.wrappedCards) layout.wrappedCards = rootBlock.wrappedCards;
   const measured = roots.map(measureFrame);
   // Frames fill the width the view gives them (items stay left-aligned in them).
   const width = Math.max(rootBlock.w, ...measured.map((frame) => frame.w), measured.length > 0 && options.width > 0 ? options.width : 0);
   let y = LAYERED.pad;
-  const rootById = new Map(rootItems.map((item) => [item.id, item]));
-  for (const [id, centre] of rootBlock.centres) {
-    const node = rootById.get(id)!;
-    boxes.set(id, { id, x: LAYERED.pad + centre.x, y: y + centre.y, w: node.w, h: node.h });
+  for (const [id, box] of rootBlock.centres) {
+    boxes.set(id, { ...box, x: LAYERED.pad + box.x, y: y + box.y });
   }
   if (rootBlock.h > 0) y += rootBlock.h + (measured.length > 0 ? LAYERED.frameGap : 0);
-  measured.forEach((frame, index) => {
-    frame.place(LAYERED.pad, y, width);
-    y += frame.h + (index < measured.length - 1 ? LAYERED.frameGap : 0);
-  });
+  // Pack short, consecutive goals without reordering them. Use the
+  // pane width here, even if a long chain elsewhere is many screens wide.
+  const gap = LAYERED.frameGap;
+  const minWidth = LAYERED.maxLooseWidth / scale + 2 * LAYERED.padX;
+  const columns = options.wrapSmallFrames ? Math.floor((options.width + gap) / (minWidth + gap)) : 1;
+  const small = (i: number) => headers.has(roots[i].frame.id) && measured[i].w <= minWidth
+    && (roots[i].frame.collapsed || (roots[i].children.length === 0 && roots[i].items.length <= (scale < 1 ? 3 : 1)));
+  for (let first = 0; first < measured.length;) {
+    let end = first + 1;
+    if (columns > 1 && small(first)) {
+      while (end < measured.length && small(end) && (measured[end].h === header) === (measured[first].h === header)) end++;
+    }
+    const count = Math.max(1, Math.min(columns, end - first));
+    const cellW = count > 1 ? (options.width + gap) / count - gap : width;
+    for (let start = first; start < end; start += count) {
+      const stop = Math.min(end, start + count);
+      let height = measured[start].h;
+      for (let i = start + 1; i < stop; i++) height = Math.max(height, measured[i].h);
+      for (let i = start; i < stop; i++) {
+        measured[i].place(LAYERED.pad + (i - start) * (cellW + gap), y, cellW, height);
+      }
+      y += height + (stop < measured.length ? gap : 0);
+    }
+    first = end;
+  }
   // Frames are pushed child first; draw parents first.
   placedFrames.sort((a, b) => a.depth - b.depth);
 

@@ -911,6 +911,23 @@ describe("mock: the Tools section of the Edit agent form", () => {
     expect("tool_overrides" in recordOf(of)).toBe(false);
   });
 
+  it("keeps a refusal visible when the gateway stops listing the affected family", async () => {
+    const of = family();
+    const view = await opened(of);
+    const section = await showTools(view);
+    choose(section, "shell", "enable");
+    of.scriptNext("meta/identity/update", { refuse: { kind: "unsupported", field: "set.tool_overrides.families.shell", feature: "tool_family_grant_required" } });
+    fireEvent.submit(view.getByTestId("identity-edit:scout"));
+    await within(section).findByTestId("identity-tool-error:shell");
+    toolsAnswerAs = answer => ({
+      ...answer,
+      units: (answer.units as { id: string }[]).filter(unit => unit.id !== "shell"),
+    });
+    await readToolsAgain(view, of);
+    expect(within(section).queryByTestId("identity-tool:shell")).toBeNull();
+    expect(within(section).getByTestId("identity-tools-error").textContent).toContain("Shell: This tool needs a grant");
+  });
+
   it("mock: shows a refusal of one family at that family's row, and of the tool choices at the section", async () => {
     const of = family();
     const view = await opened(of);

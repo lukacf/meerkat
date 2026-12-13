@@ -61,6 +61,7 @@ export function drawCanvasScene(ctx: CanvasRenderingContext2D, scene: CanvasScen
   const margin = 24;
   const inView = (x: number, y: number) => x > -margin && y > -margin && x < scene.width + margin && y < scene.height + margin;
   const hovering = scene.highlight !== null;
+  const inspecting = !hovering && scene.selected.size === 1;
   const lit = (id: string) => !hovering || scene.highlight!.nodes.has(id);
 
   // Edges, batched by stroke.
@@ -74,7 +75,9 @@ export function drawCanvasScene(ctx: CanvasRenderingContext2D, scene: CanvasScen
     const a = scene.boxes.get(edge.from);
     const b = scene.boxes.get(edge.to);
     if (!a || !b) continue;
-    const strong = scene.highlight?.edges.has(edge.id) ?? false;
+    const strong = inspecting
+      ? scene.selected.has(edge.from) || scene.selected.has(edge.to)
+      : scene.highlight?.edges.has(edge.id) ?? false;
     const downstream = scene.highlight?.downstreamEdges.has(edge.id) ?? false;
     if (scene.clusterMode && !strong && !downstream && !scene.accentEdges.has(edge.id)) continue;
     const x0 = sx(a.x);
@@ -114,7 +117,8 @@ export function drawCanvasScene(ctx: CanvasRenderingContext2D, scene: CanvasScen
       width = 2;
     }
     const dash = state !== "normal" ? DASHES[state] ?? [] : DASHES[edge.relation] ?? [];
-    const alpha = hovering && !strong && !downstream ? 0.22 : 1;
+    const alpha = (hovering || inspecting) && !strong && !downstream ? 0.18
+      : model.edges.length > 300 && !strong && state === "normal" ? 0.48 : 1;
     const route = scene.routes.get(edge.id);
     const key = `${colour}|${width}|${dash.join(",")}|${alpha}`;
     add(key, colour, width, dash, alpha, () => {

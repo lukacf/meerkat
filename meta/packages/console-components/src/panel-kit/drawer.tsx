@@ -4,8 +4,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type KeyboardEvent,
-  type PointerEvent,
   type ReactNode,
 } from "react";
 
@@ -13,6 +11,7 @@ import { IconButton } from "./button";
 import { Count } from "./chip";
 import { cx } from "./cx";
 import { usePanelPreference } from "./preferences";
+import { ResizeHandle } from "./resize-handle";
 import { TechnicalDetails, type TechnicalDetail } from "./technical-details";
 
 /**
@@ -62,61 +61,77 @@ export function DrawerLayout({
     if (Number.isFinite(persisted)) setWidth(clamp(persisted));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [persisted]);
-  const drag = useRef<{ x: number; width: number } | null>(null);
   const commit = (next: number) => {
     const value = clamp(next);
     setWidth(value);
     if (persistKey) setStored(String(value));
   };
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    drag.current = { x: event.clientX, width };
-    event.currentTarget.setPointerCapture?.(event.pointerId);
-    event.preventDefault();
-  };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    setWidth(clamp(drag.current.width + drag.current.x - event.clientX));
-  };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    const start = drag.current;
-    drag.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
-    commit(start.width + start.x - event.clientX);
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const steps: Record<string, number> = { ArrowLeft: 16, ArrowRight: -16 };
-    if (event.key in steps) {
-      event.preventDefault();
-      commit(width + steps[event.key]);
-    } else if (event.key === "Home" || event.key === "End") {
-      event.preventDefault();
-      commit(event.key === "Home" ? minWidth : maxWidth);
-    }
-  };
   const style = { "--_cc-drawer-w": `${width}px` } as CSSProperties;
-  const showDrawer = open && drawer;
+  const showDrawer = Boolean(open && drawer);
+  const opener = useRef<HTMLElement | SVGElement | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const listTop = useRef(0);
+  const replacedList = useRef(false);
+  useLayoutEffect(() => {
+    // At narrow widths the list is hidden until React commits the close.
+    // Back bypasses DetailDrawer.close, and an earlier focus() on a hidden
+    // opener has no effect. Respect any explicit focus move by the caller.
+    const main = list.current;
+    if (showDrawer) {
+      replacedList.current = !!main && main.ownerDocument.defaultView?.getComputedStyle(main).visibility === "hidden";
+      return;
+    }
+    // A taller, hidden list can have its scrollTop clamped by the browser.
+    if (replacedList.current && main) main.scrollTop = listTop.current;
+    replacedList.current = false;
+    const target = opener.current;
+    opener.current = null;
+    if (target?.isConnected && target.ownerDocument.activeElement === target.ownerDocument.body) {
+      target.focus({ preventScroll: true });
+    }
+  }, [showDrawer]);
   return (
     <div className={cx("cc-drawer-layout", showDrawer && "has-drawer", className)} data-testid={testId} style={style}>
       <div className="cc-drawer-layout__inner">
-        <div className="cc-drawer-layout__main">{main}</div>
+        <div
+          className="cc-drawer-layout__main"
+          ref={list}
+          onScroll={event => {
+            const main = event.currentTarget;
+            if (!showDrawer || main.ownerDocument.defaultView?.getComputedStyle(main).visibility !== "hidden") {
+              listTop.current = main.scrollTop;
+            }
+          }}
+          onClickCapture={event => { listTop.current = event.currentTarget.scrollTop; }}
+        >
+          {main}
+        </div>
         {showDrawer ? (
           <>
-            <div
+            <ResizeHandle
               className="cc-drawer-layout__handle"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize details"
-              aria-valuemin={minWidth}
-              aria-valuemax={maxWidth}
-              aria-valuenow={width}
-              tabIndex={0}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onKeyDown={onKeyDown}
+              label="Resize details"
+              axis="x"
+              unit="px"
+              reverse
+              min={minWidth}
+              max={maxWidth}
+              value={width}
+              step={16}
+              onPreview={(handle, next) => handle.closest<HTMLElement>(".cc-drawer-layout")?.style.setProperty("--_cc-drawer-w", `${next}px`)}
+              onCommit={commit}
+              onReset={() => commit(defaultWidth)}
             />
-            <div className="cc-drawer-layout__drawer">
+            <div
+              className="cc-drawer-layout__drawer"
+              onFocusCapture={event => {
+                const from = event.relatedTarget;
+                const view = event.currentTarget.ownerDocument.defaultView;
+                if (view && (from instanceof view.HTMLElement || from instanceof view.SVGElement) && !event.currentTarget.contains(from)) {
+                  opener.current = from;
+                }
+              }}
+            >
               {onClose ? (
                 <button type="button" className="cc-drawer-layout__back" onClick={onClose} data-testid={backTestId}>
                   <span className="cc-split__back-mark" aria-hidden="true" />
@@ -217,6 +232,41 @@ export function DetailDrawer({
 }) {
   const rootRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const drawer = rootRef.current;
+    const header = headerRef.current;
+    if (!drawer || !header || typeof ResizeObserver === "undefined") return;
+    // Keep a single scroller across rotations and pane resizes. A pinned
+    // heading must leave space for the actual fields and the keyboard
+    // focus ring, even if a title or a translated status wraps.
+    let height = 0;
+    let head = 0;
+    const observer = new ResizeObserver(entries => {
+      let resized = false;
+      for (const entry of entries) {
+        const size = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+        if (entry.target === header) head = size;
+        if (entry.target === drawer) {
+          resized = height > 0 && size > 0;
+          height = size;
+        }
+      }
+      const pin = head > 0 && head <= height / 3 && height - head >= 220;
+      drawer.toggleAttribute("data-pinned-heading", pin);
+      drawer.style.setProperty("--_cc-drawer-offset", pin ? `${Math.ceil(head)}px` : "0px");
+      // A focused field or result can leave the viewport after rotation,
+      // a pane resize, or the on-screen keyboard opening. The initial
+      // heading focus must never pull a manually scrolled drawer back up.
+      const active = drawer.ownerDocument.activeElement;
+      if (resized && active && active !== headingRef.current && drawer.contains(active)) {
+        active.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      }
+    });
+    observer.observe(drawer);
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, []);
   const opener = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const doc = rootRef.current?.ownerDocument;
@@ -233,19 +283,19 @@ export function DetailDrawer({
   };
   const Heading = headingLevel === 2 ? "h2" : headingLevel === 4 ? "h4" : "h3";
   return (
-    <aside
+    <section
       ref={rootRef}
       className={cx("cc-drawer", className)}
       aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)}
       data-testid={testId}
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || !onClose) return;
+        if (event.key !== "Escape" || !onClose || event.defaultPrevented || event.nativeEvent.isComposing) return;
         event.preventDefault();
         event.stopPropagation();
         close();
       }}
     >
-      <header className="cc-drawer__head">
+      <header ref={headerRef} className="cc-drawer__head">
         {mark ? <span className="cc-drawer__mark">{mark}</span> : null}
         <div className="cc-drawer__titles">
           <div className="cc-drawer__title-row">
@@ -266,7 +316,7 @@ export function DetailDrawer({
         {actions ? <div className="cc-drawer__actions">{actions}</div> : null}
         {technical ? <TechnicalDetails items={technical} className="cc-drawer__tech" /> : null}
       </div>
-    </aside>
+    </section>
   );
 }
 

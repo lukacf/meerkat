@@ -1,8 +1,13 @@
 import React from "react";
+import { useRecordPages } from "./record-pages";
+import { usePendingFocus } from "../../../packages/console-components/src/conversation/pending-pages";
 import { DeadlineChip, useApprovalClock } from "../../../packages/console-components/src/conversation/approval-card";
 import {
   Button,
   Chip,
+  EmptyState,
+  Notice,
+  plural,
   KeyValueList,
   TechnicalDetails,
   formatAbsoluteTime,
@@ -38,6 +43,40 @@ function phaseTone(phase: string): Tone {
   }
 }
 
+/** Search the visible metadata, including the identifiers under
+ * Technical details. Searching never reads the text of a decision. */
+function decisionSearch(card: DecisionCardView): string {
+  const fields = [card.decisionId, card.kind, decisionKindWords(card.kind), card.phase, phaseWords(card.phase)];
+  if (!card.statusOnly) fields.push(card.approverId ?? "", card.approverName ?? "", card.requester ?? "", card.requesterName ?? "");
+  return fields.join(" ");
+}
+
+function DecisionContents({ card }: { card: DecisionCardView }) {
+  const read = card.readRendering;
+  const [answer, setAnswer] = React.useState<{ read: typeof read; text?: string }>();
+  const [attempt, retry] = React.useReducer(n => n + 1, 0);
+  React.useEffect(() => {
+    if (!read) return;
+    let active = true;
+    void read().then(text => { if (active) setAnswer({ read, text }); });
+    return () => { active = false; };
+  }, [read, attempt]);
+  // Neither a late response nor a prior snapshot of the same ID can
+  // supply the text for another list or another reader.
+  if (read && answer?.read !== read) {
+    return <p className="cc-decision__note" aria-busy="true">Loading decision…</p>;
+  }
+  const text = read ? answer?.text : card.rendering;
+  return text !== undefined ? (
+    <pre className="cc-decision__rendering" data-testid="decision-card-rendering">{text}</pre>
+  ) : (
+    <p className="cc-decision__note">
+      What this decision holds could not be read.
+      {read ? <Button size="sm" variant="ghost" onClick={() => { setAnswer(undefined); retry(); }}>Try again</Button> : null}
+    </p>
+  );
+}
+
 /** One durable decision. A whole card shows who approves it, who asked, its
  *  rendering and where it was presented; the decision is decided there,
  *  never here, so no card holds a control for approving. The card of a
@@ -70,6 +109,7 @@ export function DecisionCard({ card, now, own }: {
     <article
       className="cc-approval cc-decision"
       data-kind="decision"
+      data-inbox-card={card.decisionId}
       data-phase={card.phase}
       data-status-only={card.statusOnly ? "true" : undefined}
       data-testid={`decision-card:${card.decisionId}`}
@@ -106,11 +146,7 @@ export function DecisionCard({ card, now, own }: {
               </span>
             ) : null}
           </p>
-          {card.rendering !== undefined ? (
-            <pre className="cc-decision__rendering" data-testid="decision-card-rendering">{card.rendering}</pre>
-          ) : (
-            <p className="cc-decision__note">What this decision holds could not be read.</p>
-          )}
+          <DecisionContents card={card} />
           {presentations.length ? (
             <KeyValueList
               className="cc-approval__scope"
@@ -172,7 +208,7 @@ export function DecisionCard({ card, now, own }: {
  *  offers a decision, whether or not a person is signed in. While the last
  *  page read names a cursor, "Load more" asks for the page after it; no
  *  page is read by itself. */
-export function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, own }: {
+export function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMore, loadingMore = false, moreFailed = false, own }: {
   cards: readonly DecisionCardView[];
   signedIn?: boolean;
   /** The cursor of the last page read, while more may follow. */
@@ -181,32 +217,45 @@ export function DecisionCardList({ cards, signedIn = false, nextAfter, onLoadMor
   onLoadMore?: (after: string) => void;
   /** Whether that page is being read. */
   loadingMore?: boolean;
+  moreFailed?: boolean;
   /** The withdrawal of this page's own requests. */
   own?: OwnDecisionWithdrawal;
 }): React.JSX.Element | null {
-  const deadlines = cards.map((card) => (card.phase === "open" ? card.deadlineAtMs : undefined));
-  const now = useApprovalClock(deadlines);
-  const more = nextAfter !== undefined && onLoadMore !== undefined ? { after: nextAfter, load: onLoadMore } : null;
+  const { focus, events } = usePendingFocus();
+  const more = nextAfter !== undefined && onLoadMore ? (
+    <Button
+      size="sm"
+      data-testid="decision-card-load-more"
+      aria-disabled={loadingMore}
+      onClick={() => { if (!loadingMore) onLoadMore(nextAfter); }}
+    >
+      {loadingMore ? "Loading more decisions…" : moreFailed ? "Retry loading decisions" : "Load more decisions"}
+    </Button>
+  ) : null;
+  const page = useRecordPages(cards, decisionSearch, {
+    size: 5, label: "loaded decisions", testId: "decision-search",
+    action: more, keepVisible: card => card.decisionId === focus.current,
+  });
+  const now = useApprovalClock(page.visible.map(card => card.phase === "open" ? card.deadlineAtMs : undefined));
   if (!cards.length && !more) return null;
   return (
     <section
-      className="gating-inbox__cards gating-inbox__decisions"
+      ref={page.section}
+      tabIndex={-1}
+      {...events}
+      className="gating-inbox__cards gating-inbox__decisions record-pages"
       aria-label="Decisions"
       data-signed-in={signedIn ? "true" : "false"}
       data-testid="decision-card-list"
     >
-      {cards.map((card) => <DecisionCard key={card.decisionId} card={card} now={now} own={own} />)}
-      {more ? (
-        <button
-          type="button"
-          className="cc-decision__more"
-          data-testid="decision-card-load-more"
-          disabled={loadingMore}
-          onClick={() => more.load(more.after)}
-        >
-          {loadingMore ? "Loading more decisions" : "Load more decisions"}
-        </button>
+      {page.filters}
+      {moreFailed && more ? (
+        <Notice tone="warn" role="status">Could not load more decisions. The list below still shows the last successful read.</Notice>
       ) : null}
+      {!page.visible.length && page.query ? (
+        <EmptyState inline title={`No matches in ${plural(cards.length, "loaded decision")}.`} />
+      ) : null}
+      {page.visible.map(card => <DecisionCard key={card.decisionId} card={card} now={now} own={own} />)}
     </section>
   );
 }

@@ -5,6 +5,7 @@ const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc, snapshot } = require("../acceptance-runtime.cjs");
+const { replacedDocumentRequests } = require("./browser-failure-monitor.cjs");
 
 const source = "## Release evidence\n\nKeep A\u030a, å and 🚀 exactly.\n\n| Check | Result |\n| --- | --- |\n| WorkGraph | Reviewed through the runtime |";
 const identity = "router:main";
@@ -98,6 +99,13 @@ function allowedNavigationAbort(request) {
   } catch { return false; }
 }
 
+function canceledRosterRead(request, documents, origin) {
+  if (request.method() !== "GET" || request.failure()?.errorText !== "net::ERR_ABORTED"
+    || !documents.ofReplacedDocument(request)) return false;
+  const url = new URL(request.url());
+  return url.origin === origin && (url.pathname === "/console/experience" || url.pathname === "/console/modules");
+}
+
 async function assistantIdentity(host) {
   const hostRoute = { stock: "/scoped", shared: "/shared", embedded: "/console" }[host];
   assert(hostRoute, `Unknown assistant identity host: ${host}`);
@@ -110,6 +118,9 @@ async function assistantIdentity(host) {
   const assetResponses = [];
   const draft = "Next, compare these three observations. Preserve A\u030a and 🚀.";
   const marker = `identity-${randomUUID().slice(0, 8)}`;
+  // A roster refresh can start while the live stream reconnects. Only
+  // the outgoing document's reads can be canceled by the explicit reload.
+  const documents = replacedDocumentRequests(page);
   let allowance = "navigation", live;
   const pane = () => host === "shared" ? page.getByTestId("shared-pane-0") : page.getByTestId(`chat-pane:${identity}`).first();
   const viewport = () => pane().locator(host === "shared" ? ".cc-conversation-pane__scroll" : ".conv__body");
@@ -117,7 +128,9 @@ async function assistantIdentity(host) {
   page.on("pageerror", error => result.errors.push(error.message));
   page.on("requestfailed", request => {
     const detail = { url: request.url(), error: request.failure()?.errorText };
-    if ((allowance === "navigation" && allowedNavigationAbort(request))
+    if (allowance === "navigation" && canceledRosterRead(request, documents, fixture.baseUrl)) {
+      result.expectedCancellations.push({ ...detail, reason: "reload canceled the previous document's roster read" });
+    } else if ((allowance === "navigation" && allowedNavigationAbort(request))
       || (allowance === "disconnect" && new URL(request.url()).pathname.endsWith("/timeline/stream"))) result.expectedCancellations.push(detail);
     else result.errors.push(detail);
   });
@@ -139,7 +152,10 @@ async function assistantIdentity(host) {
   async function open(reload = false) {
     allowance = "navigation";
     const firstAsset = assetResponses.length;
-    if (reload) await page.reload(); else await page.goto(fixture.baseUrl + hostRoute);
+    if (reload) {
+      documents.reloading();
+      await page.reload();
+    } else await page.goto(fixture.baseUrl + hostRoute);
     result.navigations.push({ reload, requestedUrl: fixture.baseUrl + hostRoute, actualUrl: page.url() });
     assert.equal(new URL(page.url()).origin, fixture.baseUrl, "identity scenario stays on the fixture origin");
     assert.equal(new URL(page.url()).pathname, hostRoute, "identity scenario opens the selected host route");
@@ -270,5 +286,5 @@ async function assistantIdentity(host) {
 }
 
 const scenarios = ["stock", "shared", "embedded"].map(host => ({ id: `real-${host}-assistant-identity`, family: "real-presentation", backend: "real", run: () => assistantIdentity(host) }));
-module.exports = { scenarios, assertAssistantIdentity, assertProvisionalPresentation, assertProductionAssets, source };
+module.exports = { scenarios, canceledRosterRead, assertAssistantIdentity, assertProvisionalPresentation, assertProductionAssets, source };
 if (require.main === module) require("../scenario-registry.cjs").runScenarios(scenarios).catch(error => { process.stderr.write(`${error.stack || error}\n`); process.exitCode = 1; });

@@ -28,6 +28,11 @@ test("shipping runners discover every registered scenario and shard default acce
   const browser = require("./browser-e2e.cjs").scenarios;
   for (const scenario of [...require("./scenarios/settled-history-queue.cjs").scenarios,
     ...require("./scenarios/operator-panel-frame.cjs").scenarios,
+    ...require("./scenarios/workspace.cjs").scenarios,
+    ...require("./scenarios/chat-interactions.cjs").scenarios,
+    ...require("./scenarios/large-inbox.cjs").scenarios,
+    ...require("./scenarios/large-colony.cjs").scenarios,
+    ...require("./scenarios/large-workgraph.cjs").scenarios,
     ...require("./scenarios/history-replay-tool-order.cjs").scenarios]) {
     assert.equal(browser.filter(item => item.id === scenario.id && item.backend === "mock").length, 1, scenario.id);
     assert(selectScenarios(browser, []).selected.some(item => item.id === scenario.id), `${scenario.id} runs by default`);

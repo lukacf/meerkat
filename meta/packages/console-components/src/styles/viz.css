@@ -439,6 +439,12 @@
   animation: cc-viz-pulse var(--_cc-dur-pulse, 1600ms) ease-in-out infinite;
 }
 
+/* A busy graph keeps the live rings steady except on the node under
+   inspection. Colour, shape and the accessible status never change. */
+.cc-viz-graph.has-many-live .cc-viz-node:not(:hover, :focus) :is(.cc-viz-square__pulse, .cc-viz-pulse) {
+  animation: none;
+}
+
 .cc-viz-square.is-blocked .cc-viz-square__box {
   fill: var(--_cc-surface-card);
   stroke: var(--_cc-warning);
@@ -717,6 +723,13 @@
   stroke-width: 1.5px;
 }
 
+/* A long dependency may cross several screens. Keep it traceable
+   without competing with links attached to cards in this viewport. */
+.cc-viz-edge:is(.is-through, .is-partial):not(.is-hot, .is-accent, .is-selected, .is-boosted, .is-downstream) :is(.cc-viz-edge__line, .cc-viz-edge__chevron) {
+  stroke-opacity: var(--_viz-edge-opacity, 0.48);
+}
+.cc-viz-edge.is-through { --_viz-edge-opacity: 0.16; }
+
 /* The accent path (WorkGraph's critical path): 2 px in the accent. */
 .cc-viz-edge.is-accent .cc-viz-edge__line {
   stroke: var(--_cc-viz-live);
@@ -886,6 +899,9 @@
   transition: stroke var(--_cc-dur-fast, 120ms);
 }
 
+.cc-viz-clusters.is-dense .cc-viz-bundle:not(.is-hot) { stroke-opacity: 0.28; }
+.cc-viz-clusters.has-focus .cc-viz-bundle:not(.is-hot) { stroke-opacity: 0.15; }
+
 .cc-viz-bundle.is-hot {
   stroke: var(--_cc-viz-edge-strong);
 }
@@ -914,6 +930,7 @@
   letter-spacing: 0.1em;
 }
 
+.cc-viz-cluster.is-hot .cc-viz-cluster__label { fill: var(--_cc-foreground); }
 .cc-viz-cluster__count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -926,6 +943,47 @@
   inset: 0;
   pointer-events: none;
   cursor: default;
+}
+
+/* A proportional thumb at the edge of a scrollable card layout. Keep
+   a wider hit area than the ink, including on touch screens. */
+.cc-viz-graph .cc-viz-scroll {
+  --_viz-track: 16px;
+  --_viz-ink: var(--_cc-foreground-meta);
+  --_viz-size: max(28px, var(--_viz-thumb));
+  position: absolute;
+  pointer-events: auto;
+  appearance: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  background: color-mix(in srgb, var(--_cc-surface-raised) 85%, transparent);
+  cursor: pointer;
+  direction: ltr;
+  inline-size: calc(100% - var(--_viz-track) - 6px);
+  block-size: var(--_viz-track);
+  z-index: 1;
+}
+.cc-viz-scroll.is-horizontal { bottom: 0; left: 3px; }
+.cc-viz-scroll.is-vertical { right: 0; top: 3px; writing-mode: vertical-lr; }
+.cc-viz-graph .cc-viz-scroll:is(:hover, :focus-visible) { --_viz-ink: var(--_cc-foreground); }
+.cc-viz-graph .cc-viz-scroll:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+.cc-viz-scroll::-webkit-slider-thumb {
+  appearance: none;
+  background: var(--_viz-ink);
+  border-radius: 6px;
+  inline-size: var(--_viz-size);
+  block-size: 6px;
+}
+.cc-viz-scroll::-moz-range-thumb {
+  background: var(--_viz-ink);
+  border: none;
+  border-radius: 6px;
+  inline-size: var(--_viz-size);
+  block-size: 6px;
+}
+@media (pointer: coarse) {
+  .cc-viz-graph .cc-viz-scroll { --_viz-track: 24px; }
 }
 
 /* The column's width is bounded by the graph's (it leaves the minimap's
@@ -948,6 +1006,13 @@
   max-width: calc(100% - 24px);
 }
 
+/* A folded legend and zoom controls only need one row in a short map. */
+.cc-viz-chrome__left:has(.cc-viz-legend.is-collapsed) {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
 .cc-viz-controls,
 .cc-viz-legend,
 .cc-viz-minimap {
@@ -968,6 +1033,7 @@
   transition: opacity var(--_cc-dur-fast, 120ms) var(--_cc-ease-out, ease-out);
 }
 
+.cc-viz-graph.is-clusters .cc-viz-controls,
 .cc-viz-graph:hover .cc-viz-controls,
 .cc-viz-graph:focus-within .cc-viz-controls,
 .cc-viz-graph.is-narrow .cc-viz-controls {
@@ -1014,11 +1080,22 @@
 }
 
 .cc-viz-ctl--text {
+  position: relative;
   width: auto;
-  min-width: 46px;
+  min-width: max(46px, 5ch);
   padding: 0 6px;
   font-family: var(--_cc-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* Both zoom readouts change every frame during a pinch. Keep the
+   percentage out of the toolbar's intrinsic sizing and hit testing. */
+.cc-viz-zoom-value {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
 }
 
 .cc-viz-ctl__glyph {
@@ -1256,9 +1333,16 @@
 .cc-viz-tooltip {
   position: absolute;
   z-index: 2;
-  max-width: 280px;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(280px, 100% - 16px);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   padding: 6px 9px;
-  transform: translate(-50%, -100%);
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-md);
   background: var(--_cc-surface-raised);
@@ -1268,10 +1352,6 @@
   line-height: 1.4;
   pointer-events: none;
   animation: cc-viz-enter var(--_cc-dur-fast, 120ms) var(--_cc-ease-out, ease-out);
-}
-
-.cc-viz-tooltip.is-below {
-  transform: translate(-50%, 0);
 }
 
 .cc-theme-scope[data-cc-theme="dark"] .cc-viz-tooltip {
@@ -1316,6 +1396,7 @@
 /* ── The list twin ──────────────────────────────────────────────────── */
 
 .cc-viz-list {
+  scroll-padding-block: 36px 6px;
   height: 100%;
   overflow: auto;
   container-type: inline-size;
@@ -1391,6 +1472,8 @@ th.cc-viz-list__connections {
 .cc-viz-list__row {
   transition: background-color var(--_cc-dur-fast, 120ms);
 }
+
+.cc-viz-list__row.is-interactive { cursor: pointer; }
 
 .cc-viz-list__row:hover {
   background: var(--_cc-surface-hover);
@@ -1491,21 +1574,44 @@ td.cc-viz-list__connections {
   white-space: nowrap;
 }
 
+.cc-viz-list__mobile,
 .cc-viz-list__fold {
   display: none;
 }
 
 /* A narrow list (a Topology pane of 340 px): the name column alone, its
    meta line carrying the status and the connection count. */
-@container cc-viz-list (max-width: 479px) {
+@container cc-viz-list (max-width: 599px) {
+  th.cc-viz-list__name { padding: 5px 12px; }
+  .cc-viz-list__mobile {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .cc-viz-list__mobile .cc-field {
+    text-transform: none;
+    letter-spacing: normal;
+    font-weight: 400;
+  }
+  .cc-viz-list__mobile .cc-select__control { height: 26px; }
+  .cc-viz-list__sort,
   .cc-viz-list__group,
   .cc-viz-list__status,
   .cc-viz-list__connections {
     display: none;
   }
 
+  .cc-viz-list__sub { display: flex; }
+  .cc-viz-list__context {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .cc-viz-list__fold {
     display: inline;
+    padding-left: 2px;
+    flex: none;
   }
 }
 
@@ -1635,4 +1741,21 @@ td.cc-viz-list__connections {
   height: 100%;
   color: var(--_cc-foreground-meta);
   font-size: 12px;
+}
+
+/* A pinned group and its direct neighbours stay distinct at any zoom. */
+.cc-viz-cluster[role="button"] { pointer-events: all; cursor: pointer; }
+.cc-viz-cluster[role="button"]:focus-visible .cc-viz-cluster__plate {
+  stroke: var(--_cc-focus-ring);
+  stroke-width: 2;
+}
+.cc-viz-cluster[aria-pressed="true"] .cc-viz-cluster__label { fill: var(--_cc-accent-ink); }
+.cc-viz-cluster__halo {
+  fill: none;
+  stroke: var(--_cc-foreground-muted);
+  vector-effect: non-scaling-stroke;
+}
+.cc-viz-cluster__halo.is-hot {
+  stroke: var(--_cc-member-accent);
+  stroke-width: 2;
 }

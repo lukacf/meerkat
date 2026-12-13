@@ -27,9 +27,9 @@ import {
   MiniBar,
   Notice,
   RelativeTime,
-  RowList,
   SectionHeader,
   StatTile,
+  StatusMark,
   StatusPill,
   cx,
   formatAbsoluteTime,
@@ -39,8 +39,8 @@ import {
   plural,
   type DotStripItem,
 } from "./kit";
+import { useRecordPages } from "../record-pages";
 import {
-  LATTICE_WALK_MAX_RECORDS,
   filterForOverviewScope,
   filterForScope,
   overviewScopeKey,
@@ -51,7 +51,7 @@ import {
   type ScopeOverviewRow,
   type VerdictTile,
 } from "./model";
-import { MetaLine, RecordLink, useMeasuredWidth, useNameOf } from "./parts";
+import { MemoryRows, MetaLine, RecordLink, useMeasuredWidth, useNameOf } from "./parts";
 import { DAY_MS, landscapeLanes, landscapeWindow, type LandscapeLane } from "./viz-model";
 import {
   formatSize,
@@ -102,7 +102,7 @@ function CheckCell({
             // Over the cell's corner, outside the text flow: a re-check never
             // grows the cell or moves the cells around it.
             <span className="memory-check__recheck" data-testid={`memory-verdict-recheck:${tile.id}`}>
-              <span className="memory-check__recheck-mark" aria-hidden="true" />
+              <StatusMark className="memory-check__recheck-mark" tone="live" />
               re-checking
             </span>
           ) : null}
@@ -305,6 +305,7 @@ function LandscapeRow({
   const agent = row.kind === "identity";
   const name = scopeOwnerName(row.kind, row.scopeKey, nameOf);
   const counts = scopeCountsText(row);
+  const contextId = React.useId();
   const { items, realms } = landscapeItems(lane, now);
   const sizeMax = floorBytes && floorBytes > 0 ? floorBytes : Math.max(1, maxBytes);
   return (
@@ -323,20 +324,23 @@ function LandscapeRow({
           <button
             type="button"
             className="memory-landscape__name"
+            aria-describedby={contextId}
             onClick={onOpen}
             // A team reads by its name; the key it is filed under is the tooltip.
             title={row.kind === "mob" && row.scopeKey ? row.scopeKey : undefined}
           >
             {agent ? <AgentName id={row.scopeKey} /> : name}
           </button>
-          <span className="memory-landscape__sub">
-            <MetaLine
-              parts={[
-                scopeKindLabel(row.kind),
-                multiRealm ? <span title={`Realm ${row.realm}`}>{realmSpaceName(row.realm)}</span> : null,
-                counts,
-              ]}
-            />
+          <span id={contextId} className="memory-landscape__sub">
+            {multiRealm && <span title={`Realm ${row.realm}`}>{realmSpaceName(row.realm)}</span>}
+            <span>{scopeKindLabel(row.kind)}</span>
+            <span className="memory-landscape__counts">
+              {counts.split(", ").map((label, index) => (
+                <React.Fragment key={label}>
+                  {index ? ", " : null}<span>{label}</span>
+                </React.Fragment>
+              ))}
+            </span>
           </span>
         </span>
       </span>
@@ -414,8 +418,31 @@ function axisWeeks(window: { start: number; end: number }): Array<{ x: number; l
   });
 }
 
+// Own this state above the tab switch. Opening a scope in Records should
+// leave the same search and page waiting when the reader comes back.
+export function useHoldings(overview: MemoryScopeOverview[] | null, records: MemoryPanelRecord[]) {
+  const nameOf = useNameOf();
+  const rows = React.useMemo(() => holdingsRows(overview, records), [overview, records]);
+  const describe = React.useCallback((row: ScopeRowModel) => [
+    scopeOwnerName(row.kind, row.scopeKey, nameOf), row.scopeKey, scopeKindLabel(row.kind),
+    realmSpaceName(row.realm), scopeCountsText(row), row.floorPressure ? "near limit" : "",
+  ].join(" "), [nameOf]);
+  const pages = useRecordPages(rows, describe, { size: 20, label: "memory scopes", testId: "memory-scopes-search" });
+  // Keep the lengths of both bars comparable across searches and pages.
+  const scales = React.useMemo(() => {
+    let totalBytes = 0, maxBytes = 1, maxRecords = 1;
+    for (const row of rows) {
+      totalBytes += row.bytes;
+      maxBytes = Math.max(maxBytes, row.bytes);
+      maxRecords = Math.max(maxRecords, row.active + row.quarantined + row.superseded + row.tombstoned);
+    }
+    return { totalBytes, maxBytes, maxRecords };
+  }, [rows]);
+  return { ...scales, rows, pages };
+}
+
 export function Landscape({
-  rows,
+  holdings: { rows, pages, totalBytes, maxBytes, maxRecords },
   records,
   readComplete,
   readCount,
@@ -428,7 +455,7 @@ export function Landscape({
   onOpenScope,
   onOpenRecord,
 }: {
-  rows: ScopeRowModel[];
+  holdings: ReturnType<typeof useHoldings>;
   /** Every record the console has read: ticks come from these. */
   records: ReadonlyArray<MemoryPanelRecord>;
   /** The read covers the whole store (the walk finished under its cap). */
@@ -447,9 +474,6 @@ export function Landscape({
   const [trackRef, trackWidth] = useMeasuredWidth<HTMLSpanElement>(480);
   const lanes = React.useMemo(() => landscapeLanes(records, window), [records, window]);
   const weeks = React.useMemo(() => axisWeeks(window), [window]);
-  const totalBytes = rows.reduce((sum, row) => sum + row.bytes, 0);
-  const maxBytes = Math.max(1, ...rows.map((row) => row.bytes));
-  const maxRecords = Math.max(1, ...rows.map((row) => row.active + row.quarantined + row.superseded + row.tombstoned));
   const limitTitle = floors
     ? `Close to the per-scope limit of ${floors.records ?? "?"} records or ${
         typeof floors.bytes === "number" ? formatSize(floors.bytes) : "?"
@@ -469,8 +493,10 @@ export function Landscape({
       {rows.length === 0 && !operatorScopeDenied && !mobScopeDenied ? (
         <EmptyState inline title="No memory records yet." body="Agents and the memory steward add facts, preferences and procedures here as they work." />
       ) : (
-        <div className="memory-landscape__grid">
-          <div className="memory-landscape__axis" aria-hidden="true">
+        <div className="record-pages memory-landscape__grid" ref={pages.section}>
+          {pages.filters}
+          {rows.length > 0 && !pages.visible.length ? <EmptyState inline title="No memory scopes match." /> : null}
+          <div className="memory-landscape__axis" aria-hidden="true" hidden={!pages.visible.length}>
             <span className="memory-landscape__axis-who" />
             <span className="memory-landscape__axis-composition">Holds</span>
             <span className="memory-landscape__axis-timeline">
@@ -487,7 +513,7 @@ export function Landscape({
             </span>
             <span className="memory-landscape__axis-size">Size</span>
           </div>
-          {rows.map((row) => (
+          {pages.visible.map((row) => (
             <LandscapeRow
               key={row.key}
               row={row}
@@ -500,7 +526,7 @@ export function Landscape({
               maxBytes={maxBytes}
               maxRecords={maxRecords}
               trackWidth={trackWidth}
-              onOpen={() => onOpenScope(row.filter)}
+              onOpen={() => onOpenScope(multiRealm ? { ...row.filter, realm: row.realm } : row.filter)}
               onOpenRecord={onOpenRecord}
             />
           ))}
@@ -517,8 +543,8 @@ export function Landscape({
           </span>
           <span className="memory-landscape__coverage">
             {readComplete
-              ? `Each tick is a record, placed when it was written; ${plural(readCount, "record")} read.`
-              : `Each tick is a record, placed when it was written. Latest ${Math.min(readCount, LATTICE_WALK_MAX_RECORDS)} records.`}
+              ? `Ticks show when records were written. ${plural(readCount, "record")} read.`
+              : `Partial timeline based on ${plural(readCount, "record")} read so far.`}
           </span>
         </div>
       ) : null}
@@ -533,7 +559,7 @@ export function InProgress({
   dreamsDenied,
   dreamsWithheld,
   canReviewQuarantine,
-  quarantineRecords,
+  quarantined,
   pendingPromotions,
   proposals,
   proposalsDenied,
@@ -544,7 +570,7 @@ export function InProgress({
   dreamsDenied: boolean;
   dreamsWithheld?: boolean;
   canReviewQuarantine: boolean;
-  quarantineRecords: MemoryPanelRecord[];
+  quarantined: number;
   pendingPromotions: MemoryPendingPromotion[];
   proposals: MemoryProposalEntry[];
   proposalsDenied: boolean;
@@ -554,7 +580,7 @@ export function InProgress({
   const tainted = proposals.filter((proposal) => proposal.tainted).length;
   const lastDream = dreams[0];
   const lastDreamAt = lastDream ? lastDream.last_op_at_ms || lastDream.first_op_at_ms : undefined;
-  const waiting = quarantineRecords.length + pendingPromotions.length;
+  const waiting = quarantined + pendingPromotions.length;
   return (
     <section className="memory-block" aria-labelledby="memory-progress-head">
       <SectionHeader id="memory-progress-head" label="In progress" />
@@ -587,7 +613,7 @@ export function InProgress({
           <span className="memory-progress__label">Quarantine</span>
           {canReviewQuarantine ? (
             <span className="memory-progress__value memory-progress__value--action">
-              <span>{`${plural(quarantineRecords.length, "record")}, ${pendingPromotions.length} waiting for approval`}</span>
+              <span>{`${plural(quarantined, "record")}, ${pendingPromotions.length} waiting for approval`}</span>
               <Button size="sm" onClick={onOpenPipeline}>
                 Open pipeline
               </Button>
@@ -645,6 +671,9 @@ function HarvestRow({ harvest }: { harvest: MemoryHarvestEntry }): React.JSX.Ele
 }
 
 export function Harvests({ harvests, denied }: { harvests: MemoryHarvestEntry[]; denied: boolean }): React.JSX.Element {
+  const nameOf = useNameOf();
+  const describe = React.useCallback((item: MemoryHarvestEntry) =>
+    [nameOf(item.identity), item.identity, humanizeEnum(item.cause ?? "")].join(" "), [nameOf]);
   return (
     <section className="memory-block" data-testid="memory-harvests" aria-labelledby="memory-harvests-head">
       <SectionHeader
@@ -657,11 +686,11 @@ export function Harvests({ harvests, denied }: { harvests: MemoryHarvestEntry[];
       ) : harvests.length === 0 ? (
         <EmptyState inline title="No retired agent is waiting." />
       ) : (
-        <RowList>
-          {harvests.map((harvest, index) => (
+        <MemoryRows items={harvests} describe={describe} label="retired agents" testId="memory-retired-search">
+          {(harvest, index) => (
             <HarvestRow key={`${harvest.realm}:${harvest.identity}:${index}`} harvest={harvest} />
-          ))}
-        </RowList>
+          )}
+        </MemoryRows>
       )}
     </section>
   );

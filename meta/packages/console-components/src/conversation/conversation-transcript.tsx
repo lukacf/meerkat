@@ -1,4 +1,4 @@
-import { approvalInteractionIdsByTurn, ConversationApprovals, type ConversationApprovalProps } from "./conversation-approvals";
+import { pendingApprovalTurns, ConversationApprovals, type ConversationApprovalProps } from "./conversation-approvals";
 import { useQuestionReceiptPlacement } from "./question-set-card";
 import type { MarkdownUrlPolicy } from "./conversation-markdown";
 import clsx from "clsx";
@@ -78,8 +78,10 @@ function ConversationTranscriptTurns({
     ? viewState.groups.slice(-maxGroups)
     : viewState.groups;
   const turns = groupConversationTranscriptTurns(groups);
-  const approvalInteractions = approvalInteractionIdsByTurn(turns.map((turn) =>
-    turn.groups.flatMap((group) => group.entries.flatMap((entry) => entry.interactionId ? [entry.interactionId] : []))));
+  const approvalInteractions = pendingApprovalTurns(
+    turns, turn => turn.groups.flatMap(group => group.entries.map(entry => entry.interactionId)),
+    approvalSnapshot?.requests, approvalIdentity, viewState.conversationId,
+  );
   // A question set this console answered or dismissed is kept as a receipt
   // after the turn that was the newest when it was closed. The placement is
   // over all the conversation's turns: where only the newest groups are
@@ -141,7 +143,7 @@ function ConversationTranscriptTurns({
                 />
               </Fragment>
             ))}
-            <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} interactionIds={approvalInteractions[turnIndex]} questionReceiptIds={questionReceipts.byTurn[hiddenTurns + turnIndex]} />
+            <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} interactionIds={approvalInteractions.get(turnIndex) ?? []} questionReceiptIds={questionReceipts.byTurn[hiddenTurns + turnIndex]} />
             {isLastTurn && renderableTurnDiff && onToggleDiffFile ? (
               <TurnDiffCard
                 expandedFile={expandedDiffFile}

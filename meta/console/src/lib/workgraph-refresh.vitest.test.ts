@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { createSingleFlight } from "./single-flight";
 import {
+  createWorkGraphReadQueue,
   createWorkGraphRefreshSchedule,
   WORKGRAPH_REFRESH_ACTIVITY_FLOOR_MS,
   WORKGRAPH_REFRESH_FLOOR_MS,
@@ -271,5 +273,28 @@ describe("the WorkGraph panel's refresh schedule", () => {
     schedule.stop();
     await advance(60_000);
     expect(starts).toEqual([250]);
+  });
+});
+
+describe("queued WorkGraph reads", () => {
+  it.each([
+    ["person", "owed", "person"],
+    ["person", "more", "person"],
+    ["more", "person", "person"],
+    ["owed", "more", "owed"],
+    ["more", "more", "more"],
+  ] as const)("runs a queued %s and %s as one %s using the latest reader", async (first, last, expected) => {
+    const run = createWorkGraphReadQueue(createSingleFlight(), "delivery");
+    const calls: unknown[] = [];
+    let release!: () => void;
+    const pending = run("owed", false, () => new Promise(resolve => { release = resolve; }));
+    const early = run(first, first === "owed", async () => { calls.push("stale"); });
+    const latest = run(last, false, async (mode, changed) => { calls.push([mode, changed]); });
+    expect(calls).toEqual([]);
+    release();
+    await Promise.all([pending, early, latest]);
+    expect(calls).toEqual([[expected, first === "owed"]]);
+    await run("more", false, async (mode, changed) => { calls.push([mode, changed]); });
+    expect(calls.at(-1)).toEqual(["more", false]);
   });
 });

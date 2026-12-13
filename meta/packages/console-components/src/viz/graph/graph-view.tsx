@@ -8,16 +8,16 @@ import React from "react";
 
 import { computeGraphLayout, effectiveLayoutKind, toLayoutEdges, toLayoutNodes } from "../layout/compute";
 import { forceLayoutFrom, runForce, seedForce } from "../layout/force";
-import { createTextMeasure, estimateLabelWidth, isCardKind, markGeometry } from "../layout/geometry";
+import { ITEM_TITLE_INSET, ITEM_TITLE_LINE, createTextMeasure, itemCardSize, estimateLabelWidth, isCardKind, markGeometry } from "../layout/geometry";
 import type { TextMeasure } from "../layout/geometry";
 import type { GraphLayout, LayoutPoint } from "../layout/types";
 import { useReducedMotion, useVizTokens } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
-import { GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
-import { edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
+import { GraphScroll, GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
+import { edgeInWindow, edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
-import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
-import { LABEL_GAP, LABEL_HEIGHT, fitText, labelAt, outwardSides, placeLabels } from "./labels";
+import { isNavigationKey, nodeToward, readingOrder, visibleTabStop } from "./keyboard";
+import { LABEL_GAP, LABEL_HEIGHT, cardTitleLines, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
 import type { LabelInput, LabelPlacement, LabelSide } from "./labels";
 import { buildGraphModel, highlightFor } from "./model";
 import type { GraphModel, Highlight } from "./model";
@@ -45,10 +45,16 @@ import {
   IDENTITY_VIEWPORT,
   ZOOM,
   centreOn,
+  constrainDocument,
   fitViewport,
+  followCardScroll,
+  graphScrollAxis,
   needsMinimap,
+  pinchAt,
+  reflowCardViewport,
   revealViewport,
   viewportTransform,
+  visibleWorld,
   wheelPixels,
   wheelZoomFactor,
   zoomAt,
@@ -58,6 +64,9 @@ import type { FitLimits } from "./zoom-pan";
 
 /** Above these the canvas renderer draws (A3.9). */
 export const SVG_LIMITS = { nodes: 300, edges: 800 } as const;
+/** Beyond a handful of live nodes, let the pointer or focus choose which
+ * ring pulses. A moving SVG ring can add several compositing layers. */
+const LIVE_PULSE_LIMIT = 12;
 const MOVE_MS = 320;
 /** Lanes never fit below this: further out the marks would crowd their labels. */
 const LANE_MIN_SCALE = 0.6;
@@ -67,6 +76,9 @@ const LEGEND_NARROW = 560;
 const CARD_FIT_PAD = 24;
 /** Item cards never fit below this: their titles stay at 10 px or more. */
 const CARD_MIN_SCALE = 0.85;
+const CARD_DETAIL_SCALE = 0.72;
+const CARD_WINDOW_THRESHOLD = 64;
+const CARD_OVERSCAN = 88;
 const EXIT_MS = 200;
 /** How long a hover highlight outlives the pointer leaving its mark for empty space. */
 const HOVER_CLEAR_MS = 90;
@@ -141,18 +153,21 @@ function useMeasures(ref: React.RefObject<HTMLElement | null>): Measures {
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element || typeof getComputedStyle !== "function") return undefined;
+    let last: string | null | undefined;
     const read = () => {
       const next = getComputedStyle(element).fontFamily || null;
-      setFamily((previous) => (previous === next ? previous : next));
+      if (next === last) return;
+      last = next;
+      setFamily(next);
     };
     read();
     if (typeof MutationObserver === "undefined") return undefined;
     const observer = new MutationObserver(read);
-    observer.observe(element.ownerDocument.documentElement, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: ["data-cc-theme", "data-cc-variant", "class"],
-    });
+    // A hover changes classes on hundreds of nodes. Only ancestors of
+    // this graph can change its inherited face.
+    for (let parent: Element | null = element; parent; parent = parent.parentElement) {
+      observer.observe(parent, { attributes: true, attributeFilter: ["data-cc-theme", "data-cc-variant", "class"] });
+    }
     return () => observer.disconnect();
   }, [ref]);
   React.useEffect(() => {
@@ -289,6 +304,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     lanes,
     frames,
     wrapLoose = false,
+    wrapSmallFrames = false,
+    wrapItemTitles = false,
     clearSkippedRows = false,
     center,
     density = "comfortable",
@@ -340,7 +357,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // The legend starts folded where asked, and in a narrow frame (until the user unfolds it).
   const [legendChoice, setLegendChoice] = React.useState<boolean | null>(null);
   const narrowFrame = size.width > 0 && size.width < LEGEND_NARROW;
-  const legendCollapsed = legendChoice ?? (legend === "collapsed" || narrowFrame);
+  const shortFrame = size.height > 0 && size.height < 500;
+  const legendCollapsed = legendChoice ?? (legend === "collapsed" || narrowFrame || (shortFrame && legend === "auto"));
   const panel = panelOfKey(cacheKey) || testIdPrefix || "";
   const [minimapHidden, setMinimapHidden] = React.useState(() => readMinimapHidden(panel));
 
@@ -353,12 +371,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const kind = effectiveLayoutKind(layoutKind, model.nodes.length);
   const cards = kind === "layered";
   const useCanvas = renderer === "canvas" || (renderer !== "svg" && (model.nodes.length > SVG_LIMITS.nodes || model.edges.length > SVG_LIMITS.edges));
+  const expandedCards = cards && wrapItemTitles && density === "comfortable" && !useCanvas;
   const tokens = useVizTokens(rootRef, useCanvas);
 
   // Layout. Lanes and clusters spread across the frame; force settles in idle chunks.
   // Layered pictures sit closer to the frame's edge (the A3.9 WorkGraph frames, 24 px in).
   const fitPad = fitPadding !== undefined && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
-  const layoutWidth = size.width > 0 ? Math.max(320, size.width - 2 * fitPad) : 960;
+  const fitTop = (kind === "lanes" || kind === "clusters") && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
+  const layoutWidth = size.width > 0 ? Math.max(cards ? 1 : 320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   // The bottom-left chrome (legend and zoom controls) stays clear of the fitted picture.
   const chromeRef = React.useRef<HTMLDivElement | null>(null);
@@ -383,7 +403,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   if (cachedRef.current === null) cachedRef.current = cacheKey ? readPositionCache(cacheKey) : new Map();
   const [settled, setSettled] = React.useState<Map<string, LayoutPoint> | null>(null);
   const nodeKey = React.useMemo(() => model.nodes.map((node) => node.id).join("\u0000"), [model.nodes]);
-  const layout = React.useMemo<GraphLayout>(() => {
+  const [viewport, setViewportState] = React.useState<VizViewport>(IDENTITY_VIEWPORT);
+  const viewportRef = React.useRef(viewport);
+  viewportRef.current = viewport;
+  const userMovedRef = React.useRef(false);
+  const onViewportChangeRef = React.useRef(props.onViewportChange);
+  onViewportChangeRef.current = props.onViewportChange;
+  const scrollable = cards && wheelZoom === "scroll";
+  const [labelScale, setLabelScale] = React.useState(viewport.scale);
+  const zoomPoint = React.useRef<LayoutPoint | null>(null);
+  const natural = React.useMemo<GraphLayout>(() => {
     if (kind === "force") {
       const known = settled ?? cachedRef.current ?? new Map<string, LayoutPoint>();
       const layoutNodes = toLayoutNodes(model.nodes, density, measures.label);
@@ -399,10 +428,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       center,
       density,
       width: layoutWidth,
-      // Lanes share the height the fit leaves them (clear of the chrome).
-      height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - ZOOM.pad - fitBottom) : layoutHeight,
+      // Pack rows into the height left after the legend and controls.
+      height: (kind === "lanes" || kind === "clusters") && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
+      measureItemTitle: expandedCards ? measures.title : undefined,
       wrapLoose,
+      wrapSmallFrames,
       clearSkippedRows,
     };
     const first = computeGraphLayout(input);
@@ -410,16 +441,33 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     // picture fitted below 1 is laid out wider by as much, so it still fills
     // the frame from side to side.
     if (kind === "lanes" && first.bounds.h > 0 && size.height > 0) {
-      const fitScale = Math.max(LANE_MIN_SCALE, Math.min(1, (size.height - ZOOM.pad - fitBottom) / first.bounds.h));
+      const fitScale = Math.max(LANE_MIN_SCALE, Math.min(1, (size.height - fitTop - fitBottom) / first.bounds.h));
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     // Frames, likewise, fill the width at the scale that fits their height.
     if (kind === "layered" && first.frames.length > 0 && first.bounds.h > 0 && size.height > 0) {
       const fitScale = Math.max(CARD_MIN_SCALE, Math.min(1, (size.height - fitPad - fitBottom) / first.bounds.h));
+      // When the map already requires scrolling, use the actual pane
+      // width. A wider second layout would shrink every label for no gain.
+      if (wrapItemTitles && first.bounds.h > (size.height - fitPad - fitBottom) * 2) return first;
       if (fitScale < 0.98) return computeGraphLayout({ ...input, width: layoutWidth / fitScale });
     }
     return first;
-  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, settled, size.height, fitPad, fitBottom, wrapLoose, clearSkippedRows]);
+  }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
+  // Shrinking a multi-screen document still leaves most cards out of
+  // view. Start at reading size and keep the usual fit for short chains.
+  const overflow = wrapItemTitles && (natural.bounds.h > (size.height - fitPad - fitBottom) * 2
+    || natural.bounds.w > (size.width - 2 * fitPad) * 2);
+  // Unlinked cards can use the space made by zooming out. Only rewrap
+  // once the gesture settles. The natural layout remains the target of
+  // Fit and the frame of reference for deciding whether to show Overview.
+  const mostlyGrid = scrollable && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
+  const gridScale = mostlyGrid && overflow && !useCanvas && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
+  const layout = React.useMemo(() => gridScale === 1 ? natural : computeGraphLayout({
+    nodes: model.nodes, edges: model.edges, frames, density, layout: "layered",
+    width: layoutWidth / gridScale, wrapLoose: true, looseScale: gridScale, wrapSmallFrames, clearSkippedRows,
+    measureItemTitle: expandedCards && gridScale >= CARD_DETAIL_SCALE ? measures.title : undefined,
+  }), [natural, model, frames, density, layoutWidth, gridScale, wrapSmallFrames, clearSkippedRows, expandedCards, measures.title]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 
@@ -459,7 +507,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const firstLayout = dataKeyRef.current === null;
     dataKeyRef.current = dataKey;
     if (boxesEqual(previous, target)) return undefined;
-    if (reduced || resizedOnly || firstLayout || previous.size === 0 || typeof requestAnimationFrame !== "function") {
+    // Animating a bulk filter change rebuilds every intervening card on
+    // every frame, and the old rows can cover the new search results.
+    const bulkChange = cards && Math.max(target.size, previous.size) >= CARD_WINDOW_THRESHOLD;
+    if (bulkChange || reduced || resizedOnly || firstLayout || previous.size === 0 || typeof requestAnimationFrame !== "function") {
       setBoxes(target);
       return undefined;
     }
@@ -489,7 +540,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       cancelAnimationFrame(frame);
       setBoxes(target);
     };
-  }, [layout, dataKey, kind, reduced]);
+  }, [layout, dataKey, kind, reduced, cards]);
 
   // Nodes that leave fade out for 200 ms; nodes that arrive later fade in.
   const previousNodesRef = React.useRef<Map<string, VizNode> | null>(null);
@@ -499,6 +550,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const previous = previousNodesRef.current;
     previousNodesRef.current = model.byId;
     if (!previous) return undefined;
+    const bulkChange = cards && Math.max(model.byId.size, previous.size) >= CARD_WINDOW_THRESHOLD;
+    // A second update may have cancelled the removal timer.
+    setExiting(current => current.size ? new Map() : current);
+    if (bulkChange) {
+      setEntering(current => current.size ? new Set() : current);
+      return undefined;
+    }
     const added = new Set<string>();
     for (const id of model.byId.keys()) if (!previous.has(id)) added.add(id);
     setEntering(added);
@@ -512,26 +570,47 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     setExiting(gone);
     const timer = setTimeout(() => setExiting(new Map()), EXIT_MS);
     return () => clearTimeout(timer);
-  }, [model.byId, reduced]);
+  }, [model.byId, reduced, cards]);
 
   // Viewport: fit until the person moves the view; a refresh never resets their pan and zoom.
-  const [viewport, setViewportState] = React.useState<VizViewport>(IDENTITY_VIEWPORT);
-  const viewportRef = React.useRef(viewport);
-  viewportRef.current = viewport;
-  const userMovedRef = React.useRef(false);
-  const onViewportChangeRef = React.useRef(props.onViewportChange);
-  onViewportChangeRef.current = props.onViewportChange;
-  const setViewport = React.useCallback((next: VizViewport | ((current: VizViewport) => VizViewport), byUser: boolean) => {
+  const scrollCards = React.useMemo(() => {
+    if (!scrollable) return [];
+    return Array.from(layout.nodes.values(), box => {
+      // Only the start of a frame header has text. Its full width can
+      // span thousands of pixels above unrelated work.
+      if (model.byId.get(box.id)?.kind !== "goal") return box;
+      const w = Math.min(216, box.w);
+      return { ...box, x: box.x - (box.w - w) / 2, w };
+    });
+  }, [scrollable, layout.nodes, model.byId]);
+  const scrollBounds = React.useRef({ size, pad: fitPad, enabled: scrollable, scrollCards });
+  scrollBounds.current = { size, pad: fitPad, enabled: scrollable, scrollCards };
+  const horizontal = scrollable && graphScrollAxis(layout.bounds.x, layout.bounds.w, size.width, viewport.scale, fitPad);
+  const vertical = scrollable && graphScrollAxis(layout.bounds.y, layout.bounds.h, size.height, viewport.scale, fitPad);
+  const setViewport = React.useCallback((next: VizViewport | ((current: VizViewport) => VizViewport), byUser: boolean, axis?: "x" | "y") => {
     setViewportState((current) => {
-      const value = typeof next === "function" ? next(current) : next;
+      const requested = typeof next === "function" ? next(current) : next;
+      const { enabled, size, pad, scrollCards } = scrollBounds.current;
+      const { width, height } = size;
+      const bounds = layoutRef.current.bounds;
+      let value = enabled && byUser ? constrainDocument(requested, bounds, width, height, pad) : requested;
+      if (enabled && byUser) {
+        const follow = value.scale !== current.scale ? "zoom" : axis;
+        if (follow && (follow === "zoom" || (graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad)
+          && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad)))) {
+          const followed = followCardScroll(value, scrollCards, width, height, follow);
+          if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad);
+        }
+      }
       if (value === current) return current;
+      if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
       if (byUser) userMovedRef.current = true;
       onViewportChangeRef.current?.(value);
       return value;
     });
   }, []);
   const limits: FitLimits = cards
-    ? { minScale: CARD_MIN_SCALE, maxScale: 1, alignTop: true }
+    ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true }
     : kind === "lanes"
       ? { minScale: LANE_MIN_SCALE, maxScale: 1 }
       : kind === "clusters"
@@ -539,11 +618,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         : { minScale: 0.45, maxScale: 1.5 };
   // What the fit must show: the layout, and every mark's label and helper around it.
   const fitBounds = React.useMemo(() => {
-    let { x: x0, y: y0 } = layout.bounds;
-    let x1 = layout.bounds.x + layout.bounds.w;
-    let y1 = layout.bounds.y + layout.bounds.h;
+    // Cluster captions sit inside the layout. Individual member names only
+    // appear on demand, so even very long names should not shrink the map.
+    if (kind === "clusters" && labels === "auto") return natural.bounds;
+    let { x: x0, y: y0 } = natural.bounds;
+    let x1 = natural.bounds.x + natural.bounds.w;
+    let y1 = natural.bounds.y + natural.bounds.h;
     for (const node of model.nodes) {
-      const box = layout.nodes.get(node.id);
+      const box = natural.nodes.get(node.id);
       if (!box || isCardKind(node.kind)) continue;
       if (kind === "layered") {
         // Layered marks carry their label on the right.
@@ -562,17 +644,31 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       y1 = Math.max(y1, box.y + box.h / 2 + 22);
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }, [layout, model.nodes, measures.label, kind]);
+  }, [natural, model.nodes, measures.label, kind, labels]);
   const fit = React.useMemo(
-    () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad }),
+    () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitBottom],
+    [fitBounds.x, fitBounds.y, fitBounds.w, fitBounds.h, size.width, size.height, limits.minScale, limits.maxScale, limits.alignTop, fitPad, fitTop, fitBottom],
   );
+  // The other layout uses a different coordinate space. A pan in
+  // Lanes must not strand Clusters outside the viewport (or vice versa).
+  React.useLayoutEffect(() => {
+    userMovedRef.current = false;
+  }, [kind]);
   const fitRef = React.useRef(fit);
   fitRef.current = fit;
   React.useLayoutEffect(() => {
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
+    else if (scrollBounds.current.enabled && userMovedRef.current) setViewport(current => current, true, "x");
   }, [fit, size.width, setViewport]);
+  const grid = React.useRef({ layout, gridScale, nodeKey });
+  React.useLayoutEffect(() => {
+    const previous = grid.current;
+    grid.current = { layout, gridScale, nodeKey };
+    if (previous.gridScale === gridScale || previous.nodeKey !== nodeKey || !userMovedRef.current) return;
+    const point = zoomPoint.current;
+    setViewport(current => reflowCardViewport(current, previous.layout, layout, size, fitPad, point), true);
+  }, [layout, gridScale, nodeKey, size, fitPad, setViewport]);
   const doFit = React.useCallback(() => {
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
@@ -580,19 +676,28 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // The whole picture, below the scale a layered picture's own fit stops
   // at. The person asked for it, so a refresh leaves it alone. A picture
   // the ordinary fit already shows whole is fitted the ordinary way.
-  const fitBoundsRef = React.useRef(fitBounds);
-  fitBoundsRef.current = fitBounds;
+  const whole = React.useMemo(
+    () => fitViewport(fitBounds, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, {
+      top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad,
+    }),
+    [fitBounds, size.width, size.height, fitTop, fitPad, fitBottom],
+  );
+  const { onFitScale } = props;
+  React.useLayoutEffect(() => {
+    if (size.width > 0 && size.height > 0 && size.measured) onFitScale?.(whole.scale);
+  }, [onFitScale, whole.scale, size.width, size.height, size.measured]);
   const fitMinScale = limits.minScale;
   const fitAll = React.useCallback(() => {
     if (size.width <= 0) return;
-    const pad = { top: fitPad, right: fitPad, bottom: fitBottom, left: fitPad };
-    const whole = fitViewport(fitBoundsRef.current, size.width, size.height, { minScale: ZOOM.min, maxScale: 1 }, pad);
     if (whole.scale >= fitMinScale) doFit();
     else setViewport(whole, true);
-  }, [setViewport, doFit, size.width, size.height, fitPad, fitBottom, fitMinScale]);
+  }, [setViewport, doFit, size.width, whole, fitMinScale]);
+
+  // On a small map the opening scale keeps marks apart. The explicit Fit
+  // command should still be able to show every lane and cluster.
+  const fitMap = kind === "lanes" || kind === "clusters" ? fitAll : doFit;
 
   // The scale labels and edge labels are placed for: it settles 120 ms after zooming stops.
-  const [labelScale, setLabelScale] = React.useState(viewport.scale);
   React.useEffect(() => {
     if (viewport.scale === labelScale) return undefined;
     const timer = setTimeout(() => setLabelScale(viewport.scale), LABEL_SETTLE_MS);
@@ -610,6 +715,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   // Hover, focus and highlight.
   const [hover, setHover] = React.useState<Hover | null>(null);
+  // A scrollable document can move beneath a stationary pointer. Drop
+  // its old tooltip and let a real pointer move activate the next card.
+  const hoverViewport = React.useRef(viewport);
+  React.useLayoutEffect(() => {
+    if (scrollable && hover && hoverViewport.current !== viewport) setHover(null);
+    hoverViewport.current = viewport;
+  }, [scrollable, hover, viewport]);
   const [focusedId, setFocusedId] = React.useState<string | null>(null);
   const [announcement, setAnnouncement] = React.useState("");
   const highlight = React.useMemo<Highlight | null>(() => {
@@ -629,10 +741,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const accentNodes = React.useMemo(() => new Set(props.accentPath?.nodes ?? []), [props.accentPath]);
   const accentEdges = React.useMemo(() => new Set(props.accentPath?.edges ?? []), [props.accentPath]);
 
-  const order = React.useMemo(() => readingOrder(layout.nodes.values(), cards), [layout.nodes, cards]);
-  const tabStopId = focusedId && model.byId.has(focusedId)
+  const columns = cards && !mostlyGrid;
+  const order = React.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
+  const [cardFocused, setCardFocused] = React.useState(false);
+  const hasFocusedNode = focusedId != null && model.byId.has(focusedId);
+  const preferred = hasFocusedNode
     ? focusedId
     : selection.find((id) => model.byId.has(id)) ?? order[0]?.id ?? null;
+  const tabStopId = scrollable && (!cardFocused || !hasFocusedNode) && size.width > 0 && size.height > 0
+    ? visibleTabStop(order, preferred, visibleWorld(viewport, size.width, size.height))
+    : preferred;
 
   React.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
@@ -718,9 +836,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     trimSeen(seenMemory.current);
   }, [props.memoryEvents, addMemory]);
 
-  // The one animation loop: particles (and the canvas pulse); paused off screen.
+  // Particles pause off screen. Keep the live rings steady on a large
+  // canvas: redrawing every edge for a pulse can monopolise the main thread.
+  // Cluster dots indicate activity with colour and never pulse.
   const liveIds = React.useMemo(() => new Set(model.nodes.filter((node) => node.live || node.tone === "live").map((node) => node.id)), [model.nodes]);
-  const canvasPulse = useCanvas && !reduced && liveIds.size > 0;
+  const manyLive = liveIds.size > LIVE_PULSE_LIMIT;
+  const canvasPulse = !manyLive && useCanvas && kind !== "clusters" && !reduced && liveIds.size > 0
+    && model.nodes.length <= SVG_LIMITS.nodes && model.edges.length <= SVG_LIMITS.edges;
   /** Repaints the canvas with a pulse phase, without a React render (set by the canvas effect). */
   const repaintRef = React.useRef<((phase: number | null) => void) | null>(null);
   React.useEffect(() => {
@@ -790,6 +912,21 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return (dot !== undefined ? dot * scale : markGeometry(node.kind, node.size).outer) + (node.memory && node.memory !== "none" ? 2 : 0);
   }, [dots]);
 
+  // A fitted map can place labels against its edges. Once the person pans,
+  // keep labels attached to the marks without recomputing on every move.
+  const fitted = viewport === fit || viewport === whole ? viewport : undefined;
+  const laneInset = kind === "lanes" ? Math.min(layout.gutter, size.width / 3) : 0;
+  const labelFrame = React.useMemo(() => {
+    if (!fitted || !size.width || !size.height || labelScale !== fitted.scale) return undefined;
+    // Headings are pinned to the frame at every zoom, including 100%.
+    return {
+      x0: laneInset - fitted.tx,
+      x1: size.width - fitted.tx,
+      y0: -fitted.ty,
+      y1: size.height - fitted.ty - (chromeHeight ? chromeHeight + 12 : 0),
+    };
+  }, [fitted, laneInset, size.width, size.height, labelScale, chromeHeight]);
+
   // The labels that stand at this zoom: the level of detail, then collision
   // placement. Hover does not reflow them (see hoverLabels).
   const baseLabels = React.useMemo(() => {
@@ -799,6 +936,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const candidates: VizNode[] = [];
     for (const node of model.nodes) {
       if (isCardKind(node.kind)) continue;
+      // A dense cluster already has a name and a count. A coordinator
+      // label across its rings would cover the very dots it identifies.
+      if (kind === "clusters" && labels === "auto" && !always.has(node.id)) continue;
       if (dots.has(node.id) && !always.has(node.id)) continue;
       const hub = model.hubs.has(node.id);
       let show: boolean;
@@ -820,7 +960,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         y: (box?.y ?? 0) * labelScale,
         r: labelRadius(node, labelScale),
         priority: (selectedSet.has(node.id) ? 1e6 : 0) + (node.id === focusedId ? 5e5 : 0) + (model.hubs.has(node.id) ? 1e4 : 0) + (node.live ? 1e3 : 0) + (model.degree.get(node.id) ?? 0),
-        force: always.has(node.id) || model.hubs.has(node.id),
+        force: always.has(node.id),
         sides: sidesFor(node),
       };
     });
@@ -830,14 +970,15 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       const outer = isCardKind(node.kind) ? (Math.max(box?.w ?? 0, box?.h ?? 0) / 2) * labelScale : dot !== undefined ? dot * labelScale : markGeometry(node.kind, node.size).outer;
       return { id: node.id, x: (box?.x ?? 0) * labelScale, y: (box?.y ?? 0) * labelScale, r: outer };
     });
-    return placeLabels(inputs, obstacles);
-  }, [model, layout, dots, labels, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
+    return placeLabels(inputs, obstacles, labelFrame);
+  }, [model, layout, kind, dots, labels, labelFrame, labelScale, selection, selectedSet, focusedId, measures.label, sidesFor, labelRadius]);
 
-  // A hover shows the dropped labels of the hovered node and its
-  // neighbours, on their first side (the rest dims, so overlap is fine).
+  // Keep the hovered name legible. Hundreds of neighbours cannot all
+  // share this space, especially in the rings of a cluster.
   const labelPlacements = React.useMemo(() => {
     if (!hover?.node) return baseLabels;
-    const ids = model.nodes.length <= 600 && highlight ? [...highlight.nodes] : [hover.node];
+    const ids = kind !== "clusters" && model.nodes.length <= 60 && highlight && highlight.nodes.size <= 6
+      ? [...highlight.nodes] : [hover.node];
     const missing = ids.filter((id) => !baseLabels.has(id));
     if (missing.length === 0) return baseLabels;
     const merged = new Map(baseLabels);
@@ -848,7 +989,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       merged.set(id, labelAt(side, { width: measures.label(node.label), r: labelRadius(node, viewport.scale) }).placement);
     }
     return merged;
-  }, [baseLabels, hover, highlight, model, sidesFor, labelRadius, measures.label, viewport.scale]);
+  }, [baseLabels, hover, highlight, kind, model, sidesFor, labelRadius, measures.label, viewport.scale]);
 
   // Edge geometry for the current positions.
   const edgeGeometry = React.useMemo(() => {
@@ -892,16 +1033,53 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Interaction.
   const rootRect = () => rootRef.current?.getBoundingClientRect() ?? { left: 0, top: 0, width: size.width, height: size.height };
   const zoomBy = React.useCallback((factor: number) => {
+    zoomPoint.current = null;
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
-  const reveal = React.useCallback((id: string) => {
+  const reveal = React.useCallback((id: string, align: "nearest" | "start" = "nearest") => {
     // Where the node is laid out, which is where it is drawn once a move to
     // a new picture has ended: a reveal made while the cards still move goes
     // to where the card will be, not to where it is on its way.
     const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
-    setViewport((current) => revealViewport(current, { x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale) }, size.width, size.height), false);
-  }, [setViewport, size.width, size.height]);
+    const clearHeight = chromeHeight ? Math.max(size.height / 2, size.height - chromeHeight - 12) : size.height;
+    setViewport((current) => {
+      const shown = revealViewport(current, {
+        x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale),
+      }, size.width, clearHeight);
+      const bounds = layoutRef.current.bounds;
+      if (align !== "start" || !scrollable || !graphScrollAxis(bounds.y, bounds.h, clearHeight, current.scale, fitPad)) return shown;
+      const ty = fitPad - (box.y - box.h / 2) * current.scale;
+      const aligned = constrainDocument({ ...shown, ty }, bounds, size.width, clearHeight, fitPad);
+      return aligned.tx === current.tx && aligned.ty === current.ty ? current : aligned;
+    }, false);
+  }, [setViewport, size.width, size.height, chromeHeight, scrollable, fitPad]);
+  // A finder can select a node while the drawer changes the frame.
+  // Wait for that size too, keeping the selected mark in the visible area.
+  const selectedNode = selection.length === 1 ? selection[0] : null;
+  React.useLayoutEffect(() => {
+    if (selectedNode && (scrollable || kind === "lanes" || kind === "clusters")) reveal(selectedNode);
+    // When the drawer closes, its return target can move to another
+    // row as the grid widens. Only follow focus that is still in the map.
+    else if (scrollable && rootRef.current?.contains(document.activeElement)) {
+      const focused = document.activeElement?.closest("[data-node-id]")?.getAttribute("data-node-id");
+      if (focused) reveal(focused);
+    }
+  }, [selectedNode, scrollable, kind, reveal]);
+  const groupId = props.clusterFocus?.id;
+  React.useLayoutEffect(() => {
+    if (kind !== "clusters" || groupId == null || !size.measured) return;
+    const cluster = layout.clusters.find(row => row.id === groupId);
+    if (!cluster) return;
+    const clearHeight = size.height - (chromeHeight > 0 ? chromeHeight + 12 : 0);
+    setViewport(current => {
+      const caption = 30 / current.scale;
+      return revealViewport(current, {
+        x: cluster.cx, y: cluster.cy + caption / 2,
+        w: 2 * cluster.r, h: 2 * cluster.r + caption,
+      }, size.width, clearHeight);
+    }, false);
+  }, [groupId, kind, layout.clusters, size.measured, size.width, size.height, chromeHeight, setViewport]);
   const nodeElement = React.useCallback((id: string): SVGGElement | null => {
     const svg = svgRef.current;
     if (!svg) return null;
@@ -914,14 +1092,54 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const node = model.byId.get(id);
     if (node) setAnnouncement(nodeAccessibleName(node, model.degree.get(id) ?? 0));
   }, [model]);
+  // React detaches the old tab stop's ref before removing its DOM node.
+  // Remember focus only across that update, including when a changing
+  // colony crosses the SVG/canvas threshold. Do not follow a user out.
+  const tabButton = React.useRef<SVGGElement | null>(null);
+  const restoreTab = React.useRef(false);
+  const trackTab = React.useCallback((next: SVGGElement | null) => {
+    const current = tabButton.current;
+    if (!next && current) restoreTab.current = current.ownerDocument.activeElement === current;
+    tabButton.current = next;
+  }, []);
+  React.useLayoutEffect(() => {
+    const button = tabButton.current;
+    const restore = restoreTab.current;
+    restoreTab.current = false;
+    if (!button || !tabStopId) return;
+    const doc = button.ownerDocument;
+    if (restore && doc.activeElement === doc.body) {
+      button.focus({ preventScroll: true });
+      return;
+    }
+    // The canvas keeps one button. If its worker left, its label and
+    // keyboard target have changed even though the button still has focus.
+    if (useCanvas && button === doc.activeElement && focusedId !== tabStopId) {
+      setFocusedId(tabStopId);
+      reveal(tabStopId);
+      announce(tabStopId);
+    }
+  }, [useCanvas, tabStopId, focusedId, reveal, announce]);
   const focusNode = React.useCallback((id: string) => {
     if (!model.byId.has(id)) return;
     setFocusedId(id);
     reveal(id);
     announce(id);
-    const element = useCanvas ? null : nodeElement(id);
-    if (!useCanvas) element?.focus({ preventScroll: true });
-    else if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => svgRef.current?.querySelector<SVGGElement>(".cc-viz-proxy")?.focus({ preventScroll: true }));
+    if (!useCanvas) {
+      nodeElement(id)?.focus({ preventScroll: true });
+      return;
+    }
+    // Arrow keys retarget the same proxy. Scheduling another focus would
+    // pull someone back into the map if they Tab out before the next frame.
+    const proxy = tabButton.current;
+    const before = proxy?.ownerDocument.activeElement;
+    if (proxy && before !== proxy && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (proxy === tabButton.current && proxy.ownerDocument.activeElement === before && proxy.getAttribute("data-proxy-for") === id) {
+          proxy.focus({ preventScroll: true });
+        }
+      });
+    }
   }, [model, reveal, announce, nodeElement, useCanvas]);
 
   const fitTo = React.useCallback((ids: readonly string[]) => {
@@ -945,9 +1163,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       }
     }
     if (!Number.isFinite(x0) || size.width <= 0) return;
-    const target = fitViewport({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height, { minScale: ZOOM.min, maxScale: 1.6 }, { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad });
+    // A very tall goal opens at its header, with legible cards beneath it.
+    const target = fitViewport(
+      { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, size.width, size.height,
+      { minScale: cards ? CARD_MIN_SCALE : ZOOM.min, maxScale: 1.6 },
+      { top: ZOOM.pad, right: ZOOM.pad, bottom: fitBottom, left: ZOOM.pad },
+    );
     setViewport(target, true);
-  }, [setViewport, size.width, size.height, fitBottom]);
+  }, [setViewport, size.width, size.height, fitBottom, cards]);
 
   React.useImperativeHandle(ref, () => ({
     fit: doFit,
@@ -963,7 +1186,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (action === "in") zoomBy(ZOOM.buttonStep);
     else if (action === "out") zoomBy(1 / ZOOM.buttonStep);
     else if (action === "reset") setViewport((current) => zoomTo(current, 1, size.width / 2, size.height / 2), true);
-    else if (action === "fit") doFit();
+    else if (action === "fit") fitMap();
     else if (action === "minimap") {
       setMinimapHidden((hidden) => {
         writeMinimapHidden(panel, !hidden);
@@ -982,7 +1205,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const targetOf = (event: { target: EventTarget | null; clientX?: number; clientY?: number }): { node?: string; edge?: string; chrome?: boolean } => {
     const element = event.target instanceof Element ? event.target : null;
-    if (element?.closest(".cc-viz-chrome")) return { chrome: true };
+    if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]")) return { chrome: true };
     if (useCanvas) {
       const rect = rootRect();
       if (event.clientX === undefined || event.clientY === undefined) return {};
@@ -996,24 +1219,65 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     return {};
   };
 
-  const pressRef = React.useRef<{ id: number; x: number; y: number; node?: string; edge?: string; pan: boolean; moved: boolean } | null>(null);
+  type Finger = { id: number; x: number; y: number };
+  type Press = Finger & {
+    node?: string;
+    edge?: string;
+    pan: boolean;
+    moved: boolean;
+    touch: boolean;
+    second?: Finger & { left: number; top: number };
+  };
+  const pressRef = React.useRef<Press | null>(null);
   const onPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     if ((event.button ?? 0) !== 0) return;
     const target = targetOf(event);
     if (target.chrome) return;
-    const pan = !target.node && !target.edge;
-    pressRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, node: target.node, edge: target.edge, pan, moved: false };
-    if (pan) {
+    const touch = event.pointerType === "touch";
+    const current = pressRef.current;
+    const finger = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    if (touch && current?.touch) {
+      if (current.second || current.id === finger.id) return;
+      const { left, top } = rootRect();
+      current.second = { ...finger, left, top };
+      current.pan = current.moved = true;
+    } else {
+      pressRef.current = { ...finger, touch, node: target.node, edge: target.edge, pan: !target.node && !target.edge, moved: false };
+    }
+    if (touch || pressRef.current?.pan) {
       event.currentTarget.setPointerCapture?.(event.pointerId);
       event.preventDefault();
     }
   };
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const press = pressRef.current;
+    if (press?.second) {
+      const second = press.second;
+      if (press.id !== event.pointerId && second.id !== event.pointerId) return;
+      const moving = press.id === event.pointerId ? press : second;
+      const pivot = moving === press ? second : press;
+      const px = pivot.x - second.left;
+      const py = pivot.y - second.top;
+      const x = moving.x - second.left;
+      const y = moving.y - second.top;
+      const dx = event.clientX - moving.x;
+      const dy = event.clientY - moving.y;
+      moving.x = event.clientX;
+      moving.y = event.clientY;
+      if (dx || dy) {
+        zoomPoint.current = { x: (x + dx + px) / 2, y: (y + dy + py) / 2 };
+        setViewport((current) => pinchAt(current, px, py, x, y, dx, dy), true);
+      }
+      return;
+    }
     if (press && press.id === event.pointerId) {
       const dx = event.clientX - press.x;
       const dy = event.clientY - press.y;
-      if (!press.moved && Math.hypot(dx, dy) > 3) press.moved = true;
+      if (!press.moved && Math.hypot(dx, dy) > (press.touch ? 6 : 3)) {
+        press.moved = true;
+        // A small tap selects. A drag can start anywhere on a dense touch graph.
+        if (press.touch) press.pan = true;
+      }
       if (press.pan && press.moved) {
         press.x = event.clientX;
         press.y = event.clientY;
@@ -1021,17 +1285,32 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       }
       return;
     }
-    if (useCanvas) {
+    if (scrollable && !useCanvas) {
+      onPointerOver(event);
+    } else if (useCanvas) {
       const target = targetOf(event);
       setHover((current) => (current?.node === target.node && !current?.edge ? current : target.node ? { node: target.node } : null));
     }
   };
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
     const press = pressRef.current;
-    if (!press || press.id !== event.pointerId) return;
+    if (!press) return;
+    if (press.second) {
+      // Continue panning with whichever finger remains. Releasing it must
+      // never activate the card where the two-finger gesture began.
+      if (press.id === event.pointerId) {
+        press.id = press.second.id;
+        press.x = press.second.x;
+        press.y = press.second.y;
+      } else if (press.second.id !== event.pointerId) return;
+      press.second = undefined;
+      return;
+    }
+    if (press.id !== event.pointerId) return;
     pressRef.current = null;
     if (press.pan) {
       event.currentTarget.releasePointerCapture?.(event.pointerId);
+      if (press.moved && scrollable) setViewport(current => current, true, "x");
       if (!press.moved) {
         if (selection.length > 0) select([]);
         props.onEdgeSelect?.(null);
@@ -1050,7 +1329,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const target = targetOf(event);
     if (target.chrome) return;
     if (target.node) props.onOpen?.(target.node);
-    else if (!target.edge) doFit();
+    else if (!target.edge) fitMap();
   };
   const hoverClearRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelHoverClear = () => {
@@ -1062,19 +1341,21 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (hoverClearRef.current !== null) clearTimeout(hoverClearRef.current);
   }, []);
   const onPointerOver = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (useCanvas || pressRef.current?.pan) return;
+    if (event.pointerType === "touch" || useCanvas || pressRef.current?.pan) return;
     const target = targetOf(event);
     if (target.chrome) return;
     if (target.node) {
       cancelHoverClear();
-      setHover((current) => (current?.node === target.node ? current : { node: target.node }));
+      if (hover?.node === target.node) return;
+      setHover({ node: target.node });
     } else if (target.edge) {
       cancelHoverClear();
+      if (hover?.edge === target.edge) return;
       const rect = rootRect();
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
-      setHover((current) => (current?.edge === target.edge ? current : { edge: target.edge, x, y }));
-    } else if (hoverClearRef.current === null) {
+      setHover({ edge: target.edge, x, y });
+    } else if (hover && hoverClearRef.current === null) {
       // Between marks the highlight lingers a moment: moving from one node
       // to the next does not flash (and restyle) the whole picture.
       hoverClearRef.current = setTimeout(() => {
@@ -1108,18 +1389,28 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const element = rootRef.current;
     if (!element) return undefined;
     const handler = (event: WheelEvent) => {
-      if (event.target instanceof Element && event.target.closest(".cc-viz-chrome")) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const rail = target?.closest(".cc-viz-scroll");
+      if (!rail && target?.closest(".cc-viz-chrome")) return;
       const mode = wheelZoomRef.current;
       if (mode === "off" || (mode === "pinch" && !event.ctrlKey && !event.metaKey)) return;
       event.preventDefault();
-      const rect = element.getBoundingClientRect();
       if (mode === "scroll" && !event.ctrlKey && !event.metaKey) {
         const { dx, dy } = wheelPixels(event);
-        // Shift turns an up-and-down wheel sideways, as it does in a page.
-        const sideways = event.shiftKey && Math.abs(dx) < Math.abs(dy);
-        const moveX = sideways ? dy : dx;
-        const moveY = sideways ? 0 : dy;
-        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true);
+        // A chain that fits vertically has only one direction to
+        // travel. Let a plain mouse wheel follow it, like the trackpad.
+        const { enabled, size, pad } = scrollBounds.current;
+        const { x, y, w, h } = layoutRef.current.bounds;
+        const scale = viewportRef.current.scale;
+        const horizontal = enabled && graphScrollAxis(x, w, size.width, scale, pad);
+        const vertical = enabled && graphScrollAxis(y, h, size.height, scale, pad);
+        // Ignore trackpad drift on an axis that already fits the pane.
+        const along = horizontal && !vertical;
+        const down = vertical && !horizontal;
+        const sideways = !down && (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
+        const moveX = down ? 0 : sideways ? dy : dx;
+        const moveY = along || sideways ? 0 : dy;
+        setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
         return;
       }
       if (event.shiftKey && mode === "always") {
@@ -1128,8 +1419,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         setViewport((current) => ({ ...current, tx: current.tx - delta }), true);
         return;
       }
+      const rect = element.getBoundingClientRect();
       const factor = wheelZoomFactor(event);
-      setViewport((current) => zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top), true);
+      const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      zoomPoint.current = point;
+      setViewport((current) => zoomAt(current, factor, point.x, point.y), true);
     };
     element.addEventListener("wheel", handler, { passive: false });
     return () => element.removeEventListener("wheel", handler);
@@ -1137,12 +1431,31 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
-    if (element?.closest(".cc-viz-chrome")) return;
-    const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
-    if (isNavigationKey(event.key)) {
-      if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
+    const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? tabStopId;
+    if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
+      if (!fromId || (!horizontal && !vertical)) return;
       event.preventDefault();
-      const next = nodeToward(layout.nodes, fromId, event.key, cards);
+      const forward = event.key === "PageDown";
+      const movePage = (sideways: boolean) => {
+        const axis = sideways ? horizontal : vertical;
+        if (!axis) return false;
+        const arrow = sideways ? (forward ? "ArrowRight" : "ArrowLeft") : (forward ? "ArrowDown" : "ArrowUp");
+        const step = Math.round(axis.extent * 0.85);
+        const next = nodeToward(layout.nodes, fromId, arrow, columns, step / viewport.scale);
+        if (!next) return false;
+        const shift = forward ? -step : step;
+        setViewport(current => sideways ? { ...current, tx: current.tx + shift } : { ...current, ty: current.ty + shift }, true);
+        focusNode(next);
+        return true;
+      };
+      // A chain can continue sideways below a short stack of goal headers.
+      if ((event.shiftKey && horizontal) || !movePage(false)) movePage(true);
+      return;
+    }
+    if (isNavigationKey(event.key)) {
+      event.preventDefault();
+      const next = nodeToward(layout.nodes, fromId, event.key, columns);
       if (next) focusNode(next);
       return;
     }
@@ -1178,11 +1491,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         return;
       case "0":
         event.preventDefault();
-        doFit();
+        fitMap();
         return;
       case "f":
       case "F":
-        if (event.altKey || event.ctrlKey || event.metaKey) return;
         event.preventDefault();
         setFocusMode((on) => !on && selection.length > 0);
         return;
@@ -1191,11 +1503,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   };
   const onFocus = (event: React.FocusEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
-    const id = element?.closest("[data-node-id]")?.getAttribute("data-node-id");
-    if (id && element?.getAttribute("role") === "button" && id !== focusedId) {
-      setFocusedId(id);
-      reveal(id);
-      announce(id);
+    const id = element?.getAttribute("data-proxy-for") ?? element?.closest("[data-node-id]")?.getAttribute("data-node-id");
+    if (id && element?.getAttribute("role") === "button") {
+      if (scrollable) setCardFocused(true);
+      if (scrollable || useCanvas || id !== focusedId) reveal(id);
+      if (id !== focusedId) {
+        setFocusedId(id);
+        announce(id);
+      }
     }
   };
 
@@ -1252,14 +1567,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     };
     const repaint = (phase: number | null) => drawCanvasScene(context, { ...scene, phase: reduced ? null : phase });
     repaintRef.current = repaint;
-    repaint(reduced ? null : (now() % 1600) / 1600);
-  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced]);
+    repaint(canvasPulse ? (now() % 1600) / 1600 : 0);
+  }, [useCanvas, size.width, size.height, viewport, model, boxes, layout, dots, kind, tokens, highlight, selectedSet, flashes, liveIds, accentNodes, accentEdges, reduced, canvasPulse]);
 
   // Chrome visibility.
   const showLegend = legend === "on" || legend === "collapsed" || (legend === "auto" && (model.relations.size >= 2 || model.kinds.size >= 2 || Boolean(props.legendNote)));
   const minimapWanted = minimap === "on" || (minimap === "auto" && needsMinimap(layout.bounds, viewport, size.width, size.height));
-  const minimapAvailable = minimap !== "off" && minimapWanted && model.nodes.length > 0;
-  const showMinimap = minimapAvailable && !minimapHidden && size.width >= 420;
+  // Reserve space for both the map and its controls. A toggle that cannot
+  // open a minimap at the current size would also change a saved preference.
+  const minimapAvailable = minimapWanted && model.nodes.length > 0 && size.width >= 420 && size.height >= 280;
+  const showMinimap = minimapAvailable && !minimapHidden;
 
   const hovering = highlight !== null;
   const frameById = React.useMemo(() => new Map((frames ?? []).map((frame) => [frame.id, frame])), [frames]);
@@ -1267,19 +1584,60 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const laneById = React.useMemo(() => new Map((lanes ?? []).map((lane) => [lane.id, lane])), [lanes]);
 
 
+  // An offscreen edge can still cross the view. Clip its curve in graph
+  // coordinates, sharing the cards' overscan, not just its endpoints.
+  const cardWindow = cards && size.width > 0 && size.height > 0
+    && (model.nodes.length >= CARD_WINDOW_THRESHOLD || model.edges.length >= CARD_WINDOW_THRESHOLD * 2)
+    ? {
+      x: (-viewport.tx - CARD_OVERSCAN) / viewport.scale,
+      y: (-viewport.ty - CARD_OVERSCAN) / viewport.scale,
+      w: (size.width + 2 * CARD_OVERSCAN) / viewport.scale,
+      h: (size.height + 2 * CARD_OVERSCAN) / viewport.scale,
+    } : null;
+  const outsideCards = (point: LayoutPoint) => cardWindow && (point.x < cardWindow.x || point.y < cardWindow.y
+    || point.x > cardWindow.x + cardWindow.w || point.y > cardWindow.y + cardWindow.h);
+  // When several arrowheads share a destination, keep the critical
+  // path on top. Preserve the order within each set across hover changes.
+  const svgEdges = React.useMemo(() => {
+    if (!cards || !accentEdges.size) return model.edges;
+    const background: VizEdge[] = [];
+    const foreground: VizEdge[] = [];
+    for (const edge of model.edges) (accentEdges.has(edge.id) ? foreground : background).push(edge);
+    return background.concat(foreground);
+  }, [model.edges, accentEdges, cards]);
   const renderNode = (node: VizNode, box: VizNodeBox, exitingNode: boolean) => {
     const card = isCardKind(node.kind);
+    // Keep each labelled button in the focus order and accessibility tree.
+    // Outside the overscan it needs no paint or pointer target. Focusing it
+    // restores the full card and pans to its position in the layout.
+    const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD
+      && size.width > 0 && size.height > 0 && node.id !== focusedId && !selectedSet.has(node.id)
+      && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN
+        || (box.y + box.h / 2) * viewport.scale + viewport.ty < -CARD_OVERSCAN
+        || (box.x - box.w / 2) * viewport.scale + viewport.tx > size.width + CARD_OVERSCAN
+        || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
+    // A fitted graph can be a quarter of full size. Keep the title and
+    // status legible instead of reducing two lines to a few pixels each.
+    const overview = !offscreen && card && labelScale < CARD_DETAIL_SCALE;
+    const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node.kind === "goal" ? 14 : 19))) : 1;
+    const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node.label;
+    let secondTitle: string | undefined;
     let meta = node.sublabel ?? "";
     let goal: GoalHeaderLayout | undefined;
-    if (node.kind === "item") {
-      title = fitText(node.label, box.w - 28 - 10, measures.title);
-      meta = node.sublabel ? fitText(node.sublabel, box.w - (node.avatar ? 28 : 10) - 10, measures.meta) : "";
-    } else if (node.kind === "goal") {
+    if (!offscreen && node.kind === "item") {
+      const width = glyphBox.w - (overview && glyphBox.w < 200 ? 25 : ITEM_TITLE_INSET);
+      if (!overview && expandedCards && box.h >= itemCardSize(density).h + ITEM_TITLE_LINE) {
+        [title, secondTitle] = cardTitleLines(node.label, width, measures.title);
+      } else {
+        title = fitGroupLabel(node.label, width, measures.title);
+      }
+      meta = node.sublabel && !overview ? fitText(node.sublabel, box.w - (node.avatar ? 28 : 10) - 10, measures.meta) : "";
+    } else if (!offscreen && node.kind === "goal") {
       const frame = frameById.get(node.id);
       const placed = layout.frames.find((candidate) => candidate.id === node.id);
       goal = layoutGoalHeader(
-        box.w,
+        glyphBox.w,
         {
           title: node.label,
           meta: frame?.meta ?? node.sublabel,
@@ -1294,10 +1652,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       <NodeView
         key={exitingNode ? `exit:${node.id}` : node.id}
         node={node}
-        box={box}
+        box={glyphBox}
+        glyphScale={glyphScale}
         testId={exitingNode ? undefined : nodeTestId(node)}
         ariaName={nodeAccessibleName(node, model.degree.get(node.id) ?? 0)}
-        tabStop={node.id === tabStopId}
+        tabStopRef={!exitingNode && node.id === tabStopId ? trackTab : undefined}
         selected={selectedSet.has(node.id)}
         lit={hovering && highlight!.nodes.has(node.id)}
         downstream={hovering && highlight!.downstream.has(node.id)}
@@ -1312,9 +1671,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         dot={dots.get(node.id) ?? 0}
         classNames={classNames}
         title={card ? title : node.label}
+        secondTitle={secondTitle}
         meta={meta}
         goal={goal}
-        decor={props.renderNodeDecor && !exitingNode ? props.renderNodeDecor(node, box) : undefined}
+        offscreen={offscreen}
+        decor={props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node, glyphBox, Boolean(meta), overview) : undefined}
       />
     );
   };
@@ -1343,6 +1704,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           y={box.y * viewport.scale + viewport.ty}
           gap={gap}
           frameWidth={size.width}
+          frameHeight={size.height}
           tone={node.live ? "live" : node.tone}
         />
       );
@@ -1357,6 +1719,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           y={hover.y ?? 0}
           gap={14}
           frameWidth={size.width}
+          frameHeight={size.height}
         />
       );
     }
@@ -1377,6 +1740,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         density === "compact" && "is-compact",
         size.width > 0 && size.width < 480 && "is-narrow",
         reduced && "is-reduced",
+        manyLive && "has-many-live",
         focusMode && "is-focus-mode",
         props.className,
       )}
@@ -1387,19 +1751,22 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       data-testid={rootTestId}
       data-layout={kind}
       data-renderer={useCanvas ? "canvas" : "svg"}
-      data-hovering={hovering ? "true" : undefined}
+      data-hovering={highlight && (!cards || highlight.nodes.size > 1) ? "true" : undefined}
       {...(props.rootAttributes ?? {})}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={() => {
-        pressRef.current = null;
+      onPointerCancel={() => { pressRef.current = null; }}
+      onLostPointerCapture={(event) => {
+        const press = pressRef.current;
+        if (press && (event.pointerId === press.id || event.pointerId === press.second?.id)) pressRef.current = null;
       }}
-      onPointerOver={onPointerOver}
+      onPointerOver={scrollable ? undefined : onPointerOver}
       onPointerLeave={onPointerLeave}
       onDoubleClick={onDoubleClick}
       onKeyDown={onKeyDown}
       onFocus={onFocus}
+      onBlur={scrollable ? () => setCardFocused(false) : undefined}
     >
       {useCanvas ? <canvas ref={canvasRef} className="cc-viz-graph__canvas" aria-hidden="true" /> : null}
       <svg ref={svgRef} className="cc-viz-graph__svg" data-testid={testIds.svg} width="100%" height="100%">
@@ -1419,12 +1786,18 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         <g className="cc-viz-world" data-testid={testIds.viewport} transform={viewportTransform(viewport)} style={worldStyle}>
           {placedFrames.map((frame) => {
             const source = frameById.get(frame.id);
+            const hasHeader = goalNodes.has(frame.id);
+            // Goal titles scale with their glyph. Give headings such as
+            // "Other work" a similar floor, limited by their header row.
+            const scale = hasHeader || !cards ? 1 : Math.max(1, Math.min(0.94 / labelScale, frame.header / 10));
+            const label = `${frame.label.toUpperCase()}${frame.meta ? `  ${frame.meta}` : ""}`;
             return (
               <FrameView
                 key={frame.id}
                 frame={frame}
-                hasHeaderNode={goalNodes.has(frame.id)}
-                label={`${frame.label.toUpperCase()}${frame.meta ? `  ${frame.meta}` : ""}`}
+                hasHeaderNode={hasHeader}
+                labelScale={scale}
+                label={scale === 1 ? label : fitText(label, (frame.w - 24) / scale, measures.lane)}
                 testId={frameTestId(source ?? { id: frame.id, label: frame.label })}
                 className={cx(classNames?.frame, source?.className)}
                 attributes={source?.attributes}
@@ -1435,14 +1808,21 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             <ClustersLayer
               clusters={layout.clusters}
               bundles={layout.bundles}
-              hot={new Set(hover?.node ? [layout.clusters.find((cluster) => cluster.lead === hover.node)?.id ?? ""] : [])}
+              scale={viewport.scale}
+              measure={measures.lane}
+              bounds={layout.bounds}
+              clusterFocus={props.clusterFocus}
+              hot={model.byId.get(hover?.node ?? "")?.lane ?? groupId ?? model.byId.get(selectedNode ?? focusedId ?? "")?.lane}
             />
           ) : null}
           {!useCanvas
-            ? model.edges.map((edge) => {
+            ? svgEdges.map((edge) => {
                 const entry = edgeGeometry.get(edge.id);
                 if (!entry) return null;
+                if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
                 if (kind === "clusters" && !(highlight?.edges.has(edge.id) || highlight?.downstreamEdges.has(edge.id) || selectedEdges.has(edge.id))) return null;
+                const before = outsideCards(entry.shape.points[0]);
+                const after = outsideCards(entry.shape.points[3]);
                 return (
                   <EdgeView
                     key={edge.id}
@@ -1455,7 +1835,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
                     accent={accentEdges.has(edge.id)}
                     boosted={boosts.has(edge.id)}
                     selected={props.selectedEdge === edge.id}
-                    className={classNames?.edge}
+                    className={cx(classNames?.edge, before && after ? "is-through" : (before || after) && "is-partial")}
                   />
                 );
               })
@@ -1488,6 +1868,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
               })}
               {proxyNode && proxyBox ? (
                 <g
+                  ref={trackTab}
                   className="cc-viz-proxy"
                   transform={`translate(${proxyBox.x} ${proxyBox.y})`}
                   role="button"
@@ -1529,6 +1910,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
             const edge = model.edgeById.get(id)!;
             const entry = edgeGeometry.get(id);
             if (!entry) return null;
+            if (cardWindow && !edgeInWindow(entry.shape, cardWindow)) return null;
             return (
               <EdgeLabel
                 key={id}
@@ -1550,13 +1932,17 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           })}
         </g>
         {kind === "lanes" ? (
-          <LanesLayer part="labels" lanes={layout.lanes} viewport={viewport} width={size.width} compact={size.width > 0 && size.width < 600} />
+          <LanesLayer part="labels" inset={laneInset} measure={measures.lane} lanes={layout.lanes} viewport={viewport} width={size.width} compact={size.width > 0 && size.width < 600} />
         ) : null}
         </>
         ) : null}
       </svg>
       <div className="cc-viz-chrome">
         {tooltip}
+        {horizontal ? <GraphScroll range={horizontal} shift={viewport.tx}
+          onMove={tx => setViewport(current => ({ ...current, tx }), true, "x")} /> : null}
+        {vertical ? <GraphScroll vertical range={vertical} shift={viewport.ty}
+          onMove={ty => setViewport(current => ({ ...current, ty }), true, "y")} /> : null}
         {showLegend || controls ? (
           <div className={cx("cc-viz-chrome__left", !showMinimap && "is-wide")} ref={chromeRef}>
             {showLegend ? (

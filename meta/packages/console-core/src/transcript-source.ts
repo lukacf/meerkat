@@ -239,6 +239,40 @@ export function entryOriginFromFrameData(data: unknown): ConversationEntryOrigin
   };
 }
 
+/** The transcript and activity views describe the same typed outcome.
+ * Nested provider and storage messages stay in the payload disclosure. */
+export function compactionDetail(eventType: string, payload: unknown): string | undefined {
+  const data = recordOf(payload);
+  if (eventType === "requested_compaction_skipped") {
+    if (data?.reason === "first_model_request") return "The first model request hasn't started yet.";
+    if (data?.reason === "nothing_to_fold") return "There are no earlier messages to summarize.";
+    return undefined;
+  }
+  if (eventType === "compaction_completed") {
+    const before = data?.messages_before;
+    const after = data?.messages_after;
+    if (typeof before === "number" && Number.isSafeInteger(before) && before >= 0
+      && typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
+      return `The context now holds ${after.toLocaleString()} ${after === 1 ? "message" : "messages"} (previously ${before.toLocaleString()}).`;
+    }
+  }
+  if (eventType !== "compaction_failed") return undefined;
+  const reason = recordOf(data?.reason);
+  switch (reason?.kind) {
+    case "llm_failed": return "The model could not summarize the conversation.";
+    case "empty_summary": return "The model returned an empty summary.";
+    case "curator_failed": return "The curator could not summarize the conversation.";
+    case "estimation_failed": return "The size of the conversation could not be estimated.";
+    case "memory_indexing_failed": return "Memory indexing failed. The original history was kept.";
+    case "transcript_rewrite_failed": return "The summary could not be saved. The original history was kept.";
+    case "projection_handoff_refused":
+      if (reason.preserved_history === "over_window") return "The original history exceeds a request limit. The agent cannot continue until compaction succeeds.";
+      if (reason.preserved_history === "still_fits") return "The runtime kept the original history. It still fits the request limits.";
+      return "The runtime kept the original history.";
+    default: return undefined;
+  }
+}
+
 /**
  * One-line plain-language text for a runtime event, used as the entry's
  * copy/fallback text. The raw payload is never inlined.
@@ -254,6 +288,10 @@ export function runtimeEventText(
   // scalar fields below would not read. The line names the skill and why.
   if (event.eventType === "skill_resolution_failed") {
     return skillResolutionFailureSentence(event.payload);
+  }
+  if (event.eventType === "requested_compaction_skipped" || event.eventType === "compaction_completed" || event.eventType === "compaction_failed") {
+    const detail = compactionDetail(event.eventType, event.payload);
+    if (detail) return `${humanizeRuntimeEventType(event.eventType)}. ${detail}`;
   }
   const record = recordOf(event.payload);
   // Named scalar fields only (the same set the frame summarizer reads);

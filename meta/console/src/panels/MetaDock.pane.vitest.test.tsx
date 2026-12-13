@@ -1,8 +1,8 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { buildConsoleDockViewState, createConsoleDockState } from "@console-core";
-import type { ConsoleAgent } from "../types";
+import { buildConsoleDockViewState, createConsoleDockState, splitConsoleDockPanel } from "@console-core";
+import type { ConsoleAgent, ConsoleSidebarButtonConfig } from "../types";
 import { buildDockTarget, type MetaDockTarget } from "../lib/adapters";
 import { MetaDock } from "./MetaDock";
 import type { NavKind } from "./Sidebar";
@@ -15,7 +15,7 @@ const agent = (id: string, label: string, extra: Partial<ConsoleAgent> = {}): Co
   agent_id: id, member_id: id, identity: id, label, kind: "mob_agent", role: "analyst", state: "active", ...extra,
 });
 
-function renderDock(agents: ConsoleAgent[], visibleControls?: NavKind[]) {
+function renderDock(agents: ConsoleAgent[], visibleControls?: NavKind[], sidebarButtons?: ConsoleSidebarButtonConfig[]) {
   let next = 1;
   const state = createConsoleDockState<MetaDockTarget>({
     initialTarget: buildDockTarget(agents[0]!),
@@ -34,17 +34,20 @@ function renderDock(agents: ConsoleAgent[], visibleControls?: NavKind[]) {
     onResizeSplit: vi.fn(),
     onOpenTargetInPanel: vi.fn(),
   };
-  const view = render(
+  const dock = (roster: ConsoleAgent[]) => (
     <MetaDock
       viewState={buildConsoleDockViewState(state)}
-      agents={agents}
+      agents={roster}
+      sidebarButtons={sidebarButtons}
       renderPanelBody={() => null}
       visibleControls={visibleControls}
       {...handlers}
-    />,
+    />
   );
+  const view = render(dock(agents));
+  const refresh = (roster: ConsoleAgent[]) => view.rerender(dock(roster));
   const chatPaneId = state.panels.find((panel) => panel.target?.kind === "agent-chat")?.id || "";
-  return { view, chatPaneId, handlers, focusedPanelId: state.focusedPanelId };
+  return { view, refresh, chatPaneId, handlers, focusedPanelId: state.focusedPanelId };
 }
 
 const ALL_VIEWS: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
@@ -52,6 +55,40 @@ const ids = (container: HTMLElement, prefix: string) => [...container.querySelec
   .map((node) => node.getAttribute("data-testid")?.slice(prefix.length));
 
 describe("MetaDock pane menu (B16)", () => {
+  it("keeps live pane contents and restores keyboard focus when a split comes and goes", () => {
+    let next = 1;
+    const target = buildDockTarget(agent("router", "Router"));
+    const make = {
+      createPanelState: () => ({ id: `panel-${next++}`, target, mode: "console" as const }),
+      createSplitId: () => `split-${next++}`,
+      createTabId: () => `tab-${next++}`,
+    };
+    const state = createConsoleDockState<MetaDockTarget>({ initialTarget: target, initialPresetId: "single", ...make });
+    const pane = state.focusedPanelId!;
+    const split = splitConsoleDockPanel(state, pane, "down", make);
+    const child = split.focusedPanelId!;
+    const dock = (snapshot: typeof state) => (
+      <MetaDock
+        viewState={buildConsoleDockViewState(snapshot)}
+        agents={[]}
+        renderPanelBody={panel => <input aria-label={panel.id} />}
+        onFocusPanel={vi.fn()} onSplitPanel={vi.fn()} onResizeSplit={vi.fn()} onClosePanel={vi.fn()}
+        onCreateTab={vi.fn()} onSelectTab={vi.fn()} onCloseTab={vi.fn()} onOpenTargetInPanel={vi.fn()}
+      />
+    );
+    const view = render(dock(state));
+    const input = view.getByLabelText(pane) as HTMLInputElement;
+    input.value = "unsaved";
+    input.focus();
+    view.rerender(dock(split));
+    expect(view.getByLabelText(pane) === input).toBe(true);
+    expect(document.activeElement === view.getByTestId(`pane-title:${child}`)).toBe(true);
+    view.getByTestId(`pane-close:${child}`).focus();
+    view.rerender(dock(state));
+    expect(document.activeElement === input).toBe(true);
+    expect(input.value).toBe("unsaved");
+  });
+
   it("lists every view the sidebar lists, in its order and with icons", () => {
     // The host's controls arrive in its own order; the menu shows the nav's.
     const { view, chatPaneId } = renderDock([agent("router", "Router")], ["schedules", "workorders", "memory", "topology", "access", "workgraph", "gating"]);
@@ -62,6 +99,21 @@ describe("MetaDock pane menu (B16)", () => {
       expect(view.getByTestId(`pane-menu-view:${kind}`).querySelector("svg.pane-menu__icon use")?.getAttribute("href")).toBe(`#i-${kind}`);
     }
     expect(view.getByTestId("pane-menu-view:gating").textContent).toBe("Approvals");
+  });
+
+  it("routes the picker shortcut to the focused pane in just one console", () => {
+    const first = renderDock([agent("one", "One")]);
+    const second = renderDock([agent("two", "Two")]);
+    const title = within(first.view.container).getByTestId(`pane-title:${first.focusedPanelId}`);
+    const shortcut = { key: "k", metaKey: true };
+    fireEvent.keyDown(document.body, shortcut);
+    fireEvent.keyDown(title, { ...shortcut, isComposing: true });
+    fireEvent.keyDown(title, { ...shortcut, repeat: true });
+    expect(document.querySelectorAll(".pane-menu").length).toBe(0);
+    fireEvent.keyDown(title, shortcut);
+    expect(title.getAttribute("aria-expanded")).toBe("true");
+    expect(second.view.container.querySelector(".pane-menu")).toBeNull();
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("pane-menu-search");
   });
 
   it("lists every view when the host names none", () => {
@@ -102,9 +154,41 @@ describe("MetaDock pane menu (B16)", () => {
     fireEvent.click(title);
     fireEvent.change(view.getByTestId("pane-menu-search"), { target: { value: "zzz" } });
     expect(view.getByRole("dialog").textContent?.includes('Nothing matches "zzz".')).toBe(true);
+    expect(view.queryByRole("listbox")).toBeNull();
+    expect(view.getByRole("combobox").getAttribute("aria-expanded")).toBe("false");
     fireEvent.keyDown(view.getByRole("dialog"), { key: "Escape" });
     expect(view.queryByRole("dialog") === null).toBe(true);
     expect(document.activeElement?.getAttribute("data-testid")).toBe(`pane-title:${chatPaneId}`);
+  });
+
+  it("keeps an explicit keyboard selection when the live roster reorders", () => {
+    const anna = agent("anna", "Anna");
+    const ben = agent("ben", "Ben");
+    const { view, chatPaneId, refresh, handlers } = renderDock([anna, ben], []);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const input = view.getByRole("combobox");
+    fireEvent.keyDown(input, { key: "End" });
+    refresh([ben, agent("chris", "Chris"), anna]);
+    expect(view.getByTestId("pane-menu-agent:ben").getAttribute("aria-selected")).toBe("true");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(handlers.onOpenTargetInPanel).toHaveBeenCalledWith(chatPaneId, buildDockTarget(ben));
+  });
+
+  it("offers only valid dockable operator views and never saves their paths", () => {
+    const { view, chatPaneId, handlers } = renderDock([agent("router", "Router")], ALL_VIEWS, [
+      { id: "toolkit", label: "Toolkit setup", panel: "/tools/setup" },
+      { id: "docs", label: "Toolkit docs", href: "/docs" },
+      { id: "unavailable", label: "Toolkit unavailable", panel: "https://example.test/other" },
+    ]);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const input = view.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "toolkit" } });
+    expect(view.getAllByRole("option").map(item => item.textContent)).toEqual(["Toolkit setup"]);
+    fireEvent.keyDown(input, { key: "Enter" });
+    const [panel, target] = handlers.onOpenTargetInPanel.mock.calls[0];
+    expect(panel).toBe(chatPaneId);
+    expect(target).toMatchObject({ kind: "operator-panel", buttonId: "toolkit" });
+    expect(JSON.stringify(target)).not.toContain("/tools/setup");
   });
 
   it("opens a view in the pane it was opened from", () => {

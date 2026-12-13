@@ -280,31 +280,30 @@ describe("what a WorkGraph pane that closes, is built anew or is docked again re
     expect(asked(gateway)).toEqual([]);
   }, 20_000);
 
-  it("reads what is on screen once when a split rebuilds the pane, and nothing for its wish", async () => {
+  it("keeps the first pane across a split and reads the new layout once, without an extra read for its wish", async () => {
     const gateway = gatewayWithLedger();
     await dockWorkGraph(gateway);
     await showFinished();
     const before = screen.getByTestId("workgraph-panel");
     gateway.clear();
 
-    // A split makes a second pane of the panel, and the dock builds the
-    // first anew: the old pane's wish goes and two new ones come.
+    // The dock keeps the original pane and its wish, and adds a second
+    // pane that wants the same finished rows.
     await act(async () => { fireEvent.click(screen.getByTestId(`pane-split-right:${workGraphPanes()[0]}`)); });
     await settle(1500);
     const panes = screen.getAllByTestId("workgraph-panel");
     expect(panes.length).toBe(2);
-    expect(panes.includes(before)).toBe(false);
+    expect(panes[0]).toBe(before);
     // The console refreshes what is on screen when the layout changes: one
     // read of the items, finished ones included. No wish read anything.
     expect(asked(gateway)).toEqual([[true, 1000]]);
     for (const pane of panes) expect(within(pane).getByTestId("workgraph-panel-item:work-dropped")).toBeTruthy();
 
-    // One of the two closes and the dock builds the other anew: again the
-    // one read of a changed layout.
+    // Close the new pane. The original remains, with one layout refresh.
     gateway.clear();
     await act(async () => { fireEvent.click(screen.getByTestId(`pane-close:${workGraphPanes()[1]}`)); });
     await settle(1500);
-    expect(screen.getAllByTestId("workgraph-panel").length).toBe(1);
+    expect(screen.getByTestId("workgraph-panel")).toBe(before);
     expect(asked(gateway)).toEqual([[true, 1000]]);
     expect(screen.getByTestId("workgraph-panel-item:work-dropped")).toBeTruthy();
   }, 30_000);

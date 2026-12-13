@@ -79,6 +79,48 @@ afterEach(() => {
 });
 
 describe("the docked Work panel on a gateway that hosts a second root", () => {
+  it("lets a keyboard user compose an owner and cancel without reassigning", async () => {
+    const gateway = await startWithTheWorkPanel();
+    gateway.clear();
+    const row = screen.getByTestId(`workgraph-panel-binding:${BINDING}`);
+    const open = [...row.querySelectorAll("button")].find(button => button.textContent === "Reassign")!;
+    fireEvent.click(open);
+    const input = await screen.findByTestId(`workgraph-panel-reassign-input:${BINDING}`);
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "reviewer" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    await settle();
+    expect(gateway.calls(REASSIGN)).toEqual([]);
+    expect(input.isConnected).toBe(true);
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.isConnected).toBe(false);
+    expect(document.activeElement).toBe(open);
+    expect(open.getAttribute("aria-expanded")).toBe("false");
+  }, 20_000);
+
+  it("offers only this team's reviewer and waits for Assign before sending its exact identity", async () => {
+    const gateway = await startWithTheWorkPanel();
+    gateway.clear();
+    const row = screen.getByTestId(`workgraph-panel-binding:${BINDING}`);
+    fireEvent.click([...row.querySelectorAll("button")].find(button => button.textContent === "Reassign")!);
+    fireEvent.click(screen.getByTestId(`workgraph-panel-reassign-browse:${BINDING}`));
+    const query = await screen.findByRole("combobox", { name: "Search agents" });
+    fireEvent.change(query, { target: { value: "reviewer" } });
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent("Launch reviewer");
+    fireEvent.keyDown(query, { key: "Enter" });
+    const selected = screen.getByTestId(`workgraph-panel-reassign-input:${BINDING}`);
+    expect(selected).toHaveValue("reviewer");
+    expect(gateway.calls(REASSIGN)).toHaveLength(0);
+    fireEvent.click(screen.getByTestId(`workgraph-panel-reassign-submit:${BINDING}`));
+    await waitFor(() => expect(gateway.calls(REASSIGN)).toHaveLength(1));
+    const sent = gateway.calls(REASSIGN)[0]?.params as Record<string, unknown>;
+    expect(sent).toMatchObject({ binding_id: BINDING, expected_revision: 7, target: { kind: "identity", identity: "reviewer" } });
+    expect(Object.keys(sent)).not.toContain("mob_id");
+  }, 20_000);
+
   it("refuses a hosted root's agent typed as a binding's new owner, in words that say why, and sends nothing", async () => {
     const gateway = await startWithTheWorkPanel();
     gateway.clear();

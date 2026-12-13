@@ -162,7 +162,9 @@ export function Popover({
     }
     place();
     if (popover) {
-      const chosen = initialFocusRef.current ? initialFocusRef.current(popover) : popover.querySelector<HTMLElement>(FOCUSABLE);
+      // Even a read-only popover (for instance the signed-in identity)
+      // must receive Escape. An explicit null from the caller opts out.
+      const chosen = initialFocusRef.current ? initialFocusRef.current(popover) : popover.querySelector<HTMLElement>(FOCUSABLE) ?? popover;
       if (chosen !== null) (chosen ?? popover).focus({ preventScroll: true });
     }
     const view = anchorRef.current?.ownerDocument.defaultView;
@@ -212,8 +214,8 @@ export function Popover({
     top: position?.top ?? 0,
     left: position?.left ?? 0,
     width,
-    minWidth: width ?? minWidth,
-    maxWidth: width ?? maxWidth,
+    minWidth: `min(${width ?? minWidth}px, 100vw - ${MARGIN * 2}px)`,
+    maxWidth: `min(${width ?? maxWidth}px, 100vw - ${MARGIN * 2}px)`,
     // Unplaced for one layout pass only: transparent, never `visibility:
     // hidden`, which would make its controls unfocusable while focus moves in.
     opacity: position ? undefined : 0,
@@ -234,11 +236,12 @@ export function Popover({
       data-testid={testId}
       style={style}
       onKeyDown={(event) => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
           onCloseRef.current("escape");
-          anchorRef.current?.focus();
+          anchorRef.current?.focus({ preventScroll: true });
           return;
         }
         onKeyDown?.(event);

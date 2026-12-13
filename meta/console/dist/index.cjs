@@ -73426,10 +73426,39 @@ function list4(value, key) {
   if (Array.isArray(value)) return value;
   return isRecord3(value) && Array.isArray(value[key]) ? value[key] : [];
 }
+function deliveriesByRecipient(historyResponse) {
+  const byRecipient = /* @__PURE__ */ new Map();
+  for (const delivery of list4(historyResponse, "deliveries")) {
+    if (!isRecord3(delivery)) continue;
+    const recipient = text14(delivery.recipient);
+    if (!recipient) continue;
+    const sink = text14(delivery.sink);
+    const module2 = text14(delivery.target_module);
+    let destinations = byRecipient.get(recipient);
+    if (!destinations) {
+      destinations = /* @__PURE__ */ new Map();
+      byRecipient.set(recipient, destinations);
+    }
+    const key = JSON.stringify([sink, module2]);
+    let counts = destinations.get(key);
+    if (!counts) {
+      counts = { sink, module: module2, sent: 0, failed: 0, lastAtMs: null };
+      destinations.set(key, counts);
+    }
+    const status = text14(delivery.status);
+    if (status === "sent" || status === "delivered") counts.sent++;
+    else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") counts.failed++;
+    const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
+    if (at !== null && (counts.lastAtMs === null || at > counts.lastAtMs)) counts.lastAtMs = at;
+  }
+  return byRecipient;
+}
 function normalizeTopologyRoutes(routesResponse, historyResponse) {
-  const deliveries = list4(historyResponse, "deliveries").filter(isRecord3);
+  const entries = list4(routesResponse, "routes");
+  if (!entries.length) return [];
+  const byRecipient = deliveriesByRecipient(historyResponse);
   const routes = [];
-  for (const raw of list4(routesResponse, "routes")) {
+  for (const raw of entries) {
     if (!isRecord3(raw)) continue;
     const key = text14(raw.route_key);
     const recipient = text14(raw.recipient);
@@ -73440,15 +73469,12 @@ function normalizeTopologyRoutes(routesResponse, historyResponse) {
     let sent = 0;
     let failed = 0;
     let lastAtMs = null;
-    for (const delivery of deliveries) {
-      if (text14(delivery.recipient) !== recipient) continue;
-      if (sink && text14(delivery.sink) && text14(delivery.sink) !== sink) continue;
-      if (module2 && text14(delivery.target_module) && text14(delivery.target_module) !== module2) continue;
-      const status = text14(delivery.status);
-      if (status === "sent" || status === "delivered") sent += 1;
-      else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") failed += 1;
-      const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
-      if (at !== null && (lastAtMs === null || at > lastAtMs)) lastAtMs = at;
+    for (const target of byRecipient.get(recipient)?.values() ?? []) {
+      if (sink && target.sink && target.sink !== sink) continue;
+      if (module2 && target.module && target.module !== module2) continue;
+      sent += target.sent;
+      failed += target.failed;
+      if (target.lastAtMs !== null && (lastAtMs === null || target.lastAtMs > lastAtMs)) lastAtMs = target.lastAtMs;
     }
     routes.push({
       key,
@@ -117108,7 +117134,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "62f9298c688f".trim() : "";
+  const named = true ? "f16684d31ee3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

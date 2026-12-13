@@ -45,6 +45,37 @@ function list(value: unknown, key: string): unknown[] {
   return isRecord(value) && Array.isArray(value[key]) ? value[key] as unknown[] : [];
 }
 
+function deliveriesByRecipient(historyResponse: unknown) {
+  // Many routes share a recipient. Sum each distinct destination once
+  // so matching routes never have to scan the entire delivery history.
+  type Destination = { sink: string; module: string; sent: number; failed: number; lastAtMs: number | null };
+  const byRecipient = new Map<string, Map<string, Destination>>();
+  for (const delivery of list(historyResponse, "deliveries")) {
+    if (!isRecord(delivery)) continue;
+    const recipient = text(delivery.recipient);
+    if (!recipient) continue;
+    const sink = text(delivery.sink);
+    const module = text(delivery.target_module);
+    let destinations = byRecipient.get(recipient);
+    if (!destinations) {
+      destinations = new Map();
+      byRecipient.set(recipient, destinations);
+    }
+    const key = JSON.stringify([sink, module]);
+    let counts = destinations.get(key);
+    if (!counts) {
+      counts = { sink, module, sent: 0, failed: 0, lastAtMs: null };
+      destinations.set(key, counts);
+    }
+    const status = text(delivery.status);
+    if (status === "sent" || status === "delivered") counts.sent++;
+    else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") counts.failed++;
+    const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
+    if (at !== null && (counts.lastAtMs === null || at > counts.lastAtMs)) counts.lastAtMs = at;
+  }
+  return byRecipient;
+}
+
 /**
  * Routes from `meta/routing/routes/list`, with the deliveries of
  * `meta/delivery/history` counted onto the route they match. Deliveries name
@@ -56,9 +87,11 @@ export function normalizeTopologyRoutes(
   routesResponse: unknown,
   historyResponse?: unknown,
 ): ConsoleTopologyRoute[] {
-  const deliveries = list(historyResponse, "deliveries").filter(isRecord);
+  const entries = list(routesResponse, "routes");
+  if (!entries.length) return [];
+  const byRecipient = deliveriesByRecipient(historyResponse);
   const routes: ConsoleTopologyRoute[] = [];
-  for (const raw of list(routesResponse, "routes")) {
+  for (const raw of entries) {
     if (!isRecord(raw)) continue;
     const key = text(raw.route_key);
     const recipient = text(raw.recipient);
@@ -69,15 +102,13 @@ export function normalizeTopologyRoutes(
     let sent = 0;
     let failed = 0;
     let lastAtMs: number | null = null;
-    for (const delivery of deliveries) {
-      if (text(delivery.recipient) !== recipient) continue;
-      if (sink && text(delivery.sink) && text(delivery.sink) !== sink) continue;
-      if (module && text(delivery.target_module) && text(delivery.target_module) !== module) continue;
-      const status = text(delivery.status);
-      if (status === "sent" || status === "delivered") sent += 1;
-      else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") failed += 1;
-      const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
-      if (at !== null && (lastAtMs === null || at > lastAtMs)) lastAtMs = at;
+    // A missing sink or module on either side matches any value.
+    for (const target of byRecipient.get(recipient)?.values() ?? []) {
+      if (sink && target.sink && target.sink !== sink) continue;
+      if (module && target.module && target.module !== module) continue;
+      sent += target.sent;
+      failed += target.failed;
+      if (target.lastAtMs !== null && (lastAtMs === null || target.lastAtMs > lastAtMs)) lastAtMs = target.lastAtMs;
     }
     routes.push({
       key,

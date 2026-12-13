@@ -2081,6 +2081,9 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   align-items: baseline;
   gap: 6px;
   min-width: calc(var(--_cc-figure-size) * 2);
+  max-width: 100%;
+  flex-wrap: wrap;
+  row-gap: 1px;
 }
 .cc-figure--hero .cc-figure__group { min-width: calc(var(--_cc-fs-hero) * 2); }
 .cc-figure__trend,
@@ -2096,6 +2099,14 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   min-width: 0;
   overflow: hidden;
 }
+/* A partial progress ring changes the reading. Reserve the complete circle
+   and let the denominator wrap below the count before it touches the ring. */
+.cc-figure__fig:has(> .is-fixed > .cc-ring) .cc-figure__group {
+  flex: 1 1 min-content;
+  max-width: max-content;
+  min-width: min-content;
+}
+.cc-figure__meter.is-fixed:has(> .cc-ring) { flex-shrink: 0; margin-left: 2px; }
 /* A responsive meter without room beside the figure goes below it. */
 .cc-figure__meter.is-below {
   align-self: flex-start;
@@ -3017,7 +3028,7 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
 /* 480-719 px: four or more figures do not fit one row. Four wrap two and
    two, five or more three to a row; the rules run between the figures of a
    row and between the rows. */
-@container cc-panel (min-width: 480px) and (max-width: 719px) {
+@container cc-panel (480px <= width < 720px) {
   .cc-glance:has(> :nth-child(4)) {
     grid-auto-flow: row;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3032,7 +3043,7 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   .cc-glance:has(> :nth-child(5)) > :nth-child(n + 4) { border-top: 1px solid var(--_cc-border-soft); }
 }
 
-@container cc-panel (max-width: 479px) {
+@container cc-panel (width < 480px) {
   .cc-filterbar { padding-block: 8px; gap: 6px; }
   .cc-filterbar .cc-filterbar__search {
     flex: 1 1 100%;
@@ -3112,9 +3123,30 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   .cc-search__box { flex: 1 1 100%; }
 }
 
+/* The last two columns of a split can be especially narrow. Keep both
+   halves of a count and let a long comparison or legend use another line. */
+@container cc-panel (250px <= width < 320px) {
+  .cc-figure--hero .cc-figure__value { font-size: min(var(--_cc-fs-hero), 8cqi); }
+  .cc-figure__meter.is-fixed > .cc-ring { max-width: 16px; max-height: 16px; }
+  .cc-figure__delta, .cc-barcode-legend__item { white-space: normal; }
+  .cc-figure__foot-text[title] { -webkit-line-clamp: 4; }
+}
+@container cc-panel (width < 250px) {
+  .cc-glance { grid-template-columns: minmax(0, 1fr); }
+  .cc-glance > .cc-figure:nth-child(n + 2) { border-left: none; border-top: 1px solid var(--_cc-border-soft); }
+  .cc-glance > .cc-figure {
+    display: flex;
+    grid-row: auto;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 4px 12px;
+  }
+  .cc-glance > .cc-figure :is(.cc-figure__fig, .cc-figure__foot) { margin-top: 0; }
+}
+
 /* The summary gets the full width under the heading. A refresh and
    overflow menu can share the title row even on a phone. */
-@container cc-panel (max-width: 479px) {
+@container cc-panel (width < 480px) {
   .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;

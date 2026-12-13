@@ -406,7 +406,6 @@ export function RosterPanel({
   const helpers = members.filter((entry) => entry.parent).length;
   const longLived = members.length - helpers;
   const workingLongLived = working.filter((entry) => !entry.parent).length;
-  const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = React.useMemo(
     () => ledger.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
@@ -713,17 +712,22 @@ export function RosterPanel({
             hero
             label="Agents"
             value={members.length}
-            meter={
-              <BarcodeMeter
-                filled={longLived}
-                outlined={helpers}
-                live={workingLongLived}
-                liveOutlined={working.length - workingLongLived}
-                width={meterWidth}
-                segments={meterWidth / 4}
-                label={`${plural(members.length, "agent")}: ${longLived} long-lived, ${plural(helpers, "helper")}, ${working.length} working now`}
-              />
-            }
+            meter={({ width: room }) => {
+              // The helpers are at the end of the bar. Draw the full
+              // population in the space left by the actual figure.
+              const meterWidth = Math.min(132, room);
+              return (
+                <BarcodeMeter
+                  filled={longLived}
+                  outlined={helpers}
+                  live={workingLongLived}
+                  liveOutlined={working.length - workingLongLived}
+                  width={meterWidth}
+                  segments={meterWidth / 4}
+                  label={`${plural(members.length, "agent")}: ${longLived} long-lived, ${plural(helpers, "helper")}, ${working.length} working now`}
+                />
+              );
+            }}
             foot={<BarcodeLegend filled={longLived} outlined={helpers} live={working.length} labels={{ live: "working" }} />}
             testId="roster-glance:agents"
           />

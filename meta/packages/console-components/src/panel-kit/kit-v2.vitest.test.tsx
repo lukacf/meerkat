@@ -502,7 +502,7 @@ describe("panel header v2", () => {
       }
       return "";
     };
-    const narrow = block(css.indexOf("@container cc-panel (max-width: 479px)"));
+    const narrow = block(css.indexOf("@container cc-panel (width < 480px)"));
     const rule = (source: string, selector: string) => {
       const match = new RegExp(`(^|[{}])\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(source);
       return match ? match[2] : "";
@@ -1294,7 +1294,7 @@ describe("kit stylesheet", () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
     const css = fs.readFileSync(path.join(__dirname, "../styles/panel-kit.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    const start = css.indexOf("@container cc-panel (min-width: 480px) and (max-width: 719px)");
+    const start = css.indexOf("@container cc-panel (480px <= width < 720px)");
     expect(start >= 0).toBe(true);
     let depth = 0;
     let end = start;

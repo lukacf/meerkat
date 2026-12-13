@@ -10,6 +10,12 @@
 
 /* === Header and glance strip ======================================== */
 
+/* Leave room for a four-digit figure, its total and the progress ring
+   before sharing the rest of the row. A wide pane keeps equal columns. */
+@container cc-panel (min-width: 720px) {
+  .workgraph__glance { grid-template-columns: minmax(184px, 1fr); }
+}
+
 /* The team picker sits next to the title as a quiet chip; the native
    select keeps its name ("Work Graph team"), its visible label is for
    assistive tech only. */
@@ -122,7 +128,7 @@
   .workgraph__filterbar .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
 }
 .workgraph__pages { display: flex; align-items: center; gap: 4px; margin-right: 4px; }
-.workgraph__ended { display: inline-flex; gap: 8px; align-items: baseline; }
+.workgraph__ended { display: inline-flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; }
 .workgraph__failures {
   appearance: none;
   background: none;

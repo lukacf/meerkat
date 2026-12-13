@@ -2040,6 +2040,23 @@ async function runLargeInboxProof() {
   });
 }
 
+// A fixed meter used to show a partial ring or hide the last helpers
+// behind the edge of a cell in a medium-width workspace.
+async function checkGlanceMeter(page, id, selector) {
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 1380, height: 940 });
+  await page.waitForFunction(({ id, selector }) => {
+    const tile = document.querySelector('[data-testid="' + id + '"]');
+    const chart = tile?.querySelector(selector);
+    const clip = chart?.closest(".cc-figure__meter")?.getBoundingClientRect();
+    const box = chart?.getBoundingClientRect();
+    if (!clip || !box || !box.width) return false;
+    return box.right <= clip.right + 1 && box.left >= clip.left - 1
+      && box.right <= tile.getBoundingClientRect().right + 1;
+  }, { id, selector });
+  await page.setViewportSize(size);
+}
+
 async function runLargeWorkGraphProof() {
   const now = Date.now();
   const agents = largeColonyAgents(now);
@@ -2416,6 +2433,7 @@ async function runLargeWorkGraphProof() {
     await id("nav:workgraph").click();
     await id("workgraph-overview").waitFor();
     assert.match(await id("workgraph-summary").textContent(), /2,538 items/);
+    await checkGlanceMeter(page, "workgraph-glance:done", ".cc-ring");
     const toggle = id("workgraph-show-finished");
     const more = id("workgraph-load-more");
     const notice = id("workgraph-truncated");
@@ -2627,6 +2645,7 @@ async function runLargeColonyProof() {
     await id("sidebar-search").fill("");
     await page.setViewportSize({ width: 1620, height: 940 });
     await id("nav:roster").click();
+    await checkGlanceMeter(page, "roster-glance:agents", ".cc-barcode__svg");
     await id("roster-view:cards").click();
     await id("roster-type:long-lived").click();
     assert.equal(await id("roster-summary:matches").textContent(), "100 matches");

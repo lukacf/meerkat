@@ -93127,7 +93127,6 @@ function RosterPanel({
   const helpers = members.filter((entry) => entry.parent).length;
   const longLived = members.length - helpers;
   const workingLongLived = working.filter((entry) => !entry.parent).length;
-  const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = import_react102.default.useMemo(
     () => ledger.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
@@ -93432,18 +93431,21 @@ function RosterPanel({
           hero: true,
           label: "Agents",
           value: members.length,
-          meter: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
-            BarcodeMeter,
-            {
-              filled: longLived,
-              outlined: helpers,
-              live: workingLongLived,
-              liveOutlined: working.length - workingLongLived,
-              width: meterWidth,
-              segments: meterWidth / 4,
-              label: "".concat(plural(members.length, "agent"), ": ").concat(longLived, " long-lived, ").concat(plural(helpers, "helper"), ", ").concat(working.length, " working now")
-            }
-          ),
+          meter: ({ width: room }) => {
+            const meterWidth = Math.min(132, room);
+            return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+              BarcodeMeter,
+              {
+                filled: longLived,
+                outlined: helpers,
+                live: workingLongLived,
+                liveOutlined: working.length - workingLongLived,
+                width: meterWidth,
+                segments: meterWidth / 4,
+                label: "".concat(plural(members.length, "agent"), ": ").concat(longLived, " long-lived, ").concat(plural(helpers, "helper"), ", ").concat(working.length, " working now")
+              }
+            );
+          },
           foot: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
           testId: "roster-glance:agents"
         }
@@ -115863,7 +115865,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b07ebe4392e5".trim() : "";
+  const named = true ? "3283a0583204".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

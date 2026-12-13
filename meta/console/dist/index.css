@@ -16604,8 +16604,30 @@ svg[data-svg=fit],
   stroke-width: 1.8;
 }
 @media (pointer: fine) {
-  .agent-row:has(.agent__copy):has(.agent:focus-visible, .agent__actions:hover, .agent__copy:focus-within) .agent__body {
-    padding-inline-end: 22px;
+  .agent-row:has(.agent__copy):has(.agent:focus-visible, .agent__actions:hover, .agent__copy:focus-within) {
+    --copy-space: 22px;
+  }
+  .agent__body {
+    padding-inline-end: var(--copy-space, 0px);
+  }
+  .sidebar:not([data-density=compact]) .sidebar__virtual-row--agent .agent-row:has(.agent__pin):has(.agent__detail) {
+    .agent__actions {
+      align-self: end;
+    }
+    .agent__body {
+      padding: 3px 0 0;
+      gap: 5px;
+      align-self: stretch;
+    }
+    .agent__name {
+      line-height: 16px;
+    }
+    .agent__title-line {
+      margin-inline-end: calc(-24px - var(--row-gap-x));
+    }
+    .agent__detail {
+      padding-inline-end: var(--copy-space, 0px);
+    }
   }
 }
 .agent__copy {

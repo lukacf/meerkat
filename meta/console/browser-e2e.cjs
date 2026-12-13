@@ -3669,7 +3669,12 @@ async function runSidebarManualAgentOrderProof() {
       const copyBox = await adaCopy.boundingBox();
       const pinBox = await page.getByTestId("sidebar-agent-pin:team-ada").boundingBox();
       const metaBox = await adaRow.locator(".agent__meta").boundingBox();
-      assert(copyBox && pinBox && metaBox, `${label}: the copy action, the pin and the pulse are on screen`);
+      const titleBox = await adaRow.locator(".agent__title-line").boundingBox();
+      assert(copyBox && pinBox && metaBox && titleBox, `${label}: the title, copy action, pin and pulse are on screen`);
+      assert(titleBox.x + titleBox.width >= pinBox.x + pinBox.width - 1,
+        `${label}: names can use the whole space above the pin`);
+      assert(titleBox.y + titleBox.height <= Math.min(pinBox.y, copyBox.y),
+        `${label}: the end of the name remains clickable above both actions`);
       assert(copyBox.x + copyBox.width <= pinBox.x && copyBox.x + copyBox.width <= metaBox.x,
         `${label}: the copy action stays left of the pin and the pulse: ${JSON.stringify({ copyBox, pinBox, metaBox })}`);
     };

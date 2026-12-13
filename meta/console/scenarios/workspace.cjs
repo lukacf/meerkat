@@ -535,6 +535,10 @@ async function runTopologyViewportProof({ withWorkbench }) {
     }, null, { timeout: 5000 });
     await map.waitFor();
     await waitForClearNodes();
+    await page.mouse.move(2, 2);
+    assert.ok(await page.getByTestId("topology-refresh").evaluate(button =>
+      button.checkVisibility({ checkOpacity: true })),
+    "a panel toolbar is visible before hovering over it");
     await page.setViewportSize({ width: 560, height: 460 });
     await page.locator('[data-testid="topology-view:list"][aria-pressed="true"]').waitFor({ timeout: 5000 });
     await page.getByTestId("topology-view:graph").click();

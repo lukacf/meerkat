@@ -296,6 +296,15 @@
   background: var(--_cc-surface-card);
 }
 
+/* Toolbar space is already reserved. Make primary actions discoverable
+   before the pointer enters the header, even in an unfocused split. */
+.pane__body .cc-panel-head__tools.cc-reveal,
+.pane__body .cc-panel-head__tools > .cc-reveal { opacity: 1; }
+.pane__body .cc-panel-head__tools > .cc-reveal:disabled { opacity: 0.45; }
+.pane__body .cc-panel-head__tools > .cc-btn--icon:not(:hover, :focus-visible, [aria-expanded="true"], [aria-pressed="true"]) {
+  color: var(--_cc-foreground-meta);
+}
+
 /* The panel scrolls as a whole only when its fixed controls would
    crowd out the scrolling list, detail, or canvas. Preserve a usable
    viewport for virtualized content even at high zoom. */

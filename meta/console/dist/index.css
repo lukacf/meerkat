@@ -18044,6 +18044,16 @@ svg[data-svg=fit],
   overflow: hidden;
   background: var(--_cc-surface-card);
 }
+.pane__body .cc-panel-head__tools.cc-reveal,
+.pane__body .cc-panel-head__tools > .cc-reveal {
+  opacity: 1;
+}
+.pane__body .cc-panel-head__tools > .cc-reveal:disabled {
+  opacity: 0.45;
+}
+.pane__body .cc-panel-head__tools > .cc-btn--icon:not(:hover, :focus-visible, [aria-expanded=true], [aria-pressed=true]) {
+  color: var(--_cc-foreground-meta);
+}
 .pane__body .cc-panel {
   overflow: auto;
 }

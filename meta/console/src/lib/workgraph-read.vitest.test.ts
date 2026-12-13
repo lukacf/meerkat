@@ -680,6 +680,53 @@ describe("WorkGraph snapshot cursors", () => {
   const openRead = { limit: 1, finished: false, counts: "changed", previous: null } as const;
   const counts = [{ total_items: 15 }, { total_items: 2 }];
 
+  it("does not give an earlier Ready result a later clock across a time gate", async () => {
+    const gate = new Date(Date.parse(AT) + 1000).toISOString();
+    for (const field of [
+      { not_before: gate }, { snoozed_until: gate }, { due_at: gate },
+      { status: "in_progress", claim: { lease_expires_at: gate } },
+    ]) {
+      const first = { ...openPages[0], items: [{ ...item("task-0"), ...field }], ready_item_ids: [] };
+      const gateway = reader([first, { ...openPages[1], captured_at: gate }]);
+      const result = await readWorkGraphWorkingSet(gateway.read, 1);
+      expect(gateway.calls).toHaveLength(2);
+      expect(result.capturedAt).toBe(AT);
+      expect(result.items).toEqual(first.items);
+      expect(result.readyItemIds).toEqual([]);
+      expect(result.moved).toBe(true);
+      expect(result.more).toBe(false);
+      expect(result.liveComplete).toBe(false);
+    }
+  });
+
+  it("keeps paging when the server clock advances within the same readiness window", async () => {
+    const later = new Date(Date.parse(AT) + 1000).toISOString();
+    const after = new Date(Date.parse(later) + 1000).toISOString();
+    const first = { ...openPages[0], total_items: 2, items: [{ ...item("task-0"), not_before: after }], ready_item_ids: [] };
+    const second = { ...openPages[1], total_items: 2, captured_at: later, truncated: false };
+    const gateway = reader([first, second]);
+    const result = await readWorkGraphWorkingSet(gateway.read, 1);
+    expect(gateway.calls).toHaveLength(2);
+    expect(result.readyItemIds).toEqual(["task-1"]);
+    expect(result.capturedAt).toBe(later);
+    expect(result.liveComplete).toBe(true);
+    expect(result.moved).toBe(false);
+  });
+
+  it("checks every earlier page, not just the first or the most recent", async () => {
+    const gate = new Date(Date.parse(AT) + 2000).toISOString();
+    const before = new Date(Date.parse(AT) + 1000).toISOString();
+    const second = { ...openPages[1], items: [{ ...item("task-1"), not_before: gate }], ready_item_ids: [] };
+    const third = { ...openPages[2], captured_at: before };
+    const gateway = reader([openPages[0], second, third, { ...openPages[3], captured_at: gate }]);
+    const result = await readWorkGraphWorkingSet(gateway.read, 1, 4);
+    expect(result.items.map(row => row.id)).toEqual(["task-0", "task-1", "task-2"]);
+    expect(result.capturedAt).toBe(before);
+    expect(result.readyItemIds).toEqual(["task-0", "task-2"]);
+    expect(result.moved).toBe(true);
+    expect(gateway.calls).toHaveLength(4);
+  });
+
   it("extends only the original open pages, with no replay, count reads or separately held rows", async () => {
     const gateway = reader([...openPages.slice(0, 2), ...counts, ...openPages.slice(2)]);
     const initial = await readWorkGraphPanel(gateway.read, {
@@ -744,6 +791,25 @@ describe("WorkGraph snapshot cursors", () => {
     const denied = reader([new Error("refused")]);
     await expect(readWorkGraphPanel(denied.read, extend)).rejects.toThrow("refused");
     expect(denied.calls).toHaveLength(1);
+  });
+
+  it("does not redate a history-only open item when the open walk stops at another gate", async () => {
+    const at = (seconds: number) => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+    const newest = { ...openPages[0], total_items: 3, items: [{ ...item("B"), not_before: at(4) }], ready_item_ids: [] };
+    const older = { ...openPages[1], total_items: 3, items: [{ ...item("A"), not_before: at(2) }], ready_item_ids: [], captured_at: at(1), edges: [] };
+    const gateway = reader([
+      newest, older,
+      { ...newest, total_items: 2, captured_at: at(3) },
+      { ...older, total_items: 2, captured_at: at(4), truncated: false, ready_item_ids: ["A"] },
+    ]);
+    const result = await readWorkGraphLedger(gateway.read, 1);
+    expect(gateway.calls).toHaveLength(4);
+    expect(result.capturedAt).toBe(at(1));
+    expect(result.items.map(row => row.id)).toEqual(["B", "A"]);
+    expect(result.readyItemIds).toEqual([]);
+    expect(result.liveComplete).toBe(false);
+    expect(result.moved).toBe(true);
+    expect(result.more).not.toBe(true);
   });
 
   it("still asks for older open work if the mixed window remains incomplete", async () => {

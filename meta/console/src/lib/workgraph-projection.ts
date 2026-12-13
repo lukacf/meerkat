@@ -69,6 +69,7 @@ export function createWorkGraphProjection() {
       const old = previous.input;
       if (old.items.length === input.items.length && old.edges.length === input.edges.length
         && old.finishedHeld === input.finishedHeld && old.liveComplete === input.liveComplete
+        && old.truncated === input.truncated
         && sameValue(old.readyItemIds, input.readyItemIds) && sameValue(old.attention, input.attention)
         && sameValue(old.items, input.items) && sameValue(old.edges, input.edges)
         && !crossedGate(input, previous.at, at)) {

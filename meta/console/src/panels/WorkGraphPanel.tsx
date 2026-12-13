@@ -706,7 +706,7 @@ function GoalCard({
           <span className="workgraph-goal__progress">
             {/* How much of a goal is done is known only with its finished
                 items held: without them the card counts its open ones. */}
-            {model.finishedHeld ? (
+            {model.historyComplete ? (
               <ProgressRing
                 done={progress.completed}
                 inProgress={progress.inProgress}
@@ -715,7 +715,7 @@ function GoalCard({
                 size={16}
               />
             ) : null}
-            {model.finishedHeld
+            {model.historyComplete
               ? `${progress.completed.toLocaleString()} of ${progress.total.toLocaleString()} done`
               : `${workGraphProgressOpen(progress).toLocaleString()} open`}
           </span>
@@ -1023,9 +1023,10 @@ export function WorkGraphPanel({
       readyItemIds: data.readyItemIds,
       capturedAt: data.capturedAt,
       finishedHeld,
+      truncated: data.truncated,
       liveComplete: data.liveComplete !== false,
     }),
-    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
+    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.truncated, data.liveComplete],
   );
   const { model } = projection;
   const measureRef = React.useRef<HTMLDivElement | null>(null);
@@ -1440,9 +1441,10 @@ export function WorkGraphPanel({
     if (!frame) return null;
     const opened = openedGoals.has(goalId);
     const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
-    if (!finishedHeld) {
-      // No finished item anywhere: nothing to offer.
-      if (finishedFigures.known && finishedTotal === 0) return null;
+    if (!model.historyComplete && !filter.showFinished) {
+      // The gateway can count all finished rows, but a partial page cannot
+      // tell us how many of them belong to this goal.
+      if (data.finishedCounts?.total === 0) return null;
       return { hidden: null, opened, onToggle };
     }
     const finished = frame.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
@@ -1985,7 +1987,7 @@ export function WorkGraphPanel({
                 />
               )}
               foot={failures ? (
-                <span className="workgraph__ended">{failures}{doneToday ? <span>+${doneToday.toLocaleString()} today</span> : null}</span>
+                <span className="workgraph__ended">{failures}{doneToday ? <span>+{doneToday.toLocaleString()} today</span> : null}</span>
               ) : doneToday ? `+${doneToday.toLocaleString()} today` : "none today"}
               testId="workgraph-glance:done"
             />

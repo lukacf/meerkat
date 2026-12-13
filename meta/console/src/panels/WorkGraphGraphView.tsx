@@ -717,7 +717,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
   const frame = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : undefined;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : undefined;
   const subtitle = goal
-    ? `Goal · ${workGraphProgressText(goal.progress, model.finishedHeld)}`
+    ? `Goal · ${workGraphProgressText(goal.progress, model.historyComplete)}`
     : frame ? frame.label : entry?.isGoal ? "Goal" : undefined;
   const select = onFollow ?? (onSelect ? (id: string) => onSelect(id) : undefined);
   const actions = item && canManage ? workGraphItemActions(item, itemId, canManage, handlers, { variant: "default", release: true }) : null;
@@ -757,7 +757,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
         <DrawerSection label="Progress" testId="workgraph-drawer:progress">
           <div className="workgraph-drawer__progress">
             {/* How much is done is known only with the finished items held. */}
-            {model.finishedHeld ? (
+            {model.historyComplete ? (
               <ProgressRing
                 done={goal.progress.completed}
                 inProgress={goal.progress.inProgress}
@@ -768,14 +768,15 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
             ) : null}
             <span>
               {joinMeta(
-                model.finishedHeld ? `${goal.progress.completed} done` : "",
+                model.historyComplete ? `${goal.progress.completed} done` : "",
                 goal.progress.inProgress ? `${goal.progress.inProgress} in progress` : "",
                 goal.progress.blocked ? `${goal.progress.blocked} blocked` : "",
-                goal.progress.failed ? `${goal.progress.failed} failed` : "",
+                model.historyComplete && goal.progress.failed ? `${goal.progress.failed} failed` : "",
                 goal.progress.open ? `${goal.progress.open} open` : "",
-                goal.progress.cancelled ? `${goal.progress.cancelled} cancelled` : "",
+                model.historyComplete && goal.progress.cancelled ? `${goal.progress.cancelled} cancelled` : "",
               ) || "No open items"}
-              {model.finishedHeld ? null : " · finished items are not shown"}
+              {model.historyComplete ? null : model.finishedHeld
+                ? " · history is incomplete" : " · finished items are not shown"}
             </span>
           </div>
           <p className="workgraph-drawer__policy">Completion: {workGraphCompletionPolicyText(item?.completion_policy, directory)}</p>

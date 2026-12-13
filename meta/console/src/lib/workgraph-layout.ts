@@ -294,10 +294,11 @@ export interface WorkGraphModel {
   readySource: "server" | "client";
   /// Input rows that cannot be drawn: no id, or a repeated id.
   invalidCount: number;
-  /// Whether the items include finished ones. False: the working set alone
-  /// was read, so no count here holds a finished item and a goal's progress
-  /// says how many of its items are open, not how many are done.
+  /// Whether the read included finished rows, even if the history was cut.
   finishedHeld: boolean;
+  /// A goal's completion ratio needs the entire history, not just the
+  /// finished items on the loaded pages.
+  historyComplete: boolean;
   /// Whether every unfinished item is among the items. False: more are open
   /// than the read returned.
   liveComplete: boolean;
@@ -318,6 +319,8 @@ export interface WorkGraphModelInput {
   /// False when `items` is the working set alone; absent: they are every
   /// item that was read, finished ones included.
   finishedHeld?: boolean;
+  /// Even a mixed page can be missing earlier finished rows and links.
+  truncated?: boolean;
   /// False when more items are unfinished than the read returned; absent:
   /// every unfinished item is among `items`.
   liveComplete?: boolean;
@@ -810,6 +813,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     readySource: readySet ? "server" : "client",
     invalidCount,
     finishedHeld: input.finishedHeld !== false,
+    historyComplete: input.finishedHeld !== false && !input.truncated && input.liveComplete !== false,
     liveComplete: input.liveComplete !== false,
   };
 }
@@ -955,11 +959,10 @@ export function workGraphProgressOpen(progress: Pick<WorkGraphProgress, "total" 
   return Math.max(0, progress.total - progress.completed - progress.failed);
 }
 
-/// "3 of 5 done"; a goal with no items reads its own status. While the
-/// finished items are not held (`finishedHeld` false) the items under a
-/// goal are its unfinished ones: "5 open".
-export function workGraphProgressText(progress: WorkGraphProgress, finishedHeld = true): string {
-  if (!finishedHeld) {
+/// Only a complete history supplies the denominator of "3 of 5 done".
+/// Otherwise show the open work, even if some finished rows are loaded.
+export function workGraphProgressText(progress: WorkGraphProgress, historyComplete = true): string {
+  if (!historyComplete) {
     const open = workGraphProgressOpen(progress);
     return open > 0 ? `${open} open` : "No open items";
   }
@@ -1290,7 +1293,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     return {
       // The ring says how much of a goal is done: only with the finished
       // items held.
-      ...(progress && progress.total > 0 && model.finishedHeld
+      ...(progress && progress.total > 0 && model.historyComplete
         ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } }
         : {}),
       ...(trailing ? { trailing } : {}),
@@ -1330,7 +1333,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
         id: frame.id,
         label: frame.label,
         meta: joinMeta(
-          workGraphProgressText(frame.progress, model.finishedHeld),
+          workGraphProgressText(frame.progress, model.historyComplete),
           hidden > 0 ? `${hidden} not drawn` : "",
           // A folded goal says so: double-click its header to open it.
           collapsedFrames.has(frame.id) ? "collapsed" : "",

@@ -94,21 +94,22 @@ interface SnapshotWindow {
   extended?: boolean;
 }
 
-// A lease, due date or snooze can change readiness without a ledger
-// event. Compare server capture times, independent of the client clock.
-function sameReadinessWindow(before: WorkGraphSnapshotResult, after: WorkGraphSnapshotResult): boolean {
-  const start = Date.parse(before.captured_at ?? "");
-  const end = Date.parse(after.captured_at ?? "");
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return false;
-  if (start === end) return true;
-  const crossed = (value?: string) => {
-    if (!value) return false;
+// A clock gate can change Ready without a ledger event. Use it only to
+// limit the lifetime of the server's answer, never to decide readiness.
+function nextReadinessChange(page: WorkGraphSnapshotResult, captured: number): number {
+  let next = Infinity;
+  const consider = (value?: string) => {
+    if (!value) return;
     const at = Date.parse(value);
-    return start < at && at <= end;
+    if (at > captured && at < next) next = at;
   };
-  return !before.items?.some(item =>
-    crossed(item.not_before) || crossed(item.snoozed_until) || crossed(item.due_at)
-    || crossed(item.claim?.lease_expires_at));
+  for (const item of page.items ?? []) {
+    consider(item.not_before);
+    consider(item.snoozed_until);
+    consider(item.due_at);
+    consider(item.claim?.lease_expires_at);
+  }
+  return next;
 }
 
 function sameScope(first: WorkGraphLedgerRead["scope"], page: WorkGraphSnapshotResult): boolean {
@@ -133,14 +134,23 @@ async function snapshotWindow(
   const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
   let cursor: string | undefined = first.next_cursor;
   let moved = false;
+  let captured = Date.parse(first.captured_at ?? "");
+  let validUntil = nextReadinessChange(first, captured);
   while (cursor && visited.size + 1 < pageLimit) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
+    // A joined Ready set is stamped with the latest page's capture time.
+    // Keep each earlier page valid through that time, even on a fresh walk.
+    // Older gateways omit capture times entirely and cannot resume a prefix.
+    const next = Date.parse(page?.captured_at ?? "");
+    const timed = first.captured_at != null || page?.captured_at != null;
+    const clockMoved = timed
+      && (!Number.isFinite(captured) || !Number.isFinite(next) || next < captured || next >= validUntil);
     // The cursor orders items by last update. A moved item could
     // otherwise be missed, counted twice, or lose a dependency. Keep
     // only the coherent prefix and label it until the next refresh.
     const ids = new Set(page?.items?.map(item => item.id));
-    if (!page || page.changed_since_anchor
+    if (!page || clockMoved || page.changed_since_anchor
       || (resume && (page.anchor_event_seq !== anchor || page.event_high_water_mark !== anchor))
       || (anchor !== undefined && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor)
       || (anchor !== undefined && page.event_high_water_mark !== undefined && page.event_high_water_mark !== anchor)
@@ -154,6 +164,8 @@ async function snapshotWindow(
     }
     for (const item of page.items) seen.add(item.id);
     pages.push(page);
+    captured = next;
+    validUntil = Math.min(validUntil, nextReadinessChange(page, captured));
     cursor = page.truncated === false ? undefined : page.next_cursor;
     if (cursor && visited.has(cursor)) {
       moved = true;
@@ -164,7 +176,7 @@ async function snapshotWindow(
   const last = pages[pages.length - 1];
   // A continuation after an operator pause may be stale. Start over
   // once, using the usual bounded walk. Refusals still propagate.
-  if (resume && (moved || !sameReadinessWindow(first, last))) {
+  if (resume && moved) {
     return snapshotWindow(read, params, pageLimit);
   }
   // Each continuation contributes edges to earlier pages as well as
@@ -254,7 +266,10 @@ async function ledgerFrom(
   // The working set: the snapshot leaves terminal rows out unless asked.
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
-  if (live && !sameScope(first ?? undefined, live)) {
+  // A cut caused by a clock or ledger change may leave open rows only in
+  // the older history. Do not redate their Ready answers with the time of
+  // the newer, incomplete open read. Keep the original window for refresh.
+  if (working.moved || (live && !sameScope(first ?? undefined, live))) {
     return {
       ...base, items, edges: first?.edges ?? [], attention: first?.attention ?? [],
       readyItemIds: first?.ready_item_ids ?? null, liveTotal: null, liveComplete: false, moved: true,

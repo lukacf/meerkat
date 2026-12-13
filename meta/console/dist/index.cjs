@@ -117134,7 +117134,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f16684d31ee3".trim() : "";
+  const named = true ? "c92bc16f10a0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120439,12 +120439,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return log;
   }
-  function clearOptimisticUserByInteraction(interactionId) {
+  function clearOptimisticUserByInteraction(identity, interactionId) {
     const clearedPanelKeys = [];
     for (const [panelKey, optimistic] of Object.entries(
       optimisticUserByPanelKeyRef.current
     )) {
-      if (optimistic.interactionId !== interactionId) continue;
+      if (!panelKey.endsWith(":agent-chat:".concat(identity)) || optimistic.interactionId !== interactionId) continue;
       optimistic.objectUrls?.forEach((url2) => URL.revokeObjectURL(url2));
       delete optimisticUserByPanelKeyRef.current[panelKey];
       clearedPanelKeys.push(panelKey);
@@ -120473,45 +120473,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return changed ? next : current;
     });
   }
-  function clearOptimisticUserByContent(identity, frame2) {
-    if (frame2.event !== "interaction_started" && frame2.event !== "user_input" && frame2.event !== "run_started")
-      return false;
-    const record15 = frame2.data && typeof frame2.data === "object" ? frame2.data : {};
-    const contentValue = frame2.event === "run_started" ? record15.prompt : record15.content;
-    const content3 = typeof contentValue === "string" ? contentValue.trim() : "";
-    if (!content3) return false;
-    const clearedPanelKeys = [];
-    for (const [panelKey, optimistic] of Object.entries(
-      optimisticUserByPanelKeyRef.current
-    )) {
-      if (!panelKey.endsWith(":agent-chat:".concat(identity))) continue;
-      if (optimistic.interactionId) continue;
-      if (!("text" in optimistic.entry) || typeof optimistic.entry.text !== "string")
-        continue;
-      if (optimistic.entry.text.trim() !== content3) continue;
-      optimistic.objectUrls?.forEach((url2) => URL.revokeObjectURL(url2));
-      delete optimisticUserByPanelKeyRef.current[panelKey];
-      clearedPanelKeys.push(panelKey);
+  function reconcileOptimisticUser(identity, frame2, live) {
+    if (frame2.event !== "interaction_started" && frame2.event !== "user_input" && frame2.event !== "run_started") return;
+    if (!frame2.interactionId || clearOptimisticUserByInteraction(identity, frame2.interactionId)) return;
+    if (!frame2.data || typeof frame2.data !== "object") return;
+    const data = frame2.data;
+    const content3 = frame2.event === "run_started" ? data.prompt : data.content;
+    for (const [panelKey, optimistic] of Object.entries(optimisticUserByPanelKeyRef.current)) {
+      const pending = optimistic.pending;
+      if (!pending || optimistic.interactionId || !panelKey.endsWith(":agent-chat:".concat(identity))) continue;
+      if (data.idempotency_key != null) {
+        if (data.idempotency_key !== pending.idempotencyKey) continue;
+      } else {
+        if (!live || frame2.sourceKind === "session_history") continue;
+        if (data.origin_kind != null && data.origin_kind !== "operator") continue;
+        if (!pending.text || typeof content3 !== "string" || content3.trim() !== pending.text) continue;
+      }
+      pending.echoInteractionId = frame2.interactionId;
     }
-    if (clearedPanelKeys.length > 0) {
-      setSendingPanels((current) => {
-        const next = new Set(current);
-        for (const panelKey of clearedPanelKeys) next.delete(panelKey);
-        return next;
-      });
-    }
-    return clearedPanelKeys.length > 0;
-  }
-  function clearOptimisticUserForFrame(identity, frame2) {
-    if ((frame2.event === "interaction_started" || frame2.event === "user_input" || frame2.event === "run_started") && frame2.interactionId && clearOptimisticUserByInteraction(frame2.interactionId)) {
-      return;
-    }
-    clearOptimisticUserByContent(identity, frame2);
   }
   function frameKey(frame2) {
     return consoleFrameKey(frame2);
   }
-  function appendFrame(identity, frame2) {
+  function appendFrame(identity, frame2, live = false) {
     const log = getOrCreateLog(identity);
     if (frame2.event === "frame_updated" && frame2.data && typeof frame2.data === "object") {
       const updated = frame2.data.frame;
@@ -120521,14 +120505,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (merged.moved || merged.previous.event !== merged.next.event || merged.previous.sourceKind !== merged.next.sourceKind || merged.previous.runtimeKey !== merged.next.runtimeKey || merged.previous.identity !== merged.next.identity || merged.previous.sessionId !== merged.next.sessionId || merged.previous.interactionId !== merged.next.interactionId || merged.previous.runId !== merged.next.runId || merged.previous.status !== merged.next.status || merged.previous.data !== merged.next.data || merged.previous.cursor !== merged.next.cursor || merged.previous.event === "assistant_history_snapshot" || merged.next.event === "assistant_history_snapshot" || busyTransitionForFrame(merged.previous) !== busyTransitionForFrame(merged.next)) {
         log.busyFoldValid = false;
       }
-      clearOptimisticUserForFrame(identity, updated);
+      reconcileOptimisticUser(identity, updated, live);
       return true;
     }
     if (!pushFrame(log, frameKey(frame2), frame2)) return false;
     if (log.events.length > MAX_IDENTITY_LOG_EVENTS + IDENTITY_LOG_TRIM_SLACK) {
       trimIdentityLog(log);
     }
-    clearOptimisticUserForFrame(identity, frame2);
+    reconcileOptimisticUser(identity, frame2, live);
     return true;
   }
   function trimIdentityLog(log) {
@@ -123281,7 +123265,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       const identity = canonicalIdentity || frame2.identity?.trim();
       if (PANEL_ROUTABLE_EVENTS.has(frame2.event) && identity && identity !== "_system") {
-        appendFrame(identity, frame2);
+        appendFrame(identity, frame2, true);
         updateBusyStateForFrame(identity, frame2);
         updatePhaseForIdentity(identity, frame2);
       }
@@ -123393,6 +123377,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const identity = target.identity || target.memberId;
     const attemptScope = sendScopeRef.current;
     const envelope = pendingAttempt?.envelopeJson ? JSON.parse(pendingAttempt.envelopeJson) : void 0;
+    const idempotencyKey = envelope?.idempotency_key ?? createIdempotencyKey();
+    const content3 = envelope?.content ?? text18;
     const optimisticObjectUrls = attachments.map(
       (file2) => URL.createObjectURL(file2)
     );
@@ -123410,12 +123396,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       interactionId: "",
       entry: userEntry,
       sentAtMs: Date.now(),
-      objectUrls: optimisticObjectUrls
+      objectUrls: optimisticObjectUrls,
+      pending: { idempotencyKey, text: !attachments.length && typeof content3 === "string" ? content3.trim() : void 0 }
     };
     commitPhaseForIdentity(identity, "waiting");
     identityBusyRef.current[identity] = true;
     const attemptNamespace = persistentSendScopeRef.current;
-    const idempotencyKey = envelope?.idempotency_key ?? createIdempotencyKey();
     rememberOwnSend(idempotencyKey);
     const optimisticTopologyFrameId = "optimistic-topology:".concat(identity, ":").concat(Date.now());
     commitLiveFrames([{
@@ -123439,7 +123425,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const result = (await dispatchController.commands.sendMessage(
         workbenchTarget,
         {
-          content: envelope?.content ?? text18,
+          content: content3,
           origin: envelope?.origin ?? "console:".concat(panelId),
           idempotencyKey,
           handlingMode: envelope?.handling_mode ?? handlingMode,
@@ -124450,7 +124436,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       panelKey,
       identity
     );
-    const optimisticEntry = optimisticUser ? optimisticUser.entry : null;
+    const echoId = !optimisticUser?.interactionId && optimisticUser?.pending?.echoInteractionId;
+    const echoed = echoId && conversationEntries.some((entry) => entry.interactionId === echoId && entry.kind === "message" && entry.identity.role === "user");
+    const optimisticEntry = optimisticUser && !echoed ? optimisticUser.entry : null;
     const entries = optimisticEntry ? appendOptimisticConversationEntry2(conversationEntries, sanitizeConversationEntries([optimisticEntry])[0]) : conversationEntries;
     const draftKey2 = scopedDraftKey(panelKey);
     const draft = draftByKey[draftKey2] ?? storedComposerDraft(identity, panelKey).text;

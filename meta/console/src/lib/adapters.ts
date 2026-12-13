@@ -206,6 +206,8 @@ export interface OptimisticUserMessage {
   entry: ConversationTimelineEntry;
   sentAtMs: number;
   objectUrls?: string[];
+  /** Live input can be visible before the send returns its interaction ID. */
+  pending?: { idempotencyKey: string; text?: string; echoInteractionId?: string };
 }
 
 export function optimisticUserMessageForPanel(

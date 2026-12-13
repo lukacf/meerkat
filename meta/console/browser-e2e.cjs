@@ -959,8 +959,8 @@ function startMockConsoleServer(options = {}) {
             res.end(sendResponse);
             emitStreamFramesForIdentity(identity, timelineStreamFramesAfterSendByIdentity, "after-send");
           };
-          if (options.consoleSendResponseDelayMs) {
-            setTimeout(writeSendResponse, options.consoleSendResponseDelayMs);
+          if (options.consoleSendResponse) {
+            options.consoleSendResponse.then(writeSendResponse);
           } else {
             writeSendResponse();
           }
@@ -3640,7 +3640,25 @@ async function runChatPaneReplayRecoveryReplacesStaleLocalLogProof() {
   }
 }
 
+// Hold the RPC reply until the streamed user row has actually rendered. A
+// fixed delay could miss a duplicate that disappears when the reply arrives.
+function holdSendUntilEcho() {
+  let release;
+  const response = new Promise(resolve => { release = resolve; });
+  return {
+    response,
+    release,
+    async check(transcript, frameId, prompt) {
+      await transcript.locator(`[data-quote-message-id="${frameId}"]`).getByText(prompt, { exact: true })
+        .waitFor({ timeout: 10_000 });
+      assert.equal(await transcript.getByText(prompt, { exact: true }).count(), 1, "duplicate prompt before the send response");
+      release();
+    },
+  };
+}
+
 async function runRunStartedClearsOptimisticPromptProof() {
+  const echo = holdSendUntilEcho();
   const prompt = "ORDER_PROOF send this once and keep the transcript chronological.";
   const baseTs = Date.parse("2026-05-23T20:45:00.000Z");
   const orderProofComplete = {
@@ -3656,7 +3674,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
     // Reproduce the send/SSE race: run_started arrives on the live stream
     // while the console send RPC is still in flight, before the optimistic
     // entry has the interaction id from the response.
-    consoleSendResponseDelayMs: 400,
+    consoleSendResponse: echo.response,
     timelineStreamFramesDuringSendByIdentity: {
       "identity:luka": [
         {
@@ -3702,10 +3720,10 @@ async function runRunStartedClearsOptimisticPromptProof() {
     await fillComposer(page, prompt);
     await clickSend(page);
 
-    const pane = page.locator('[data-testid="chat-pane:identity:luka"]');
-    await pane.getByText("ORDER_PROOF_FINAL").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(600);
-    const bodyText = await pane.innerText();
+    const transcript = page.getByTestId("chat-pane:identity:luka").getByLabel("Conversation transcript");
+    await echo.check(transcript, "order-proof-run-started", prompt);
+    await transcript.getByText("ORDER_PROOF_FINAL").waitFor({ timeout: 10_000 });
+    const bodyText = await transcript.innerText();
     const promptMatches = bodyText.match(/ORDER_PROOF send this once/g) || [];
     assert.equal(
       promptMatches.length,
@@ -3723,6 +3741,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
 
     process.stdout.write("browser run_started optimistic cleanup ok\n");
   } finally {
+    echo.release();
     if (browser) {
       await browser.close();
     }
@@ -3731,6 +3750,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
 }
 
 async function runUserInputEchoClearsOptimisticPromptProof() {
+  const echo = holdSendUntilEcho();
   const prompt = "USER_INPUT_ECHO_PROOF should render once after the send race.";
   const baseTs = Date.parse("2026-05-23T21:20:00.000Z");
   const userInputEchoComplete = {
@@ -3747,7 +3767,7 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
     // echo. This is distinct from run_started: the echoed frame already has
     // an interaction id, but the optimistic entry may not yet have received
     // that id from the still-in-flight send RPC.
-    consoleSendResponseDelayMs: 400,
+    consoleSendResponse: echo.response,
     timelineStreamFramesDuringSendByIdentity: {
       "identity:luka": [
         {
@@ -3795,10 +3815,10 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
     await fillComposer(page, prompt);
     await clickSend(page);
 
-    const pane = page.locator('[data-testid="chat-pane:identity:luka"]');
-    await pane.getByText("USER_INPUT_ECHO_FINAL").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(600);
-    const bodyText = await pane.innerText();
+    const transcript = page.getByTestId("chat-pane:identity:luka").getByLabel("Conversation transcript");
+    await echo.check(transcript, "user-input-echo-proof", prompt);
+    await transcript.getByText("USER_INPUT_ECHO_FINAL").waitFor({ timeout: 10_000 });
+    const bodyText = await transcript.innerText();
     const promptMatches = bodyText.match(/USER_INPUT_ECHO_PROOF/g) || [];
     assert.equal(
       promptMatches.length,
@@ -3808,6 +3828,7 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
 
     process.stdout.write("browser user_input optimistic cleanup ok\n");
   } finally {
+    echo.release();
     if (browser) {
       await browser.close();
     }

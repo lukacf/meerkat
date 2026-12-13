@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../ConsoleApp";
 import { createHttpConsoleTransport, type MetaConsoleTransport } from "./headless";
-import type { ConsoleAccessConfig, ConsoleFrame } from "../types";
+import type { ConsoleAccessConfig, ConsoleFrame, ConsoleTimelineAccepted } from "../types";
 import { createConsoleSendAttempt, beginConsoleSendAttempt } from "../../../packages/console-core/src/send-attempt";
 import { consoleSendStorageKey, saveConsoleSendAttempts } from "./send-attempt-storage";
 import { createConsoleContextRecord } from "../../../packages/console-core/src/context-record";
@@ -676,6 +676,75 @@ describe("stock durable queue integration", () => {
     await compose("strict lifetime");
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   });
+
+  async function beginMarkdownSend() {
+    const namespace = "runtime/realm/principal";
+    const prompt = "Check **the ledger** again.";
+    let accept!: (value: ConsoleTimelineAccepted) => void;
+    let receive!: (frame: ConsoleFrame) => void;
+    const send = vi.fn(() => new Promise<ConsoleTimelineAccepted>(resolve => { accept = resolve; }));
+    const fake = transport(send);
+    fake.subscribeTimeline = (_input, next) => { receive = next; return () => {}; };
+    render(<ConsoleApp baseUrl="" storageNamespace={namespace} transport={fake} />);
+    await compose(prompt);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const transcript = screen.getByLabelText("Conversation transcript");
+    const count = () => within(transcript).getAllByText("the ledger").length;
+    const attempts = () => JSON.parse(localStorage.getItem(consoleSendStorageKey(namespace, identity)) || "{}").attempts ?? [];
+    const waitForRow = (id: string) => waitFor(() =>
+      expect(transcript.querySelector(`[data-quote-message-id="${id}"]`)).not.toBeNull());
+    expect(count()).toBe(1);
+    return { prompt, receive, send, accept, attempts, count, waitForRow };
+  }
+
+  it.each(["run_started", "user_input", "interaction_started"])(
+    "shows one Markdown prompt while %s arrives before the send response", async event => {
+      const { prompt, receive, send, accept, attempts, count, waitForRow } = await beginMarkdownSend();
+      const data = event === "run_started" ? { prompt } : { content: prompt };
+      await act(async () => {
+        receive({ id: "streamed", interactionId: "turn", identity, event, data, timestampMs: Date.now() });
+      });
+      // The real row has replaced the temporary one. The send remains pending.
+      await waitForRow("streamed");
+      expect(count()).toBe(1);
+      expect(attempts()[0]?.state).toBe("attempting");
+      await act(async () => { accept({ interaction_id: "turn", identity, input_frame_id: "streamed" }); });
+      await waitFor(() => expect(attempts()).toHaveLength(0));
+      expect(count()).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["another send", "older history", "another sender", "a different receipt", "both live echoes"])(
+    "distinguishes identical Markdown prompts from %s", async source => {
+      const { prompt, receive, send, accept, attempts, count, waitForRow } = await beginMarkdownSend();
+      const envelope = JSON.parse(attempts()[0].envelopeJson);
+      const same = source === "both live echoes";
+      const other = {
+        content: prompt,
+        ...(source === "another send" ? { idempotency_key: "different" } : {}),
+        ...(source === "another sender" ? { origin_kind: "agent" } : {}),
+      };
+      const frame = {
+        event: "user_input", id: "streamed", interactionId: same ? "ours" : "other", identity, timestampMs: Date.now(),
+        data: same ? envelope : other, sourceKind: source === "older history" ? "session_history" : "send",
+      };
+      await act(async () => {
+        receive(frame);
+        if (same) receive({ ...frame, event: "run_started", id: "second", data: { prompt } });
+      });
+      await waitForRow("streamed");
+      expect(count()).toBe(same || source === "a different receipt" ? 1 : 2);
+      await act(async () => { accept({ interaction_id: "ours", identity }); });
+      await waitFor(() => expect(count()).toBe(same ? 1 : 2));
+      if (!same) {
+        await act(async () => { receive({ ...frame, id: "accepted", interactionId: "ours", sourceKind: "send", data: envelope }); });
+        await waitForRow("accepted");
+        expect(count()).toBe(2);
+      }
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("persists before sending and removes only after canonical acceptance", async () => {
     let finish!: (value: never) => void;

@@ -2438,12 +2438,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return log;
   }
 
-  function clearOptimisticUserByInteraction(interactionId: string): boolean {
+  function clearOptimisticUserByInteraction(identity: string, interactionId: string): boolean {
     const clearedPanelKeys: string[] = [];
     for (const [panelKey, optimistic] of Object.entries(
       optimisticUserByPanelKeyRef.current,
     )) {
-      if (optimistic.interactionId !== interactionId) continue;
+      if (!panelKey.endsWith(`:agent-chat:${identity}`) || optimistic.interactionId !== interactionId) continue;
       optimistic.objectUrls?.forEach((url) => URL.revokeObjectURL(url));
       delete optimisticUserByPanelKeyRef.current[panelKey];
       clearedPanelKeys.push(panelKey);
@@ -2474,63 +2474,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
   }
 
-  function clearOptimisticUserByContent(
-    identity: string,
-    frame: ConsoleFrame,
-  ): boolean {
-    if (
-      frame.event !== "interaction_started" &&
-      frame.event !== "user_input" &&
-      frame.event !== "run_started"
-    )
-      return false;
-    const record =
-      frame.data && typeof frame.data === "object"
-        ? (frame.data as Record<string, unknown>)
-        : {};
-    const contentValue = frame.event === "run_started"
-      ? record.prompt
-      : record.content;
-    const content =
-      typeof contentValue === "string" ? contentValue.trim() : "";
-    if (!content) return false;
-    const clearedPanelKeys: string[] = [];
-    for (const [panelKey, optimistic] of Object.entries(
-      optimisticUserByPanelKeyRef.current,
-    )) {
-      if (!panelKey.endsWith(`:agent-chat:${identity}`)) continue;
-      if (optimistic.interactionId) continue;
-      if (
-        !("text" in optimistic.entry) ||
-        typeof optimistic.entry.text !== "string"
-      )
-        continue;
-      if (optimistic.entry.text.trim() !== content) continue;
-      optimistic.objectUrls?.forEach((url) => URL.revokeObjectURL(url));
-      delete optimisticUserByPanelKeyRef.current[panelKey];
-      clearedPanelKeys.push(panelKey);
-    }
-    if (clearedPanelKeys.length > 0) {
-      setSendingPanels((current) => {
-        const next = new Set(current);
-        for (const panelKey of clearedPanelKeys) next.delete(panelKey);
-        return next;
-      });
-    }
-    return clearedPanelKeys.length > 0;
-  }
+  function reconcileOptimisticUser(identity: string, frame: ConsoleFrame, live: boolean): void {
+    if (frame.event !== "interaction_started" && frame.event !== "user_input" && frame.event !== "run_started") return;
+    if (!frame.interactionId || clearOptimisticUserByInteraction(identity, frame.interactionId)) return;
+    if (!frame.data || typeof frame.data !== "object") return;
 
-  function clearOptimisticUserForFrame(identity: string, frame: ConsoleFrame): void {
-    if (
-      (frame.event === "interaction_started" ||
-        frame.event === "user_input" ||
-        frame.event === "run_started") &&
-      frame.interactionId &&
-      clearOptimisticUserByInteraction(frame.interactionId)
-    ) {
-      return;
+    // An echo changes only what is shown. Keep the saved send, attachments
+    // and busy state until the reply tells us which interaction was ours.
+    const data = frame.data as Record<string, unknown>;
+    const content = frame.event === "run_started" ? data.prompt : data.content;
+    for (const [panelKey, optimistic] of Object.entries(optimisticUserByPanelKeyRef.current)) {
+      const pending = optimistic.pending;
+      if (!pending || optimistic.interactionId || !panelKey.endsWith(`:agent-chat:${identity}`)) continue;
+      if (data.idempotency_key != null) {
+        if (data.idempotency_key !== pending.idempotencyKey) continue;
+      } else {
+        // Older gateways can send just the prompt. Never match a history
+        // backfill by text, or compare the rendered Markdown with the wire.
+        if (!live || frame.sourceKind === "session_history") continue;
+        if (data.origin_kind != null && data.origin_kind !== "operator") continue;
+        if (!pending.text || typeof content !== "string" || content.trim() !== pending.text) continue;
+      }
+      pending.echoInteractionId = frame.interactionId;
     }
-    clearOptimisticUserByContent(identity, frame);
   }
 
   /// Stable identity for a frame across RPC and SSE pipelines. Both
@@ -2548,7 +2514,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// `interaction_started` whose interaction_id matches a pending
   /// optimistic user message, drop the optimistic — the server is now
   /// rendering the user turn itself.
-  function appendFrame(identity: string, frame: ConsoleFrame): boolean {
+  function appendFrame(identity: string, frame: ConsoleFrame, live = false): boolean {
     const log = getOrCreateLog(identity);
     if (
       frame.event === "frame_updated" &&
@@ -2582,14 +2548,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       ) {
         log.busyFoldValid = false;
       }
-      clearOptimisticUserForFrame(identity, updated);
+      reconcileOptimisticUser(identity, updated, live);
       return true;
     }
     if (!pushFrame(log, frameKey(frame), frame)) return false;
     if (log.events.length > MAX_IDENTITY_LOG_EVENTS + IDENTITY_LOG_TRIM_SLACK) {
       trimIdentityLog(log);
     }
-    clearOptimisticUserForFrame(identity, frame);
+    reconcileOptimisticUser(identity, frame, live);
     return true;
   }
 
@@ -6324,7 +6290,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         identity &&
         identity !== "_system"
       ) {
-        appendFrame(identity, frame);
+        appendFrame(identity, frame, true);
         updateBusyStateForFrame(identity, frame);
         updatePhaseForIdentity(identity, frame);
       }
@@ -6510,6 +6476,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const attemptScope = sendScopeRef.current;
     const envelope: ConsoleFrozenSendEnvelope | undefined = pendingAttempt?.envelopeJson ? JSON.parse(pendingAttempt.envelopeJson) : undefined;
 
+    const idempotencyKey = envelope?.idempotency_key ?? createIdempotencyKey();
+    const content = envelope?.content ?? text;
     const optimisticObjectUrls = attachments.map((file) =>
       URL.createObjectURL(file),
     );
@@ -6528,6 +6496,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       entry: userEntry,
       sentAtMs: Date.now(),
       objectUrls: optimisticObjectUrls,
+      pending: { idempotencyKey, text: !attachments.length && typeof content === "string" ? content.trim() : undefined },
     };
     // Use commitPanelPhase (not bare phaseRef assignment) so the
     // value/since bookkeeping is consistent with what
@@ -6540,7 +6509,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // console lifetime ends before the request settles.
     const attemptNamespace = persistentSendScopeRef.current;
     // Panels say "You asked" only for sends this console made.
-    const idempotencyKey = envelope?.idempotency_key ?? createIdempotencyKey();
     rememberOwnSend(idempotencyKey);
     const optimisticTopologyFrameId = `optimistic-topology:${identity}:${Date.now()}`;
     commitLiveFrames([{
@@ -6565,7 +6533,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const result = (await dispatchController.commands.sendMessage(
         workbenchTarget,
         {
-          content: envelope?.content ?? text,
+          content,
           origin: envelope?.origin ?? `console:${panelId}`,
           idempotencyKey,
           handlingMode: envelope?.handling_mode ?? handlingMode,
@@ -7867,7 +7835,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       panelKey,
       identity,
     );
-    const optimisticEntry = optimisticUser ? optimisticUser.entry : null;
+    // A provisional echo can be filtered or replaced, and the reply may
+    // identify a different turn. Hide the extra row only while its matching
+    // user message is in this transcript.
+    const echoId = !optimisticUser?.interactionId && optimisticUser?.pending?.echoInteractionId;
+    const echoed = echoId && conversationEntries.some(entry =>
+      entry.interactionId === echoId && entry.kind === "message" && entry.identity.role === "user");
+    const optimisticEntry = optimisticUser && !echoed ? optimisticUser.entry : null;
 
     // `conversationEntries` are already in transcript order. Re-sorting
     // rendered entries by createdAt here would lose the adapter's

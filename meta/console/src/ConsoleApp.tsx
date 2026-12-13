@@ -20,7 +20,7 @@ import {
   ConsoleMobNotLoadedError,
   hostListAgentWords,
   hostListAgentWordsOf,
-  hostListNameAmbiguous,
+  hostListNameCheck,
   memberMobId,
   memberRowKeyOf,
   type ConsoleRequestBy,
@@ -4508,6 +4508,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // could be an agent of more than one mob is handed on in words that are
   // no agent's key: the entry is placed in no chat, shown under no agent's
   // name, and opens no agent. It is still listed, counted and decided.
+  const ambiguousName = React.useMemo(() => {
+    const addressing = consoleTransport.mobAddressing;
+    if (!addressing?.enabled || !rosterIsWhole) return undefined;
+    const keys = agents.map(agent => agent.identity || agent.member_id || agent.agent_id || "");
+    return hostListNameCheck(addressing.table, keys);
+    // Refresh when the transport's hosted mob list or loaded state changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
   const placeHostListAgent = React.useCallback((name: string, mobId?: string): string => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return name;
@@ -4524,10 +4532,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // nobody here.
     if (mobId) return addressing.rowKey({ mob_id: mobId, identity: name }) ?? hostListAgentWords(name);
     // An entry that carries no mob: an agent only where the name can be one.
-    const rowKeys = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
-    return hostListNameAmbiguous(name, addressing.table, rowKeys) ? hostListAgentWords(name) : name;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
+    return ambiguousName?.(name) === false ? name : hostListAgentWords(name);
+  }, [consoleTransport, ambiguousName, rosterIsWhole, capabilitiesAnswered]);
   const activeApprovals = React.useMemo(
     () => (listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals),
     [listedApprovals, placeHostListAgent],

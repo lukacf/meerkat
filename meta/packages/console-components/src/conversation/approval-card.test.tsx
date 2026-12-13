@@ -1,13 +1,36 @@
 import { render, fireEvent, cleanup } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalAttention, ApprovalCard, DepartedApprovalCard, HostAttentionCard, HostDecideSourcesProvider, PrivateReplyCard } from "./approval-card";
-import { ConversationApprovals } from "./conversation-approvals";
+import { ConversationApprovals, pendingApprovalTurns } from "./conversation-approvals";
 import { ConsoleNavigationProvider } from "../panel-kit";
 import { normalizePendingApproval, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
 
 afterEach(cleanup);
 const request = normalizePendingApproval({ pending_id: "request:1", action_id: "action:1", action: "Publish release artifacts", rationale: "Make the tested release available", actor_id: "release-bot", deadline_at_ms: 1, payload: { destination: "production", full: "complete request contents" } })!;
 const snapshot = (status: PendingApprovalSnapshot["status"] = "ready"): PendingApprovalSnapshot => ({ scopeKey: "authority", status, requests: [request], decisions: {}, readOnly: false });
+describe("placing requests in a long conversation", () => {
+  it("uses only the latest matching turn and skips unrelated history", () => {
+    const turns = Array.from({ length: 5_000 }, (_, i) => ["i" + i, "i" + (i - 1), "i" + i]);
+    const read = vi.fn((ids: string[]) => ids);
+    const others = Array.from({ length: 520 }, (_, i) => ({
+      ...request, pendingId: "other-" + i, origin: { identity: "other", interactionId: "i" + i },
+    }));
+    const wrong = [
+      { ...request, origin: { identity: "agent", conversationId: "other", interactionId: "i0" } },
+      { ...request, origin: { identity: "agent", conversationId: "here" } },
+      { ...request, actorId: "agent", origin: undefined },
+    ];
+    expect(pendingApprovalTurns(turns, read, [...others, ...wrong], "agent", "here").size).toBe(0);
+    expect(read).not.toHaveBeenCalled();
+    const own = ["i4997", "i4997", "i4999", "i4998"].map((interactionId, i) => ({
+      ...request, pendingId: "here-" + i, origin: { identity: "agent", conversationId: "here", interactionId },
+    }));
+    const matched = pendingApprovalTurns(turns, read, [...others, ...own, ...wrong], "agent", "here");
+    expect(matched).toEqual(new Map([[4999, ["i4999", "i4998"]], [4998, ["i4997"]]]));
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("ApprovalCard", () => {
   it("shows the requested approver separately from actor and describes notification IDs as references", () => {
     const routed = normalizePendingApproval({ ...request.raw, requested_approver: "human:reviewer",

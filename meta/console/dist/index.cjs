@@ -27368,16 +27368,17 @@ function answerUnderRowKeys(answer, doorMobId, table4, memberWord) {
   }
   return keyed ?? answer;
 }
-function hostListNameAmbiguous(name2, table4, rowKeys2) {
-  if (!table4.addressing || !name2) return false;
+function hostListNameCheck(table4, rowKeys2) {
+  if (!table4.addressing) return () => false;
   for (const [mob, door] of table4.doors) {
-    if (door === mob && table4.notLoaded.has(mob)) return true;
+    if (door === mob && table4.notLoaded.has(mob)) return (name2) => !!name2;
   }
+  const names = /* @__PURE__ */ new Set();
   for (const key of rowKeys2) {
     const door = memberDoor(key, table4);
-    if (door.mobId !== null && door.identity === name2) return true;
+    if (door.mobId !== null) names.add(door.identity);
   }
-  return false;
+  return (name2) => !!name2 && names.has(name2);
 }
 function hostListAgentWords(name2) {
   return "".concat(name2).concat(HOST_LIST_WORDS_ENDING);
@@ -36343,14 +36344,25 @@ function ConversationQuestionReceipts({ identity, pendingIds }) {
 
 // ../packages/console-components/src/conversation/conversation-approvals.tsx
 var import_jsx_runtime55 = require("react/jsx-runtime");
-function approvalInteractionIdsByTurn(turns) {
-  const latest = /* @__PURE__ */ new Map();
-  turns.forEach((ids, index3) => ids.forEach((id) => latest.set(id, index3)));
-  return turns.map((ids, index3) => [...new Set(ids)].filter((id) => latest.get(id) === index3));
-}
-function pendingApprovalTurns(turns, { approvalSnapshot, approvalIdentity, conversationId }) {
-  if (!approvalSnapshot || !approvalIdentity || approvalSnapshot.requests.length === 0) return [];
-  return approvalInteractionIdsByTurn(turns).flatMap((interactionIds, index3) => interactionIds.length > 0 && approvalSnapshot.requests.some((request) => Boolean(request.origin?.interactionId) && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds })) ? [index3] : []);
+function pendingApprovalTurns(turns, interactionIds, requests, identity, conversationId) {
+  const result = /* @__PURE__ */ new Map();
+  if (!identity || !requests?.length) return result;
+  const waiting = /* @__PURE__ */ new Set();
+  for (const request of requests) {
+    const id = request.origin?.interactionId;
+    if (id && approvalMatchesConversation(request, { identity, conversationId, interactionIds: [id] })) {
+      waiting.add(id);
+    }
+  }
+  for (let index3 = turns.length - 1; waiting.size && index3 >= 0; index3--) {
+    for (const id of interactionIds(turns[index3])) {
+      if (!id || !waiting.delete(id)) continue;
+      const ids = result.get(index3);
+      if (ids) ids.push(id);
+      else result.set(index3, [id]);
+    }
+  }
+  return result;
 }
 function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalDecision, conversationId, interactionIds, questionReceiptIds }) {
   const decideSources = useHostDecideSources();
@@ -36360,7 +36372,7 @@ function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalD
     /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(ConversationAlerts, { identity: approvalIdentity }),
     /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(ConversationQuestionSets, { identity: approvalIdentity })
   ] });
-  if (!approvalSnapshot || !approvalIdentity) return questionSets;
+  if (!approvalSnapshot || !approvalIdentity || interactionIds?.length === 0) return questionSets;
   const requests = approvalSnapshot.requests.filter((request) => Boolean(request.origin?.interactionId) === Boolean(interactionIds) && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }));
   const readOnly = approvalSnapshot.readOnly || !onApprovalDecision;
   const readOnlyReason = approvalSnapshot.readOnly ? approvalSnapshot.readOnlyReason : void 0;
@@ -112712,6 +112724,7 @@ var TranscriptView = import_react129.default.memo(function TranscriptView2({
   onBrowseEarlier,
   windowStart,
   windowedTurns,
+  approvalInteractions,
   previousDays,
   onRevealEarlier,
   bodyRef,
@@ -112725,22 +112738,6 @@ var TranscriptView = import_react129.default.memo(function TranscriptView2({
   onTranscriptKeyDown
 }) {
   countRender("TranscriptView");
-  const approvalIdsRef = import_react129.default.useRef(/* @__PURE__ */ new Map());
-  const hasRequests = Boolean(approvalSnapshot?.requests.length);
-  const approvalInteractions = import_react129.default.useMemo(() => {
-    if (!hasRequests) return [];
-    const next = approvalInteractionIdsByTurn(windowedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])));
-    const interned = /* @__PURE__ */ new Map();
-    const result = next.map((ids, offset) => {
-      const turnId = windowedTurns[offset].id;
-      const prior = approvalIdsRef.current.get(turnId);
-      const stable = prior && prior.length === ids.length && prior.every((id, index3) => id === ids[index3]) ? prior : ids;
-      interned.set(turnId, stable);
-      return stable;
-    });
-    approvalIdsRef.current = interned;
-    return result;
-  }, [hasRequests, windowedTurns]);
   const closed = useQuestionSetsView()?.snapshot?.closed;
   const receiptTurns = closed?.some((entry) => entry.set.origin.identity === identity) ? turns : NO_TURNS;
   const turnStartsMs = import_react129.default.useMemo(() => receiptTurns.map((turn) => {
@@ -112764,10 +112761,10 @@ var TranscriptView = import_react129.default.memo(function TranscriptView2({
         suppressWorkedId: phase2 ? lastAgentMessageId : null,
         workGraphActions,
         markdownUrlPolicy,
-        approvalSnapshot,
+        approvalSnapshot: approvalInteractions.has(offset) ? approvalSnapshot : void 0,
         onApprovalDecision,
         conversationId,
-        approvalInteractionIds: approvalInteractions[offset] ?? NO_INTERACTIONS,
+        approvalInteractionIds: approvalInteractions.get(offset) ?? NO_INTERACTIONS,
         questionReceiptIds: questionReceipts.byTurn[windowStart + offset],
         setSize,
         parkedHeight
@@ -113226,14 +113223,30 @@ function ChatPane({
     (turn, index3) => measurementKey(turn, previousDays[index3]),
     [previousDays]
   );
-  const actionableTurnIds = import_react129.default.useMemo(() => {
-    if (!approvalSnapshot?.requests.length) return NO_TURN_IDS;
-    const indexes = pendingApprovalTurns(
-      revealedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])),
-      { approvalSnapshot, approvalIdentity: identity, conversationId }
+  const approvalIdsRef = import_react129.default.useRef(/* @__PURE__ */ new Map());
+  const approvalRequests = approvalSnapshot?.requests;
+  const { approvalInteractions, actionableTurnIds } = import_react129.default.useMemo(() => {
+    const byTurn = pendingApprovalTurns(
+      revealedTurns,
+      (turn) => turn.messages.map((message) => message.interactionId),
+      approvalRequests,
+      identity,
+      conversationId
     );
-    return indexes.length > 0 ? new Set(indexes.map((index3) => revealedTurns[index3].id)) : NO_TURN_IDS;
-  }, [approvalSnapshot, revealedTurns, identity, conversationId]);
+    const interned = /* @__PURE__ */ new Map();
+    for (const [index3, ids] of byTurn) {
+      const turnId = revealedTurns[index3].id;
+      const prior = approvalIdsRef.current.get(turnId);
+      const stable = prior && prior.length === ids.length && prior.every((id, i2) => id === ids[i2]) ? prior : ids;
+      byTurn.set(index3, stable);
+      interned.set(turnId, stable);
+    }
+    approvalIdsRef.current = interned;
+    return {
+      approvalInteractions: byTurn,
+      actionableTurnIds: interned.size ? new Set(interned.keys()) : NO_TURN_IDS
+    };
+  }, [approvalRequests, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
   const revealScrollAnchorRef = import_react129.default.useRef(() => false);
   const scroll = useConversationScrollController({
@@ -113710,6 +113723,7 @@ function ChatPane({
               onBrowseEarlier: earlierHistory?.atLimit ? browseEarlier : void 0,
               windowStart,
               windowedTurns: revealedTurns,
+              approvalInteractions,
               previousDays,
               onRevealEarlier: revealEarlier,
               bodyRef,
@@ -115479,7 +115493,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9f2bb6c26675".trim() : "";
+  const named = true ? "c7d510383c66".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120242,6 +120256,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [approvalScope, Boolean(experience), hasMobControlSurface, consoleReadOnly, approvalsDecidable, signInToDecide, consoleController]);
   const listedApprovals = approvalSnapshot?.owner === consoleController && approvalSnapshot.snapshot.scopeKey === approvalScope ? approvalSnapshot.snapshot : void 0;
+  const ambiguousName = import_react136.default.useMemo(() => {
+    const addressing = consoleTransport.mobAddressing;
+    if (!addressing?.enabled || !rosterIsWhole) return void 0;
+    const keys2 = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
+    return hostListNameCheck(addressing.table, keys2);
+  }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
   const placeHostListAgent = import_react136.default.useCallback((name2, mobId) => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return name2;
@@ -120249,9 +120269,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!addressing.enabled) return name2;
     if (!rosterIsWhole) return hostListAgentWords(name2);
     if (mobId) return addressing.rowKey({ mob_id: mobId, identity: name2 }) ?? hostListAgentWords(name2);
-    const rowKeys2 = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
-    return hostListNameAmbiguous(name2, addressing.table, rowKeys2) ? hostListAgentWords(name2) : name2;
-  }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
+    return ambiguousName?.(name2) === false ? name2 : hostListAgentWords(name2);
+  }, [consoleTransport, ambiguousName, rosterIsWhole, capabilitiesAnswered]);
   const activeApprovals = import_react136.default.useMemo(
     () => listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals,
     [listedApprovals, placeHostListAgent]

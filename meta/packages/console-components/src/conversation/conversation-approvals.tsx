@@ -11,24 +11,37 @@ export type ConversationApprovalProps = {
   onApprovalDecision?: (pendingId: string, action: ApprovalAction) => void | Promise<void>;
 };
 
-/** A continued interaction belongs beside its latest matching visible turn. */
-export function approvalInteractionIdsByTurn(turns: readonly (readonly string[])[]): string[][] {
-  const latest = new Map<string, number>();
-  turns.forEach((ids, index) => ids.forEach((id) => latest.set(id, index)));
-  return turns.map((ids, index) => [...new Set(ids)].filter((id) => latest.get(id) === index));
-}
-
-/** Indexes of the turns that hold a pending request, placed as
- * `ConversationApprovals` places them with `approvalInteractionIdsByTurn`. */
-export function pendingApprovalTurns(
-  turns: readonly (readonly string[])[],
-  { approvalSnapshot, approvalIdentity, conversationId }: Pick<ConversationApprovalProps, "approvalSnapshot" | "approvalIdentity"> & { conversationId?: string },
-): number[] {
-  if (!approvalSnapshot || !approvalIdentity || approvalSnapshot.requests.length === 0) return [];
-  return approvalInteractionIdsByTurn(turns).flatMap((interactionIds, index) => (
-    interactionIds.length > 0 && approvalSnapshot.requests.some((request) => Boolean(request.origin?.interactionId)
-      && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }))
-      ? [index] : []));
+/**
+ * Place a request only on the latest visible turn of its interaction,
+ * including a run continued after a steer. Most requests in a colony
+ * belong to another agent. Rule those out before walking any history.
+ * Conversation-only requests stay below the transcript.
+ */
+export function pendingApprovalTurns<T>(
+  turns: readonly T[],
+  interactionIds: (turn: T) => readonly (string | undefined)[],
+  requests: PendingApprovalSnapshot["requests"] | undefined,
+  identity: string | undefined,
+  conversationId?: string,
+): Map<number, string[]> {
+  const result = new Map<number, string[]>();
+  if (!identity || !requests?.length) return result;
+  const waiting = new Set<string>();
+  for (const request of requests) {
+    const id = request.origin?.interactionId;
+    if (id && approvalMatchesConversation(request, { identity, conversationId, interactionIds: [id] })) {
+      waiting.add(id);
+    }
+  }
+  for (let index = turns.length - 1; waiting.size && index >= 0; index--) {
+    for (const id of interactionIds(turns[index])) {
+      if (!id || !waiting.delete(id)) continue;
+      const ids = result.get(index);
+      if (ids) ids.push(id);
+      else result.set(index, [id]);
+    }
+  }
+  return result;
 }
 
 export function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalDecision, conversationId, interactionIds, questionReceiptIds }: ConversationApprovalProps & {
@@ -50,7 +63,7 @@ export function ConversationApprovals({ approvalSnapshot, approvalIdentity, onAp
   // stand in the same place, above its question sets.
   const receipts = <ConversationQuestionReceipts identity={approvalIdentity} pendingIds={questionReceiptIds} />;
   const questionSets = interactionIds ? receipts : <>{receipts}<ConversationAlerts identity={approvalIdentity} /><ConversationQuestionSets identity={approvalIdentity} /></>;
-  if (!approvalSnapshot || !approvalIdentity) return questionSets;
+  if (!approvalSnapshot || !approvalIdentity || interactionIds?.length === 0) return questionSets;
   const requests = approvalSnapshot.requests.filter((request) =>
     Boolean(request.origin?.interactionId) === Boolean(interactionIds)
     && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }));

@@ -5,7 +5,7 @@ import { QuoteSelectionAction } from "../../../packages/console-components/src/c
 import { DeliveredContextMessage } from "../../../packages/console-components/src/conversation/delivered-context-message";
 import type { ConsoleContextMessage } from "../../../packages/console-core/src/context-record";
 import { JumpToLatest } from "../../../packages/console-components/src/conversation/jump-to-latest";
-import { approvalInteractionIdsByTurn, ConversationApprovals, pendingApprovalTurns, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
+import { ConversationApprovals, pendingApprovalTurns, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
 import { useQuestionReceiptPlacement, useQuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
 import type { ConsoleQuoteSelection } from "../../../packages/console-components/src/conversation/context-selection";
 import type { MarkdownUrlPolicy } from "../../../packages/console-components/src/conversation/conversation-markdown";
@@ -1638,6 +1638,7 @@ const TranscriptView = React.memo(function TranscriptView({
   onBrowseEarlier,
   windowStart,
   windowedTurns,
+  approvalInteractions,
   previousDays,
   onRevealEarlier,
   bodyRef,
@@ -1666,6 +1667,7 @@ const TranscriptView = React.memo(function TranscriptView({
   onBrowseEarlier?: () => void;
   windowStart: number;
   windowedTurns: ChatTurn[];
+  approvalInteractions: ReadonlyMap<number, string[]>;
   previousDays: (string | null)[];
   onRevealEarlier: () => void;
   bodyRef: React.RefObject<HTMLDivElement | null>;
@@ -1680,24 +1682,6 @@ const TranscriptView = React.memo(function TranscriptView({
   onTranscriptKeyDown: React.KeyboardEventHandler<HTMLDivElement>;
 }) {
   countRender("TranscriptView");
-  // Per-turn inputs kept referentially stable so unchanged turns skip render.
-  const approvalIdsRef = React.useRef(new Map<string, string[]>());
-  const hasRequests = Boolean(approvalSnapshot?.requests.length);
-  const approvalInteractions = React.useMemo(() => {
-    if (!hasRequests) return [];
-    const next = approvalInteractionIdsByTurn(windowedTurns.map((turn) =>
-      turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])));
-    const interned = new Map<string, string[]>();
-    const result = next.map((ids, offset) => {
-      const turnId = windowedTurns[offset].id;
-      const prior = approvalIdsRef.current.get(turnId);
-      const stable = prior && prior.length === ids.length && prior.every((id, index) => id === ids[index]) ? prior : ids;
-      interned.set(turnId, stable);
-      return stable;
-    });
-    approvalIdsRef.current = interned;
-    return result;
-  }, [hasRequests, windowedTurns]);
   // A question set this console answered or dismissed is kept as a receipt
   // after the turn that was the newest when it was closed, so later turns
   // come below it. Placed over every turn, also the ones not mounted.
@@ -1725,10 +1709,10 @@ const TranscriptView = React.memo(function TranscriptView({
         suppressWorkedId={phase ? lastAgentMessageId : null}
         workGraphActions={workGraphActions}
         markdownUrlPolicy={markdownUrlPolicy}
-        approvalSnapshot={approvalSnapshot}
+        approvalSnapshot={approvalInteractions.has(offset) ? approvalSnapshot : undefined}
         onApprovalDecision={onApprovalDecision}
         conversationId={conversationId}
-        approvalInteractionIds={approvalInteractions[offset] ?? NO_INTERACTIONS}
+        approvalInteractionIds={approvalInteractions.get(offset) ?? NO_INTERACTIONS}
         questionReceiptIds={questionReceipts.byTurn[windowStart + offset]}
         setSize={setSize}
         parkedHeight={parkedHeight}
@@ -2286,14 +2270,29 @@ export function ChatPane({
   );
   // A pending approval blocks the agent until someone decides it, so its
   // turn stays mounted however far away the reader is.
-  const actionableTurnIds = React.useMemo(() => {
-    if (!approvalSnapshot?.requests.length) return NO_TURN_IDS;
-    const indexes = pendingApprovalTurns(
-      revealedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])),
-      { approvalSnapshot, approvalIdentity: identity, conversationId },
+  // Use one placement for both window pins and the rendered cards. Keep
+  // IDs stable so a streamed token doesn't invalidate earlier turns.
+  const approvalIdsRef = React.useRef(new Map<string, string[]>());
+  const approvalRequests = approvalSnapshot?.requests;
+  const { approvalInteractions, actionableTurnIds } = React.useMemo(() => {
+    const byTurn = pendingApprovalTurns(
+      revealedTurns, turn => turn.messages.map(message => message.interactionId),
+      approvalRequests, identity, conversationId,
     );
-    return indexes.length > 0 ? new Set(indexes.map((index) => revealedTurns[index].id)) : NO_TURN_IDS;
-  }, [approvalSnapshot, revealedTurns, identity, conversationId]);
+    const interned = new Map<string, string[]>();
+    for (const [index, ids] of byTurn) {
+      const turnId = revealedTurns[index].id;
+      const prior = approvalIdsRef.current.get(turnId);
+      const stable = prior && prior.length === ids.length && prior.every((id, i) => id === ids[i]) ? prior : ids;
+      byTurn.set(index, stable);
+      interned.set(turnId, stable);
+    }
+    approvalIdsRef.current = interned;
+    return {
+      approvalInteractions: byTurn,
+      actionableTurnIds: interned.size ? new Set(interned.keys()) : NO_TURN_IDS,
+    };
+  }, [approvalRequests, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
   const revealScrollAnchorRef = React.useRef<(rowId: string) => boolean>(() => false);
   const scroll = useConversationScrollController({
@@ -2815,6 +2814,7 @@ export function ChatPane({
         onBrowseEarlier={earlierHistory?.atLimit ? browseEarlier : undefined}
         windowStart={windowStart}
         windowedTurns={revealedTurns}
+        approvalInteractions={approvalInteractions}
         previousDays={previousDays}
         onRevealEarlier={revealEarlier}
         bodyRef={bodyRef}

@@ -1,12 +1,12 @@
 {
   "format": "forge-public-meta-model-catalog-v1",
-  "version": "0.9.22",
+  "version": "0.9.23",
   "source": {
-    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.22",
-    "archive": "meta-rpc-gateway-0.9.22-x86_64-unknown-linux-gnu.tar.gz",
-    "archive_sha256": "3203aa66f5c038b08568efd85384736d72e73b99bd5bb931e2035556bebd8a64",
-    "sdk": "meerkat-meta==0.9.22",
-    "sdk_wheel_sha256": "93b18a2db5a5aad5acde685be94fd0f7e4ffab5c64403c4cf52619804b6d427a",
+    "release": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.23",
+    "archive": "meta-rpc-gateway-0.9.23-x86_64-unknown-linux-gnu.tar.gz",
+    "archive_sha256": "a1fccbd7edeaa009f888a90ca82f3d8ec589d071fb7816c219543f8e87939ffe",
+    "sdk": "meerkat-meta==0.9.23",
+    "sdk_wheel_sha256": "9dfcb7ec78de2fc827af8a85a2e29b7f89a8e77e7535eeda36d11ebd69b8eddd",
     "method": "runtime.mob_handle().models_catalog()"
   },
   "models": [
@@ -215,6 +215,16 @@
       "display_name": "GPT-6.2 Sol",
       "provider": "openai",
       "tier": "supported",
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "vision": true,
+      "image_tool_results": true
+    },
+    {
+      "id": "gpt-6.3-astra",
+      "display_name": "GPT-6.3 Astra",
+      "provider": "openai",
+      "tier": "recommended",
       "context_window": 1050000,
       "max_output_tokens": 128000,
       "vision": true,
@@ -766,7 +776,7 @@
     },
     {
       "provider": "openai",
-      "default_model_id": "gpt-6-astra",
+      "default_model_id": "gpt-6.3-astra",
       "models": [
         {
           "id": "gpt-6-astra",
@@ -823,6 +833,16 @@
           "display_name": "GPT-6.2 Sol",
           "provider": "openai",
           "tier": "supported",
+          "context_window": 1050000,
+          "max_output_tokens": 128000,
+          "vision": false,
+          "image_tool_results": false
+        },
+        {
+          "id": "gpt-6.3-astra",
+          "display_name": "GPT-6.3 Astra",
+          "provider": "openai",
+          "tier": "recommended",
           "context_window": 1050000,
           "max_output_tokens": 128000,
           "vision": false,

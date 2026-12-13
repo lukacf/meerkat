@@ -367,9 +367,9 @@ export function workGraphSummary(items: WorkGraphWireItem[]): string {
   }
   return [
     plural(items.length, "item"),
-    inProgress ? `${inProgress} in progress` : null,
-    blocked ? `${blocked} blocked` : null,
-    failed ? `${failed} failed` : null,
+    inProgress ? `${inProgress.toLocaleString()} in progress` : null,
+    blocked ? `${blocked.toLocaleString()} blocked` : null,
+    failed ? `${failed.toLocaleString()} failed` : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -714,13 +714,13 @@ function GoalCard({
               />
             ) : null}
             {model.finishedHeld
-              ? `${progress.completed} of ${progress.total} done`
-              : `${workGraphProgressOpen(progress)} open`}
+              ? `${progress.completed.toLocaleString()} of ${progress.total.toLocaleString()} done`
+              : `${workGraphProgressOpen(progress).toLocaleString()} open`}
           </span>
         ) : null}
         {group.part ? (
           <span className="workgraph-goal__part">
-            Items {group.part.start + 1}–{group.part.start + group.children.length} of {group.part.total}
+            Items {(group.part.start + 1).toLocaleString()}–{(group.part.start + group.children.length).toLocaleString()} of {group.part.total.toLocaleString()}
           </span>
         ) : null}
         <span className="workgraph-goal__chips">
@@ -1730,10 +1730,10 @@ export function WorkGraphPanel({
         { key: "items", text: partialTotal
           ? `${ledgerTotal.toLocaleString()} of ${plural(partialTotal, "item")}`
           : finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
-        counts.inProgress ? { key: "in-progress", text: `${counts.inProgress} in progress`, tone: "live" } : null,
-        counts.blocked ? { key: "blocked", text: `${counts.blocked} blocked`, tone: "warn" } : null,
-        finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed} failed`, tone: "crit" } : null,
-        counts.ready ? { key: "ready", text: `${counts.ready} ready`, tone: "ok" } : null,
+        counts.inProgress ? { key: "in-progress", text: `${counts.inProgress.toLocaleString()} in progress`, tone: "live" } : null,
+        counts.blocked ? { key: "blocked", text: `${counts.blocked.toLocaleString()} blocked`, tone: "warn" } : null,
+        finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed.toLocaleString()} failed`, tone: "crit" } : null,
+        counts.ready ? { key: "ready", text: `${counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
         // A single independent item does not explain how far the work is from done.
         width !== null && width < 480 && chainLength >= 2
           ? { key: "to-finish", text: plural(chainLength, "linked step") }

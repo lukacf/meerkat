@@ -109,7 +109,7 @@ export function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, 
 
 function GroupCard({ group, onOpen }: { group: WorkGroup; onOpen: () => void }) {
   const breakdown = groupBreakdown(group);
-  const summary = breakdown.map(({ count, label }) => count + " " + label.toLowerCase()).join(" · ");
+  const summary = breakdown.map(({ count, label }) => count.toLocaleString() + " " + label.toLowerCase()).join(" · ");
   const byStatus = group.type === "status";
   return (
     <button type="button" className="work-map__card work-map__group" onClick={onOpen}
@@ -120,7 +120,7 @@ function GroupCard({ group, onOpen }: { group: WorkGroup; onOpen: () => void }) 
           ? <span className="work-map__mark" data-state={breakdown[0]?.state} />
           : <AgentAvatar name={group.name} />}
         <span className="work-map__title"><NumberedName>{group.name}</NumberedName></span>
-        <strong>{group.items.length}</strong><KitGlyph name="chevron" />
+        <strong>{group.items.length.toLocaleString()}</strong><KitGlyph name="chevron" />
       </span>
       {!byStatus ? (
         <>
@@ -267,8 +267,8 @@ export function WorkGraphOverview({
               {header}
               {entries.slice(0, 5).map(card)}
               {entries.length > 5 ? (
-                <Button size="sm" variant="ghost" aria-label={`Show all ${row.items.length} · ${row.name}`} onClick={() => enter(row)}>
-                  Show all {row.items.length} <KitGlyph name="arrow-right" />
+                <Button size="sm" variant="ghost" aria-label={`Show all ${row.items.length.toLocaleString()} · ${row.name}`} onClick={() => enter(row)}>
+                  Show all {row.items.length.toLocaleString()} <KitGlyph name="arrow-right" />
                 </Button>
               ) : null}
             </div>

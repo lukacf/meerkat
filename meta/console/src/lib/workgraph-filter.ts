@@ -315,7 +315,7 @@ export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphF
   // With a goal's finished items opened the items shown are not all open.
   const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
   const count = workGraphFilterNarrows(filter)
-    ? `Showing ${view.matched.size} of ${plural(view.inScope, noun)}`
+    ? `Showing ${view.matched.size.toLocaleString()} of ${plural(view.inScope, noun)}`
     : plural(view.inScope, noun);
   const shown = filter.showFinished ? partial ? `${count} loaded` : `${count}, finished ones included` : count;
   // Finished rows that are not held and that the runtime did not count.
@@ -323,13 +323,13 @@ export function workGraphScopeText(view: WorkGraphFilterView, filter: WorkGraphF
   if (view.hidden.total === 0) return shown;
   // Counted by the runtime, not held: how many in all, and how many failed.
   if (!view.hidden.byStatus) {
-    const failed = view.hidden.failed ? ` (${view.hidden.failed} failed)` : "";
+    const failed = view.hidden.failed ? ` (${view.hidden.failed.toLocaleString()} failed)` : "";
     return joinMeta(shown, `${plural(view.hidden.total, "finished item")} hidden${failed}`);
   }
   const parts = [
-    view.hidden.completed ? `${view.hidden.completed} completed` : "",
-    view.hidden.cancelled ? `${view.hidden.cancelled} cancelled` : "",
-    view.hidden.failed ? `${view.hidden.failed} failed` : "",
+    view.hidden.completed ? `${view.hidden.completed.toLocaleString()} completed` : "",
+    view.hidden.cancelled ? `${view.hidden.cancelled.toLocaleString()} cancelled` : "",
+    view.hidden.failed ? `${view.hidden.failed.toLocaleString()} failed` : "",
   ].filter(Boolean).join(", ");
   return joinMeta(shown, `${plural(view.hidden.total, "finished item")} hidden (${parts})`);
 }

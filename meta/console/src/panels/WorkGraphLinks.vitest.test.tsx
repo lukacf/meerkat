@@ -123,7 +123,7 @@ describe("tracing linked work", () => {
   it("jumps between adjacent blocked steps, wraps and returns to the previous selection", () => {
     const { view, center } = graph("chain", false, { 8: "blocked", 9: "blocked", 37: "failed", 998: "blocked" });
     const slider = view.getByRole("slider");
-    const blocked = view.getByRole("button", { name: /Next blocked step, 3 blocked, step 8 of 1000/ });
+    const blocked = view.getByRole("button", { name: /Next blocked step, 3 blocked, step 8 of 1,000/ });
     fireEvent.click(blocked);
     expect(center()).toBe("Work 8");
     fireEvent.click(blocked);
@@ -134,12 +134,12 @@ describe("tracing linked work", () => {
     expect(center()).toBe("Work 8");
     const failed = view.getByRole("button", { name: /Next failed step, 1 failed, step 37/ });
     fireEvent.click(failed);
-    expect(slider.getAttribute("aria-valuetext")).toBe("Step 37 of 1000 · Work 37 · Failed");
+    expect(slider.getAttribute("aria-valuetext")).toBe("Step 37 of 1,000 · Work 37 · Failed");
     expect(failed.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(view.getByTestId("workgraph-trace-back"));
     expect(center()).toBe("Work 8");
     fireEvent.change(slider, { target: { value: "999" } });
-    expect(blocked.getAttribute("aria-label")).toContain("step 8 of 1000");
+    expect(blocked.getAttribute("aria-label")).toContain("step 8 of 1,000");
   });
 
   it("draws one bounded set of marks for even a fully blocked chain", () => {

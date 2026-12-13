@@ -266,6 +266,16 @@ describe("the work ledger's scope line", () => {
     expect(text({ showFinished: true, labels: ["release"] })).toBe("Showing 3 of 12 items, finished ones included");
   });
 
+  it("formats both sides of a large filtered total alike", () => {
+    const value = filter({ statuses: ["in_progress"] });
+    const data = buildWorkGraphModel({
+      items: Array.from({ length: 1_003 }, (_, i) =>
+        item(String(i), i, { status: i < 1_002 ? "in_progress" : "blocked" })),
+      edges: [], now: NOW,
+    });
+    expect(workGraphScopeText(applyWorkGraphFilter(data, value), value)).toBe("Showing 1,002 of 1,003 open items");
+  });
+
   it("leaves out what does not apply", () => {
     const open = buildWorkGraphModel({ items: [item("only", 0)], edges: [], now: NOW });
     expect(workGraphScopeText(applyWorkGraphFilter(open, WORKGRAPH_DEFAULT_FILTER), WORKGRAPH_DEFAULT_FILTER)).toBe("1 open item");

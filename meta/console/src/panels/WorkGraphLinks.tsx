@@ -75,7 +75,7 @@ function LinkPages({ range, label, onChange }: {
       <span className="work-links__jump">
         <span className="work-links__page-label">Page</span>
         <JumpNumber value={range.index + 1} max={range.total} label={`Page of ${label}`} onChange={value => onChange(value - 1)} />
-        of {range.total}
+        of {range.total.toLocaleString()}
       </span>
     </PageControls>
   );
@@ -449,10 +449,10 @@ function PathPosition({ model, route, id, choose, jump }: {
           const next = steps.find(value => value > step) ?? steps[0]!;
           const selected = next === step;
           const destination = route[next]!;
-          const count = `${steps.length.toLocaleString("en-US")} ${status}`;
+          const count = `${steps.length.toLocaleString()} ${status}`;
           return (
             <button type="button" className="work-links__alert" data-state={status} key={status}
-              aria-label={`Next ${status} step, ${count}, step ${next + 1} of ${route.length}`}
+              aria-label={`Next ${status} step, ${count}, step ${(next + 1).toLocaleString()} of ${route.length.toLocaleString()}`}
               title={`Step ${next + 1} · ${model.items.get(destination)?.title}`}
               aria-disabled={selected || undefined}
               onClick={() => { if (!selected) jump(destination); }}>
@@ -476,12 +476,12 @@ function PathPosition({ model, route, id, choose, jump }: {
         </span>
         <input type="range" min={1} max={route.length} value={step + 1}
           aria-label="Critical path step"
-          aria-valuetext={`Step ${step + 1} of ${route.length} · ${item.title} · ${workStateLabel(workState(item))}`}
+          aria-valuetext={`Step ${(step + 1).toLocaleString()} of ${route.length.toLocaleString()} · ${item.title} · ${workStateLabel(workState(item))}`}
           onChange={event => choose(route[event.target.valueAsNumber - 1]!)} />
       </span>
       <span className="work-links__jump">
         Step <JumpNumber value={step + 1} max={route.length} label="Jump to step" onChange={value => choose(route[value - 1]!)} />
-        of {route.length}
+        of {route.length.toLocaleString()}
       </span>
     </div>
   );

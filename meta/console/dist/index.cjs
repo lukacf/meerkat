@@ -100401,18 +100401,18 @@ function filterWork(model, filter, options, rows2) {
 }
 function workGraphScopeText(view, filter, partial2 = false) {
   const noun = filter.showFinished || filter.openedGoals.length > 0 ? "item" : "open item";
-  const count3 = workGraphFilterNarrows(filter) ? "Showing ".concat(view.matched.size, " of ").concat(plural(view.inScope, noun)) : plural(view.inScope, noun);
+  const count3 = workGraphFilterNarrows(filter) ? "Showing ".concat(view.matched.size.toLocaleString(), " of ").concat(plural(view.inScope, noun)) : plural(view.inScope, noun);
   const shown = filter.showFinished ? partial2 ? "".concat(count3, " loaded") : "".concat(count3, ", finished ones included") : count3;
   if (view.hidden.unknown && view.hidden.total === 0) return filter.showFinished ? shown : joinMeta(shown, "finished items hidden");
   if (view.hidden.total === 0) return shown;
   if (!view.hidden.byStatus) {
-    const failed = view.hidden.failed ? " (".concat(view.hidden.failed, " failed)") : "";
+    const failed = view.hidden.failed ? " (".concat(view.hidden.failed.toLocaleString(), " failed)") : "";
     return joinMeta(shown, "".concat(plural(view.hidden.total, "finished item"), " hidden").concat(failed));
   }
   const parts = [
-    view.hidden.completed ? "".concat(view.hidden.completed, " completed") : "",
-    view.hidden.cancelled ? "".concat(view.hidden.cancelled, " cancelled") : "",
-    view.hidden.failed ? "".concat(view.hidden.failed, " failed") : ""
+    view.hidden.completed ? "".concat(view.hidden.completed.toLocaleString(), " completed") : "",
+    view.hidden.cancelled ? "".concat(view.hidden.cancelled.toLocaleString(), " cancelled") : "",
+    view.hidden.failed ? "".concat(view.hidden.failed.toLocaleString(), " failed") : ""
   ].filter(Boolean).join(", ");
   return joinMeta(shown, "".concat(plural(view.hidden.total, "finished item"), " hidden (").concat(parts, ")"));
 }
@@ -100877,7 +100877,7 @@ function LinkPages({ range, label: label2, onChange }) {
     /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "work-links__page-label", children: "Page" }),
     /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(JumpNumber, { value: range.index + 1, max: range.total, label: "Page of ".concat(label2), onChange: (value) => onChange(value - 1) }),
     "of ",
-    range.total
+    range.total.toLocaleString()
   ] }) });
 }
 function Arrow2({ directed }) {
@@ -101237,14 +101237,14 @@ function PathPosition({ model, route, id, choose, jump }) {
         const next = steps.find((value) => value > step) ?? steps[0];
         const selected = next === step;
         const destination = route[next];
-        const count3 = "".concat(steps.length.toLocaleString("en-US"), " ").concat(status);
+        const count3 = "".concat(steps.length.toLocaleString(), " ").concat(status);
         return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
           "button",
           {
             type: "button",
             className: "work-links__alert",
             "data-state": status,
-            "aria-label": "Next ".concat(status, " step, ").concat(count3, ", step ").concat(next + 1, " of ").concat(route.length),
+            "aria-label": "Next ".concat(status, " step, ").concat(count3, ", step ").concat((next + 1).toLocaleString(), " of ").concat(route.length.toLocaleString()),
             title: "Step ".concat(next + 1, " \xB7 ").concat(model.items.get(destination)?.title),
             "aria-disabled": selected || void 0,
             onClick: () => {
@@ -101284,7 +101284,7 @@ function PathPosition({ model, route, id, choose, jump }) {
           max: route.length,
           value: step + 1,
           "aria-label": "Critical path step",
-          "aria-valuetext": "Step ".concat(step + 1, " of ").concat(route.length, " \xB7 ").concat(item.title, " \xB7 ").concat(workStateLabel(workState(item))),
+          "aria-valuetext": "Step ".concat((step + 1).toLocaleString(), " of ").concat(route.length.toLocaleString(), " \xB7 ").concat(item.title, " \xB7 ").concat(workStateLabel(workState(item))),
           onChange: (event) => choose(route[event.target.valueAsNumber - 1])
         }
       )
@@ -101293,7 +101293,7 @@ function PathPosition({ model, route, id, choose, jump }) {
       "Step ",
       /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(JumpNumber, { value: step + 1, max: route.length, label: "Jump to step", onChange: (value) => choose(route[value - 1]) }),
       "of ",
-      route.length
+      route.length.toLocaleString()
     ] })
   ] });
 }
@@ -101569,7 +101569,7 @@ function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, reveal,
 }
 function GroupCard({ group, onOpen }) {
   const breakdown = groupBreakdown(group);
-  const summary = breakdown.map(({ count: count3, label: label2 }) => count3 + " " + label2.toLowerCase()).join(" \xB7 ");
+  const summary = breakdown.map(({ count: count3, label: label2 }) => count3.toLocaleString() + " " + label2.toLowerCase()).join(" \xB7 ");
   const byStatus = group.type === "status";
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
     "button",
@@ -101584,7 +101584,7 @@ function GroupCard({ group, onOpen }) {
         /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-map__name", children: [
           group.type === "goal" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "flag" }) : byStatus ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-map__mark", "data-state": breakdown[0]?.state }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(AgentAvatar, { name: group.name }),
           /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(NumberedName, { children: group.name }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { children: group.items.length }),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { children: group.items.length.toLocaleString() }),
           /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "chevron" })
         ] }),
         !byStatus ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
@@ -101716,9 +101716,9 @@ function WorkGraphOverview({
       return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__lane", children: [
         header,
         entries.slice(0, 5).map(card),
-        entries.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length, " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
+        entries.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length.toLocaleString(), " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
           "Show all ",
-          row.items.length,
+          row.items.length.toLocaleString(),
           " ",
           /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "arrow-right" })
         ] }) : null
@@ -103278,15 +103278,15 @@ function GoalCard({
                 size: 16
               }
             ) : null,
-            model.finishedHeld ? "".concat(progress.completed, " of ").concat(progress.total, " done") : "".concat(workGraphProgressOpen(progress), " open")
+            model.finishedHeld ? "".concat(progress.completed.toLocaleString(), " of ").concat(progress.total.toLocaleString(), " done") : "".concat(workGraphProgressOpen(progress).toLocaleString(), " open")
           ] }) : null,
           group.part ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-goal__part", children: [
             "Items ",
-            group.part.start + 1,
+            (group.part.start + 1).toLocaleString(),
             "\u2013",
-            group.part.start + group.children.length,
+            (group.part.start + group.children.length).toLocaleString(),
             " of ",
-            group.part.total
+            group.part.total.toLocaleString()
           ] }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-goal__chips", children: [
             /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(PriorityChip, { priority: item.priority }),
@@ -104119,10 +104119,10 @@ function WorkGraphPanel({
   }
   const summary = data.denied ? [] : loading ? [{ key: "loading", text: "Loading work items", announce: false }] : [
     { key: "items", text: partialTotal ? "".concat(ledgerTotal.toLocaleString(), " of ").concat(plural(partialTotal, "item")) : finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
-    counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress, " in progress"), tone: "live" } : null,
-    counts.blocked ? { key: "blocked", text: "".concat(counts.blocked, " blocked"), tone: "warn" } : null,
-    finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed, " failed"), tone: "crit" } : null,
-    counts.ready ? { key: "ready", text: "".concat(counts.ready, " ready"), tone: "ok" } : null,
+    counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress.toLocaleString(), " in progress"), tone: "live" } : null,
+    counts.blocked ? { key: "blocked", text: "".concat(counts.blocked.toLocaleString(), " blocked"), tone: "warn" } : null,
+    finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed.toLocaleString(), " failed"), tone: "crit" } : null,
+    counts.ready ? { key: "ready", text: "".concat(counts.ready.toLocaleString(), " ready"), tone: "ok" } : null,
     // A single independent item does not explain how far the work is from done.
     width !== null && width < 480 && chainLength >= 2 ? { key: "to-finish", text: plural(chainLength, "linked step") } : null
   ];
@@ -116710,7 +116710,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "6a8261ac7615".trim() : "";
+  const named = true ? "0dd6206b1c3f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

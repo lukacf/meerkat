@@ -125,7 +125,7 @@ import {
 } from "./lib/adapters";
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
 import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
-import { createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
+import { createCompletionCheck, createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
 import {
   DEFAULT_CONSOLE_FETCH_TIMEOUT_MS,
@@ -6247,6 +6247,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const completions = createCompletionCheck(
+      () => experienceLoadInFlightRef.current ?? agentsRef.current,
+      loadExperience,
+    );
     const hasVisibleChat = (identity: string) => visibleTargetsRef.current.some(
       target => target.kind === "agent-chat" &&
         canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity,
@@ -6311,8 +6315,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // Terminal events → reconcile server backfill (idempotent — keys
       // already seen via SSE are skipped). If hasServerLog is false,
       // scheduleHistoryRefresh short-circuits.
-      if (refreshHistory && identity && identity !== "_system") {
-        scheduleHistoryRefreshRef.current(identity);
+      if (identity && identity !== "_system") {
+        if (refreshHistory) {
+          scheduleHistoryRefreshRef.current(identity);
+          if (frame.event !== "message_delivery_failed") completions.ended(identity);
+        } else if (frame.event === "interaction_started" || frame.event === "run_started" || frame.event === "turn_started") {
+          completions.started(identity);
+        }
       }
       const signal = experienceSignal(frame.event);
       if (signal) {
@@ -6378,6 +6387,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 
     return () => {
       stopped = true;
+      completions.stop();
       subscriptionLifetime.abort();
       unsubscribe?.();
     };

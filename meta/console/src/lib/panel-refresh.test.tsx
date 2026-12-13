@@ -11,7 +11,7 @@ import React from "react";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createExperienceRefresh, createPanelRefreshFlight, experienceSignal } from "./experience-refresh";
+import { createCompletionCheck, createExperienceRefresh, createPanelRefreshFlight, experienceSignal } from "./experience-refresh";
 import { ConsoleApp } from "../ConsoleApp";
 import { buildControlTarget } from "./adapters";
 import { CONSOLE_RPC_METHODS } from "./contract";
@@ -174,6 +174,56 @@ describe("live snapshot requests", () => {
     expect(read).toHaveBeenCalledTimes(4);
   });
 
+  it("shares one follow-up across 520 completions and skips settled or restarted agents", async () => {
+    vi.useFakeTimers();
+    const template = experience().agent_sidebar.live_snapshot.agents[0];
+    const roster = Array.from({ length: 520 }, (_, i) => ({
+      ...template, identity: `agent-${i}`, member_id: `member-${i}`, agent_id: `agent-${i}`,
+      response_phase: i === 519 ? "waiting" as const : null,
+    }));
+    const current = vi.fn(() => roster);
+    const reload = vi.fn(async () => {});
+    const check = createCompletionCheck(current, reload);
+    for (const agent of roster) check.ended(agent.identity);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(current).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+    for (const agent of roster) check.ended(agent.identity);
+    check.started("agent-519");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledTimes(1);
+    check.stop();
+  });
+
+  it("gives late completions time to settle and cancels pending work on disconnect", async () => {
+    vi.useFakeTimers();
+    const roster = experience().agent_sidebar.live_snapshot.agents.map(agent => ({
+      ...agent, response_phase: "waiting" as const,
+    }));
+    let release!: () => void;
+    const slow = new Promise<typeof roster>(resolve => { release = () => resolve(roster); });
+    const current = vi.fn(async () => roster).mockReturnValueOnce(slow);
+    const reload = vi.fn(async () => {});
+    const check = createCompletionCheck(current, reload);
+    check.ended(roster[0].identity);
+    await vi.advanceTimersByTimeAsync(2400);
+    check.ended(roster[1].identity);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(current).toHaveBeenCalledTimes(1);
+    check.started(roster[0].identity);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(reload).toHaveBeenCalledTimes(1);
+    check.ended(roster[0].identity);
+    check.stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
   it("paces snapshots across tool bursts without losing the trailing read", () => {
     vi.useFakeTimers();
     const read = vi.fn();
@@ -229,6 +279,46 @@ describe("event-driven panel refresh", () => {
     vi.useRealTimers();
     window.localStorage.clear();
   });
+
+  it("rechecks a run that the roster still reports open after completion, without polling every panel", async () => {
+    seedDock(false);
+    const harness = transport();
+    let open = true;
+    const read = vi.fn(async () => {
+      const snapshot = experience();
+      const agents = snapshot.agent_sidebar.live_snapshot.agents.map((agent) => ({
+        ...agent, addressability: "addressable", response_phase: null,
+        progress: { run_state: open ? "run_open" : "idle", in_flight_work: 0 },
+      }));
+      return { ...snapshot, agent_sidebar: { live_snapshot: { agents } } } as never;
+    });
+    harness.loadExperience = read;
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    await wait(300);
+    const row = () => view.getByTestId(`sidebar-agent:${CHAT}`);
+    expect(row().getAttribute("data-live")).toBe("true");
+    read.mockClear();
+    await act(async () => {
+      for (const identity of [CHAT, "identity:agent-001"]) {
+        harness.live!({
+          id: `end:${identity}`, event: "interaction_complete", identity,
+          timestampMs: Date.now(), interactionId: identity, data: {},
+        });
+      }
+    });
+    await wait(400);
+    expect(read).toHaveBeenCalledTimes(1);
+    // The response phase cleared before the owner closed the run.
+    expect(row().getAttribute("data-live")).toBe("true");
+    open = false;
+    await wait(3500);
+    expect(row().hasAttribute("data-live")).toBe(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    await wait(6000);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(harness.topologyQueries).toBe(0);
+    view.unmount();
+  }, 30_000);
 
   it("never queries topology for a panel in a hidden tab", async () => {
     seedDock(false);

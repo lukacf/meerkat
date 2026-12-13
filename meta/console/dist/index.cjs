@@ -70156,6 +70156,44 @@ function createExperienceRefresh(refresh) {
     }
   };
 }
+function createCompletionCheck(current, reload) {
+  const finished = /* @__PURE__ */ new Map();
+  const settleMs = 500;
+  let timer3;
+  function schedule() {
+    if (timer3 !== void 0 || !finished.size) return;
+    timer3 = window.setTimeout(async () => {
+      const cutoff = performance.now() - settleMs;
+      try {
+        if (!finished.size) return;
+        const agents = await current();
+        const stillWorking = agents.some((agent) => {
+          const at = finished.get(agent.identity || agent.member_id);
+          return at !== void 0 && at <= cutoff && isAgentWorking(agent);
+        });
+        if (stillWorking) await reload();
+      } catch {
+      } finally {
+        for (const [id, at] of finished) if (at <= cutoff) finished.delete(id);
+        timer3 = void 0;
+        schedule();
+      }
+    }, ACTIVITY_INTERVAL_MS + settleMs);
+  }
+  return {
+    ended(identity) {
+      finished.set(identity, performance.now());
+      schedule();
+    },
+    started(identity) {
+      finished.delete(identity);
+    },
+    stop() {
+      if (timer3 !== void 0) window.clearTimeout(timer3);
+      finished.clear();
+    }
+  };
+}
 function createPanelRefreshFlight() {
   const flight = createSingleFlight();
   let pending;
@@ -117217,7 +117255,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "dad8beafcb6f".trim() : "";
+  const named = true ? "836604588f1a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -123329,6 +123367,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const completions = createCompletionCheck(
+      () => experienceLoadInFlightRef.current ?? agentsRef.current,
+      loadExperience
+    );
     const hasVisibleChat = (identity) => visibleTargetsRef.current.some(
       (target) => target.kind === "agent-chat" && canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity
     );
@@ -123361,8 +123403,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         updatePhaseForIdentity(identity, frame2);
       }
       forceRender(cause);
-      if (refreshHistory && identity && identity !== "_system") {
-        scheduleHistoryRefreshRef.current(identity);
+      if (identity && identity !== "_system") {
+        if (refreshHistory) {
+          scheduleHistoryRefreshRef.current(identity);
+          if (frame2.event !== "message_delivery_failed") completions.ended(identity);
+        } else if (frame2.event === "interaction_started" || frame2.event === "run_started" || frame2.event === "turn_started") {
+          completions.started(identity);
+        }
       }
       const signal = experienceSignal(frame2.event);
       if (signal) {
@@ -123414,6 +123461,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return () => {
       stopped = true;
+      completions.stop();
       subscriptionLifetime.abort();
       unsubscribe?.();
     };

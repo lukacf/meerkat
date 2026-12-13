@@ -838,14 +838,16 @@ function activityOffer(activity: WorkGraphActivityState, onRead: (() => void) | 
   if (activity.state === "reading") {
     return <span className="workgraph-strip__none" data-testid="workgraph-activity-reading">Reading activity…</span>;
   }
+  const label = activity.state === "failed" ? "Try again" : "Show activity";
   return (
     <>
       <span className={cx("workgraph-strip__none", activity.state === "unread" && onRead && "is-prompt")}>
         {activity.state === "failed" ? "Activity could not be read." : "Not read yet."}
       </span>
       {onRead ? (
-        <Button size="sm" variant="ghost" className="workgraph-strip__read" data-testid="workgraph-activity-read" onClick={onRead}>
-          {activity.state === "failed" ? "Try again" : "Show activity"}
+        <Button size="sm" variant="ghost" className="workgraph-strip__read" data-testid="workgraph-activity-read"
+          aria-label={label} title={label} onClick={onRead}>
+          {activity.state === "failed" ? label : <><KitGlyph name="clock" /> <span>{label}</span></>}
         </Button>
       ) : null}
     </>
@@ -939,6 +941,7 @@ function ActivityStrip({
               size="sm"
               variant="ghost"
               data-testid="workgraph-activity-reread"
+              aria-label={activity.state === "reading" ? "Reading activity" : "Read activity again"}
               title={activity.state === "reading" ? "Reading activity" : "Read activity again"}
               disabled={activity.state === "reading"}
               onClick={onRead}

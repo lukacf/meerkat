@@ -2081,12 +2081,28 @@ async function runLargeWorkGraphProof() {
   await withWorkbench({ width: 1620, height: 940 }, {
     sidebarAgents: agents,
     holdTimelineStream: true,
-    workGraphSnapshot: { items, edges, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 0 },
+    workGraphSnapshot: { items, edges, attention: [], captured_at: new Date(now).toISOString(), event_high_water_mark: 1 },
+    workGraphEvents: [{ kind: "item_updated", seq: 1, item_id: items[0].id, at: new Date(now).toISOString() }],
   }, async page => {
     const id = name => page.getByTestId(name);
     await id("nav:workgraph").click();
     await id("workgraph-overview").waitFor();
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
+    // Keep the activity action beside the view switch, including on a
+    // short screen where the overview scrolls with the whole panel.
+    const action = id("workgraph-activity-read");
+    const showCards = id("workgraph-show-cards");
+    const sameRow = async () => {
+      const [a, b] = await Promise.all([action.boundingBox(), showCards.boundingBox()]);
+      return a && b && Math.abs(a.y + a.height / 2 - b.y - b.height / 2) < 2;
+    };
+    assert.ok(await sameRow());
+    await page.setViewportSize({ width: 915, height: 412 });
+    await page.waitForFunction(() => document.querySelector(".workgraph")?.clientHeight < 340);
+    assert.ok(await sameRow());
+    assert.ok(await showCards.evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await page.waitForFunction(() => document.querySelector(".workgraph__measure")?.clientWidth > 900);
     // Long goals can differ only at the end. Use the extra lines, keep
     // the number and align the status bars, even next to a short title.
     const goalsInView = id("workgraph-overview").locator('[data-section="goals"] [data-group]');
@@ -2201,6 +2217,17 @@ async function runLargeWorkGraphProof() {
     });
     assert.notEqual(await translation(), scrolled);
     await id("workgraph-search").fill("");
+    // Opening an item also loads activity. Its actions and the graph
+    // controls must stay clickable when the graph has less than 160px.
+    await page.setViewportSize({ width: 915, height: 412 });
+    await page.waitForFunction(() => {
+      const graph = document.querySelector(".workgraph-graph__view")?.getBoundingClientRect();
+      const controls = document.querySelectorAll(".workgraph-graph__footer button");
+      return graph && graph.height < 160 && controls.length >= 6 && [...controls].every(button => {
+        const rect = button.getBoundingClientRect();
+        return rect.top >= graph.bottom && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      });
+    });
     await page.setViewportSize({ width: 390, height: 810 });
     await id("workgraph-graph-overflow").tap();
     await ranges.waitFor();

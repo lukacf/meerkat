@@ -1045,7 +1045,7 @@ function WorkGraphZoomBar({
           data-testid="workgraph-graph-links-note"
           title="A link between two goals is drawn when you select one of its items. The number on a card counts its links to other goals."
         >
-          {`${plural(crossFrameHidden, "link")} between goals`}
+          {plural(crossFrameHidden, "link")}<span> between goals</span>
         </span>
       ) : null}
       {notDrawn > 0 && onShowOutline ? (
@@ -1634,22 +1634,25 @@ export function WorkGraphGraphView({
             className="workgraph-graph__view"
           />
         </div>
-        <WorkGraphZoomBar
-          graphRef={graphRef}
-          listen={listenToScale}
-          notDrawn={graph.notDrawn}
-          inFocus={!!dependencies}
-          inGroup={!!cardGroup}
-          onOverview={canReturn ? () => switchView(false) : undefined}
-          onFit={() => {
-            if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
-            else fitCards(focusKey ?? selectedId ?? null);
-          }}
-          onShowOutline={onShowOutline}
-          crossFrameHidden={graph.crossFrameHidden}
-        />
+        <div className="workgraph-graph__footer is-canvas">
+          <WorkGraphZoomBar
+            graphRef={graphRef}
+            listen={listenToScale}
+            notDrawn={graph.notDrawn}
+            inFocus={!!dependencies}
+            inGroup={!!cardGroup}
+            onOverview={canReturn ? () => switchView(false) : undefined}
+            onFit={() => {
+              if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
+              else fitCards(focusKey ?? selectedId ?? null);
+            }}
+            onShowOutline={onShowOutline}
+            crossFrameHidden={graph.crossFrameHidden}
+          />
+          {footer}
+        </div>
       </>) : null}
-      {overview ? null : footer}
+      {trace ? footer : null}
     </div>
   );
 
@@ -1694,11 +1697,14 @@ function useMapPosition(main: React.RefObject<HTMLDivElement | null>, active: bo
         target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       }
     }
-    if (!active || typeof ResizeObserver === "undefined") return;
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       const focused = root.ownerDocument.activeElement;
-      if (focused && root.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
-        focused.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      if (!focused || !root.contains(focused)) return;
+      const toolbar = focused.closest(".workgraph-graph__footer");
+      if (toolbar || focused.closest(".work-map")) {
+        // If a narrow toolbar wraps, keep its second row reachable too.
+        (toolbar ?? focused).scrollIntoView?.({ block: "nearest", inline: "nearest" });
       }
     });
     observer.observe(panel);

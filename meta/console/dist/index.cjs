@@ -101310,7 +101310,7 @@ function WorkGraphOverview({
         ]
       }
     ),
-    hidden ? null : /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-map__footer", onKeyDown: leaveGroup, children: [
+    hidden ? null : /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-graph__footer work-map__footer", onKeyDown: leaveGroup, children: [
       /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-graph__bar", children: [
         /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "work-map__note", children: [
           group ? group.name : map4.links.length || map4.goalCount ? "Overview" : "No visible links",
@@ -101963,13 +101963,16 @@ function WorkGraphZoomBar({
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Drag to move, pinch to zoom" })
     ] }),
-    crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+    crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
       "span",
       {
         className: "workgraph-graph__links-note",
         "data-testid": "workgraph-graph-links-note",
         title: "A link between two goals is drawn when you select one of its items. The number on a card counts its links to other goals.",
-        children: "".concat(plural(crossFrameHidden, "link"), " between goals")
+        children: [
+          plural(crossFrameHidden, "link"),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: " between goals" })
+        ]
       }
     ) : null,
     notDrawn > 0 && onShowOutline ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
@@ -102481,25 +102484,28 @@ function WorkGraphGraphView({
           className: "workgraph-graph__view"
         }
       ) }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
-        WorkGraphZoomBar,
-        {
-          graphRef,
-          listen: listenToScale,
-          notDrawn: graph.notDrawn,
-          inFocus: !!dependencies,
-          inGroup: !!cardGroup,
-          onOverview: canReturn ? () => switchView(false) : void 0,
-          onFit: () => {
-            if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
-            else fitCards(focusKey ?? selectedId ?? null);
-          },
-          onShowOutline,
-          crossFrameHidden: graph.crossFrameHidden
-        }
-      )
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-graph__footer is-canvas", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+          WorkGraphZoomBar,
+          {
+            graphRef,
+            listen: listenToScale,
+            notDrawn: graph.notDrawn,
+            inFocus: !!dependencies,
+            inGroup: !!cardGroup,
+            onOverview: canReturn ? () => switchView(false) : void 0,
+            onFit: () => {
+              if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
+              else fitCards(focusKey ?? selectedId ?? null);
+            },
+            onShowOutline,
+            crossFrameHidden: graph.crossFrameHidden
+          }
+        ),
+        footer2
+      ] })
     ] }) : null,
-    overview ? null : footer2
+    trace ? footer2 : null
   ] });
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, "data-focus": graph.focus ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
     DrawerLayout,
@@ -102534,11 +102540,13 @@ function useMapPosition(main, active, drawer) {
         target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
       }
     }
-    if (!active || typeof ResizeObserver === "undefined") return;
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
       const focused = root4.ownerDocument.activeElement;
-      if (focused && root4.contains(focused) && focused.closest(".work-map, .work-map__footer")) {
-        focused.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      if (!focused || !root4.contains(focused)) return;
+      const toolbar = focused.closest(".workgraph-graph__footer");
+      if (toolbar || focused.closest(".work-map")) {
+        (toolbar ?? focused).scrollIntoView?.({ block: "nearest", inline: "nearest" });
       }
     });
     observer.observe(panel);
@@ -102888,9 +102896,26 @@ function activityOffer(activity2, onRead) {
   if (activity2.state === "reading") {
     return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
   }
+  const label2 = activity2.state === "failed" ? "Try again" : "Show activity";
   return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
-    onRead ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__read", "data-testid": "workgraph-activity-read", onClick: onRead, children: activity2.state === "failed" ? "Try again" : "Show activity" }) : null
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+      Button,
+      {
+        size: "sm",
+        variant: "ghost",
+        className: "workgraph-strip__read",
+        "data-testid": "workgraph-activity-read",
+        "aria-label": label2,
+        title: label2,
+        onClick: onRead,
+        children: activity2.state === "failed" ? label2 : /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "clock" }),
+          " ",
+          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: label2 })
+        ] })
+      }
+    ) : null
   ] });
 }
 function noActivityText(activity2) {
@@ -102951,6 +102976,7 @@ function ActivityStrip({
             size: "sm",
             variant: "ghost",
             "data-testid": "workgraph-activity-reread",
+            "aria-label": activity2.state === "reading" ? "Reading activity" : "Read activity again",
             title: activity2.state === "reading" ? "Reading activity" : "Read activity again",
             disabled: activity2.state === "reading",
             onClick: onRead,
@@ -115981,7 +116007,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "4b37522aedc7".trim() : "";
+  const named = true ? "7f2d4b90dec6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

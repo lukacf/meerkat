@@ -335,7 +335,7 @@ export function WorkGraphOverview({
           </>
         )}
       </div>
-      {hidden ? null : <div className="work-map__footer" onKeyDown={leaveGroup}>
+      {hidden ? null : <div className="workgraph-graph__footer work-map__footer" onKeyDown={leaveGroup}>
         <div className="workgraph-graph__bar">
           <span className="work-map__note">
             {group ? group.name : map.links.length || map.goalCount ? "Overview" : "No visible links"}

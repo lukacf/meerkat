@@ -58,7 +58,7 @@ import {
   useConsoleDockController,
 } from "@console-components";
 import type { AgentDirectory, ConversationBlobReader, MarkdownUrlPolicy, WorkGraphCardActions } from "@console-components";
-import { AgentDirectoryProvider, EmptyState, LoadingState, PanelBody, PanelDensityDefaultProvider, PanelHeader, PanelShell, SelectField, agentDisplayName, createAgentDirectory } from "@console-components";
+import { AgentDirectoryProvider, EmptyState, LoadingState, PanelBody, PanelDensityDefaultProvider, PanelHeader, PanelShell, agentDisplayName, createAgentDirectory } from "@console-components";
 import { forgetOwnSends, rememberOwnCallerScope, rememberOwnSend } from "./lib/turn-origin";
 import type {
   ConsoleDockState,
@@ -278,6 +278,7 @@ import {
   teamName,
   type MemoryRecordDetail,
 } from "./panels/MemoryPanel";
+import { TeamPanel } from "./panels/TeamPanel";
 import { RosterPanel } from "./panels/RosterPanel";
 import { agentIdentityControls, identityChangeFlags, parseAgentRecord, refusalDetail, refusalSentence } from "./lib/identity-changes";
 import { useIdentityChanges, type IdentityCommand } from "./lib/use-identity-changes";
@@ -1711,9 +1712,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       ? current : {scope: persistentSendScope, key: panelRuntimeKey});
     savePanelRuntimeSelection(browserLocalStorage(), persistentSendScope, panelRuntimeKey);
   }, [persistentSendScope, panelRuntimeKey]);
-  const panelRuntimeKeyRef = React.useRef(panelRuntimeKey);
+  // A visit has its own reads, even after switching back to a runtime.
+  // Never wait behind a previous caller's pending request or accept its
+  // late reply under a new grant.
+  const accessScope = React.useMemo(() => createConsoleId("panel-visit"),
+    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]);
+  const accessScopeRef = React.useRef(accessScope);
+  accessScopeRef.current = accessScope;
+  // A team can be reopened before the previous read of that same team
+  // finishes. Isolate its pages, follow-up reads and pending refreshes.
+  const teamVisit = React.useMemo(() => createConsoleId("panel-team"),
+    [accessScope, panelRuntimeKey, emptyPanelRegistry]);
+  const teamVisitRef = React.useRef(teamVisit);
   const memoryDetailRequestRef = React.useRef(0);
-  panelRuntimeKeyRef.current = panelRuntimeKey;
+  teamVisitRef.current = teamVisit;
   const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = React.useState("");
   const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = React.useState("");
   const [agents, setAgents] = React.useState<ConsoleAgent[]>([]);
@@ -1781,7 +1793,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphReadMemoryRef = React.useRef<WorkGraphPanelReadMemory | null>(null);
   const workGraphEventMarkRef = React.useRef<number | null | undefined>(undefined);
   const workGraphActivityAskedRef = React.useRef(false);
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     // Never display a previous repository's cached data under a new scope,
     // including when that new scope fails to load or disappears.
     setMemoryDataRuntimeKey("");
@@ -1795,7 +1807,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = undefined;
     workGraphActivityAskedRef.current = false;
-  }, [panelRuntimeKey]);
+  }, [teamVisit]);
   const [topologyQueryResult, setTopologyQueryResult] = React.useState<unknown>(null);
   const [topologyCapabilities, setTopologyCapabilities] =
     React.useState<ConsoleTopologyControlCapabilities | null>(null);
@@ -2297,29 +2309,30 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       </PanelShell>
     );
     const runtimes = experience?.panel_runtimes;
-    if (!runtimes) return render(null);
+    if (!runtimes) return <React.Fragment key={teamVisit}>{render(null)}</React.Fragment>;
     const loaded = (kind === "memory" ? memoryDataRuntimeKey : workGraphDataRuntimeKey) === panelRuntimeKey;
-    const runtimeControl = (
-      <SelectField
-        className="runtime-panel-control"
-        label="Team"
-        ariaLabel={`${kind === "memory" ? "Memory" : "Work Graph"} team`}
+    return (
+      <TeamPanel
+        name={`${kind === "memory" ? "Memory" : "Work Graph"} team`}
         value={panelRuntimeKey}
         options={[
           ...(runtimes.some(runtime => runtime.key === panelRuntimeKey) ? [] : [{ value: panelRuntimeKey, label: "Runtime unavailable" }]),
           ...runtimes.map(runtime => ({ value: runtime.key, label: runtime.label })),
         ]}
         onChange={key => setPanelRuntimeSelection({ scope: persistentSendScope, key })}
-      />
+      >
+        {picker => (
+          <div className="runtime-scoped-panel" key={`${kind}:${teamVisit}`}>
+            {loaded ? render(picker) : (
+              <PanelShell>
+                <PanelHeader title={title} scope={picker} />
+                <LoadingState label={`Loading ${kind === "memory" ? "memory" : "work graph"}`} rows={5} />
+              </PanelShell>
+            )}
+          </div>
+        )}
+      </TeamPanel>
     );
-    return <div className="runtime-scoped-panel" key={`${kind}:${panelRuntimeKey}`}>
-      {loaded ? render(runtimeControl) : (
-        <PanelShell>
-          <PanelHeader title={title} actions={runtimeControl} />
-          <LoadingState label={`Loading ${kind === "memory" ? "memory" : "work graph"}`} rows={5} />
-        </PanelShell>
-      )}
-    </div>;
   }
 
   /**
@@ -4817,13 +4830,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       .map((panel) => panel.target)
       .filter(Boolean) as MetaDockTarget[];
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
-  // A visit has its own reads, even after switching back to a runtime.
-  // Never wait behind a previous caller's pending request or accept its
-  // late reply under a new grant.
-  const accessScope = React.useMemo(() => createConsoleId("panel-visit"),
-    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]);
-  const accessScopeRef = React.useRef(accessScope);
-  accessScopeRef.current = accessScope;
   const accessRefreshVersion = React.useRef(0);
   // The scope whose access read has completed at least once (success,
   // refusal or failure). Until then every read blocks edits.
@@ -4895,12 +4901,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelRefreshFlight, baseUrl, accessScope]);
 
-  const refreshMemoryData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`memory:${panelRuntimeKey}`, async () => {
-    if (emptyPanelRegistry) return;
+  // A response can start another page or several more sections. Stop
+  // that work as soon as the user has left the team that requested it.
+  async function readTeamPanel(...args: Parameters<typeof executeHeadlessCommand>) {
+    if (teamVisitRef.current !== teamVisit) throw new DOMException("The selected team changed.", "AbortError");
+    return executeHeadlessCommand(...args);
+  }
+
+  const refreshMemoryData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`memory:${teamVisit}`, async () => {
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     // A runtime without a memory store says so in its experience: the panel
     // shows "not set up" and reads nothing.
     if (memoryNotSetUp(experience?.memory)) {
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
       return;
@@ -4912,7 +4924,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let nextCursor: string | null = null;
       let recordsDenied = false;
       try {
-        const recordsResult = (await executeHeadlessCommand(
+        const recordsResult = (await readTeamPanel(
           CONSOLE_COMMAND_NAMES.listMemoryRecords,
           memoryTarget,
         )) as MemoryPanelRecordsResult | null;
@@ -4926,7 +4938,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // memory set up: that is not a denial.
         const outcome = memoryListingOutcome(err, experience?.memory?.available);
         if (outcome === "unavailable") {
-          if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+          if (teamVisitRef.current !== teamVisit) return;
           setMemoryDataRuntimeKey(panelRuntimeKey);
           setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
           return;
@@ -4944,7 +4956,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (!recordsDenied) {
         const probeScope = async (scope: "operator" | "mob"): Promise<boolean> => {
           try {
-            await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listMemoryRecords, memoryTarget, {
+            await readTeamPanel(CONSOLE_COMMAND_NAMES.listMemoryRecords, memoryTarget, {
               scope,
               limit: 1,
             });
@@ -4986,7 +4998,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           consoleCommandMethod(CONSOLE_COMMAND_NAMES.decideMemoryQuarantine),
         );
         try {
-          const quarantineResult = (await executeHeadlessCommand(
+          const quarantineResult = (await readTeamPanel(
             CONSOLE_COMMAND_NAMES.listMemoryQuarantine,
             memoryTarget,
           )) as MemoryPanelQuarantineResult | null;
@@ -5005,7 +5017,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let dreamsDenied = false;
       let dreamsWithheld = false;
       try {
-        const dreamsResult = (await executeHeadlessCommand(
+        const dreamsResult = (await readTeamPanel(
           CONSOLE_COMMAND_NAMES.listMemoryDreams,
           memoryTarget,
         )) as MemoryPanelDreamsResult | null;
@@ -5026,7 +5038,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         pick: (result: unknown) => T,
       ): Promise<{ value: T; denied: boolean }> => {
         try {
-          const result = await executeHeadlessCommand(command, memoryTarget);
+          const result = await readTeamPanel(command, memoryTarget);
           return { value: pick(result), denied: false };
         } catch (err) {
           if (memorySectionOutcome(err) !== "denied") throw err;
@@ -5070,7 +5082,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           ),
         ]);
 
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       setMemoryData((current) => ({
         ...current,
@@ -5108,7 +5120,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     } catch (err) {
       // -32601 means the panel is not configured on this runtime.
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       if (jsonRpcErrorCode(err) === -32601) {
         setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
@@ -5117,30 +5129,35 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
-  const manualMemory = useManualPanelRefresh(panelRuntimeKey, () => refreshMemoryData());
+  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  const manualMemory = useManualPanelRefresh(teamVisit, () => refreshMemoryData());
 
   // Overlapping refreshes (signals, a person's refresh, the read after their
   // own change) can resolve out of order: sequence them so a stale snapshot
   // never overwrites a fresher one.
   const queueWorkGraphRead = React.useMemo(
-    () => createWorkGraphReadQueue(panelRefreshFlight, panelRuntimeKey),
-    [panelRefreshFlight, panelRuntimeKey],
+    () => createWorkGraphReadQueue(panelRefreshFlight, teamVisit),
+    [panelRefreshFlight, teamVisit],
   );
-  const workGraphRefreshSequencerRef = React.useRef(createWorkGraphRefreshSequencer());
+  const workGraphRefreshSequencer = React.useMemo(createWorkGraphRefreshSequencer, []);
   // What a signal owes is started by the refresh schedule (one in flight,
   // one owed, a floor between two); every refresh tells it when it ended.
   const workGraphSignalRefreshRef = React.useRef<(cause: WorkGraphRefreshCause) => Promise<void>>(async () => {});
   const workGraphRefreshScheduleRef = React.useRef<WorkGraphRefreshSchedule | null>(null);
-  if (!workGraphRefreshScheduleRef.current) {
-    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+  React.useLayoutEffect(() => {
+    const schedule = createWorkGraphRefreshSchedule({
       refresh: (cause) => workGraphSignalRefreshRef.current(cause),
     });
-  }
+    workGraphRefreshScheduleRef.current = schedule;
+    return () => {
+      schedule.stop();
+      workGraphRefreshScheduleRef.current = null;
+    };
+  }, [teamVisit]);
   /// The ledger's events, read when a person asks for the activity or opens
   /// an item: never with the items, and never on a signal.
-  const readWorkGraphActivityData = React.useCallback(() => panelRefreshFlight(`workgraph-activity:${panelRuntimeKey}`, async () => {
-    if (emptyPanelRegistry) return;
+  const readWorkGraphActivityData = React.useCallback(() => panelRefreshFlight(`workgraph-activity:${teamVisit}`, async () => {
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     workGraphActivityAskedRef.current = true;
     setWorkGraphData((current) => ({
@@ -5149,21 +5166,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     try {
       const activity = await readWorkGraphActivity(
-        async (params) => (await executeHeadlessCommand(
+        async (params) => (await readTeamPanel(
           CONSOLE_COMMAND_NAMES.workgraphEvents,
           workGraphTarget,
           params,
         )) as WorkGraphEventsResult | null,
         { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT },
       );
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setWorkGraphData((current) => ({
         ...current,
         events: activity.events,
         activity: { state: "read", cut: activity.cut, readAt: Date.now(), fromStart: activity.fromStart },
       }));
     } catch {
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       // The events are optional beside the items: a refused or failed read
       // leaves what was read before, and says that this read failed.
       setWorkGraphData((current) => ({
@@ -5172,7 +5189,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry]);
   /// `by` says what the refresh is for. A person's ("person": the refresh
   /// button, a change they made, a panel they opened, a change of layout)
   /// counts the finished items anew and reads the activity again when it
@@ -5185,9 +5202,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// was created and finished between two reads. Only Load more ("more")
   /// may continue a snapshot from the current pane's last cursor.
   const refreshWorkGraphData = React.useCallback((mode: WorkGraphReadMode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
-    if (emptyPanelRegistry) return;
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
-    const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const latest = workGraphRefreshSequencer.begin();
+    const isCurrent = () => teamVisitRef.current === teamVisit && latest();
     const startedAt = Date.now();
     // Whether this read asks for the finished rows: while it stands, a pane
     // that wishes for them is not read for again.
@@ -5202,7 +5220,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // history still has a cut, fetch the working set separately so
         // that recently finished rows cannot crowd out open work.
         read = await readWorkGraphPanel(
-          async (params) => (await executeHeadlessCommand(
+          async (params) => (await readTeamPanel(
             CONSOLE_COMMAND_NAMES.workgraphSnapshot,
             workGraphTarget,
             params,
@@ -5219,7 +5237,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
               try {
-                const answer = (await executeHeadlessCommand(
+                const answer = (await readTeamPanel(
                   CONSOLE_COMMAND_NAMES.workgraphGet,
                   workGraphTarget,
                   { id },
@@ -5243,7 +5261,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (!isCurrent()) return;
       const ledger = read?.ledger ?? null;
       if (ledger?.finishedHeld && !includeFailures
         && (!ledger.more || ledger.moved || !hasUnloadedFailures(ledger, read?.finishedCounts ?? null))) {
@@ -5293,7 +5311,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         void readWorkGraphActivityData().catch(() => {});
       }
     } catch (err) {
-      if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (!isCurrent()) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       // -32601 (method absent) and -32041 (workgraph_unavailable) both mean
       // no WorkGraph service on this runtime; so does a missing capability
@@ -5307,10 +5325,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
     } finally {
-      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
+      if (isCurrent()) workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   // All open panes for this team share the request. Repeated clicks while
   // it is pending should not queue another snapshot or an extra page.
@@ -5430,10 +5448,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
               injections: result.injections || [],
             }
           : null;
-        if (panelRuntimeKeyRef.current !== panelRuntimeKey || request !== memoryDetailRequestRef.current) return;
+        if (teamVisitRef.current !== teamVisit || request !== memoryDetailRequestRef.current) return;
         setMemoryData((current) => ({ ...current, detail, detailLoading: false }));
       } catch (err) {
-        if (panelRuntimeKeyRef.current !== panelRuntimeKey || request !== memoryDetailRequestRef.current) return;
+        if (teamVisitRef.current !== teamVisit || request !== memoryDetailRequestRef.current) return;
         setMemoryData((current) => ({
           ...current,
           detail: preserveDetail ? current.detail : null,
@@ -5443,7 +5461,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [baseUrl, panelRuntimeKey],
+    [baseUrl, panelRuntimeKey, teamVisit],
   );
 
   /// One quarantine decision (meta/memory/quarantine/decide), bound to the
@@ -6404,7 +6422,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(timer);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
 
@@ -8757,46 +8774,45 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // The work items the app holds are the launch door's (on a shared
       // console, one runtime's): another team's are not read here.
       const teamItems = workOrderTeamItems(team, { items: workGraphData.items, runtimeKey: workGraphDataRuntimeKey });
-      const teamControl = workOrderTeamList.length > 1 ? (
-        <SelectField
-          className="runtime-panel-control"
-          label="Team"
-          ariaLabel="Work orders team"
+      return (
+        <TeamPanel
+          name="Work orders team"
           testId="work-orders-team"
           value={team.key}
-          options={workOrderTeamList.map((listed) => workOrderTeamOption(listed))}
+          options={workOrderTeamList.length > 1 ? workOrderTeamList.map(workOrderTeamOption) : []}
           onChange={chooseWorkOrderTeam}
-        />
-      ) : null;
-      return (
-        <WorkOrdersTeamMount
-          asleep={team.standing === "asleep" && !waking}
-          onNotTheChoice={forgetWorkOrderTeamChoice}
-          // Nothing of a team that is not the person's choice is shown: the frame alone, which reads nothing.
-          fallback={(
-            <PanelShell className="work-orders-panel" testId="work-orders-panel">
-              <PanelHeader title="Work orders" actions={teamControl} />
-            </PanelShell>
-          )}
         >
-          <WorkOrdersPanel
-            // One panel per team: its list, its drafts and what it said are that team's.
-            key={team.key}
-            api={consoleWorkOrdersApi({
-              door,
-              run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-              team,
-            })}
-            // An owner's key names its mob: the roster reads it as the
-            // member of that mob, whichever team is shown.
-            memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
-            itemTitle={workOrderItemTitles(teamItems)}
-            readTitles={workOrderReadTitlesOf(team.key)}
-            actKeys={workOrderKeysOf(team.key)}
-            teamControl={teamControl}
-            teamNote={teamsNote}
-          />
-        </WorkOrdersTeamMount>
+          {teamControl => (
+            <WorkOrdersTeamMount
+              asleep={team.standing === "asleep" && !waking}
+              onNotTheChoice={forgetWorkOrderTeamChoice}
+              // Nothing of a team that is not the person's choice is shown: the frame alone, which reads nothing.
+              fallback={(
+                <PanelShell className="work-orders-panel" testId="work-orders-panel">
+                  <PanelHeader title="Work orders" actions={teamControl} />
+                </PanelShell>
+              )}
+            >
+              <WorkOrdersPanel
+                // One panel per team: its list, its drafts and what it said are that team's.
+                key={team.key}
+                api={consoleWorkOrdersApi({
+                  door,
+                  run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+                  team,
+                })}
+                // An owner's key names its mob: the roster reads it as the
+                // member of that mob, whichever team is shown.
+                memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+                itemTitle={workOrderItemTitles(teamItems)}
+                readTitles={workOrderReadTitlesOf(team.key)}
+                actKeys={workOrderKeysOf(team.key)}
+                teamControl={teamControl}
+                teamNote={teamsNote}
+              />
+            </WorkOrdersTeamMount>
+          )}
+        </TeamPanel>
       );
     }
     if (target.kind === "schedules")

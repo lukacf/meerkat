@@ -310,19 +310,74 @@ describe("empty shared-console panels", () => {
     };
   }
 
+  it.each([
+    ["Memory", "Memory team", "listMemoryRecords", "memory-refresh"],
+    ["WorkGraph", "Work Graph team", "workgraphSnapshot", "workgraph-panel-refresh"],
+  ])("lets %s switch away and back while the initial team read is stuck", async (name, label, command, refresh) => {
+    const harness = transport();
+    harness.loadExperience = async () => ({
+      ...experience(),
+      panel_runtimes: ["alpha", "beta"].map(key => ({ key, label: key, namespace: key, memory: true, workgraph: true })),
+      memory: { available: true, can_read: true },
+      workgraph: { available: true, can_view: true, can_manage: false },
+    }) as never;
+    const run = harness.executeCommand;
+    let release!: () => void;
+    let resume!: () => void;
+    let alpha = 0;
+    harness.executeCommand = async input => {
+      if (input.command === command && input.params?.runtime_key === "alpha") {
+        alpha++;
+        if (alpha === 1) {
+          await new Promise<void>(resolve => { release = resolve; });
+          if (name === "WorkGraph") throw new Error("Old team request failed");
+        } else if (alpha === 2) {
+          await new Promise<void>(resolve => { resume = resolve; });
+        }
+      }
+      return run(input);
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await view.findByRole("button", { name }));
+    await waitFor(() => expect(alpha).toBe(1));
+    const team = () => view.getByRole("combobox", { name: label });
+    team().focus();
+    fireEvent.change(team(), { target: { value: "beta" } });
+    await view.findByTestId(refresh);
+    expect(team()).toHaveValue("beta");
+    expect(document.activeElement === team()).toBe(true);
+    await act(async () => { fireEvent.change(team(), { target: { value: "alpha" } }); });
+    expect(alpha).toBeGreaterThan(1);
+    expect(team()).toHaveValue("alpha");
+    expect(document.activeElement === team()).toBe(true);
+    // Focus stays on the loading picker, but a user who tabs away
+    // during the wait keeps their new focus when the results arrive.
+    const outside = view.getByTestId(`nav:${name.toLowerCase()}`);
+    outside.focus();
+    await act(async () => { resume(); });
+    expect(outside).toHaveFocus();
+    const fresh = view.getByTestId(refresh);
+    fresh.focus();
+    const reads = alpha;
+    await act(async () => { release(); });
+    expect(alpha).toBe(reads);
+    expect(fresh).toHaveFocus();
+    expect(view.container.textContent).not.toContain("Old team request failed");
+  });
+
   it("keeps Memory and WorkGraph discoverable without querying a nonexistent team", async () => {
     const harness = transport();
     harness.loadExperience = async () => emptyExperience() as never;
     const execute = vi.fn(harness.executeCommand);
     harness.executeCommand = execute;
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
-    const memory = await view.findByRole("button", { name: "Memory", exact: true });
+    const memory = await view.findByRole("button", { name: "Memory" });
     fireEvent.click(memory);
     expect(await view.findByText("No teams are running.")).toBeTruthy();
     expect(view.getByText("Finish setting up a team to inspect its memory and work graph.")).toBeTruthy();
     expect(view.queryByRole("combobox", { name: "Memory team" })).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: "WorkGraph", exact: true }));
-    expect(await view.findByRole("heading", { name: "WorkGraph", exact: true })).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "WorkGraph" }));
+    expect(await view.findByRole("heading", { name: "WorkGraph" })).toBeTruthy();
     expect(view.getByText("No teams are running.")).toBeTruthy();
     expect(execute.mock.calls.filter(([input]) => /memory|workgraph/i.test(input.command))).toHaveLength(0);
     view.unmount();
@@ -341,7 +396,7 @@ describe("empty shared-console panels", () => {
     const execute = vi.fn(harness.executeCommand);
     harness.executeCommand = execute;
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
-    fireEvent.click(await view.findByRole("button", { name, exact: true }));
+    fireEvent.click(await view.findByRole("button", { name }));
     expect(await view.findByText("No teams are running.")).toBeTruthy();
     const queries = () => execute.mock.calls.filter(([input]) => /memory|workgraph/i.test(input.command));
     expect(queries()).toHaveLength(0);
@@ -371,8 +426,8 @@ describe("empty shared-console panels", () => {
       }) as never);
       const view = render(<ConsoleApp baseUrl="" transport={harness} />);
       await waitFor(() => expect(harness.loadExperience).toHaveBeenCalled());
-      expect(view.queryByRole("button", { name: "Memory", exact: true })).toBeNull();
-      expect(view.queryByRole("button", { name: "WorkGraph", exact: true })).toBeNull();
+      expect(view.queryByRole("button", { name: "Memory" })).toBeNull();
+      expect(view.queryByRole("button", { name: "WorkGraph" })).toBeNull();
       expect(view.queryByText("No teams are running.")).toBeNull();
       view.unmount();
     },
@@ -474,7 +529,7 @@ describe("manual memory detail refresh", () => {
     };
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
     try {
-      fireEvent.click(await view.findByRole("button", { name: "Memory", exact: true }));
+      fireEvent.click(await view.findByRole("button", { name: "Memory" }));
       fireEvent.click(await view.findByTestId("memory-tab:records"));
       fireEvent.click(await view.findByTestId("memory-record:refresh-record"));
       await waitFor(() => expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 0.*recalled 0/));

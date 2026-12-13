@@ -38781,11 +38781,11 @@ function addChildren(props, children) {
     }
   }
 }
-function productionCreate(_2, jsx155, jsxs141) {
+function productionCreate(_2, jsx156, jsxs141) {
   return create2;
   function create2(_3, type, props, key) {
     const isStaticChildren = Array.isArray(props.children);
-    const fn = isStaticChildren ? jsxs141 : jsx155;
+    const fn = isStaticChildren ? jsxs141 : jsx156;
     return key ? fn(type, props, key) : fn(type, props);
   }
 }
@@ -89233,12 +89233,48 @@ function MemoryPanel({
   ] });
 }
 
+// src/panels/TeamPanel.tsx
+var React58 = __toESM(require("react"));
+var import_jsx_runtime124 = require("react/jsx-runtime");
+function TeamPanel({
+  name: name2,
+  value,
+  options,
+  onChange,
+  testId,
+  children
+}) {
+  const restore = React58.useRef(false);
+  const connect = React58.useCallback((select) => {
+    if (!select) return;
+    const doc = select.ownerDocument;
+    if (restore.current && doc.activeElement === doc.body) select.focus({ preventScroll: true });
+    restore.current = false;
+    return () => {
+      restore.current = doc.activeElement === select;
+    };
+  }, []);
+  return children(options.length ? /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(
+    SelectField,
+    {
+      ref: connect,
+      className: "runtime-panel-control",
+      label: "Team",
+      ariaLabel: name2,
+      value,
+      options,
+      onChange,
+      testId
+    }
+  ) : null);
+}
+
 // src/panels/RosterPanel.tsx
 var import_react103 = __toESM(require("react"));
 
 // src/panels/roster-window.tsx
 var import_react97 = __toESM(require("react"));
-var import_jsx_runtime124 = require("react/jsx-runtime");
+var import_jsx_runtime125 = require("react/jsx-runtime");
 function rosterBands(rows2, buckets, columns, cards) {
   if (!cards) return rows2.map((row, start3) => ({ key: row.agent.member_id, start: start3, members: [row] }));
   const groups = /* @__PURE__ */ new Map();
@@ -89383,7 +89419,7 @@ function RosterWindow({
       api.current?.scrollToIndex(positions[next].row, "center");
     }
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
     "div",
     {
       ref: scroll,
@@ -89409,7 +89445,7 @@ function RosterWindow({
         const row = api.current?.indexAt(top) ?? 0;
         anchor.current = top > 0 ? bands[row]?.key ?? null : null;
       },
-      children: /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
         VirtualRows,
         {
           scrollRef: scroll,
@@ -89419,21 +89455,21 @@ function RosterWindow({
           estimate: cards ? estimateBand : estimateList,
           initialRows: cards ? 8 : 24,
           overscanPx: cards ? 320 : 420,
-          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime124.jsxs)(import_jsx_runtime124.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime124.jsx)("div", { style: { height: padTop }, "aria-hidden": "true" }),
-            bands.slice(start2, end).map((band) => /* @__PURE__ */ (0, import_jsx_runtime124.jsxs)("div", { ref: measureRef(band.key), role: "presentation", className: "roster__band", children: [
-              band.heading && /* @__PURE__ */ (0, import_jsx_runtime124.jsxs)("div", { className: "roster__group-head", role: "heading", "aria-level": 3, children: [
+          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)(import_jsx_runtime125.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime125.jsx)("div", { style: { height: padTop }, "aria-hidden": "true" }),
+            bands.slice(start2, end).map((band) => /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { ref: measureRef(band.key), role: "presentation", className: "roster__band", children: [
+              band.heading && /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { className: "roster__group-head", role: "heading", "aria-level": 3, children: [
                 band.heading.label,
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(Count, { value: band.heading.count })
+                /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(Count, { value: band.heading.count })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
                 "div",
                 {
                   role: "presentation",
                   className: cards ? "roster__grid" : void 0,
                   style: cards ? { gridTemplateColumns: "repeat(".concat(columns, ", minmax(0, 1fr))") } : void 0,
-                  children: band.members.map((member, offset) => /* @__PURE__ */ (0, import_jsx_runtime124.jsx)(
+                  children: band.members.map((member, offset) => /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
                     "div",
                     {
                       ref: (cell) => {
@@ -89455,7 +89491,7 @@ function RosterWindow({
                 }
               )
             ] }, band.key)),
-            /* @__PURE__ */ (0, import_jsx_runtime124.jsx)("div", { style: { height: padBottom }, "aria-hidden": "true" })
+            /* @__PURE__ */ (0, import_jsx_runtime125.jsx)("div", { style: { height: padBottom }, "aria-hidden": "true" })
           ] })
         }
       )
@@ -89489,7 +89525,7 @@ function peerDirectory(agents) {
 
 // src/panels/AgentConnections.tsx
 var import_react98 = __toESM(require("react"));
-var import_jsx_runtime125 = require("react/jsx-runtime");
+var import_jsx_runtime126 = require("react/jsx-runtime");
 var PAGE_SIZE2 = 16;
 function peerSummary(agent) {
   const role = humanizeEnum(agent.role || "");
@@ -89511,9 +89547,9 @@ function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
   const large = peers.length > PAGE_SIZE2;
   const showMap = map4 && visible.length > 0;
   const mapLabel = visible.length === 1 ? "Map this connection" : "Map these ".concat(plural(visible.length, "connection"));
-  return /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { className: "record-pages agent-connections", ref: section, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "record-pages agent-connections", ref: section, children: [
     filters,
-    showMap && large ? /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)(
+    showMap && large ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
       "button",
       {
         type: "button",
@@ -89521,13 +89557,13 @@ function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
         "aria-expanded": expanded,
         onClick: () => setExpanded((current) => !current),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(KitGlyph, { name: "chevron" }),
+          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(KitGlyph, { name: "chevron" }),
           expanded ? "Hide map" : mapLabel
         ]
       }
     ) : null,
     showMap && (expanded || !large) ? map4(visible, visible.length !== peers.length) : null,
-    visible.length ? /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
+    visible.length ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
       "div",
       {
         className: large ? "agent-connections__list" : "cc-chips agent-connections__chips",
@@ -89536,8 +89572,8 @@ function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
         children: visible.map((id) => {
           const peer = findPeer(id);
           const summary = large && peer ? peerSummary(peer) : "";
-          const content3 = /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)(import_jsx_runtime125.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
+          const content3 = /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
               AgentName,
               {
                 id: peer?.identity || peer?.member_id || id,
@@ -89546,9 +89582,9 @@ function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
                 live: peer ? isAgentWorking(peer) : false
               }
             ),
-            summary && /* @__PURE__ */ (0, import_jsx_runtime125.jsx)("span", { className: "agent-connections__role", title: summary, children: summary })
+            summary && /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "agent-connections__role", title: summary, children: summary })
           ] });
-          return onSelect && peer ? /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(
+          return onSelect && peer ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
             "button",
             {
               type: "button",
@@ -89558,10 +89594,10 @@ function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
               children: content3
             },
             id
-          ) : /* @__PURE__ */ (0, import_jsx_runtime125.jsx)("div", { className: "agent-connections__peer", children: content3 }, id);
+          ) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("div", { className: "agent-connections__peer", children: content3 }, id);
         })
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime125.jsx)(EmptyState, { inline: true, kind: "filtered", title: "No matching connections" })
+    ) : /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(EmptyState, { inline: true, kind: "filtered", title: "No matching connections" })
   ] });
 }
 
@@ -89742,7 +89778,7 @@ function useMeasuredWidth2() {
 
 // src/panels/LifecycleConfirm.tsx
 var import_react100 = __toESM(require("react"));
-var import_jsx_runtime126 = require("react/jsx-runtime");
+var import_jsx_runtime127 = require("react/jsx-runtime");
 function lifecycleConfirmWords(action, name2) {
   if (action === "retire") {
     return {
@@ -89826,7 +89862,7 @@ function LifecycleConfirm({
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onCancel);
   const questionId = import_react100.default.useId();
   const consequenceId = import_react100.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -89839,13 +89875,13 @@ function LifecycleConfirm({
       "data-testid": testId,
       onKeyDown,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(StatusMark, { tone: "crit" }),
+        /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(StatusMark, { tone: "crit" }),
           words3.question
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: words3.consequence }),
-        /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: words3.consequence }),
+        /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
             Button,
             {
               variant: "danger",
@@ -89856,7 +89892,7 @@ function LifecycleConfirm({
               children: actionLabel2 || (action === "retire" ? "Retire" : "Reset")
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(Button, { ref: cancelRef, size: "sm", "data-testid": cancelTestId, onClick: onCancel, children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { ref: cancelRef, size: "sm", "data-testid": cancelTestId, onClick: onCancel, children: "Cancel" })
         ] })
       ]
     }
@@ -91853,7 +91889,7 @@ var import_react102 = __toESM(require("react"));
 
 // src/panels/AgentToolsField.tsx
 var import_react101 = __toESM(require("react"));
-var import_jsx_runtime127 = require("react/jsx-runtime");
+var import_jsx_runtime128 = require("react/jsx-runtime");
 var TONE = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 var WORDS = {
   agent: {
@@ -91936,37 +91972,37 @@ function AgentToolsField({
   const held = import_react101.default.useMemo(() => section ? draft ?? toolDraftOf(section) : null, [section, draft]);
   const resetEffects = section && held ? toolsResetEffects(section, held) : [];
   const resetWithMove = section ? toolsResetGoesWithMove(section) : false;
-  const reset = section && held && toolsResetOffered(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "identity-tools__reset", children: [
-    resetWithMove ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-reset-with-move", children: TOOLS_RESET_WITH_MOVE }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", onClick: () => onDraft(withoutToolChoices(section, held)), "data-testid": "identity-tools-reset", children: TOOLS_RESET_LABEL }),
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-reset-effects", children: resetEffects.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("li", { children: line }, index3)) })
+  const reset = section && held && toolsResetOffered(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-tools__reset", children: [
+    resetWithMove ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-reset-with-move", children: TOOLS_RESET_WITH_MOVE }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => onDraft(withoutToolChoices(section, held)), "data-testid": "identity-tools-reset", children: TOOLS_RESET_LABEL }),
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-reset-effects", children: resetEffects.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("li", { children: line }, index3)) })
   ] }) : null;
   const heldBack = section && held ? toolChoicesHeldBack(section, held) : false;
-  return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "identity-form__field identity-tools", "data-field": "tools", "data-testid": "identity-tools", "data-invalid": error48 ? "true" : void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__label", children: "Tools" }),
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", children: words3.hint }),
-    dropped ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__unsaved", role: "status", "data-testid": "identity-tools-dropped", children: TOOL_CHOICES_DROPPED_WITH_PROFILE }) : null,
-    error48 && !errorAtRow ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tools-error", children: error48.family ? "".concat(toolUnitTitle({ kind: "family", id: error48.family }), ": ").concat(error48.sentence) : error48.tool ? "".concat(toolTitlesOf(section)(error48.tool), ": ").concat(error48.sentence) : error48.sentence }),
-      error48.detail ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-error-details", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-refusal__gateway", children: error48.detail }) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__field identity-tools", "data-field": "tools", "data-testid": "identity-tools", "data-invalid": error48 ? "true" : void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__label", children: "Tools" }),
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", children: words3.hint }),
+    dropped ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__unsaved", role: "status", "data-testid": "identity-tools-dropped", children: TOOL_CHOICES_DROPPED_WITH_PROFILE }) : null,
+    error48 && !errorAtRow ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tools-error", children: error48.family ? "".concat(toolUnitTitle({ kind: "family", id: error48.family }), ": ").concat(error48.sentence) : error48.tool ? "".concat(toolTitlesOf(section)(error48.tool), ": ").concat(error48.sentence) : error48.sentence }),
+      error48.detail ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-error-details", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-refusal__gateway", children: error48.detail }) }) : null
     ] }) : null,
-    !asked ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-choose-profile", children: "Choose a profile to see its tools." }) : read === null ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", onClick: ask, "data-testid": "identity-tools-open", children: words3.open }) }) : read.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(LoadingState, { label: words3.reading, rows: 3, testId: "identity-tools-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-      section && held ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-        section.state.mode === "read_only" ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Notice, { tone: "neutral", role: "status", testId: "identity-tools-state", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { "data-testid": "identity-tools-state-why", "data-cause": section.state.cause, children: section.state.why }) }) : /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-notes", children: toolsSectionNotes(section).map((note, index3) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("li", { children: note }, index3)) }),
-        toolsPageStatements(section).map((statement) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Notice, { tone: statement.tone === "warn" ? "warn" : "neutral", role: "status", testId: "identity-tools-page:".concat(statement.kind), children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { children: statement.text }) }, statement.kind)),
-        toolsAddedNotListedWords(section) ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-added-not-listed", children: toolsAddedNotListedWords(section) }) : null,
-        moved ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-move-note", children: TOOLS_ON_THE_FORMS_PROFILE }) : null,
+    !asked ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-choose-profile", children: "Choose a profile to see its tools." }) : read === null ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: ask, "data-testid": "identity-tools-open", children: words3.open }) }) : read.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(LoadingState, { label: words3.reading, rows: 3, testId: "identity-tools-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+      section && held ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+        section.state.mode === "read_only" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Notice, { tone: "neutral", role: "status", testId: "identity-tools-state", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-testid": "identity-tools-state-why", "data-cause": section.state.cause, children: section.state.why }) }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-notes", children: toolsSectionNotes(section).map((note, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("li", { children: note }, index3)) }),
+        toolsPageStatements(section).map((statement) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Notice, { tone: statement.tone === "warn" ? "warn" : "neutral", role: "status", testId: "identity-tools-page:".concat(statement.kind), children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { children: statement.text }) }, statement.kind)),
+        toolsAddedNotListedWords(section) ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-added-not-listed", children: toolsAddedNotListedWords(section) }) : null,
+        moved ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-move-note", children: TOOLS_ON_THE_FORMS_PROFILE }) : null,
         resetWithMove ? reset : null,
-        toolsResetChosenWithMove(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-reset-chosen", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOLS_RESET_WITH_MOVE_CHOSEN }),
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-reset-undo", children: "Keep the stored choices" })
+        toolsResetChosenWithMove(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-reset-chosen", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOLS_RESET_WITH_MOVE_CHOSEN }),
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-reset-undo", children: "Keep the stored choices" })
         ] }) : null,
-        heldBack ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-held-back", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOL_CHOICES_HELD_BACK }),
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-drop", children: "Drop the choices made in this form" })
+        heldBack ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-held-back", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOL_CHOICES_HELD_BACK }),
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-drop", children: "Drop the choices made in this form" })
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(ToolFinder, { section, held, onJump: setJump }),
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("ul", { className: "identity-tools__rows", "data-testid": "identity-tools-rows", "aria-label": words3.rows, children: section.tools.units.map((unit) => {
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(ToolFinder, { section, held, onJump: setJump }),
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-tools__rows", "data-testid": "identity-tools-rows", "aria-label": words3.rows, children: section.tools.units.map((unit) => {
           const shown = toolUnitShown(section, unit, formatAbsoluteTime);
           const hint = toolUnitHint(unit);
           const title = toolUnitTitle(unit);
@@ -91974,7 +92010,7 @@ function AgentToolsField({
           const chosen = toolChoiceOf(held, unit);
           const unsaved = toolChoiceUnsaved(section, held, unit);
           const rowError = error48?.family === unit.id ? error48 : null;
-          return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
             "li",
             {
               className: "identity-tools__row",
@@ -91982,15 +92018,15 @@ function AgentToolsField({
               "data-mark": shown.mark,
               "data-invalid": rowError ? "true" : void 0,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "identity-tools__head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__title", children: title }),
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(StatusPill, { tone: TONE[shown.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-state", children: shown.label })
+                /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-tools__head", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__title", children: title }),
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: TONE[shown.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-state", children: shown.label })
                 ] }),
-                hint ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__hint", children: hint }) : null,
-                shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
-                /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__stored", children: toolStoredChoiceWords(section, unit) }),
-                control.kind === "choices" ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("div", { className: "identity-form__options identity-tools__choices", role: "radiogroup", "aria-label": "".concat(title, ": ").concat(words3.choice), children: control.options.map((option) => /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("label", { className: option.offered ? "identity-form__option" : "identity-form__option is-refused", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+                hint ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__hint", children: hint }) : null,
+                shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
+                /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__stored", children: toolStoredChoiceWords(section, unit) }),
+                control.kind === "choices" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "identity-form__options identity-tools__choices", role: "radiogroup", "aria-label": "".concat(title, ": ").concat(words3.choice), children: control.options.map((option) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: option.offered ? "identity-form__option" : "identity-form__option is-refused", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
                     "input",
                     {
                       type: "radio",
@@ -92002,12 +92038,12 @@ function AgentToolsField({
                       "data-testid": "identity-tool-choice:".concat(unit.id, ":").concat(option.value)
                     }
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__option-name", children: option.label }),
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__option-hint", children: option.offered ? option.hint : option.why })
-                ] }, option.value)) }) : control.why ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-why:".concat(unit.id), children: control.why }) : null,
-                unsaved ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-unsaved:".concat(unit.id), children: toolChoiceUnsavedNote(section, chosen, held) }) : null,
-                unit.entriesUnreadable ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-entries-unread:".concat(unit.id), children: TOOL_ENTRIES_UNREADABLE }) : null,
-                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-name", children: option.label }),
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-hint", children: option.offered ? option.hint : option.why })
+                ] }, option.value)) }) : control.why ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-why:".concat(unit.id), children: control.why }) : null,
+                unsaved ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-unsaved:".concat(unit.id), children: toolChoiceUnsavedNote(section, chosen, held) }) : null,
+                unit.entriesUnreadable ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-entries-unread:".concat(unit.id), children: TOOL_ENTRIES_UNREADABLE }) : null,
+                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
                   ToolEntries,
                   {
                     section,
@@ -92019,9 +92055,9 @@ function AgentToolsField({
                     onJump: setJump
                   }
                 ) : null,
-                rowError ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-error:".concat(unit.id), children: rowError.sentence }),
-                  rowError.detail ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-refusal__gateway", children: rowError.detail }) }) : null
+                rowError ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-error:".concat(unit.id), children: rowError.sentence }),
+                  rowError.detail ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-refusal__gateway", children: rowError.detail }) }) : null
                 ] }) : null
               ]
             },
@@ -92029,7 +92065,7 @@ function AgentToolsField({
           );
         }) }),
         resetWithMove ? null : reset,
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
           TechnicalDetails,
           {
             summary: "Details",
@@ -92046,22 +92082,22 @@ function AgentToolsField({
         )
       ] }) : read.other ? (
         // An answer, and not the one asked for: nothing of it is shown, and it is not said as a read that failed.
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-other-profile", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { children: TOOLS_OF_ANOTHER_PROFILE }) })
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-other-profile", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { children: TOOLS_OF_ANOTHER_PROFILE }) })
       ) : result?.kind === "refused" ? (
         // An answered refusal is an answer: it is not said as a read that failed.
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-tools-refused", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { "data-testid": "identity-tools-refused-sentence", "data-origin": result.refusal.origin ?? "family", children: refusedReadWords(result.refusal, words3) }),
-          refusalDetail(result.refusal) ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-refusal__gateway", children: refusalDetail(result.refusal) }) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-tools-refused", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-testid": "identity-tools-refused-sentence", "data-origin": result.refusal.origin ?? "family", children: refusedReadWords(result.refusal, words3) }),
+          refusalDetail(result.refusal) ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-refusal__gateway", children: refusalDetail(result.refusal) }) }) : null
         ] })
       ) : (
         // No answer the console can read: the call was lost, or it answered no units.
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-unread", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { children: toolsUnreadableWords(asked) }) })
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-unread", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { children: toolsUnreadableWords(asked) }) })
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "cc-btn-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", variant: "ghost", onClick: ask, "data-testid": "identity-tools-reread", children: "Read the tools again" }),
-        onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", variant: "ghost", onClick: onReloadAgent, "data-testid": "identity-tools-reload-agent", children: "Read the agent again" }) : null
+      /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-btn-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", onClick: ask, "data-testid": "identity-tools-reread", children: "Read the tools again" }),
+        onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", onClick: onReloadAgent, "data-testid": "identity-tools-reload-agent", children: "Read the agent again" }) : null
       ] }),
-      onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-reload-says", children: "Reading the agent again replaces what you changed in this form, your tool choices included, with what the agent's record holds." }) : null
+      onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-reload-says", children: "Reading the agent again replaces what you changed in this form, your tool choices included, with what the agent's record holds." }) : null
     ] })
   ] });
 }
@@ -92085,13 +92121,13 @@ function ToolFinder({ section, held, onJump }) {
     });
   }).sort((a2, b2) => a2.rank - b2.rank), [section, units, held]);
   if (total <= ENTRIES_PER_PAGE) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "identity-tools__find", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-tools__find", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { children: [
       plural(total, "tool"),
       " \xB7 ",
       plural(units.length, "family", "families")
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
       SearchPicker,
       {
         label: "Find a tool",
@@ -92153,8 +92189,8 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
   const range = pageRange(entries.length, ENTRIES_PER_PAGE, position3.page);
   const visible = position3.open || range.total === 1 ? entries.slice(range.start, range.end) : [];
   const hiddenProblem = problem >= 0 && (!position3.open || problem < range.start || problem >= range.end);
-  return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
       "details",
       {
         className: "identity-tools__entries",
@@ -92165,7 +92201,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
           setPosition((previous3) => previous3.open === open ? previous3 : { ...previous3, open });
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
             "summary",
             {
               className: "identity-tools__entries-summary",
@@ -92176,12 +92212,12 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
               children: toolEntriesSummary(held, unit)
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(RangePager, { label: title, range, onChange: (page) => setPosition((previous3) => ({ ...previous3, page })) }),
-          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: visible.map((entry) => {
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RangePager, { label: title, range, onChange: (page) => setPosition((previous3) => ({ ...previous3, page })) }),
+          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: visible.map((entry) => {
             const row = toolEntryShown(section, held, entry);
             const control = row.control;
             const entryError = error48?.tool === entry.name ? error48 : null;
-            return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
               "li",
               {
                 className: "identity-tools__entry",
@@ -92191,13 +92227,13 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                 "data-mark": row.mark,
                 "data-invalid": entryError ? "true" : void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "identity-tools__head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
-                    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
+                  /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-tools__head", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
+                    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
                   ] }),
-                  row.description ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
-                  row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
-                  row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+                  row.description ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
+                  row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
+                  row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
                     "span",
                     {
                       className: "identity-tools__line",
@@ -92209,7 +92245,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                     },
                     verdict.action
                   )),
-                  control ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+                  control ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
                     Button,
                     {
                       size: "sm",
@@ -92220,12 +92256,12 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                       children: control.label
                     }
                   ) }) : null,
-                  row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
-                  entryError ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
-                    entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
+                  row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
+                  entryError ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
+                    entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
                   ] }) : null,
-                  row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
+                  row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
                 ]
               },
               entry.name
@@ -92234,7 +92270,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
         ]
       }
     ),
-    hiddenProblem ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(Button, { className: "identity-tools__review", size: "sm", onClick: () => onJump({ unit, name: entries[problem].name }), children: [
+    hiddenProblem ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Button, { className: "identity-tools__review", size: "sm", onClick: () => onJump({ unit, name: entries[problem].name }), children: [
       "Review ",
       entries[problem].title
     ] }) : null
@@ -92242,7 +92278,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
 }
 
 // src/panels/IdentityChangePanels.tsx
-var import_jsx_runtime128 = require("react/jsx-runtime");
+var import_jsx_runtime129 = require("react/jsx-runtime");
 function saidOf(refusal) {
   const detail = refusalDetail(refusal);
   return { sentence: refusalSentence(refusal), ...detail ? { detail } : {} };
@@ -92255,7 +92291,7 @@ function readFailure(error48) {
 }
 function RefusalDetails({ detail }) {
   if (!detail) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-refusal__gateway", children: detail }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-refusal__gateway", children: detail }) });
 }
 function useFieldErrorFocus(errors, toolsError) {
   const ref = import_react102.default.useRef(null);
@@ -92288,25 +92324,25 @@ function Field({
   const hintId = inputId + "-hint";
   const describedBy = [error48 && errorId, hint && hintId].filter(Boolean).join(" ") || void 0;
   const group = ["profile", "peers", "addressability", "runtime_mode", "labels"].includes(field);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__field", "data-field": field, "data-invalid": error48 ? "true" : void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-form__label", children: [
-      group ? label2 : /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("label", { htmlFor: inputId, children: label2 }),
-      required2 && /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__required", children: "Required" })
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-form__field", "data-field": field, "data-invalid": error48 ? "true" : void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-form__label", children: [
+      group ? label2 : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("label", { htmlFor: inputId, children: label2 }),
+      required2 && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__required", children: "Required" })
     ] }),
     children({ inputId, describedBy, invalid: Boolean(error48) }),
-    hint ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { id: hintId, className: "identity-form__hint", children: hint }) : null,
-    error48 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__error", id: errorId, role: "alert", "data-testid": "identity-field-error:".concat(field), children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: error48.detail })
+    hint ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { id: hintId, className: "identity-form__hint", children: hint }) : null,
+    error48 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__error", id: errorId, role: "alert", "data-testid": "identity-field-error:".concat(field), children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: error48.detail })
     ] }) : null
   ] });
 }
 var VERDICT_TONE = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 function Verdict({ entry }) {
   const words3 = verdictWords(entry);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: VERDICT_TONE[words3.tone], variant: "quiet", children: words3.label }),
-    words3.detail.length ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__verdict-detail", children: words3.detail.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { children: line }, index3)) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: VERDICT_TONE[words3.tone], variant: "quiet", children: words3.label }),
+    words3.detail.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__verdict-detail", children: words3.detail.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: line }, index3)) }) : null
   ] });
 }
 function ProfilePicker({
@@ -92319,11 +92355,11 @@ function ProfilePicker({
 }) {
   const name2 = import_react102.default.useId();
   const listed2 = directory.profiles.some((entry) => entry.profile === value) || !value ? directory.profiles : [{ profile: value, verdict: "", lines: [] }, ...directory.profiles];
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": "Profile", "aria-required": verdicts || void 0, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, "data-testid": "identity-field:profile", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": "Profile", "aria-required": verdicts || void 0, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, "data-testid": "identity-field:profile", children: [
     listed2.map((entry) => {
       const pickable = !verdicts || verdictWords(entry).pickable;
-      return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: cx("identity-form__option", !pickable && "is-refused"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: cx("identity-form__option", !pickable && "is-refused"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           "input",
           {
             type: "radio",
@@ -92335,11 +92371,11 @@ function ProfilePicker({
             "data-testid": "identity-profile:".concat(entry.profile)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-name", children: humanizeEnum(entry.profile) }),
-        verdicts && entry.verdict ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Verdict, { entry }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-name", children: humanizeEnum(entry.profile) }),
+        verdicts && entry.verdict ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Verdict, { entry }) : null
       ] }, entry.profile);
     }),
-    listed2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", children: "This team lists no profile." }) : null
+    listed2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__hint", children: "This team lists no profile." }) : null
   ] });
 }
 function SettingPicker({
@@ -92352,8 +92388,8 @@ function SettingPicker({
   invalid: invalid2
 }) {
   const name2 = import_react102.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": label2, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, children: choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: "identity-form__option", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": label2, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, children: choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "identity-form__option", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
       "input",
       {
         type: "radio",
@@ -92364,8 +92400,8 @@ function SettingPicker({
         "data-testid": "".concat(testIdPrefix, ":").concat(choice.value || "profile")
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-name", children: choice.label }),
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-hint", children: choice.hint })
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-name", children: choice.label }),
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-hint", children: choice.hint })
   ] }, choice.value)) });
 }
 function PeerPicker({
@@ -92378,12 +92414,12 @@ function PeerPicker({
   const listed2 = directory.peers.filter((peer) => peer.name !== exclude);
   const unlisted = value.filter((peer) => !listed2.some((entry) => entry.name === peer));
   const toggle = (peer, checked) => onChange(checked ? [...value, peer] : value.filter((entry) => entry !== peer));
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__options", role: "group", "aria-label": "Peers", "aria-describedby": describedBy, "data-testid": "identity-field:peers", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-form__options", role: "group", "aria-label": "Peers", "aria-describedby": describedBy, "data-testid": "identity-field:peers", children: [
     listed2.map((peer) => {
       const words3 = verdictWords(peer);
       const checked = value.includes(peer.name);
-      return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: cx("identity-form__option", !words3.pickable && "is-refused"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: cx("identity-form__option", !words3.pickable && "is-refused"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           "input",
           {
             type: "checkbox",
@@ -92393,16 +92429,16 @@ function PeerPicker({
             "data-testid": "identity-peer:".concat(peer.name)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-name", title: peer.name, children: agentShownName(peer) }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-meta", children: humanizeEnum(peer.profile) }),
-        peer.verdict !== "allowed" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Verdict, { entry: peer }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-name", title: peer.name, children: agentShownName(peer) }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-meta", children: humanizeEnum(peer.profile) }),
+        peer.verdict !== "allowed" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Verdict, { entry: peer }) : null
       ] }, peer.name);
     }),
-    unlisted.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("label", { className: "identity-form__option", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("input", { type: "checkbox", checked: true, onChange: () => toggle(peer, false), "data-testid": "identity-peer:".concat(peer) }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__option-name", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: peer }) })
+    unlisted.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("label", { className: "identity-form__option", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("input", { type: "checkbox", checked: true, onChange: () => toggle(peer, false), "data-testid": "identity-peer:".concat(peer) }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__option-name", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentName, { id: peer }) })
     ] }, peer)),
-    listed2.length + unlisted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", children: "No other agent to connect to yet." }) : null
+    listed2.length + unlisted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__hint", children: "No other agent to connect to yet." }) : null
   ] });
 }
 function IdentityResultNotice({
@@ -92418,61 +92454,61 @@ function IdentityResultNotice({
   savedReading
 }) {
   if (result.kind === "note") {
-    return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: result.alert ? "crit" : "neutral", role: result.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": result.alert ? "unread" : "note", className: "identity-notice__title", children: result.message }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: result.detail })
+    return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: result.alert ? "crit" : "neutral", role: result.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": result.alert ? "unread" : "note", className: "identity-notice__title", children: result.message }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: result.detail })
     ] });
   }
   if (result.kind === "withdrawn") {
-    return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": "withdrawn", className: "identity-notice__title", children: "The request is withdrawn" }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: "Nothing changed." })
+    return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": "withdrawn", className: "identity-notice__title", children: "The request is withdrawn" }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: "Nothing changed." })
     ] });
   }
   if (result.kind === "settled") {
     const ended = result.refusal ? endedRequestWords(result.refusal) : null;
     if (result.refusal && ended) {
-      return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: VERDICT_TONE[ended.tone], role: ended.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": ended.state, className: "identity-notice__title", children: ended.title }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: ended.line }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
+      return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: VERDICT_TONE[ended.tone], role: ended.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": ended.state, className: "identity-notice__title", children: ended.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: ended.line }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
       ] });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": "settled", className: "identity-notice__title", children: "The request is no longer waiting for approval" }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: "The roster shows the team as it is now." })
+    return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": "settled", className: "identity-notice__title", children: "The request is no longer waiting for approval" }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: "The roster shows the team as it is now." })
     ] });
   }
   if (result.kind === "failed") {
-    return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
       Notice,
       {
         tone: "warn",
         role: "alert",
         testId: "identity-notice",
         className: "identity-notice",
-        action: onRetry ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
+        action: onRetry ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": "failed", className: "identity-notice__title", children: "The console got no answer" }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: "The change may or may not have been made. Trying again sends the same request, so nothing is done twice." }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", children: result.message })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": "failed", className: "identity-notice__title", children: "The console got no answer" }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: "The change may or may not have been made. Trying again sends the same request, so nothing is done twice." }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", children: result.message })
         ]
       }
     );
   }
   if (result.kind === "refused") {
     const stale = result.refusal.kind === "stale_spec";
-    return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
       Notice,
       {
         tone: "crit",
         role: "alert",
         testId: "identity-notice",
         className: "identity-notice",
-        action: result.refusal.retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : stale && onReload ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onReload, "data-testid": "identity-reload", children: "Read it again" }) : void 0,
+        action: result.refusal.retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : stale && onReload ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onReload, "data-testid": "identity-reload", children: "Read it again" }) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": "refused", className: "identity-notice__title", children: refusedAs ?? refusalSentence(result.refusal) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": "refused", className: "identity-notice__title", children: refusedAs ?? refusalSentence(result.refusal) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
         ]
       }
     );
@@ -92482,27 +92518,27 @@ function IdentityResultNotice({
   const pending = outcome.outcome === "pending_decision";
   const followAgain = schedulesOweRetry(outcome) && onRetry;
   const scheduleIds = "agents" in outcome ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId) : [];
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
     Notice,
     {
       tone: VERDICT_TONE[words3.tone],
       role: "status",
       testId: "identity-notice",
       className: "identity-notice",
-      action: pending && onWithdraw ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onWithdraw, "data-testid": "identity-withdraw", children: "Withdraw request" }) : followAgain ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
+      action: pending && onWithdraw ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onWithdraw, "data-testid": "identity-withdraw", children: "Withdraw request" }) : followAgain ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words3.title }),
-        words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
-        outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
-        outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
-        pending ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words3.title }),
+        words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
+        outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
+        outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
+        pending ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
           "It is waiting for approval until ",
           formatAbsoluteTime(outcome.deadlineMs),
           " (",
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Countdown, { to: outcome.deadlineMs }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Countdown, { to: outcome.deadlineMs }),
           ")."
         ] }) : null,
-        "operationId" in outcome && outcome.operationId ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        "operationId" in outcome && outcome.operationId ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           TechnicalDetails,
           {
             className: "identity-notice__tech",
@@ -92575,15 +92611,15 @@ function useChangeSender(api, change, name2) {
 }
 function GroupField({ value, onChange, error: error48, hostGroup }) {
   const listId = import_react102.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
     Field,
     {
       field: "group",
       label: "Group",
       hint: hostGroup ? "The host has set this agent's group to \"".concat(hostGroup, "\" (its console_group label). The host's console_group label is read before this field's value. Display only.") : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, is read before this field's value. Display only.",
       error: error48,
-      children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+      children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           "input",
           {
             className: "cc-input",
@@ -92598,7 +92634,7 @@ function GroupField({ value, onChange, error: error48, hostGroup }) {
             "data-testid": "identity-field:group"
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("datalist", { id: listId, children: AGENT_BUCKET_ORDER.map((section) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("option", { value: section }, section)) })
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("datalist", { id: listId, children: AGENT_BUCKET_ORDER.map((section) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("option", { value: section }, section)) })
       ] })
     }
   );
@@ -92720,7 +92756,7 @@ function NewAgentForm({ api, onClose }) {
   const complete2 = Boolean(draft.name.trim() && draft.profile);
   const open = keepsForm(sender2.result);
   const formRef = useFieldErrorFocus(errors, toolsError);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
     "form",
     {
       ref: formRef,
@@ -92732,13 +92768,13 @@ function NewAgentForm({ api, onClose }) {
         if (open && directory && complete2 && !sender2.busy) void submit();
       },
       children: [
-        open ? directoryError ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-directory-error", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__title", children: "The team's profiles could not be read." }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: directoryError.sentence }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: directoryError.detail })
-        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
-          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        open ? directoryError ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-directory-error", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: "The team's profiles could not be read." }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: directoryError.sentence }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: directoryError.detail })
+        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
+          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             AgentToolsField,
             {
               loadTools: api.loadTools,
@@ -92755,7 +92791,7 @@ function NewAgentForm({ api, onClose }) {
               handle: toolsField
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "name", label: "Name", required: true, hint: "How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again.", error: errors.name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "name", label: "Name", required: true, hint: "How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again.", error: errors.name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "input",
             {
               className: "cc-input",
@@ -92771,7 +92807,7 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "display_name", label: "Display name", hint: "Optional. What people see; you can change it later.", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "display_name", label: "Display name", hint: "Optional. What people see; you can change it later.", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "input",
             {
               className: "cc-input",
@@ -92784,8 +92820,8 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:display_name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "instructions", label: "Instructions", hint: "Optional. The agent's standing brief.", error: errors.instructions, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "instructions", label: "Instructions", hint: "Optional. The agent's standing brief.", error: errors.instructions, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "textarea",
             {
               className: "cc-input",
@@ -92799,8 +92835,8 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:instructions:0"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "peers", label: "Peers", hint: "Optional. The agents it can message. Nothing else is connected to it.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(PeerPicker, { directory, value: draft.peers, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "peers", label: "Peers", hint: "Optional. The agents it can message. Nothing else is connected to it.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(PeerPicker, { directory, value: draft.peers, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             SettingPicker,
             {
               label: "Reachability",
@@ -92811,7 +92847,7 @@ function NewAgentForm({ api, onClose }) {
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "runtime_mode", label: "How it runs", error: errors.runtime_mode, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "runtime_mode", label: "How it runs", error: errors.runtime_mode, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             SettingPicker,
             {
               label: "How it runs",
@@ -92822,7 +92858,7 @@ function NewAgentForm({ api, onClose }) {
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "first_message", label: "First message", hint: "Optional. The agent is given it once, when it starts; what an agent does at its start follows from how it runs, which its profile decides unless you choose above.", error: errors.first_message, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "first_message", label: "First message", hint: "Optional. The agent is given it once, when it starts; what an agent does at its start follows from how it runs, which its profile decides unless you choose above.", error: errors.first_message, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "textarea",
             {
               className: "cc-input",
@@ -92837,7 +92873,7 @@ function NewAgentForm({ api, onClose }) {
             }
           ) })
         ] }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           IdentityResultNotice,
           {
             change: "create",
@@ -92851,9 +92887,9 @@ function NewAgentForm({ api, onClose }) {
             savedReading: toolsSaid.reading ? NEW_AGENT_TOOL_CHOICES_READING : null
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { type: "submit", variant: "primary", disabled: !complete2 || sender2.busy || !directory, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
+          open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { type: "submit", variant: "primary", disabled: !complete2 || sender2.busy || !directory, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
@@ -93056,7 +93092,7 @@ function EditAgentForm({
     if (planRefusal && toolsReadOutdatedBy(planRefusal)) toolsField.current?.readAgain();
   }, [planRefusal]);
   const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
     "form",
     {
       ref: formRef,
@@ -93068,11 +93104,11 @@ function EditAgentForm({
         if (open && ready && !sender2.busy) void submit();
       },
       children: [
-        open ? failed ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-load-error", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__title", children: failed.sentence }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: failed.detail })
-        ] }) : !ready ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(LoadingState, { label: "Loading the agent's record", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "display_name", label: "Display name", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        open ? failed ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-load-error", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: failed.sentence }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: failed.detail })
+        ] }) : !ready ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(LoadingState, { label: "Loading the agent's record", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "display_name", label: "Display name", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "input",
             {
               className: "cc-input",
@@ -93085,7 +93121,7 @@ function EditAgentForm({
               "data-testid": "identity-field:display_name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             GroupField,
             {
               value: draft.group ?? "",
@@ -93094,14 +93130,14 @@ function EditAgentForm({
               hostGroup: draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             Field,
             {
               field: "instructions",
               label: "Instructions",
               hint: "The result says when new instructions reach the agent. Earlier instructions are never rewritten.",
               error: errors.instructions,
-              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(import_jsx_runtime128.Fragment, { children: draft.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(import_jsx_runtime129.Fragment, { children: draft.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
                 "textarea",
                 {
                   className: "cc-input",
@@ -93118,15 +93154,15 @@ function EditAgentForm({
               )) })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "profile", label: "Profile", hint: "A new profile moves the agent to that profile's model and tools, on the same conversation.", error: profileError, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, verdicts: false, ...ids }),
-            planned && profilePlan?.kind === "plan" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-form__plan", role: "status", "data-testid": "identity-profile-plan", "data-plan": profilePlan.plan.outcome, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: VERDICT_TONE[planned.tone], variant: "quiet", children: planned.label }),
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { children: planned.line }),
-              plannedTools ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { "data-testid": "identity-profile-plan-covers", children: plannedReset ? "Asked for the move together with the reset of this agent's own tool choices." : "Asked for the move together with the tool choices this form holds." }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "profile", label: "Profile", hint: "A new profile moves the agent to that profile's model and tools, on the same conversation.", error: profileError, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, verdicts: false, ...ids }),
+            planned && profilePlan?.kind === "plan" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-form__plan", role: "status", "data-testid": "identity-profile-plan", "data-plan": profilePlan.plan.outcome, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: VERDICT_TONE[planned.tone], variant: "quiet", children: planned.label }),
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: planned.line }),
+              plannedTools ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-testid": "identity-profile-plan-covers", children: plannedReset ? "Asked for the move together with the reset of this agent's own tool choices." : "Asked for the move together with the tool choices this form holds." }) : null
             ] }) : null
           ] }) }),
-          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             AgentToolsField,
             {
               loadTools: api.loadTools,
@@ -93144,8 +93180,8 @@ function EditAgentForm({
               handle: toolsField
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "peers", label: "Peers", hint: "The agents it can message.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(PeerPicker, { directory, value: draft.peers, exclude: name2, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "peers", label: "Peers", hint: "The agents it can message.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(PeerPicker, { directory, value: draft.peers, exclude: name2, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             SettingPicker,
             {
               label: "Reachability",
@@ -93156,14 +93192,14 @@ function EditAgentForm({
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             Field,
             {
               field: "runtime_mode",
               label: "How it runs",
               hint: record15.runtimeMode ? "It can be changed, not handed back to the profile." : void 0,
               error: errors.runtime_mode,
-              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
                 SettingPicker,
                 {
                   label: "How it runs",
@@ -93176,9 +93212,9 @@ function EditAgentForm({
               )
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "labels", label: "Labels", error: errors.labels, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__labels", "aria-describedby": ids.describedBy, children: [
-            draft.labels.map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-form__label-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "labels", label: "Labels", error: errors.labels, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-form__labels", "aria-describedby": ids.describedBy, children: [
+            draft.labels.map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-form__label-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -93189,7 +93225,7 @@ function EditAgentForm({
                   "data-testid": "identity-label-key:".concat(index3)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -93200,11 +93236,11 @@ function EditAgentForm({
                   "data-testid": "identity-label-value:".concat(index3)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => set3("labels", "labels", draft.labels.filter((_2, at) => at !== index3)), "data-testid": "identity-label-remove:".concat(index3), children: "Remove" })
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => set3("labels", "labels", draft.labels.filter((_2, at) => at !== index3)), "data-testid": "identity-label-remove:".concat(index3), children: "Remove" })
             ] }, index3)),
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => set3("labels", "labels", [...draft.labels, { key: "", value: "" }]), "data-testid": "identity-label-add", children: "Add a label" })
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: () => set3("labels", "labels", [...draft.labels, { key: "", value: "" }]), "data-testid": "identity-label-add", children: "Add a label" })
           ] }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Field, { field: "context", label: "Context", hint: "Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission.", error: errors.context, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "context", label: "Context", hint: "Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission.", error: errors.context, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             "textarea",
             {
               className: "cc-input identity-form__code",
@@ -93220,7 +93256,7 @@ function EditAgentForm({
             }
           ) })
         ] }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           IdentityResultNotice,
           {
             change: "update",
@@ -93235,9 +93271,9 @@ function EditAgentForm({
             savedReading: toolsSaid.reading ? TOOL_CHOICES_SAVED_READING : null
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-          open && !failed ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { type: "submit", variant: "primary", disabled: !ready || sender2.busy, "data-testid": "identity-submit", children: sender2.busy ? "Saving" : "Save changes" }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
+          open && !failed ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { type: "submit", variant: "primary", disabled: !ready || sender2.busy, "data-testid": "identity-submit", children: sender2.busy ? "Saving" : "Save changes" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
@@ -93324,7 +93360,7 @@ function AgentChangeConfirm({
   import_react102.default.useEffect(() => {
     if (!open) cancelRef.current?.focus({ preventScroll: true });
   }, [open, cancelRef]);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -93338,23 +93374,23 @@ function AgentChangeConfirm({
       "data-testid": "identity-confirm:".concat(name2, ":").concat(change),
       onKeyDown,
       children: [
-        open ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusMark, { tone: change === "remove" ? "crit" : "warn" }),
+        open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: change === "remove" ? "crit" : "warn" }),
             words3.question
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: [
             words3.consequence,
             schedules ? (
               // Part of what the dialog is described by, on a line of its own.
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-confirm__schedules", "data-testid": "identity-confirm-schedules", children: schedules })
+                /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-confirm__schedules", "data-testid": "identity-confirm-schedules", children: schedules })
               ] })
             ) : null
           ] })
         ] }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           IdentityResultNotice,
           {
             change,
@@ -93366,10 +93402,10 @@ function AgentChangeConfirm({
             onReload: reload
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", size: "sm", disabled: busy, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words3.confirm }) : null,
-          open && change === "remove" && onArchiveInstead ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy, onClick: onArchiveInstead, "data-testid": "identity-confirm-archive-instead", children: "Archive instead" }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { ref: cancelRef, size: "sm", variant: open ? "default" : "ghost", onClick: onClose, "data-testid": "identity-confirm-cancel", children: open ? "Cancel" : "Close" })
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
+          open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", size: "sm", disabled: busy, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words3.confirm }) : null,
+          open && change === "remove" && onArchiveInstead ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onArchiveInstead, "data-testid": "identity-confirm-archive-instead", children: "Archive instead" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { ref: cancelRef, size: "sm", variant: open ? "default" : "ghost", onClick: onClose, "data-testid": "identity-confirm-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
@@ -93386,8 +93422,8 @@ function AgentChangePanel({
   onClose,
   onSwitch
 }) {
-  if (change === "edit") return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(EditAgentForm, { api, name: name2, displayName, onClose });
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+  if (change === "edit") return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(EditAgentForm, { api, name: name2, displayName, onClose });
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
     AgentChangeConfirm,
     {
       api,
@@ -93409,10 +93445,10 @@ function AgentChangeButtons({
   testIdPrefix
 }) {
   if (!controls.edit && !controls.archive && !controls.remove) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Agent record", children: [
-    controls.edit ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", "aria-expanded": open === "edit", onClick: () => onOpen("edit"), "data-testid": "".concat(testIdPrefix, ":edit"), children: "Edit" }) : null,
-    controls.archive ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", "aria-expanded": open === "archive", onClick: () => onOpen("archive"), "data-testid": "".concat(testIdPrefix, ":archive"), children: "Archive" }) : null,
-    controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "danger", "aria-expanded": open === "remove", onClick: () => onOpen("remove"), "data-testid": "".concat(testIdPrefix, ":remove"), children: "Remove" }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Agent record", children: [
+    controls.edit ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", "aria-expanded": open === "edit", onClick: () => onOpen("edit"), "data-testid": "".concat(testIdPrefix, ":edit"), children: "Edit" }) : null,
+    controls.archive ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", "aria-expanded": open === "archive", onClick: () => onOpen("archive"), "data-testid": "".concat(testIdPrefix, ":archive"), children: "Archive" }) : null,
+    controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "danger", "aria-expanded": open === "remove", onClick: () => onOpen("remove"), "data-testid": "".concat(testIdPrefix, ":remove"), children: "Remove" }) : null
   ] });
 }
 function ArchivedAgents({
@@ -93453,45 +93489,45 @@ function ArchivedAgents({
   };
   const waiting = (agents ?? []).filter(waitsForItsHost);
   const archived = (agents ?? []).filter((agent) => agent.archived);
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "identity-archived", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": open, "aria-controls": open ? listId : void 0, onClick: toggle, "data-testid": "roster-archived-open", children: "Archived and waiting agents" }),
-    open ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("section", { className: "identity-archived__section", id: listId, "aria-label": "Archived and waiting agents", "data-testid": "roster-archived", children: error48 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "crit", role: "alert", testId: "roster-archived-error", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__title", children: "The archived and waiting agents could not be read." }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__line", children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: error48.detail })
-    ] }) : agents === null ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(LoadingState, { label: "Loading the archived and waiting agents", rows: 2 }) : waiting.length + archived.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint", children: "No archived agents, and none that waits for its host." }) : /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-      waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "roster__group-head", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "identity-archived", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": open, "aria-controls": open ? listId : void 0, onClick: toggle, "data-testid": "roster-archived-open", children: "Archived and waiting agents" }),
+    open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("section", { className: "identity-archived__section", id: listId, "aria-label": "Archived and waiting agents", "data-testid": "roster-archived", children: error48 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "crit", role: "alert", testId: "roster-archived-error", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: "The archived and waiting agents could not be read." }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: error48.detail })
+    ] }) : agents === null ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(LoadingState, { label: "Loading the archived and waiting agents", rows: 2 }) : waiting.length + archived.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__hint", children: "No archived agents, and none that waits for its host." }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+      waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "roster__group-head", children: [
           "Waiting for their host ",
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "cc-count", children: waiting.length })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "cc-count", children: waiting.length })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-archived__list", children: waiting.map((agent) => (
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("ul", { className: "identity-archived__list", children: waiting.map((agent) => (
           // It has no member yet, so nothing can be done with
           // it but to give it up: where the launch offers
           // removals, Remove is its one control. It joins the
           // roster when its host is done.
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-waiting:".concat(agent.name), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Waiting for its host" }),
-              canGiveUp ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-waiting-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-waiting:".concat(agent.name), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Waiting for its host" }),
+              canGiveUp ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-waiting-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
             ] })
           ] }, agent.name)
         )) }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-form__hint identity-archived__hint", children: "Its host is still preparing it. It joins the roster when that ends." })
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__hint identity-archived__hint", children: "Its host is still preparing it. It joins the roster when that ends." })
       ] }) : null,
-      archived.length ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(import_jsx_runtime128.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "roster__group-head", children: [
+      archived.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "roster__group-head", children: [
           "Archived ",
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "cc-count", children: archived.length })
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "cc-count", children: archived.length })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("ul", { className: "identity-archived__list", children: archived.map((agent) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-archived:".concat(agent.name), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
-            controls.unarchive ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", onClick: () => onOpen(agent, "unarchive"), "data-testid": "roster-archived-action:".concat(agent.name, ":unarchive"), children: "Unarchive" }) : null,
-            controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-archived-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("ul", { className: "identity-archived__list", children: archived.map((agent) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-archived:".concat(agent.name), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
+            controls.unarchive ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: () => onOpen(agent, "unarchive"), "data-testid": "roster-archived-action:".concat(agent.name, ":unarchive"), children: "Unarchive" }) : null,
+            controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-archived-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
           ] })
         ] }, agent.name)) })
       ] }) : null
@@ -93517,36 +93553,36 @@ function PendingIdentityRequests({ api }) {
     if (answer.kind === "refused") setError(saidOf(answer.refusal));
     else if (answer.kind === "failed") setError({ sentence: "The console got no answer. The request may still be open.", detail: answer.message });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("section", { className: "identity-pending", "aria-label": "Requests waiting for approval", "data-testid": "identity-pending", children: [
-    api.pending.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("section", { className: "identity-pending", "aria-label": "Requests waiting for approval", "data-testid": "identity-pending", children: [
+    api.pending.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
       Notice,
       {
         tone: "warn",
         role: "status",
         className: "identity-notice",
         testId: "identity-pending:".concat(entry.name),
-        action: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { size: "sm", disabled: busy === entry.requestId, onClick: () => void withdraw(entry.requestId), "data-testid": "identity-pending-withdraw:".concat(entry.name), children: "Withdraw request" }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy === entry.requestId, onClick: () => void withdraw(entry.requestId), "data-testid": "identity-pending-withdraw:".concat(entry.name), children: "Withdraw request" }),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-notice__title", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-notice__title", children: [
             CHANGE_WORDS[entry.change],
             ": ",
             entry.name,
             " is waiting for a person's approval"
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("span", { className: "identity-notice__line", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-notice__line", children: [
             "Nothing has changed yet. It is waiting for approval until ",
             formatAbsoluteTime(entry.deadlineMs),
             " (",
-            /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Countdown, { to: entry.deadlineMs }),
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Countdown, { to: entry.deadlineMs }),
             ")."
           ] })
         ]
       },
       entry.requestId
     )),
-    error48 ? /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-pending-error", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("span", { className: "identity-notice__title", children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(RefusalDetails, { detail: error48.detail })
+    error48 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-pending-error", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: error48.detail })
     ] }) : null
   ] });
 }
@@ -93572,18 +93608,18 @@ function AgentRecordFacts({
   if (!record15) return null;
   const provenance = record15.provenance;
   const requester = provenance ? requesterWords(provenance, principalName) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("section", { className: "cc-section identity-record", "data-testid": "inspect-record:".concat(name2), "aria-label": "Record", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("div", { className: "cc-section-head", children: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("h3", { className: "cc-section-head__label", children: "Record" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime128.jsxs)("div", { className: "cc-section__content cc-section__content--padded", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("section", { className: "cc-section identity-record", "data-testid": "inspect-record:".concat(name2), "aria-label": "Record", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("div", { className: "cc-section-head", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("h3", { className: "cc-section-head__label", children: "Record" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-section__content cc-section__content--padded", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
         KeyValueList,
         {
           items: [
             requester ? {
               label: "Asked for by",
-              value: requester.kind === "agent" ? /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(AgentName, { id: requester.identity, link: true }) : requester.kind === "person" ? requester.name : requester.words
+              value: requester.kind === "agent" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentName, { id: requester.identity, link: true }) : requester.kind === "person" ? requester.name : requester.words
             } : null,
-            provenance ? { label: "When", value: /* @__PURE__ */ (0, import_jsx_runtime128.jsx)("time", { dateTime: new Date(provenance.atMs).toISOString(), children: formatAbsoluteTime(provenance.atMs) }) } : null,
+            provenance ? { label: "When", value: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("time", { dateTime: new Date(provenance.atMs).toISOString(), children: formatAbsoluteTime(provenance.atMs) }) } : null,
             provenance?.consentForm ? { label: "Consent", value: consentWords(provenance.consentForm) } : null,
             // How the agent runs, as its record says; who reaches it is
             // the status's word, in the pane's overview.
@@ -93592,7 +93628,7 @@ function AgentRecordFacts({
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
         TechnicalDetails,
         {
           items: [
@@ -93610,7 +93646,7 @@ function AgentRecordFacts({
 }
 
 // src/panels/RosterPanel.tsx
-var import_jsx_runtime129 = require("react/jsx-runtime");
+var import_jsx_runtime130 = require("react/jsx-runtime");
 var AGENT_CHANGE_WORDS = {
   edit: "Edit",
   archive: "Archive",
@@ -93907,14 +93943,14 @@ function RosterPanel({
     })),
     testIdPrefix: "roster"
   });
-  const empty4 = rows2.length === 0 ? entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const empty4 = rows2.length === 0 ? entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     EmptyState,
     {
       illustration: "agents",
       title: "No agents yet",
       body: "Agents appear here once a team is running. Start a team, or check that this console can see it."
     }
-  ) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     EmptyState,
     {
       kind: "filtered",
@@ -93925,10 +93961,10 @@ function RosterPanel({
         group,
         stateFilter ? STATE_FILTER_WORDS[stateFilter].label : ""
       ) || void 0,
-      action: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
+      action: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
     }
   ) : null;
-  const cardFor = (entry) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const cardFor = (entry) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     RosterCard,
     {
       entry,
@@ -93946,15 +93982,15 @@ function RosterPanel({
   const rowFor = (entry) => {
     const { agent, activity: activity2 } = entry;
     const identity = agent.identity || agent.member_id;
-    return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
       EntityRow,
       {
         kind: "agent",
         testId: "roster-row:".concat(agent.member_id),
         className: entry.retired ? "roster__row is-retired" : "roster__row",
         dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": entry.health.kind },
-        mark: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.working }),
-        title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(NumberedName, { children: entry.name }) }),
+        mark: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.working }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NumberedName, { children: entry.name }) }),
         activateLabel: entry.name,
         subtitle: joinMeta(roleWords(agent), rosterActivity(agent)) || void 0,
         trend: {
@@ -93964,7 +94000,7 @@ function RosterPanel({
           kind: "bars"
         },
         figures: showIds ? [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             TechnicalId,
             {
               className: "roster__id",
@@ -93975,8 +94011,8 @@ function RosterPanel({
             "id"
           )
         ] : void 0,
-        status: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
-        time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
+        status: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
+        time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
         selected: detailOpen && active?.agent.member_id === agent.member_id,
         live: entry.working,
         onActivate: () => select(agent)
@@ -93984,7 +94020,7 @@ function RosterPanel({
       agent.member_id
     );
   };
-  const agentDrawer = active ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const agentDrawer = active ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     RosterDrawer,
     {
       entry: active,
@@ -94003,19 +94039,19 @@ function RosterPanel({
     },
     active.agent.member_id
   ) : null;
-  const changeDrawer = identityChanges && agentChange ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const changeDrawer = identityChanges && agentChange ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     DetailDrawer,
     {
       testId: "roster-change:".concat(agentChange.name),
       className: "roster__drawer",
-      title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { title: agentChange.name, children: agentChange.displayName }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: agentChange.name, children: agentChange.displayName }),
       ariaLabel: "".concat(AGENT_CHANGE_WORDS[agentChange.change], " ").concat(agentChange.displayName),
-      mark: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentAvatar, { name: agentChange.displayName, size: 36 }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: agentChange.displayName, size: 36 }),
       subtitle: AGENT_CHANGE_WORDS[agentChange.change],
       onClose: () => setAgentChange(null),
       closeTestId: "roster-change-close",
       autoFocus: agentChange.change === "edit",
-      children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
         AgentChangePanel,
         {
           api: identityChanges,
@@ -94032,7 +94068,7 @@ function RosterPanel({
     },
     "".concat(agentChange.name, ":change")
   ) : null;
-  const createDrawer = identityChanges && creating ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const createDrawer = identityChanges && creating ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     DetailDrawer,
     {
       testId: "roster-new-agent-drawer",
@@ -94041,7 +94077,7 @@ function RosterPanel({
       subtitle: "A long-term agent of this team",
       onClose: () => setCreating(false),
       closeTestId: "roster-new-agent-close",
-      children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(NewAgentForm, { api: identityChanges, onClose: () => setCreating(false) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NewAgentForm, { api: identityChanges, onClose: () => setCreating(false) })
     }
   ) : null;
   const drawer = changeDrawer ?? createDrawer ?? (detailOpen ? agentDrawer : null);
@@ -94050,7 +94086,7 @@ function RosterPanel({
     else if (createDrawer) setCreating(false);
     else setDetailOpen(false);
   };
-  const main = empty4 ?? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  const main = empty4 ?? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     RosterWindow,
     {
       buckets,
@@ -94063,15 +94099,15 @@ function RosterPanel({
       render: view === "cards" ? cardFor : rowFor
     }
   );
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(PanelShell, { className: "roster", testId: "roster-panel", density, showTechnicalIds: showIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("div", { ref: measureRef, className: "roster__measure", "aria-hidden": "true" }),
-    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(PanelShell, { className: "roster", testId: "roster-panel", density, showTechnicalIds: showIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { ref: measureRef, className: "roster__measure", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
       PanelHeader,
       {
         title: "Roster",
         summary,
         summaryTestId: "roster-summary",
-        actions: identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+        actions: identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
           Button,
           {
             variant: "primary",
@@ -94098,8 +94134,8 @@ function RosterPanel({
         menu: { label: "More actions for Roster", items: menuItems, triggerTestId: "roster-menu" }
       }
     ),
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
         FigureTile,
         {
           hero: true,
@@ -94107,7 +94143,7 @@ function RosterPanel({
           value: members.length,
           meter: ({ width: room }) => {
             const meterWidth = Math.min(132, room);
-            return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+            return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
               BarcodeMeter,
               {
                 filled: longLived,
@@ -94120,11 +94156,11 @@ function RosterPanel({
               }
             );
           },
-          foot: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
+          foot: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
           testId: "roster-glance:agents"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
         FigureTile,
         {
           label: "Working",
@@ -94138,7 +94174,7 @@ function RosterPanel({
           testId: "roster-glance:working"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
         FigureTile,
         {
           label: "Idle",
@@ -94149,35 +94185,35 @@ function RosterPanel({
           testId: "roster-glance:idle"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
         FigureTile,
         {
           label: "Need attention",
           value: problems.length,
           tone: critical ? "crit" : warning ? "warn" : void 0,
-          foot: problems.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "roster__attention-foot", children: [
-            degradedCount ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: "warn" }),
+          foot: problems.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "roster__attention-foot", children: [
+            degradedCount ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "warn" }),
               " ",
               degradedCount,
               " degraded"
             ] }) : null,
-            repairCount ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: "warn" }),
+            repairCount ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "warn" }),
               " ",
               repairCount,
               " need",
               repairCount === 1 ? "s" : "",
               " repair"
             ] }) : null,
-            stalledCount ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: "crit" }),
+            stalledCount ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "crit" }),
               " ",
               stalledCount,
               " stalled"
             ] }) : null,
-            brokenCount ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: "crit" }),
+            brokenCount ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "crit" }),
               " ",
               brokenCount,
               " broken"
@@ -94190,14 +94226,14 @@ function RosterPanel({
         }
       )
     ] }) : null,
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(
       FilterBar,
       {
         ariaLabel: "Roster filters",
         className: cx("roster__filters", filtersOpen && "is-expanded"),
-        afterSearch: showTypes || showGroups || stateFilter ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "roster__refine", children: [
-          filtered && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { role: "status", children: plural(rows2.length, "match", "matches") }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
+        afterSearch: showTypes || showGroups || stateFilter ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "roster__refine", children: [
+          filtered && /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { role: "status", children: plural(rows2.length, "match", "matches") }),
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(
             Button,
             {
               size: "sm",
@@ -94206,9 +94242,9 @@ function RosterPanel({
               "data-testid": "roster-refine",
               onClick: () => setFiltersOpen((open) => !open),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KitGlyph, { name: "filter" }),
+                /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KitGlyph, { name: "filter" }),
                 "Filters",
-                filterCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "cc-count", children: filterCount })
+                filterCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "cc-count", children: filterCount })
               ]
             }
           )
@@ -94219,7 +94255,7 @@ function RosterPanel({
         onClear: clearFilters,
         testId: "roster-filters",
         children: [
-          showTypes && (width > 0 && width < 720 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          showTypes && (width > 0 && width < 720 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             SelectField,
             {
               label: "Agent type",
@@ -94234,7 +94270,7 @@ function RosterPanel({
                 label: "".concat(label2, " (").concat(count3, ")")
               }))
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             SegmentedControl,
             {
               ariaLabel: "Agent type",
@@ -94244,7 +94280,7 @@ function RosterPanel({
               className: "roster__groups"
             }
           )),
-          membership === "helpers" && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          membership === "helpers" && /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             SearchPicker,
             {
               noun: "agent",
@@ -94258,7 +94294,7 @@ function RosterPanel({
               testId: "roster-parent-picker"
             }
           ),
-          showGroups && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          showGroups && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             SearchPicker,
             {
               noun: "group",
@@ -94271,18 +94307,18 @@ function RosterPanel({
               className: cx("cc-filter-chip", "roster__group-picker", group && "is-pressed"),
               testId: "roster-group-picker"
             }
-          ) : showGroups ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: group, onChange: setGroup, options: groups, className: "roster__groups" }) : null
+          ) : showGroups ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: group, onChange: setGroup, options: groups, className: "roster__groups" }) : null
         ]
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
       DrawerLayout,
       {
         className: "roster__layout",
-        main: /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "roster__main", "data-view": view, children: [
-          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(PendingIdentityRequests, { api: identityChanges }) : null,
+        main: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "roster__main", "data-view": view, children: [
+          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(PendingIdentityRequests, { api: identityChanges }) : null,
           main,
-          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             ArchivedAgents,
             {
               api: identityChanges,
@@ -94317,9 +94353,9 @@ function PeerNames({ peers, findPeer, parent }) {
   const candidates = peers.slice(0, limit + 1).map((key) => ({ key, agent: findPeer(key) }));
   if (parent) candidates.sort((a2, b2) => Number(a2.agent === parent) - Number(b2.agent === parent));
   const shown = candidates.slice(0, limit);
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "roster__relations", "aria-label": "Connected to ".concat(plural(peers.length, "agent")), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KitConnections, {}),
-    shown.map(({ key, agent }) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "roster__relations", "aria-label": "Connected to ".concat(plural(peers.length, "agent")), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KitConnections, {}),
+    shown.map(({ key, agent }) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
       AgentName,
       {
         id: agent?.identity || agent?.member_id || key,
@@ -94328,14 +94364,14 @@ function PeerNames({ peers, findPeer, parent }) {
       },
       key
     )),
-    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "roster__relation-more", title: "Open the card for all connections", children: [
+    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "roster__relation-more", title: "Open the card for all connections", children: [
       "+",
       peers.length - shown.length
     ] }) : null
   ] });
 }
 function KitConnections() {
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KitGlyph, { name: "link", className: "roster__relations-mark" });
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KitGlyph, { name: "link", className: "roster__relations-mark" });
 }
 function RosterCard({
   entry,
@@ -94356,24 +94392,24 @@ function RosterCard({
   const parent = entry.parent ? findPeer(entry.parent) : void 0;
   const relation = sideChatOf ? "Side chat" : "Helper";
   const parentName = parent && agentDisplayTitle(parent);
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
     EntityCard,
     {
       kind: "agent",
       testId: "roster-card:".concat(agent.member_id),
       className: entry.retired ? "roster__card is-retired" : "roster__card",
       dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": entry.health.kind },
-      mark: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentAvatar, { name: entry.name, size: 28, live: entry.working }),
-      title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(NumberedName, { children: entry.name }) }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: entry.name, size: 28, live: entry.working }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NumberedName, { children: entry.name }) }),
       activateLabel: entry.name,
-      subtitle: entry.parent ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "roster__parent", title: joinMeta(role, parentName ? "".concat(relation, " ").concat(sideChatOf ? "of" : "for", " ").concat(parentName) : relation), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KitGlyph, { name: sideChatOf ? "chat" : "tree" }),
-        parentName ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "cc-visually-hidden", children: sideChatOf ? "Side chat of " : "Helper for " }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "roster__parent-name", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(NumberedName, { children: parentName }) })
+      subtitle: entry.parent ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "roster__parent", title: joinMeta(role, parentName ? "".concat(relation, " ").concat(sideChatOf ? "of" : "for", " ").concat(parentName) : relation), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KitGlyph, { name: sideChatOf ? "chat" : "tree" }),
+        parentName ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "cc-visually-hidden", children: sideChatOf ? "Side chat of " : "Helper for " }),
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "roster__parent-name", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NumberedName, { children: parentName }) })
         ] }) : relation
       ] }) : role || void 0,
-      status: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
       now: { text: entry.now.text, live: entry.now.live },
       trend: {
         values: activity2.hourly,
@@ -94382,11 +94418,11 @@ function RosterCard({
         kind: "bars"
       },
       figures: [countWords2(turns, "turn") + " today"],
-      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(PeerNames, { peers: entry.peers, findPeer, parent }) : void 0,
+      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(PeerNames, { peers: entry.peers, findPeer, parent }) : void 0,
       technical: showIds ? [{ label: "Identity", value: identity }] : void 0,
-      actions: onChat || onDetails ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
-        onChat ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(IconButton, { glyph: "chat", size: "sm", label: "".concat(chatLabel, ": ").concat(entry.name), onClick: onChat, "data-testid": "roster-card-chat:".concat(agent.member_id) }) : null,
-        onDetails ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(IconButton, { glyph: "open", size: "sm", label: "".concat(detailsLabel, ": ").concat(entry.name), onClick: onDetails, "data-testid": "roster-card-details:".concat(agent.member_id) }) : null
+      actions: onChat || onDetails ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
+        onChat ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(IconButton, { glyph: "chat", size: "sm", label: "".concat(chatLabel, ": ").concat(entry.name), onClick: onChat, "data-testid": "roster-card-chat:".concat(agent.member_id) }) : null,
+        onDetails ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(IconButton, { glyph: "open", size: "sm", label: "".concat(detailsLabel, ": ").concat(entry.name), onClick: onDetails, "data-testid": "roster-card-details:".concat(agent.member_id) }) : null
       ] }) : void 0,
       selected,
       live: entry.working,
@@ -94444,15 +94480,15 @@ function RosterDrawer({
     setConfirming(null);
     onLifecycle(identity, action === "retire" ? "meta/retire" : "meta/reset");
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(
     DetailDrawer,
     {
       testId: "roster-detail:".concat(agent.member_id),
       className: "roster__drawer",
-      title: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { title: identity, children: entry.name }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: identity, children: entry.name }),
       ariaLabel: "".concat(entry.name, ", details"),
-      mark: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentAvatar, { name: entry.name, size: 36, live: entry.working }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: entry.name, size: 36, live: entry.working }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
       subtitle: roleAndGroup(agent) || void 0,
       onClose,
       closeTestId: "roster-detail-close",
@@ -94467,14 +94503,14 @@ function RosterDrawer({
         { label: "Profile", value: agent.role, plain: true }
       ],
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "roster__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", children: [
-            actionVisibility?.chat !== false ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { variant: "primary", onClick: () => onChat(agent), children: actionLabels?.chat || "Open chat" }) : null,
-            actionVisibility?.inspect !== false ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { onClick: () => onDetails(agent), children: actionLabels?.inspect || "Details" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "roster__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "cc-btn-row", children: [
+            actionVisibility?.chat !== false ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { variant: "primary", onClick: () => onChat(agent), children: actionLabels?.chat || "Open chat" }) : null,
+            actionVisibility?.inspect !== false ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { onClick: () => onDetails(agent), children: actionLabels?.inspect || "Details" }) : null
           ] }),
-          showRespawn || showReset || showRetire ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Lifecycle", children: [
-            showRespawn ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", onClick: () => onLifecycle(identity, "meta/respawn"), children: actionLabels?.respawn || "Respawn" }) : null,
-            showReset ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          showRespawn || showReset || showRetire ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Lifecycle", children: [
+            showRespawn ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: () => onLifecycle(identity, "meta/respawn"), children: actionLabels?.respawn || "Respawn" }) : null,
+            showReset ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
               Button,
               {
                 size: "sm",
@@ -94484,7 +94520,7 @@ function RosterDrawer({
                 children: actionLabels?.reset || "Reset"
               }
             ) : null,
-            showRetire ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+            showRetire ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
               Button,
               {
                 size: "sm",
@@ -94496,7 +94532,7 @@ function RosterDrawer({
               }
             ) : null
           ] }) : null,
-          identityControls ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          identityControls ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             AgentChangeButtons,
             {
               controls: identityControls,
@@ -94505,7 +94541,7 @@ function RosterDrawer({
               testIdPrefix: "roster-action:".concat(agent.member_id)
             }
           ) : null,
-          confirming ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          confirming ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             LifecycleConfirm,
             {
               action: confirming,
@@ -94519,12 +94555,12 @@ function RosterDrawer({
             }
           ) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(DrawerSection, { label: "Now", testId: "roster-detail-now", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("p", { className: "roster__now", "data-live": entry.now.live ? "true" : void 0, children: [
-            entry.now.live ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusMark, { tone: "live" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(DrawerSection, { label: "Now", testId: "roster-detail-now", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { className: "roster__now", "data-live": entry.now.live ? "true" : void 0, children: [
+            entry.now.live ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "live" }) : null,
             entry.now.text
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
             KeyValueList,
             {
               items: [
@@ -94532,28 +94568,28 @@ function RosterDrawer({
                 agent.progress ? { label: "In flight", value: inFlight === 0 ? "Nothing" : plural(inFlight, "task") } : null,
                 change.words ? {
                   label: "Last change",
-                  value: /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+                  value: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
                     change.words,
-                    change.at ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+                    change.at ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
                       ", ",
-                      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RelativeTime, { value: change.at })
+                      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: change.at })
                     ] }) : null
                   ] })
                 } : null,
                 agent.addressable === false ? { label: "Reachability", value: "Internal only" } : null,
-                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
-                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
+                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
+                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
               ]
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
           DrawerSection,
           {
             label: "Activity \xB7 24h",
             action: "".concat(countWords2(activity2.today.turnsStarted, "turn"), " today"),
             testId: "roster-detail-activity",
-            children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+            children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
               ActivityBars,
               {
                 values: activity2.hourly,
@@ -94567,7 +94603,7 @@ function RosterDrawer({
             )
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "By hour", action: heatRows[0].values[busiest] ? "busiest ".concat(hourLabel(activity2.endMs - (24 - busiest) * HOUR_MS2)) : void 0, testId: "roster-detail-heat", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "By hour", action: heatRows[0].values[busiest] ? "busiest ".concat(hourLabel(activity2.endMs - (24 - busiest) * HOUR_MS2)) : void 0, testId: "roster-detail-heat", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
           HeatStrip,
           {
             rows: heatRows,
@@ -94581,7 +94617,7 @@ function RosterDrawer({
             testId: "roster-detail-heat-strip"
           }
         ) }),
-        entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(DrawerSection, { label: "Connected to", count: entry.peers.length, testId: "roster-detail-peers", children: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(AgentConnections, { peers: entry.peers, findPeer, onSelect: onSelectPeer }) }) : null
+        entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: "Connected to", count: entry.peers.length, testId: "roster-detail-peers", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentConnections, { peers: entry.peers, findPeer, onSelect: onSelectPeer }) }) : null
       ]
     }
   );
@@ -94926,7 +94962,7 @@ function inboxCauseWords(cause) {
 }
 
 // src/panels/AgentDetailsPanel.tsx
-var import_jsx_runtime130 = require("react/jsx-runtime");
+var import_jsx_runtime131 = require("react/jsx-runtime");
 function inspectedMemberState(label2, agent) {
   const inspected = label2?.trim().toLowerCase() ?? "";
   if (inspected === "needs repair") return "needs_repair";
@@ -94957,16 +94993,16 @@ function reachabilityWords(addressability) {
   return humanizeEnum(addressability || "");
 }
 function CommandBlock({ command, testId, label: label2 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "agent-details__command", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("code", { "data-testid": testId, children: command }),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(CopyButton, { text: command, label: "Copy the ".concat(label2, " command"), className: "agent-details__command-copy" })
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "agent-details__command", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("code", { "data-testid": testId, children: command }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(CopyButton, { text: command, label: "Copy the ".concat(label2, " command"), className: "agent-details__command-copy" })
   ] });
 }
 function Part({ label: label2, action, testId, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "agent-details__part", "data-testid": testId, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "agent-details__part-head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__part-label", children: label2 }),
-      action ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__part-action", children: action }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "agent-details__part", "data-testid": testId, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "agent-details__part-head", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__part-label", children: label2 }),
+      action ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__part-action", children: action }) : null
     ] }),
     children
   ] });
@@ -95105,9 +95141,9 @@ function AgentDetailsPanel({
   const summary = [
     roleGroup ? { key: "role", text: roleGroup, announce: false } : null,
     view ? { key: "reach", text: reachabilityWords(view.addressability), announce: false } : null,
-    lastActivity ? { key: "last", text: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
+    lastActivity ? { key: "last", text: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
       "last active ",
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: lastActivity })
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: lastActivity })
     ] }), words: "last active", announce: false } : null
   ];
   const turnsToday = activity2.today.turnsStarted;
@@ -95119,26 +95155,26 @@ function AgentDetailsPanel({
   const toolNames = recentToolNames(view);
   const reachable = typeof view?.peer_reachable_count === "number" ? view.peer_reachable_count : null;
   const confirmAction = confirming ? actions[confirming] : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(PanelShell, { className: "agent-details", testId: "inspect-panel:".concat(identity), showTechnicalIds: showIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "agent-details", testId: "inspect-panel:".concat(identity), showTechnicalIds: showIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       PanelHeader,
       {
         className: "agent-details__head",
-        lead: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentAvatar, { name: name2, size: 36, live: working }),
-        title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NumberedName, { children: name2 }) }),
+        lead: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(AgentAvatar, { name: name2, size: 36, live: working }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(NumberedName, { children: name2 }) }),
         summary,
         summaryTestId: "inspect-summary:".concat(identity),
         freshness: { at: view ? readAt : void 0, updating: refreshing, testId: "inspect-freshness:".concat(identity) },
         refreshing,
-        tools: onRefresh && view ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(IconButton, { label: "Refresh agent details", glyph: "refresh", onClick: refresh, disabled: refreshing, "data-testid": "inspect-refresh:".concat(identity) }) : void 0,
-        actions: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-          status ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: status.tone, testId: "inspect-status:".concat(identity), children: status.label }) : null,
-          onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { variant: "primary", className: "agent-details__chat", onClick: onOpenChat, title: openChatLabel, "data-testid": "inspect-chat:".concat(identity), children: openChatLabel }) : null
+        tools: onRefresh && view ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(IconButton, { label: "Refresh agent details", glyph: "refresh", onClick: refresh, disabled: refreshing, "data-testid": "inspect-refresh:".concat(identity) }) : void 0,
+        actions: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+          status ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: status.tone, testId: "inspect-status:".concat(identity), children: status.label }) : null,
+          onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { variant: "primary", className: "agent-details__chat", onClick: onOpenChat, title: openChatLabel, "data-testid": "inspect-chat:".concat(identity), children: openChatLabel }) : null
         ] }),
         menu: { label: "More actions for ".concat(name2), items: menuItems, triggerTestId: "inspect-menu:".concat(identity) }
       }
     ),
-    confirming && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__confirm", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    confirming && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__confirm", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       LifecycleConfirm,
       {
         action: confirming,
@@ -95154,7 +95190,7 @@ function AgentDetailsPanel({
         cancelTestId: "inspect-confirm-cancel:".concat(identity, ":").concat(confirming)
       }
     ) }) : null,
-    changing && changing.identity === identity && identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__confirm agent-details__change", "data-testid": "inspect-change:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    changing && changing.identity === identity && identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__confirm agent-details__change", "data-testid": "inspect-change:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       AgentChangePanel,
       {
         api: identityChanges.api,
@@ -95167,8 +95203,8 @@ function AgentDetailsPanel({
       },
       changing.identity
     ) }) : null,
-    view ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(GlanceStrip, { ariaLabel: "".concat(name2, " today"), testId: "inspect-glance:".concat(identity), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    view ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(GlanceStrip, { ariaLabel: "".concat(name2, " today"), testId: "inspect-glance:".concat(identity), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         FigureTile,
         {
           label: "Turns today",
@@ -95180,9 +95216,9 @@ function AgentDetailsPanel({
           testId: "inspect-glance:turns"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(FigureTile, { label: "Messages", value: activity2.today.messagesSent, foot: "sent today", testId: "inspect-glance:messages" }),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(FigureTile, { label: "Tool calls", value: activity2.today.toolCalls, foot: "today", testId: "inspect-glance:tools" }),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(FigureTile, { label: "Messages", value: activity2.today.messagesSent, foot: "sent today", testId: "inspect-glance:messages" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(FigureTile, { label: "Tool calls", value: activity2.today.toolCalls, foot: "today", testId: "inspect-glance:tools" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         FigureTile,
         {
           label: "Failures",
@@ -95193,8 +95229,8 @@ function AgentDetailsPanel({
         }
       )
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(PanelBody, { className: "agent-details__body", children: [
-      view === void 0 && asleepTeam !== void 0 ? teamUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelBody, { className: "agent-details__body", children: [
+      view === void 0 && asleepTeam !== void 0 ? teamUnavailable ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         EmptyState,
         {
           kind: "unavailable",
@@ -95202,57 +95238,57 @@ function AgentDetailsPanel({
           body: "Nothing was read for this agent: its team cannot be opened right now.",
           testId: "inspect-asleep:".concat(identity)
         }
-      ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      ) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         EmptyState,
         {
           kind: "unavailable",
           title: "".concat(asleepTeam || "This agent's team", " is asleep"),
           body: "Nothing was read for this agent, so its team stays asleep. Reading its details wakes the team.",
-          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Waking\u2026" : "Wake and read details" }) : void 0,
+          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Waking\u2026" : "Wake and read details" }) : void 0,
           testId: "inspect-asleep:".concat(identity)
         }
-      ) : view === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(LoadingState, { label: "Loading agent details", rows: 4 }) : view === null ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      ) : view === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(LoadingState, { label: "Loading agent details", rows: 4 }) : view === null ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         EmptyState,
         {
           kind: "error",
           title: "Couldn't load this agent's details",
           body: "The gateway's answer could not be read. Try again in a moment.",
-          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Retrying\u2026" : "Retry" }) : void 0
+          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Retrying\u2026" : "Retry" }) : void 0
         }
-      ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-        repair ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__repair", "data-testid": "inspect-session-repair:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Notice, { tone: "warn", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { children: [
+      ) : /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+        repair ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__repair", "data-testid": "inspect-session-repair:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Notice, { tone: "warn", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { children: [
             "The saved session is intact but refused until it is repaired. Run the diagnose command, then the repair command, then reload the member (",
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("code", { children: "meta/reload_member" }),
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("code", { children: "meta/reload_member" }),
             ")."
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(CommandBlock, { command: repair.diagnose_command, testId: "inspect-session-repair-diagnose", label: "diagnose" }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(CommandBlock, { command: repair.apply_command, testId: "inspect-session-repair-apply", label: "repair" })
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(CommandBlock, { command: repair.diagnose_command, testId: "inspect-session-repair-diagnose", label: "diagnose" }),
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(CommandBlock, { command: repair.apply_command, testId: "inspect-session-repair-apply", label: "repair" })
         ] }) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(PanelSection, { label: "Overview", padded: true, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Part, { label: "Now", testId: "inspect-now:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { className: "agent-details__now", "data-live": nowLine2.live ? "true" : void 0, children: [
-            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: "live" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelSection, { label: "Overview", padded: true, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Part, { label: "Now", testId: "inspect-now:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { className: "agent-details__now", "data-live": nowLine2.live ? "true" : void 0, children: [
+            nowLine2.live ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusMark, { tone: "live" }) : null,
             nowLine2.text
           ] }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             KeyValueList,
             {
               items: [
                 {
                   label: "Status",
-                  value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { "data-testid": "inspect-state:".concat(identity), children: status ? status.label : humanizeEnum(stateLabel || "") })
+                  value: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { "data-testid": "inspect-state:".concat(identity), children: status ? status.label : humanizeEnum(stateLabel || "") })
                 },
                 role ? { label: "Role", value: humanizeEnum(role) } : null,
                 { label: "Reachability", value: reachabilityWords(view.addressability) },
-                lastActivity ? { label: "Last activity", value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: lastActivity }) } : null,
+                lastActivity ? { label: "Last activity", value: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: lastActivity }) } : null,
                 view.unobserved ? { label: "Not observed", value: humanizeEnum(String(view.unobserved.reason)) } : null,
-                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
-                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
+                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
+                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
               ]
             }
           ),
-          view.roster_listing_superseded === true || rosterListingSuperseded === true ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "neutral", className: "agent-details__status-note", testId: "inspect-roster-superseded:".concat(identity), children: ROSTER_LISTING_SUPERSEDED_NOTE }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Part, { label: "Activity \xB7 24h", action: "".concat(countWords2(turnsToday, "turn"), " today"), testId: "inspect-activity:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          view.roster_listing_superseded === true || rosterListingSuperseded === true ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "neutral", className: "agent-details__status-note", testId: "inspect-roster-superseded:".concat(identity), children: ROSTER_LISTING_SUPERSEDED_NOTE }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Part, { label: "Activity \xB7 24h", action: "".concat(countWords2(turnsToday, "turn"), " today"), testId: "inspect-activity:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             ActivityBars,
             {
               values: activity2.hourly,
@@ -95264,20 +95300,20 @@ function AgentDetailsPanel({
               label: seriesWords(activity2.hourly, activity2.endMs, "event")
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             Part,
             {
               label: "Connections",
               action: peers.length ? reachable !== null ? "".concat(reachable, " of ").concat(plural(peers.length, "peer"), " reachable") : plural(peers.length, "peer") : void 0,
               testId: "inspect-connections:".concat(identity),
-              children: peers.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+              children: peers.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                 AgentConnections,
                 {
                   peers,
                   findPeer,
                   map: (shown, subset) => {
                     const parent = spawnedBy || sideChatOf || void 0;
-                    return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+                    return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                       EgoGraph,
                       {
                         identity,
@@ -95299,55 +95335,55 @@ function AgentDetailsPanel({
                   }
                 },
                 identity
-              ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", children: "Nobody yet. Wire this agent to others in Topology." })
+              ) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", children: "Nobody yet. Wire this agent to others in Topology." })
             }
           )
         ] }),
-        view.output_preview ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+        view.output_preview ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
           PanelSection,
           {
             label: "Latest output",
-            action: view.is_final === false ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__muted", children: "still writing" }) : void 0,
+            action: view.is_final === false ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__muted", children: "still writing" }) : void 0,
             padded: true,
-            children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("blockquote", { className: "agent-details__preview", children: view.output_preview })
+            children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("blockquote", { className: "agent-details__preview", children: view.output_preview })
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(PanelSection, { label: "Recent turns", headerAs: "div", padded: true, testId: "inspect-recent-turns", children: [
-          runs.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ol", { className: "agent-details__turns", children: runs.map((run) => {
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelSection, { label: "Recent turns", headerAs: "div", padded: true, testId: "inspect-recent-turns", children: [
+          runs.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ol", { className: "agent-details__turns", children: runs.map((run) => {
             const words3 = runWords(run, nowMs);
             const at = run.startMs ?? run.endMs;
-            return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { className: "agent-details__turn", "data-tone": words3.tone, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__turn-time", children: at ? formatClockTime(at) : "--:--" }),
-              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusMark, { tone: words3.tone }),
-              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__turn-words", children: words3.words })
+            return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("li", { className: "agent-details__turn", "data-tone": words3.tone, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__turn-time", children: at ? formatClockTime(at) : "--:--" }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusMark, { tone: words3.tone }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__turn-words", children: words3.words })
             ] }, run.key);
-          }) }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", children: "No turns in the last 24 hours that this console saw." }),
-          toolNames.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { className: "agent-details__tools", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__part-label", children: "Recent tools" }),
-            toolNames.map((tool) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("code", { className: "agent-details__tool", children: tool }, tool))
+          }) }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", children: "No turns in the last 24 hours that this console saw." }),
+          toolNames.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { className: "agent-details__tools", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__part-label", children: "Recent tools" }),
+            toolNames.map((tool) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("code", { className: "agent-details__tool", children: tool }, tool))
           ] }) : null
         ] }),
-        work && work.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(PanelSection, { label: "Work", count: work.length, headerAs: "div", padded: true, testId: "inspect-work:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__work", children: work.map((item) => {
+        work && work.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelSection, { label: "Work", count: work.length, headerAs: "div", padded: true, testId: "inspect-work:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__work", children: work.map((item) => {
           const live = item.status === "in_progress";
-          return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             EntityRow,
             {
               kind: "task",
               testId: "inspect-work-item:".concat(item.id),
               className: "agent-details__work-item",
-              mark: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusSquare, { status: item.status, live }),
-              title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(EntityLink, { kind: "work-item", id: item.id, title: item.id, children: item.title }),
-              subtitle: item.claimedAt ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
+              mark: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusSquare, { status: item.status, live }),
+              title: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(EntityLink, { kind: "work-item", id: item.id, title: item.id, children: item.title }),
+              subtitle: item.claimedAt ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
                 "claimed ",
-                /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: item.claimedAt })
+                /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: item.claimedAt })
               ] }) : void 0,
-              status: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: live ? "live" : statusTone(item.status), variant: "quiet", children: humanizeEnum(item.status) }),
+              status: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: live ? "live" : statusTone(item.status), variant: "quiet", children: humanizeEnum(item.status) }),
               live
             },
             item.id
           );
         }) }) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__tech", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__tech", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
           TechnicalDetails,
           {
             items: [
@@ -95368,18 +95404,18 @@ function AgentDetailsPanel({
 function InboxSenderName({ from, showIds }) {
   if (from.kind === "member") {
     if (from.rowKey === null) {
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__inbox-sender", title: "This agent is not in the list", children: from.agentIdentity });
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__inbox-sender", title: "This agent is not in the list", children: from.agentIdentity });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(AgentName, { id: from.rowKey ?? from.agentIdentity, avatar: 18, link: true });
+    return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(AgentName, { id: from.rowKey ?? from.agentIdentity, avatar: 18, link: true });
   }
   if (from.kind === "peer") {
-    return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "agent-details__inbox-sender", title: from.peerId, children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "agent-details__inbox-sender", title: from.peerId, children: [
       from.displayName || "A peer outside this team",
-      showIds ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(TechnicalId, { value: from.peerId, label: "Peer ID" }) : null
+      showIds ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: from.peerId, label: "Peer ID" }) : null
     ] });
   }
-  if (from.kind === "no_peer") return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__inbox-sender", children: "Not from an agent" });
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__inbox-sender", children: "Sender not known" });
+  if (from.kind === "no_peer") return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__inbox-sender", children: "Not from an agent" });
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__inbox-sender", children: "Sender not known" });
 }
 function inboxCountWords(part2, word) {
   if (part2.state === "observed") return part2.value ? "".concat(part2.value, " ").concat(word) : null;
@@ -95393,17 +95429,17 @@ function InboxPartBlock({
   testId,
   row
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
     Part,
     {
       label: label2,
       action: part2.state === "observed" && part2.value.length ? String(part2.value.length) : void 0,
       testId,
-      children: part2.state === "observed" ? part2.value.length ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("ol", { className: "agent-details__inbox-rows", children: part2.value.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "none", children: none }) : part2.state === "not_observed" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { className: "agent-details__muted", "data-inbox-part": "not-read", children: [
+      children: part2.state === "observed" ? part2.value.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ol", { className: "agent-details__inbox-rows", children: part2.value.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "none", children: none }) : part2.state === "not_observed" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { className: "agent-details__muted", "data-inbox-part": "not-read", children: [
         "Not read: ",
         inboxCauseWords(part2.cause),
         "."
-      ] }) : part2.state === "hidden" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "hidden", children: "Not shown to you." }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "not-read", children: "Not read: this console does not know the form of the gateway's answer." })
+      ] }) : part2.state === "hidden" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "hidden", children: "Not shown to you." }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", "data-inbox-part": "not-read", children: "Not read: this console does not know the form of the gateway's answer." })
     }
   );
 }
@@ -95435,22 +95471,22 @@ function AgentInboxSection({
   const inbox = state.status === "read" ? state.inbox : null;
   const inputRow2 = (clock3) => (entry) => {
     const at = clock3 === "admitted" ? entry.admittedAt : entry.updatedAt ?? entry.admittedAt;
-    return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { className: "agent-details__inbox-row", title: entry.inputId, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(InboxSenderName, { from: entry.from, showIds }),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "agent-details__inbox-words", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("li", { className: "agent-details__inbox-row", title: entry.inputId, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(InboxSenderName, { from: entry.from, showIds }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "agent-details__inbox-words", children: [
         humanizeEnum(entry.outcome ?? entry.phase),
         entry.outcomeReason ? " (".concat(humanizeEnum(entry.outcomeReason).toLowerCase(), ")") : ""
       ] }),
-      at ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: at, prefix: clock3, className: "agent-details__inbox-clock" }) : null,
-      showIds ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(TechnicalId, { value: entry.inputId, label: "Input ID" }) : null
+      at ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: at, prefix: clock3, className: "agent-details__inbox-clock" }) : null,
+      showIds ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: entry.inputId, label: "Input ID" }) : null
     ] }, entry.inputId);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(PanelSection, { label: "Inbox", headerAs: "h3", padded: true, testId: "inspect-inbox:".concat(identity), children: state.status === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__muted", "data-testid": "inspect-inbox-loading:".concat(identity), children: "Reading the inbox." }) : state.status === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Notice, { tone: "neutral", testId: "inspect-inbox-failed:".concat(identity), children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelSection, { label: "Inbox", headerAs: "h3", padded: true, testId: "inspect-inbox:".concat(identity), children: state.status === "loading" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__muted", "data-testid": "inspect-inbox-loading:".concat(identity), children: "Reading the inbox." }) : state.status === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Notice, { tone: "neutral", testId: "inspect-inbox-failed:".concat(identity), children: [
     "The inbox was not read: ",
     state.words
-  ] }) : inbox ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-    inbox.complete ? null : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { className: "agent-details__inbox-note", "data-testid": "inspect-inbox-incomplete:".concat(identity), children: "May be incomplete. It lists only what agents you are shown have sent and that is queued, waiting or running now. What a person, a flow, an event or the system sent, what a peer outside this team sent, a notice that a peer of the agent was added, retired or unwired, anything whose sender is not known and anything from an agent you are not shown are left out, and this list does not say whether there is any." }),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+  ] }) : inbox ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+    inbox.complete ? null : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "agent-details__inbox-note", "data-testid": "inspect-inbox-incomplete:".concat(identity), children: "May be incomplete. It lists only what agents you are shown have sent and that is queued, waiting or running now. What a person, a flow, an event or the system sent, what a peer outside this team sent, a notice that a peer of the agent was added, retired or unwired, anything whose sender is not known and anything from an agent you are not shown are left out, and this list does not say whether there is any." }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "By sender",
@@ -95464,29 +95500,29 @@ function AgentInboxSection({
             inboxCountWords(entry.running, "running"),
             inboxCountWords(entry.deliveredKept, "delivered")
           ].filter((words3) => words3 !== null);
-          return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { className: "agent-details__inbox-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(InboxSenderName, { from: entry.from, showIds }),
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__inbox-words", children: counts.length ? counts.join(" \xB7 ") : "nothing now" })
+          return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("li", { className: "agent-details__inbox-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(InboxSenderName, { from: entry.from, showIds }),
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__inbox-words", children: counts.length ? counts.join(" \xB7 ") : "nothing now" })
           ] }, index3);
         }
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "Queued",
         part: inbox.queued,
         none: "Nothing is queued.",
         testId: "inspect-inbox-queued:".concat(identity),
-        row: (entry, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { className: "agent-details__inbox-row", title: entry.interactionId ?? void 0, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(InboxSenderName, { from: entry.from, showIds }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "agent-details__inbox-words", children: humanizeEnum(entry.kind) }),
-          entry.queuedAt ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: entry.queuedAt, prefix: "queued", className: "agent-details__inbox-clock" }) : null,
-          showIds && entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(TechnicalId, { value: entry.interactionId, label: "Interaction ID" }) : null
+        row: (entry, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("li", { className: "agent-details__inbox-row", title: entry.interactionId ?? void 0, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(InboxSenderName, { from: entry.from, showIds }),
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "agent-details__inbox-words", children: humanizeEnum(entry.kind) }),
+          entry.queuedAt ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: entry.queuedAt, prefix: "queued", className: "agent-details__inbox-clock" }) : null,
+          showIds && entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: entry.interactionId, label: "Interaction ID" }) : null
         ] }, index3)
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "Waiting",
@@ -95496,7 +95532,7 @@ function AgentInboxSection({
         row: inputRow2("admitted")
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "Running",
@@ -95506,26 +95542,26 @@ function AgentInboxSection({
         row: inputRow2("admitted")
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "Delivered",
         part: inbox.delivered,
         none: "No delivered item is kept.",
         testId: "inspect-inbox-delivered:".concat(identity),
-        row: (entry, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("li", { className: "agent-details__inbox-row", title: entry.interactionId ?? void 0, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(InboxSenderName, { from: entry.from, showIds }),
-          /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "agent-details__inbox-words", children: [
+        row: (entry, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("li", { className: "agent-details__inbox-row", title: entry.interactionId ?? void 0, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(InboxSenderName, { from: entry.from, showIds }),
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "agent-details__inbox-words", children: [
             humanizeEnum(entry.kind),
             " \xB7 ",
             entry.outcome.by === "runtime" ? humanizeEnum(entry.outcome.answer).toLowerCase() : entry.outcome.by === "control" ? "handed to control" : "outcome not known"
           ] }),
-          entry.deliveredAt ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(RelativeTime, { value: entry.deliveredAt, prefix: "delivered", className: "agent-details__inbox-clock" }) : null,
-          showIds && entry.inputId ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(TechnicalId, { value: entry.inputId, label: "Input ID" }) : null
+          entry.deliveredAt ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RelativeTime, { value: entry.deliveredAt, prefix: "delivered", className: "agent-details__inbox-clock" }) : null,
+          showIds && entry.inputId ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: entry.inputId, label: "Input ID" }) : null
         ] }, index3)
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
       InboxPartBlock,
       {
         label: "Recently ended",
@@ -95581,7 +95617,7 @@ function EgoGraph({
     if (parent) peerEdges.push({ id: "".concat(parent, "=>").concat(identity), from: parent, to: identity, relation: "lineage", directed: true, title: "started this agent" });
     return { nodes: [centre, ...peerNodes], edges: peerEdges };
   }, [identity, name2, working, peers, wiredPeers, parent, findPeer, directory, ledgerWorking]);
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__ego", children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "agent-details__ego", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
     GraphView,
     {
       nodes,
@@ -95610,7 +95646,7 @@ function EgoGraph({
 
 // src/panels/HealthPanel.tsx
 var import_react106 = __toESM(require("react"));
-var import_jsx_runtime131 = require("react/jsx-runtime");
+var import_jsx_runtime132 = require("react/jsx-runtime");
 var KIND_ORDER = {
   broken: 0,
   stalled: 1,
@@ -95796,7 +95832,7 @@ function HealthPanel({
     setPage(0);
     setFilter((current) => current === next ? null : next);
   };
-  const figure = (key, label2, value, tone, foot) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+  const figure = (key, label2, value, tone, foot) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
     FigureTile,
     {
       label: label2,
@@ -95820,10 +95856,10 @@ function HealthPanel({
     }),
     testIdPrefix: "health"
   });
-  const pager = /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RangePager, { range, label: "agents", onChange: setPage });
+  const pager = /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RangePager, { range, label: "agents", onChange: setPage });
   const sectionName = filter ? "".concat(humanizeEnum(filter === "repair" ? "needs repair" : filter), " agents") : "Agents";
-  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(PanelShell, { className: "health", testId: "health-panel", density, showTechnicalIds: showIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(PanelShell, { className: "health", testId: "health-panel", density, showTechnicalIds: showIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
       PanelHeader,
       {
         title: "Health",
@@ -95845,14 +95881,14 @@ function HealthPanel({
         menu: { label: "More actions for Health", items: menuItems, triggerTestId: "health-menu" }
       }
     ),
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(GlanceStrip, { ariaLabel: "Health at a glance", testId: "health-glance", children: [
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(GlanceStrip, { ariaLabel: "Health at a glance", testId: "health-glance", children: [
       figure("healthy", "Healthy", healthy, "ok", members ? "of ".concat(plural(members, "agent")) : void 0),
       figure("working", "Working", working, "live", working ? "checked when idle" : void 0),
       figure("degraded", "Degraded", degraded, "warn"),
       figure("stalled", "Stalled", stalled + broken, "crit", broken ? "".concat(broken, " broken") : void 0),
       figure("repair", "Needs repair", repair, "warn")
     ] }) : null,
-    entries.length > 0 && (canSearch || filter) && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+    entries.length > 0 && (canSearch || filter) && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
       FilterBar,
       {
         ariaLabel: "Health filters",
@@ -95870,18 +95906,18 @@ function HealthPanel({
         modified: Boolean(query || filter),
         onClear: clear,
         clearTestId: "health-clear",
-        children: filter && hourly && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "health__filter", children: sectionName })
+        children: filter && hourly && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "health__filter", children: sectionName })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelBody, { className: "health__body", scrollRef: bodyRef, children: entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PanelBody, { className: "health__body", scrollRef: bodyRef, children: entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
       EmptyState,
       {
         illustration: "agents",
         title: "No agents to report on yet",
         body: "Health appears here once a team is running: each agent's status, why, and since when."
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-      (!hourly || !filtered.length) && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+      (!hourly || !filtered.length) && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
         PanelSection,
         {
           label: sectionName,
@@ -95890,29 +95926,29 @@ function HealthPanel({
           headerAs: "div",
           padded: true,
           testId: "health-tiles",
-          children: tiles.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+          children: tiles.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
             EmptyState,
             {
               inline: true,
               kind: "filtered",
               title: query.trim() ? "No matching agents" : "No agents in this state right now.",
-              action: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
+              action: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ul", { className: "health__tiles", children: tiles.map((entry) => {
+          ) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "health__tiles", children: tiles.map((entry) => {
             const openable = Boolean(onOpen) && (canOpen ? canOpen(entry.identity) : true);
             const unobservedReason = entry.health.kind === "unobserved" && entry.row.unobserved?.reason;
-            return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("li", { className: "health__cell", "data-testid": "health-tile:".concat(entry.identity), "data-health": entry.health.kind, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+            return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("li", { className: "health__cell", "data-testid": "health-tile:".concat(entry.identity), "data-health": entry.health.kind, children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
               EntityCard,
               {
                 kind: "agent",
                 testId: "health-identity:".concat(entry.identity),
                 className: "health__tile",
                 dataAttributes: { "data-health": entry.health.kind, "data-tone": entry.health.tone },
-                mark: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.health.kind === "working" }),
-                title: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { title: entry.identity, children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(NumberedName, { children: entry.name }) }),
+                mark: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.health.kind === "working" }),
+                title: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { title: entry.identity, children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(NumberedName, { children: entry.name }) }),
                 activateLabel: openable ? "".concat(entry.name, ", ").concat(entry.health.word) : void 0,
                 subtitle: tileSubtitle(entry.row) || void 0,
-                status: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: entry.health.tone, children: entry.health.word }),
+                status: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: entry.health.tone, children: entry.health.word }),
                 now: { text: unobservedReason ? "Not observed: ".concat(String(unobservedReason).replace(/_/g, " ")) : entry.reason, live: entry.health.kind === "working" },
                 trend: {
                   values: entry.activity.hourly,
@@ -95928,17 +95964,17 @@ function HealthPanel({
           }) })
         }
       ),
-      heat && heat.rows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+      heat && heat.rows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
         PanelSection,
         {
           label: range.total > 1 ? "Last 24 hours" : "Activity by hour",
-          action: range.total > 1 ? pager : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "health__heat-note", children: "Last 24 hours" }),
+          action: range.total > 1 ? pager : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "health__heat-note", children: "Last 24 hours" }),
           headerAs: "div",
           padded: true,
           testId: "health-activity",
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { ref: heatRef, className: "health__heat-measure", "aria-hidden": "true" }),
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { ref: heatRef, className: "health__heat-measure", "aria-hidden": "true" }),
+            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
               HeatStrip,
               {
                 rows: heat.rows,
@@ -95953,18 +95989,18 @@ function HealthPanel({
                 testId: "health-heat"
               }
             ),
-            !heat.busiest?.total && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "health__note", children: "No activity recorded for these agents in the last 24 hours." })
+            !heat.busiest?.total && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "health__note", children: "No activity recorded for these agents in the last 24 hours." })
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(PanelSection, { label: "Team", headerAs: "div", padded: true, testId: "health-team", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PanelSection, { label: "Team", headerAs: "div", padded: true, testId: "health-team", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
         KeyValueList,
         {
           items: [
             { label: "Team", value: team?.running === true ? "Running" : team?.running === false ? "Stopped" : "Not observed" },
             {
               label: "Modules",
-              value: modules.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "cc-chips health__modules", children: modules.map((name2) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Chip, { variant: "quiet", className: "health__module", children: name2 }, name2)) }) : moduleCount ? plural(moduleCount, "module") : "None loaded"
+              value: modules.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-chips health__modules", children: modules.map((name2) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Chip, { variant: "quiet", className: "health__module", children: name2 }, name2)) }) : moduleCount ? plural(moduleCount, "module") : "None loaded"
             }
           ]
         }
@@ -96342,7 +96378,7 @@ function shortIntervalWords(everySeconds) {
 }
 
 // src/panels/SchedulesSection.tsx
-var import_jsx_runtime132 = require("react/jsx-runtime");
+var import_jsx_runtime133 = require("react/jsx-runtime");
 function ScheduleDelete({ id, name: name2, confirming, onChange, onDelete, busy, inline = false }) {
   const prefix = inline ? "schedule-delete" : "schedules-delete";
   const toggle = import_react107.default.useRef(null);
@@ -96353,8 +96389,8 @@ function ScheduleDelete({ id, name: name2, confirming, onChange, onDelete, busy,
     toggle.current?.focus();
     onChange(false);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-    confirming && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+    confirming && /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
       Button,
       {
         size: "sm",
@@ -96367,7 +96403,7 @@ function ScheduleDelete({ id, name: name2, confirming, onChange, onDelete, busy,
         children: "Confirm delete"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
       Button,
       {
         ref: toggle,
@@ -96441,9 +96477,9 @@ function ScheduleForm({
     return issue2?.field === name2 ? { name: name2, "aria-invalid": true, "aria-describedby": errorId } : { name: name2 };
   }
   function fieldError(name2) {
-    return issue2?.field === name2 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__issue", id: errorId, role: "alert", "data-testid": "schedule-form-error", children: issue2.error }) : null;
+    return issue2?.field === name2 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__issue", id: errorId, role: "alert", "data-testid": "schedule-form-error", children: issue2.error }) : null;
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     "form",
     {
       ref: formRef,
@@ -96459,11 +96495,11 @@ function ScheduleForm({
         onCancel();
       } : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("fieldset", { className: "console-schedules__inputs", "aria-label": "Schedule details", disabled: saving, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("fieldset", { className: "console-schedules__inputs", "aria-label": "Schedule details", disabled: saving, children: [
           lead,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
             "Name (optional)",
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               "input",
               {
                 className: "cc-input",
@@ -96474,9 +96510,9 @@ function ScheduleForm({
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
             "Message",
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               "textarea",
               {
                 className: "cc-input",
@@ -96489,10 +96525,10 @@ function ScheduleForm({
             )
           ] }),
           fieldError("content"),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
             "When",
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "cc-select", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-select", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
                 "select",
                 {
                   className: "cc-select__control",
@@ -96501,22 +96537,22 @@ function ScheduleForm({
                   value: draft.timing,
                   onChange: (event) => change({ timing: event.target.value }),
                   children: [
-                    schedule ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "keep", children: "Keep: ".concat(describeScheduleTrigger(schedule.trigger, formatTime2)) }) : null,
-                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "once", children: "Once" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "interval", children: "Repeating" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "daily", children: "Daily" })
+                    schedule ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "keep", children: "Keep: ".concat(describeScheduleTrigger(schedule.trigger, formatTime2)) }) : null,
+                    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "once", children: "Once" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "interval", children: "Repeating" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "daily", children: "Daily" })
                   ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
             ] })
           ] }),
           fieldError("timing"),
-          draft.timing === "once" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          draft.timing === "once" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
             "At (",
             localZone,
             ")",
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               "input",
               {
                 className: "cc-input",
@@ -96529,11 +96565,11 @@ function ScheduleForm({
             )
           ] }) : null,
           fieldError("at"),
-          draft.timing === "interval" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "console-schedules__inline", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          draft.timing === "interval" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "console-schedules__inline", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
                 "Every",
-                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                   "input",
                   {
                     className: "cc-input",
@@ -96547,10 +96583,10 @@ function ScheduleForm({
                   }
                 )
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
                 "Unit",
-                /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "cc-select", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-select", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
                     "select",
                     {
                       className: "cc-select__control",
@@ -96558,23 +96594,23 @@ function ScheduleForm({
                       value: draft.unit,
                       onChange: (event) => change({ unit: event.target.value }),
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "minutes", children: "minutes" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "hours", children: "hours" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "days", children: "days" })
+                        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "minutes", children: "minutes" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "hours", children: "hours" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "days", children: "days" })
                       ]
                     }
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
+                  /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
                 ] })
               ] })
             ] }),
             fieldError("every"),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
               "First send (",
               localZone,
               ", optional)",
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: "Leave blank to start one interval from now." }),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: "Leave blank to start one interval from now." }),
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -96588,10 +96624,10 @@ function ScheduleForm({
             ] })
           ] }) : null,
           fieldError("start"),
-          draft.timing === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+          draft.timing === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
               "At",
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -96604,10 +96640,10 @@ function ScheduleForm({
               )
             ] }),
             fieldError("time"),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("fieldset", { className: "console-schedules__days", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("legend", { children: "Days (every day if left blank)" }),
-              WEEKDAYS3.map(({ day, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("fieldset", { className: "console-schedules__days", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("legend", { children: "Days (every day if left blank)" }),
+              WEEKDAYS3.map(({ day, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                   "input",
                   {
                     type: "checkbox",
@@ -96619,9 +96655,9 @@ function ScheduleForm({
                 label2
               ] }, day))
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "console-schedules__field", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "console-schedules__field", children: [
               "Time zone",
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -96635,16 +96671,16 @@ function ScheduleForm({
           ] }) : null,
           fieldError("timezone")
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("p", { className: "console-schedules__hint", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("p", { className: "console-schedules__hint", children: [
           "Each send goes to ",
           agentName || identity,
           " as you, through the same checks as a message you send now."
         ] }),
         notice,
-        typeof error48 === "string" && error48 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedule-form-error", children: error48 }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row console-schedules__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("button", { type: "submit", className: "cc-btn cc-btn--primary", "data-testid": "schedule-form-save", disabled: busy, children: saving ? "Saving..." : schedule ? "Save" : "Create schedule" }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        typeof error48 === "string" && error48 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedule-form-error", children: error48 }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row console-schedules__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("button", { type: "submit", className: "cc-btn cc-btn--primary", "data-testid": "schedule-form-save", disabled: busy, children: saving ? "Saving..." : schedule ? "Save" : "Create schedule" }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "button",
             {
               type: "button",
@@ -96669,15 +96705,15 @@ function ScheduleTakeoverNotice({
   confirmTestId,
   cancelTestId
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
     Notice,
     {
       tone: "warn",
       role: "alert",
       className: "console-schedules__takeover",
       testId,
-      action: /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "cc-btn-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      action: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-btn-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "button",
           {
             type: "button",
@@ -96688,7 +96724,7 @@ function ScheduleTakeoverNotice({
             children: scheduleTakeoverConfirmLabel(pending.command)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm cc-btn--ghost", "data-testid": cancelTestId, onClick: onCancel, children: "Keep its sender" })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("button", { type: "button", className: "cc-btn cc-btn--sm cc-btn--ghost", "data-testid": cancelTestId, onClick: onCancel, children: "Keep its sender" })
       ] }),
       children: describeScheduleTakeover(pending.takeover, pending.command, agentName)
     }
@@ -96761,7 +96797,7 @@ function scheduleWords(schedule) {
   ].join(" ");
 }
 function SchedulesSection(props) {
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentSchedules, { ...props }, props.identity);
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentSchedules, { ...props }, props.identity);
 }
 function AgentSchedules({
   identity,
@@ -96959,7 +96995,7 @@ function AgentSchedules({
   const headingId = "schedules-heading:".concat(identity);
   const agentName = directory.lookup(identity)?.label;
   const takeoverInForm = Boolean(form && editing.canChange && takeover?.command === CONSOLE_SCHEDULE_COMMANDS.update);
-  const takeoverNotice = takeover ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  const takeoverNotice = takeover ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
     ScheduleTakeoverNotice,
     {
       pending: takeover,
@@ -96972,17 +97008,17 @@ function AgentSchedules({
       cancelTestId: "schedules-takeover-cancel:".concat(identity)
     }
   ) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     "section",
     {
       className: "console-schedules",
       "aria-labelledby": headingId,
       "data-testid": "schedules:".concat(identity),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-section-head console-schedules__head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("h3", { id: headingId, className: "cc-section-head__label", children: "Schedules" }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-section-head__action", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-section-head console-schedules__head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("h3", { id: headingId, className: "cc-section-head__label", children: "Schedules" }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-section-head__action", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               "button",
               {
                 type: "button",
@@ -96992,7 +97028,7 @@ function AgentSchedules({
                 children: "Refresh"
               }
             ),
-            editing.canChange && !form ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            editing.canChange && !form ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               "button",
               {
                 type: "button",
@@ -97006,23 +97042,23 @@ function AgentSchedules({
             ) : null
           ] })
         ] }),
-        editing.note ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__note", "data-testid": "schedules-note:".concat(identity), children: editing.note }) : null,
-        loadError ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedules-load-error:".concat(identity), children: loadError }) : null,
-        notLoaded ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__note", "data-testid": "schedules-not-loaded:".concat(identity), children: teamUnavailable ? "This agent's team is unavailable, so its schedules were not read." : "This agent's team is asleep, so its schedules were not read. Refresh reads them and wakes the team." }) : null,
-        actionError ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedules-error:".concat(identity), children: actionError }) : null,
+        editing.note ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__note", "data-testid": "schedules-note:".concat(identity), children: editing.note }) : null,
+        loadError ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedules-load-error:".concat(identity), children: loadError }) : null,
+        notLoaded ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__note", "data-testid": "schedules-not-loaded:".concat(identity), children: teamUnavailable ? "This agent's team is unavailable, so its schedules were not read." : "This agent's team is asleep, so its schedules were not read. Refresh reads them and wakes the team." }) : null,
+        actionError ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedules-error:".concat(identity), children: actionError }) : null,
         takeover && !takeoverInForm ? takeoverNotice : null,
-        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "console-schedules__glance", ref: stripRef, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__next", "data-testid": "schedules-next:".concat(identity), children: next ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "console-schedules__next-label", children: "Next" }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "console-schedules__next-name", children: next.plan.schedule.name || "Untitled schedule" }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Countdown, { to: next.at, now: nowMs })
-          ] }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "console-schedules__next-label", children: "No run planned" }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "console-schedules__strip", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "console-schedules__strip-label", "aria-hidden": "true", children: [
+        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "console-schedules__glance", ref: stripRef, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__next", "data-testid": "schedules-next:".concat(identity), children: next ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "console-schedules__next-label", children: "Next" }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "console-schedules__next-name", children: next.plan.schedule.name || "Untitled schedule" }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Countdown, { to: next.at, now: nowMs })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "console-schedules__next-label", children: "No run planned" }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "console-schedules__strip", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "console-schedules__strip-label", "aria-hidden": "true", children: [
               "Next 7 days \xB7 ",
               planned
             ] }),
-            strip.bars ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            strip.bars ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               ActivityBars,
               {
                 values: strip.bars,
@@ -97035,7 +97071,7 @@ function AgentSchedules({
                 unit: "runs",
                 testId: "schedules-strip:".concat(identity)
               }
-            ) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+            ) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
               DotStrip,
               {
                 items: strip.marks,
@@ -97051,7 +97087,7 @@ function AgentSchedules({
             )
           ] })
         ] }) : null,
-        form && editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        form && editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           ScheduleForm,
           {
             inline: true,
@@ -97074,11 +97110,11 @@ function AgentSchedules({
           },
           form.schedule?.scheduleId ?? null
         ) : null,
-        status === "loading" && schedules.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LoadingState, { label: "Loading schedules", rows: 2 }) : null,
-        status === "ready" && schedules.length === 0 && !notLoaded ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(EmptyState, { inline: true, title: "No schedules for this agent.", testId: "schedules-empty:".concat(identity) }) : null,
-        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
+        status === "loading" && schedules.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LoadingState, { label: "Loading schedules", rows: 2 }) : null,
+        status === "ready" && schedules.length === 0 && !notLoaded ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(EmptyState, { inline: true, title: "No schedules for this agent.", testId: "schedules-empty:".concat(identity) }) : null,
+        schedules.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "record-pages", ref: pages.section, children: [
           pages.filters,
-          pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "console-schedules__list", children: pages.visible.map(renderSchedule) }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(EmptyState, { inline: true, kind: "filtered", title: "No matching schedules" })
+          pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("ul", { className: "console-schedules__list", children: pages.visible.map(renderSchedule) }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(EmptyState, { inline: true, kind: "filtered", title: "No matching schedules" })
         ] }) : null
       ]
     }
@@ -97088,10 +97124,10 @@ function AgentSchedules({
     const label2 = schedule.name || "Untitled schedule";
     const working = busy !== null;
     const pauseReason = describeSchedulePause(schedule);
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("li", { className: "console-schedules__item", "data-testid": "schedule:".concat(id), "data-phase": schedule.phase, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "console-schedules__row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("strong", { children: label2 }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("li", { className: "console-schedules__item", "data-testid": "schedule:".concat(id), "data-phase": schedule.phase, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "console-schedules__row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("strong", { children: label2 }),
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           Chip,
           {
             className: "console-schedules__phase",
@@ -97102,11 +97138,11 @@ function AgentSchedules({
           }
         )
       ] }),
-      pauseReason ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-pause-reason:".concat(id), children: pauseReason }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__content", children: schedule.content }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-when:".concat(id), children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
-      schedule.phase === "active" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-next:".concat(id), children: schedule.nextDueAt ? "Next: ".concat(formatTime2(schedule.nextDueAt)) : "Next: none planned" }) : null,
-      schedule.senderHidden ? null : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      pauseReason ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-pause-reason:".concat(id), children: pauseReason }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__content", children: schedule.content }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-when:".concat(id), children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
+      schedule.phase === "active" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "console-schedules__meta", "data-testid": "schedule-next:".concat(id), children: schedule.nextDueAt ? "Next: ".concat(formatTime2(schedule.nextDueAt)) : "Next: none planned" }) : null,
+      schedule.senderHidden ? null : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
         "p",
         {
           className: "console-schedules__meta",
@@ -97115,7 +97151,7 @@ function AgentSchedules({
           children: "Sends as ".concat(describeScheduleSender(schedule.sender, senderLabel))
         }
       ),
-      schedule.senderHistory.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      schedule.senderHistory.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
         "p",
         {
           className: "console-schedules__meta",
@@ -97124,8 +97160,8 @@ function AgentSchedules({
           children: describeLatestTakeover(schedule.senderHistory, senderLabel, formatTime2)
         }
       ) : null,
-      editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row console-schedules__actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row console-schedules__actions", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "button",
           {
             type: "button",
@@ -97137,7 +97173,7 @@ function AgentSchedules({
             children: "Edit"
           }
         ),
-        schedule.phase === "active" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        schedule.phase === "active" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "button",
           {
             type: "button",
@@ -97149,7 +97185,7 @@ function AgentSchedules({
             children: "Pause"
           }
         ) : null,
-        schedule.phase === "paused" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        schedule.phase === "paused" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "button",
           {
             type: "button",
@@ -97162,7 +97198,7 @@ function AgentSchedules({
             children: "Resume"
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           ScheduleDelete,
           {
             inline: true,
@@ -97184,7 +97220,7 @@ var import_react110 = __toESM(require("react"));
 
 // src/panels/ScheduleWeek.tsx
 var import_react108 = __toESM(require("react"));
-var import_jsx_runtime133 = require("react/jsx-runtime");
+var import_jsx_runtime134 = require("react/jsx-runtime");
 var hours = Array.from({ length: 24 }, (_2, i2) => String(i2).padStart(2, "0") + ":00");
 var tick = (i2) => i2 % 3 === 0 ? hours[i2].slice(0, 2) : null;
 var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
@@ -97224,7 +97260,7 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
   const slot = week.slots.find((cell) => cell.start === picked?.start && cell.hour === picked.hour && (picked.filter === filter || cell.count > 0)) ?? peak;
   const matches = import_react108.default.useMemo(() => week.at(slot.start, slot.hour), [week, slot]);
   const range = pageRange(matches.length, 8, position3.filter === filter ? position3.page : 0);
-  if (!total) return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "schedules__week", "data-testid": "schedules-week-view", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  if (!total) return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "schedules__week", "data-testid": "schedules-week-view", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     EmptyState,
     {
       inline: true,
@@ -97241,8 +97277,8 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
   };
   const jump = (index4) => choose(choices[index4].start, choices[index4].hour);
   const summary = "".concat(plural(total, "planned run"), " from now through ").concat(week.last);
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "schedules__week", "data-testid": "schedules-week-view", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "schedules__week", "data-testid": "schedules-week-view", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
       HeatStrip,
       {
         rows: week.chart,
@@ -97259,29 +97295,29 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
         testId: "schedules-week"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("p", { className: "schedules__caption", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("p", { className: "schedules__caption", children: [
       summary,
       ". Paused schedules are not counted."
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { ref: hourRef, className: "schedules__hour", "aria-label": "Schedules by hour", "data-testid": "schedules-hour", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "schedules__hour-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PageControls, { label: "scheduled hour", index: index3, total: choices.length, onChange: jump, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("section", { ref: hourRef, className: "schedules__hour", "aria-label": "Schedules by hour", "data-testid": "schedules-hour", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "schedules__hour-head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PageControls, { label: "scheduled hour", index: index3, total: choices.length, onChange: jump, children: /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("label", { children: [
           slot.label,
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "chevron" }),
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("select", { "aria-label": "Choose a scheduled hour", value: index3, onChange: (event) => jump(Number(event.target.value)), children: choices.map((cell, index4) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("option", { value: index4, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "chevron" }),
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("select", { "aria-label": "Choose a scheduled hour", value: index3, onChange: (event) => jump(Number(event.target.value)), children: choices.map((cell, index4) => /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("option", { value: index4, children: [
             cell.label,
             " \xB7 ",
             plural(cell.count, "run")
           ] }, cell.start + ":" + cell.hour)) })
         ] }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "schedules__hour-count", role: "status", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "schedules__hour-count", role: "status", children: [
           plural(slot.count, "run"),
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { children: [
             " \xB7 ",
             plural(matches.length, "schedule")
           ] })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
           Button,
           {
             size: "sm",
@@ -97297,12 +97333,12 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
             children: "Busiest hour"
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RangePager, { range, label: "schedules in this hour", onChange: setPage })
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(RangePager, { range, label: "schedules in this hour", onChange: setPage })
       ] }),
-      matches.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("p", { className: "schedules__caption", children: "No runs planned for this hour." }) : matches.slice(range.start, range.end).map(({ plan: { schedule }, count: count3 }) => {
+      matches.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("p", { className: "schedules__caption", children: "No runs planned for this hour." }) : matches.slice(range.start, range.end).map(({ plan: { schedule }, count: count3 }) => {
         const name2 = schedule.name || "Untitled schedule";
         const key = scheduleKey(schedule.identity, schedule.scheduleId);
-        return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
           "button",
           {
             type: "button",
@@ -97320,10 +97356,10 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
             },
             onClick: () => onOpen(schedule),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "schedules__hour-name", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: name2 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentName, { id: schedule.identity, avatar: 18 }),
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "schedules__hour-runs", children: plural(count3, "run") }),
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "chevron" })
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "schedules__hour-name", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: name2 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentName, { id: schedule.identity, avatar: 18 }),
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "schedules__hour-runs", children: plural(count3, "run") }),
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "chevron" })
             ]
           },
           key
@@ -97335,7 +97371,7 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
 
 // ../packages/console-components/src/viz/charts/agenda.tsx
 var import_react109 = require("react");
-var import_jsx_runtime134 = require("react/jsx-runtime");
+var import_jsx_runtime135 = require("react/jsx-runtime");
 var MINUTE8 = 6e4;
 var HOUR7 = 60 * MINUTE8;
 var DAY5 = 24 * HOUR7;
@@ -97510,28 +97546,28 @@ function Agenda({
     return item.run.paused ? sum : sum + 1;
   }, 0);
   const totalRuns = lanes.reduce((sum, lane) => sum + countRuns2(lane.items), 0);
-  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { ref: rootRef, className: cx("cc-agenda", onSelect && "is-selectable", className), role: "group", "aria-label": label2, "data-testid": testId, "data-runs": totalRuns, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "cc-agenda__row cc-agenda__row--axis", "aria-hidden": "true", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "cc-agenda__head" }),
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { ref: laneRef, className: "cc-agenda__lane", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("svg", { className: "cc-agenda__svg", width, height: 18, style: { width, height: 18 }, viewBox: "0 0 ".concat(width, " 18"), focusable: "false", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("text", { className: "cc-viz-tick cc-agenda__now-label", x: nowLabel.labelX, textAnchor: "middle", y: 12, children: "now" }),
-        tickLabels.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("text", { className: "cc-viz-tick", x: tick2.labelX, y: 12, textAnchor: "middle", children: tick2.label }, tick2.t))
+  return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { ref: rootRef, className: cx("cc-agenda", onSelect && "is-selectable", className), role: "group", "aria-label": label2, "data-testid": testId, "data-runs": totalRuns, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "cc-agenda__row cc-agenda__row--axis", "aria-hidden": "true", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "cc-agenda__head" }),
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { ref: laneRef, className: "cc-agenda__lane", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("svg", { className: "cc-agenda__svg", width, height: 18, style: { width, height: 18 }, viewBox: "0 0 ".concat(width, " 18"), focusable: "false", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("text", { className: "cc-viz-tick cc-agenda__now-label", x: nowLabel.labelX, textAnchor: "middle", y: 12, children: "now" }),
+        tickLabels.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("text", { className: "cc-viz-tick", x: tick2.labelX, y: 12, textAnchor: "middle", children: tick2.label }, tick2.t))
       ] }) })
     ] }),
     lanes.map(({ row, items, height }, laneIndex) => {
       const cy = height / 2;
       const count3 = countRuns2(items);
-      return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
         "div",
         {
           className: "cc-agenda__row",
           "data-testid": row.testId ?? (rowTestIdPrefix ? "".concat(rowTestIdPrefix, ":").concat(row.key) : void 0),
           style: { minHeight: height },
           children: [
-            row.groupLabel != null && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { className: "cc-agenda__group", children: row.groupLabel }),
-            /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "cc-agenda__head", children: row.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "cc-agenda__lane", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
+            row.groupLabel != null && /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "cc-agenda__group", children: row.groupLabel }),
+            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "cc-agenda__head", children: row.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "cc-agenda__lane", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
                 "svg",
                 {
                   className: "cc-agenda__svg",
@@ -97558,10 +97594,10 @@ function Agenda({
                     if (!rootRef.current?.contains(event.relatedTarget)) setActive(null);
                   },
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
-                    ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("line", { className: cx("cc-agenda__grid", tick2.major && "is-major"), x1: scale.x(tick2.t), x2: scale.x(tick2.t), y1: 2, y2: height - 2 }, tick2.t)),
-                    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("line", { className: "cc-dots__now", x1: EDGE_PX, x2: EDGE_PX, y1: 2, y2: height - 2 }),
-                    !items.length && emptyText ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("text", { className: "cc-agenda__empty", x: EDGE_PX + 8, y: cy - 5, children: emptyText }) : null,
+                    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("line", { className: "cc-dots__base", x1: 0, x2: width, y1: cy + 0.5, y2: cy + 0.5 }),
+                    ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("line", { className: cx("cc-agenda__grid", tick2.major && "is-major"), x1: scale.x(tick2.t), x2: scale.x(tick2.t), y1: 2, y2: height - 2 }, tick2.t)),
+                    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("line", { className: "cc-dots__now", x1: EDGE_PX, x2: EDGE_PX, y1: 2, y2: height - 2 }),
+                    !items.length && emptyText ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("text", { className: "cc-agenda__empty", x: EDGE_PX + 8, y: cy - 5, children: emptyText }) : null,
                     items.map((item) => {
                       const isActive = active === item.key;
                       const common = {
@@ -97575,7 +97611,7 @@ function Agenda({
                       if (item.kind === "band") {
                         const x0 = scale.x(Math.max(start2, item.band.from));
                         const x1 = scale.x(Math.min(end, item.band.to));
-                        return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
+                        return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
                           "g",
                           {
                             ...common,
@@ -97584,9 +97620,9 @@ function Agenda({
                             "aria-label": item.band.label,
                             "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(item.band.id) : void 0,
                             children: [
-                              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("line", { className: "cc-agenda__band-line", x1: x0, x2: x1, y1: cy, y2: cy }),
-                              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("rect", { className: "cc-agenda__band-hit", x: x0, y: cy - 6, width: Math.max(1, x1 - x0), height: 12 }),
-                              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("text", { className: "cc-agenda__band-words", x: Math.max(4, Math.min(width - item.band.words.length * 6.5 - 4, item.x + 4)), y: cy - 5, children: item.band.words })
+                              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("line", { className: "cc-agenda__band-line", x1: x0, x2: x1, y1: cy, y2: cy }),
+                              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { className: "cc-agenda__band-hit", x: x0, y: cy - 6, width: Math.max(1, x1 - x0), height: 12 }),
+                              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("text", { className: "cc-agenda__band-words", x: Math.max(4, Math.min(width - item.band.words.length * 6.5 - 4, item.x + 4)), y: cy - 5, children: item.band.words })
                             ]
                           },
                           item.key
@@ -97611,35 +97647,35 @@ function Agenda({
                         "data-testid": testIdPrefix ? "".concat(testIdPrefix, ":").concat(run.id) : void 0
                       };
                       if (run.shape === "tick") {
-                        return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("rect", { ...props, x: x3 - 0.75, y: my - 6, width: 1.5, height: 12 }, item.key);
+                        return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { ...props, x: x3 - 0.75, y: my - 6, width: 1.5, height: 12 }, item.key);
                       }
                       if (run.shape === "diamond") {
-                        return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("path", { ...props, d: "M".concat(x3, " ").concat(my - 5, " L").concat(x3 + 5, " ").concat(my, " L").concat(x3, " ").concat(my + 5, " L").concat(x3 - 5, " ").concat(my, " Z") }, item.key);
+                        return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("path", { ...props, d: "M".concat(x3, " ").concat(my - 5, " L").concat(x3 + 5, " ").concat(my, " L").concat(x3, " ").concat(my + 5, " L").concat(x3 - 5, " ").concat(my, " Z") }, item.key);
                       }
-                      return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("rect", { ...props, x: x3 - 4, y: my - 4, width: 8, height: 8 }, item.key);
+                      return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { ...props, x: x3 - 4, y: my - 4, width: 8, height: 8 }, item.key);
                     })
                   ]
                 }
               ),
-              activeItem && activeLane === laneIndex ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(ChartTooltip, { x: activeItem.x, y: 0, width, children: activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label }) : null
+              activeItem && activeLane === laneIndex ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ChartTooltip, { x: activeItem.x, y: 0, width, children: activeItem.kind === "run" ? activeItem.run.label : activeItem.band.label }) : null
             ] })
           ]
         },
         row.key
       );
     }),
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("table", { className: "cc-visually-hidden", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("caption", { children: caption ?? label2 }),
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("tr", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("th", { scope: "col", children: "Agent" }),
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("th", { scope: "col", children: "Run" }),
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("th", { scope: "col", children: "Kind" })
+    /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("table", { className: "cc-visually-hidden", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("caption", { children: caption ?? label2 }),
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("tr", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("th", { scope: "col", children: "Agent" }),
+        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("th", { scope: "col", children: "Run" }),
+        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("th", { scope: "col", children: "Kind" })
       ] }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("tbody", { children: lanes.flatMap(
-        (lane) => lane.items.map((item) => /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("tr", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("th", { scope: "row", children: lane.row.labelText }),
-          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("td", { children: item.kind === "run" ? item.run.label : item.band.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("td", { children: item.kind === "run" ? "".concat(SHAPE_WORDS[item.run.shape]).concat(item.run.next ? ", next" : "").concat(item.run.paused ? ", paused" : "") : "repeating".concat(item.band.paused ? ", paused" : "") })
+      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("tbody", { children: lanes.flatMap(
+        (lane) => lane.items.map((item) => /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("tr", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("th", { scope: "row", children: lane.row.labelText }),
+          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("td", { children: item.kind === "run" ? item.run.label : item.band.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("td", { children: item.kind === "run" ? "".concat(SHAPE_WORDS[item.run.shape]).concat(item.run.next ? ", next" : "").concat(item.run.paused ? ", paused" : "") : "repeating".concat(item.band.paused ? ", paused" : "") })
         ] }, item.key))
       ) })
     ] })
@@ -97647,7 +97683,7 @@ function Agenda({
 }
 
 // src/panels/SchedulesPanel.tsx
-var import_jsx_runtime135 = require("react/jsx-runtime");
+var import_jsx_runtime136 = require("react/jsx-runtime");
 var LIST_CACHE_MS = 15e3;
 var LIST_CONCURRENCY = 4;
 function scheduleReadPool() {
@@ -97716,22 +97752,22 @@ var AGENDA_SHAPE = {
 };
 function ScheduleKindMark({ kind, paused }) {
   const shape = AGENDA_SHAPE[kind];
-  return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("svg", { className: "schedules__kind", width: 12, height: 12, viewBox: "0 0 12 12", "aria-hidden": "true", focusable: "false", children: shape === "tick" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "tick", x: 5.25, y: 1, width: 1.5, height: 10 }) : shape === "diamond" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("path", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "diamond", d: "M6 1 L11 6 L6 11 L1 6 Z" }) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "square", x: 2, y: 2, width: 8, height: 8 }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("svg", { className: "schedules__kind", width: 12, height: 12, viewBox: "0 0 12 12", "aria-hidden": "true", focusable: "false", children: shape === "tick" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("rect", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "tick", x: 5.25, y: 1, width: 1.5, height: 10 }) : shape === "diamond" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("path", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "diamond", d: "M6 1 L11 6 L6 11 L1 6 Z" }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("rect", { className: "cc-dots__mark cc-agenda__mark", "data-paused": paused ? "true" : void 0, "data-shape": "square", x: 2, y: 2, width: 8, height: 8 }) });
 }
 function AgendaLegend() {
-  const item = (mark2, words3) => /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "schedules__legend-item", children: [
+  const item = (mark2, words3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "schedules__legend-item", children: [
     mark2,
     words3
   ] });
-  return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__legend", "aria-hidden": "true", "data-testid": "schedules-legend", children: [
-    item(/* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: "once" }), "Once"),
-    item(/* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: "interval" }), "Repeating"),
-    item(/* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: "calendar" }), "Calendar"),
+  return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__legend", "aria-hidden": "true", "data-testid": "schedules-legend", children: [
+    item(/* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: "once" }), "Once"),
+    item(/* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: "interval" }), "Repeating"),
+    item(/* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: "calendar" }), "Calendar"),
     item(
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("svg", { className: "schedules__kind", width: 12, height: 12, viewBox: "0 0 12 12", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("rect", { className: "cc-dots__mark is-live", "data-shape": "square", x: 2, y: 2, width: 8, height: 8 }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("svg", { className: "schedules__kind", width: 12, height: 12, viewBox: "0 0 12 12", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("rect", { className: "cc-dots__mark is-live", "data-shape": "square", x: 2, y: 2, width: 8, height: 8 }) }),
       "Next run"
     ),
-    item(/* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: "calendar", paused: true }), "Paused")
+    item(/* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: "calendar", paused: true }), "Paused")
   ] });
 }
 function SchedulesPanel({
@@ -98081,7 +98117,7 @@ function SchedulesPanel({
     { id: "week", label: "Week", glyph: "calendar", testId: "schedules-view:week" },
     { id: "list", label: "List", glyph: "list", testId: "schedules-view:list" }
   ];
-  const header = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+  const header = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
     PanelHeader,
     {
       title: "Schedules",
@@ -98093,9 +98129,9 @@ function SchedulesPanel({
         goToPage(0);
         setView(value);
       }, testId: "schedules-view" } : void 0,
-      tools: offer.list ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
-        canCreate ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(IconButton, { label: "New schedule", glyph: "plus", onClick: () => openNew(), "data-testid": "schedules-new-tool" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(IconButton, { label: "Refresh schedules", glyph: "refresh", busy: inFlight > 0, onClick: refresh, "data-testid": "schedules-refresh" })
+      tools: offer.list ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
+        canCreate ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(IconButton, { label: "New schedule", glyph: "plus", onClick: () => openNew(), "data-testid": "schedules-new-tool" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(IconButton, { label: "Refresh schedules", glyph: "refresh", busy: inFlight > 0, onClick: refresh, "data-testid": "schedules-refresh" })
       ] }) : void 0,
       menu: {
         label: "More actions for Schedules",
@@ -98115,9 +98151,9 @@ function SchedulesPanel({
     }
   );
   if (!offer.list) {
-    return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(PanelShell, { className: "schedules", testId: "schedules-panel", density, showTechnicalIds: showIds, children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(PanelShell, { className: "schedules", testId: "schedules-panel", density, showTechnicalIds: showIds, children: [
       header,
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         EmptyState,
         {
           kind: "not-configured",
@@ -98129,8 +98165,8 @@ function SchedulesPanel({
       )
     ] });
   }
-  const glance = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(GlanceStrip, { ariaLabel: "Schedules at a glance", testId: "schedules-glance", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+  const glance = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(GlanceStrip, { ariaLabel: "Schedules at a glance", testId: "schedules-glance", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       FigureTile,
       {
         label: "Active",
@@ -98146,7 +98182,7 @@ function SchedulesPanel({
         testId: "schedules-glance:active"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       FigureTile,
       {
         label: "Next run",
@@ -98157,7 +98193,7 @@ function SchedulesPanel({
         testId: "schedules-glance:next"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       FigureTile,
       {
         label: "Next 24 h",
@@ -98167,7 +98203,7 @@ function SchedulesPanel({
         testId: "schedules-glance:day"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       FigureTile,
       {
         label: "Paused",
@@ -98188,13 +98224,13 @@ function SchedulesPanel({
   const selectedKey = drawer?.kind === "detail" ? scheduleKey(drawer.identity, drawer.scheduleId) : null;
   const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
   let agendaRuns = 0;
-  const countInGroup = ({ plans: plans2, total: total2, offset }) => plans2.length < total2 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "schedules__group-range", children: [
+  const countInGroup = ({ plans: plans2, total: total2, offset }) => plans2.length < total2 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "schedules__group-range", children: [
     offset + 1,
     "\u2013",
     offset + plans2.length,
     " of ",
     total2
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Count, { value: total2 });
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Count, { value: total2 });
   const agendaRows = view !== "agenda" ? [] : groups.flatMap((group) => {
     const { identity, plans: agentPlans, total: total2 } = group;
     const shared2 = total2 > 1;
@@ -98234,9 +98270,9 @@ function SchedulesPanel({
           data: schedule
         }));
       }
-      const label2 = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "schedules__lane", children: [
-        !shared2 && /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
+      const label2 = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "schedules__lane", children: [
+        !shared2 && /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
           "button",
           {
             type: "button",
@@ -98246,8 +98282,8 @@ function SchedulesPanel({
             "aria-current": key === selectedKey ? "true" : void 0,
             onClick: () => openDetail(schedule),
             children: [
-              paused2 && /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "schedules__paused-mark", "aria-hidden": "true" }),
-              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(NumberedName, { children: name2 })
+              paused2 && /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "schedules__paused-mark", "aria-hidden": "true" }),
+              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(NumberedName, { children: name2 })
             ]
           }
         )
@@ -98257,8 +98293,8 @@ function SchedulesPanel({
         label: label2,
         labelText: nameOf(identity) + " \xB7 " + name2,
         testId: index3 === 0 ? "schedules-agenda-row:".concat(identity) : void 0,
-        groupLabel: shared2 && index3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__group-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
+        groupLabel: shared2 && index3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__group-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgentName, { id: identity, link: true, avatar: 18 }),
           countInGroup(group)
         ] }) : null,
         height: shared2 ? density === "compact" ? 29 : 36 : void 0,
@@ -98268,9 +98304,9 @@ function SchedulesPanel({
     });
   });
   const agendaLabel = "".concat(plural(agendaRuns, "planned run"), " in ").concat(rangeWords, " across ").concat(plural(groups.length, "agent")) + (pageInfo.total > 1 ? " on this page" : "");
-  const agenda = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__agenda", "data-testid": "schedules-agenda-view", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__toolbar", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+  const agenda = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__agenda", "data-testid": "schedules-agenda-view", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__toolbar", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         SegmentedControl,
         {
           ariaLabel: "Agenda range",
@@ -98283,9 +98319,9 @@ function SchedulesPanel({
           className: "schedules__range"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgendaLegend, {})
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgendaLegend, {})
     ] }),
-    agendaRows.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    agendaRows.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       Agenda,
       {
         rows: agendaRows,
@@ -98301,7 +98337,7 @@ function SchedulesPanel({
         emptyText: "No runs in range",
         className: selectedKey ? "has-selection" : void 0
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       EmptyState,
       {
         inline: true,
@@ -98312,7 +98348,7 @@ function SchedulesPanel({
       }
     )
   ] });
-  const week = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+  const week = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
     ScheduleWeek,
     {
       plans: filtered,
@@ -98324,16 +98360,16 @@ function SchedulesPanel({
     }
   );
   const listGroups = view === "list" ? groups : [];
-  const list5 = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__list", "data-testid": "schedules-list", children: [
-    canCreate ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "schedules__toolbar", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", onClick: () => openNew(), "data-testid": "schedules-new", icon: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(KitGlyph, { name: "plus" }), children: "New schedule" }) }) : null,
+  const list5 = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__list", "data-testid": "schedules-list", children: [
+    canCreate ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "schedules__toolbar", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: () => openNew(), "data-testid": "schedules-new", icon: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "plus" }), children: "New schedule" }) }) : null,
     listGroups.map((group) => {
       const { identity, plans: agentPlans } = group;
       const editing = editingOf(identity);
-      return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("section", { className: "schedules__group", "data-testid": "schedules-group:".concat(identity), "aria-label": "".concat(nameOf(identity), "'s schedules"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__group-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgentName, { id: identity, link: true, avatar: 22 }),
+      return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("section", { className: "schedules__group", "data-testid": "schedules-group:".concat(identity), "aria-label": "".concat(nameOf(identity), "'s schedules"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__group-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgentName, { id: identity, link: true, avatar: 22 }),
           countInGroup(group),
-          editing.note ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "schedules__group-note", children: editing.note }) : null
+          editing.note ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "schedules__group-note", children: editing.note }) : null
         ] }),
         agentPlans.map((plan) => renderRow(plan, editing))
       ] }, identity);
@@ -98348,10 +98384,10 @@ function SchedulesPanel({
     const working = busy !== null;
     const sender2 = schedule.senderHidden ? null : describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity));
     const pauseReason = describeSchedulePause(schedule);
-    const actions = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "schedules__actions", children: [
-      confirmingDelete !== key && /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
-        isPaused ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    const actions = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "schedules__actions", children: [
+      confirmingDelete !== key && /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
+        isPaused ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
           Button,
           {
             size: "sm",
@@ -98363,9 +98399,9 @@ function SchedulesPanel({
             onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.resume),
             children: "Resume"
           }
-        ) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Pause ".concat(name2), "data-testid": "schedules-pause:".concat(id), disabled: working, onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), children: "Pause" })
+        ) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Pause ".concat(name2), "data-testid": "schedules-pause:".concat(id), disabled: working, onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), children: "Pause" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         ScheduleDelete,
         {
           id,
@@ -98377,22 +98413,22 @@ function SchedulesPanel({
         }
       )
     ] }) : void 0;
-    return /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       EntityRow,
       {
         kind: "rule",
         testId: "schedules-row:".concat(id),
         dataAttributes: { "data-phase": schedule.phase },
         className: confirmingDelete === key ? "is-confirming" : void 0,
-        mark: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: plan.kind, paused: isPaused }),
+        mark: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: plan.kind, paused: isPaused }),
         title: name2,
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
-          sender2 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { title: schedule.sender || void 0, children: " \xB7 Sends as ".concat(sender2) }) : null,
-          pauseReason ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { "data-testid": "schedules-pause-reason:".concat(id), children: " \xB7 ".concat(pauseReason) }) : null
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
+          sender2 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { title: schedule.sender || void 0, children: " \xB7 Sends as ".concat(sender2) }) : null,
+          pauseReason ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "schedules-pause-reason:".concat(id), children: " \xB7 ".concat(pauseReason) }) : null
         ] }),
-        status: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", variant: "quiet", testId: "schedules-phase:".concat(id), children: describeSchedulePhase(schedule.phase) }),
-        time: plan.next !== null ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Countdown, { to: plan.next, now: now3 ? nowMs : void 0, testId: "schedules-next:".concat(id) }) : isPaused ? void 0 : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "schedules__no-run", children: "No run planned" }),
+        status: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", variant: "quiet", testId: "schedules-phase:".concat(id), children: describeSchedulePhase(schedule.phase) }),
+        time: plan.next !== null ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Countdown, { to: plan.next, now: now3 ? nowMs : void 0, testId: "schedules-next:".concat(id) }) : isPaused ? void 0 : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "schedules__no-run", children: "No run planned" }),
         actions,
         selected: selectedKey === key,
         onActivate: () => openDetail(schedule),
@@ -98402,7 +98438,7 @@ function SchedulesPanel({
     );
   }
   const takeoverInForm = drawer?.kind === "form" && takeover?.command === CONSOLE_SCHEDULE_COMMANDS.update;
-  const takeoverNotice = takeover ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+  const takeoverNotice = takeover ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
     ScheduleTakeoverNotice,
     {
       pending: takeover,
@@ -98422,9 +98458,9 @@ function SchedulesPanel({
   let drawerNode = null;
   if (drawer?.kind === "form") {
     const form = drawer;
-    const agentChoice = !form.schedule && changeable.length > 12 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "console-schedules__field", children: [
+    const agentChoice = !form.schedule && changeable.length > 12 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "console-schedules__field", children: [
       "Agent",
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         SearchPicker,
         {
           noun: "agent",
@@ -98443,10 +98479,10 @@ function SchedulesPanel({
           onChange: (identity) => patchForm({ identity, error: null })
         }
       )
-    ] }) : !form.schedule && (changeable.length > 1 || ownerMissing && canCreate) ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("label", { className: "console-schedules__field", children: [
+    ] }) : !form.schedule && (changeable.length > 1 || ownerMissing && canCreate) ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("label", { className: "console-schedules__field", children: [
       "Agent",
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("span", { className: "cc-select", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "cc-select", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
           "select",
           {
             className: "cc-select__control",
@@ -98454,27 +98490,27 @@ function SchedulesPanel({
             value: form.identity,
             onChange: (event) => patchForm({ identity: event.target.value, error: null }),
             children: [
-              ownerMissing && /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("option", { value: form.identity, disabled: true, children: "Choose an agent" }),
-              changeable.map((identity) => /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("option", { value: identity, children: nameOf(identity) }, identity))
+              ownerMissing && /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("option", { value: form.identity, disabled: true, children: "Choose an agent" }),
+              changeable.map((identity) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("option", { value: identity, children: nameOf(identity) }, identity))
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
       ] })
     ] }) : null;
-    drawerNode = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    drawerNode = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       DetailDrawer,
       {
         title: form.schedule ? "Edit ".concat(form.schedule.name || "schedule") : "New schedule",
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
           "For ",
-          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgentName, { id: form.identity })
+          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgentName, { id: form.identity })
         ] }),
         onClose: closeForm,
         autoFocus: drawerFocus,
         testId: "schedules-drawer",
         closeTestId: "schedules-drawer-close",
-        children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+        children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
           ScheduleForm,
           {
             identity: form.identity,
@@ -98504,23 +98540,23 @@ function SchedulesPanel({
       const isPaused = schedule.phase !== "active";
       const editing = editingOf(schedule.identity);
       const upcoming = plan.runs.slice(0, 5);
-      drawerNode = /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
+      drawerNode = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
         DetailDrawer,
         {
           title: name2,
-          mark: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(ScheduleKindMark, { kind: plan.kind, paused: isPaused }),
-          status: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", children: describeSchedulePhase(schedule.phase) }),
-          subtitle: /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
+          mark: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(ScheduleKindMark, { kind: plan.kind, paused: isPaused }),
+          status: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", children: describeSchedulePhase(schedule.phase) }),
+          subtitle: /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
             "For ",
-            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(AgentName, { id: schedule.identity, link: true })
+            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(AgentName, { id: schedule.identity, link: true })
           ] }),
           onClose: () => setDrawer(null),
           testId: "schedules-detail:".concat(schedule.scheduleId),
           closeTestId: "schedules-drawer-close",
-          actions: editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "cc-btn-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "primary", onClick: () => openEdit(schedule), "data-testid": "schedules-detail-edit", children: "Edit" }),
-            isPaused ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.resume), disabled: busy !== null, title: "Resuming makes you its sender", children: "Resume" }) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), disabled: busy !== null, children: "Pause" })
-          ] }) : editing.note ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "schedules__caption", children: editing.note }) : null,
+          actions: editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "cc-btn-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "primary", onClick: () => openEdit(schedule), "data-testid": "schedules-detail-edit", children: "Edit" }),
+            isPaused ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.resume), disabled: busy !== null, title: "Resuming makes you its sender", children: "Resume" }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: () => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.pause), disabled: busy !== null, children: "Pause" })
+          ] }) : editing.note ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "schedules__caption", children: editing.note }) : null,
           technical: [
             { label: "Schedule", value: schedule.scheduleId },
             { label: "Agent", value: schedule.identity },
@@ -98529,18 +98565,18 @@ function SchedulesPanel({
             schedule.updatedAt ? { label: "Updated", value: schedule.updatedAt, plain: true } : null
           ],
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(DrawerSection, { label: "When", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "schedules__detail-text", children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
-              describeSchedulePause(schedule) ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Notice, { tone: "warn", children: describeSchedulePause(schedule) }) : null,
-              plan.invalidZone ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Notice, { tone: "warn", children: "This console cannot read the schedule's time zone, so its runs are not drawn." }) : null
+            /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(DrawerSection, { label: "When", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "schedules__detail-text", children: describeScheduleTrigger(schedule.trigger, formatTime2) }),
+              describeSchedulePause(schedule) ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Notice, { tone: "warn", children: describeSchedulePause(schedule) }) : null,
+              plan.invalidZone ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Notice, { tone: "warn", children: "This console cannot read the schedule's time zone, so its runs are not drawn." }) : null
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(DrawerSection, { label: "Next runs", count: upcoming.length || null, children: upcoming.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("ol", { className: "schedules__runs", children: upcoming.map((t, index3) => /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("li", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { children: formatRunTime(t, schedule) }),
-              index3 === 0 && !isPaused ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Countdown, { to: t, now: now3 ? nowMs : void 0 }) : null
-            ] }, t)) }) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "schedules__caption", children: isPaused ? "Paused: nothing runs until it is resumed." : "No run in the next 7 days." }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(DrawerSection, { label: "Message", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("blockquote", { className: "schedules__message", children: schedule.content }) }),
-            schedule.senderHidden ? null : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(DrawerSection, { label: "Sends as", children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("p", { className: "schedules__detail-text", title: schedule.sender || void 0, children: describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity)) }) }),
-            schedule.senderHistory.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(DrawerSection, { label: "Earlier senders", count: schedule.senderHistory.length, children: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("ol", { className: "schedules__runs", "data-testid": "schedules-sender-history:".concat(schedule.scheduleId), children: schedule.senderHistory.map((former, index3) => /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("li", { title: former.sender || void 0, children: describeFormerSender(former, senderLabelOf(schedule.identity), formatTime2) }, "".concat(index3, ":").concat(former.replacedAt ?? ""))) }) }) : null
+            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Next runs", count: upcoming.length || null, children: upcoming.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("ol", { className: "schedules__runs", children: upcoming.map((t, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("li", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: formatRunTime(t, schedule) }),
+              index3 === 0 && !isPaused ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Countdown, { to: t, now: now3 ? nowMs : void 0 }) : null
+            ] }, t)) }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "schedules__caption", children: isPaused ? "Paused: nothing runs until it is resumed." : "No run in the next 7 days." }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Message", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("blockquote", { className: "schedules__message", children: schedule.content }) }),
+            schedule.senderHidden ? null : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Sends as", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "schedules__detail-text", title: schedule.sender || void 0, children: describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity)) }) }),
+            schedule.senderHistory.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Earlier senders", count: schedule.senderHistory.length, children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("ol", { className: "schedules__runs", "data-testid": "schedules-sender-history:".concat(schedule.scheduleId), children: schedule.senderHistory.map((former, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("li", { title: former.sender || void 0, children: describeFormerSender(former, senderLabelOf(schedule.identity), formatTime2) }, "".concat(index3, ":").concat(former.replacedAt ?? ""))) }) }) : null
           ]
         },
         selectedKey
@@ -98549,48 +98585,48 @@ function SchedulesPanel({
   }
   let main;
   if (firstLoad) {
-    main = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(LoadingState, { variant: "timeline", label: "Loading schedules", testId: "schedules-loading" });
+    main = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(LoadingState, { variant: "timeline", label: "Loading schedules", testId: "schedules-loading" });
   } else if (allFailed) {
-    main = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    main = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       EmptyState,
       {
         kind: "error",
         illustration: "error",
         title: "Couldn't load schedules",
         body: entries[failed[0]]?.error ?? void 0,
-        action: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", onClick: refresh, children: "Retry" }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: refresh, children: "Retry" }),
         testId: "schedules-error"
       }
     );
   } else if (total === 0 && inFlight === 0) {
-    main = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    main = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       EmptyState,
       {
         illustration: "timeline",
         title: "No schedules yet",
         body: refused2 && refused2 === identities.length ? "You may not view any agent's schedules here." : "Schedules send a message to an agent at set times: once, on a repeat, or on a calendar. None of the agents you can see has one.",
-        action: canCreate ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", variant: "primary", onClick: () => openNew(), children: "New schedule" }) : void 0,
+        action: canCreate ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "primary", onClick: () => openNew(), children: "New schedule" }) : void 0,
         testId: "schedules-empty"
       }
     );
   } else if (total > 0 && !filtered.length) {
-    main = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    main = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       EmptyState,
       {
         kind: "filtered",
         illustration: "search",
         title: "No matching schedules",
-        action: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" }),
         testId: "schedules-no-matches"
       }
     );
   } else {
     main = view === "week" ? week : view === "list" ? list5 : agenda;
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(PanelShell, { className: "schedules", testId: "schedules-panel", density, showTechnicalIds: showIds, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(PanelShell, { className: "schedules", testId: "schedules-panel", density, showTechnicalIds: showIds, children: [
     header,
     total > 0 || firstLoad ? glance : null,
-    total > 8 || query || phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(
+    total > 8 || query || phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
       FilterBar,
       {
         className: "schedules__search",
@@ -98608,13 +98644,13 @@ function SchedulesPanel({
         modified: phaseFilter !== "all",
         onClear: clearFilters,
         children: [
-          phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "schedules__filter-state", children: phaseFilter === "paused" ? "Paused" : "Active" }) : null,
-          pageInfo.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RangePager, { label: "schedules", range: pageInfo, onChange: goToPage }) : /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "record-pages__count", role: "status", children: plural(filtered.length, "schedule") })
+          phaseFilter !== "all" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "schedules__filter-state", children: phaseFilter === "paused" ? "Paused" : "Active" }) : null,
+          pageInfo.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RangePager, { label: "schedules", range: pageInfo, onChange: goToPage }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "record-pages__count", role: "status", children: plural(filtered.length, "schedule") })
         ]
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "schedules__frame", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "schedules__frame", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         StatusRow,
         {
           mode: "toast",
@@ -98624,12 +98660,12 @@ function SchedulesPanel({
           onRetry: () => void load(failed, true)
         }
       ),
-      actionError && drawer?.kind !== "form" ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(Notice, { tone: "crit", className: "schedules__notice", testId: "schedules-action-error", children: actionError }) : null,
+      actionError && drawer?.kind !== "form" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Notice, { tone: "crit", className: "schedules__notice", testId: "schedules-action-error", children: actionError }) : null,
       takeover && !takeoverInForm ? takeoverNotice : null,
-      /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
         DrawerLayout,
         {
-          main: /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("div", { className: "schedules__main", ref: mainRef, children: main }),
+          main: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "schedules__main", ref: mainRef, children: main }),
           drawer: drawerNode,
           open: Boolean(drawerNode),
           onClose: drawer?.kind === "form" ? closeForm : () => setDrawer(null),
@@ -99553,7 +99589,7 @@ function workOrderItemsWithoutTitle(orders, titled) {
 }
 
 // src/panels/WorkOrdersPanel.tsx
-var import_jsx_runtime136 = require("react/jsx-runtime");
+var import_jsx_runtime137 = require("react/jsx-runtime");
 var TONE2 = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 var OWN_LISTS = [
   { key: "pending", asked: { list: "pending", side: "acceptor" } },
@@ -99599,7 +99635,7 @@ var noTitle = () => void 0;
 function WorkOrderTitle({ order: order2, titleOf, readTitles }) {
   const snapshot = () => workOrderSubjectTitle(order2.subject, titleOf);
   const title = import_react111.default.useSyncExternalStore(readTitles.subscribe, snapshot, snapshot);
-  return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "work-orders__title", title, children: title });
+  return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-orders__title", title, children: title });
 }
 function WorkOrdersPanel({
   api,
@@ -99811,9 +99847,9 @@ function WorkOrdersPanel({
   const notice = (at) => {
     const line = said[at];
     if (!line) return null;
-    return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(Notice, { tone: line.tone, role: line.tone === "crit" ? "alert" : "status", testId: "work-order-said:".concat(at), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "work-order-said-text:".concat(at), children: line.text }),
-      line.detail ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-said-details:".concat(at), children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: line.detail }) }) : null
+    return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(Notice, { tone: line.tone, role: line.tone === "crit" ? "alert" : "status", testId: "work-order-said:".concat(at), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-testid": "work-order-said-text:".concat(at), children: line.text }),
+      line.detail ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, testId: "work-order-said-details:".concat(at), children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: line.detail }) }) : null
     ] }, at);
   };
   const firstLoad = lists.some(({ key }) => !loads[key]);
@@ -99921,11 +99957,11 @@ function WorkOrdersPanel({
         cancelStep();
       }
     };
-    const cancel = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "ghost", "data-cancel": true, onClick: cancelStep, children: "Cancel" });
+    const cancel = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", variant: "ghost", "data-cancel": true, onClick: cancelStep, children: "Cancel" });
     const closeProblem = closeDraftProblem(close);
     const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
-    return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
-      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
+      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
         Button,
         {
           size: "sm",
@@ -99944,52 +99980,52 @@ function WorkOrdersPanel({
           children: label2
         },
         action
-      )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
-      offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
-      words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
-      changed && opened ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+      )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
+      offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
+      words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
+      changed && opened ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
         Notice,
         {
           tone: "warn",
           role: "status",
           testId: "work-orders-version-changed",
-          action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", disabled: locked, onClick: () => setOpened({ ...opened, version: order2.version }), children: "Keep draft for this version" }),
+          action: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", disabled: locked, onClick: () => setOpened({ ...opened, version: order2.version }), children: "Keep draft for this version" }),
           children: "The order changed. Review the current details before continuing."
         }
       ) : null,
-      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { ...stepProps, "data-testid": "work-order-decline:".concat(at), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: "A note for the offerer (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("textarea", { className: "cc-input", value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
+      openHere === "decline" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { ...stepProps, "data-testid": "work-order-decline:".concat(at), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "A note for the offerer (optional)" }),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("textarea", { className: "cc-input", value: note, onChange: (event) => setNote(event.target.value), "data-testid": "work-order-decline-note:".concat(at) })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("decline", { note }), "data-testid": "work-order-decline-send:".concat(at), children: "Decline the offer" }),
           cancel
         ] })
       ] }) : null,
-      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { ...stepProps, "data-testid": "work-order-close:".concat(at), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: "How the work ended" }),
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("select", { className: "cc-input", value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
+      openHere === "close" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { ...stepProps, "data-testid": "work-order-close:".concat(at), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "How the work ended" }),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("select", { className: "cc-input", value: close.outcome, onChange: (event) => setClose({ ...close, outcome: event.target.value }), "data-testid": "work-order-close-outcome:".concat(at), children: CLOSE_OUTCOMES.map((outcome) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("option", { value: outcome.value, children: outcome.label }, outcome.value)) })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: "Evidence IDs recorded on the item" }),
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("textarea", { className: "cc-input", value: close.evidence, onChange: (event) => setClose({ ...close, evidence: event.target.value }), placeholder: "One evidence ID per line", "data-testid": "work-order-close-evidence:".concat(at) })
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Evidence IDs recorded on the item" }),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("textarea", { className: "cc-input", value: close.evidence, onChange: (event) => setClose({ ...close, evidence: event.target.value }), placeholder: "One evidence ID per line", "data-testid": "work-order-close-evidence:".concat(at) })
         ] }),
-        close.outcome === "completed" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("label", { className: "work-orders__field", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: "Result for the offerer (optional)" }),
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("textarea", { className: "cc-input", value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
+        close.outcome === "completed" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("label", { className: "work-orders__field", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Result for the offerer (optional)" }),
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("textarea", { className: "cc-input", value: close.result ?? "", onChange: (event) => setClose({ ...close, result: event.target.value }), "data-testid": "work-order-close-result:".concat(at) })
         ] }) : null,
-        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "primary", disabled: locked || changed || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
+        closeProblem ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-close-problem:".concat(at), children: closeProblem }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", variant: "primary", disabled: locked || changed || closeProblem !== null, onClick: () => sendAction("close", { close }), "data-testid": "work-order-close-send:".concat(at), children: "Close the work order" }),
           cancel
         ] })
       ] }) : null,
-      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { ...stepProps, "data-testid": "work-order-sever:".concat(at), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__text", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
+      openHere === "sever" && severStep ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { ...stepProps, "data-testid": "work-order-sever:".concat(at), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__text", "data-testid": "work-order-sever-words:".concat(at), children: severStep.words }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", variant: "danger", disabled: locked || changed, onClick: () => sendAction("sever"), "data-testid": "work-order-sever-send:".concat(at), children: severStep.label }),
           cancel
         ] })
       ] }) : null,
@@ -100032,19 +100068,19 @@ function WorkOrdersPanel({
       order2.createdAtMs !== void 0 ? { label: "Offered", value: formatAbsoluteTime(order2.createdAtMs), plain: true } : null,
       order2.updatedAtMs !== void 0 ? { label: "Last change", value: formatAbsoluteTime(order2.updatedAtMs), plain: true } : null
     ];
-    return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
       DetailDrawer,
       {
         title: detailTitle,
-        status: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
+        status: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", testId: "work-order-detail-state", children: shown.label }),
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-testid": "work-order-detail-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
         onClose: () => select(null),
         testId: "work-order-detail:".concat(order2.id),
         closeTestId: "work-order-detail-close",
-        actions: actions.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "work-orders__blocks", children: actions }) : void 0,
+        actions: actions.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "work-orders__blocks", children: actions }) : void 0,
         technical,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
             KeyValueList,
             {
               items: [
@@ -100053,18 +100089,18 @@ function WorkOrdersPanel({
               ]
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "How it stands", testId: "work-order-detail-standing", children: standing.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__text", children: line }, index3)) }),
-          result ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(DrawerSection, { label: "Result", testId: "work-order-detail-result", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("blockquote", { className: "work-orders__quote", children: result }),
-            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note", children: "In the words of whoever held the work. It is their report, not a check of it." })
+          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(DrawerSection, { label: "How it stands", testId: "work-order-detail-standing", children: standing.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__text", children: line }, index3)) }),
+          result ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(DrawerSection, { label: "Result", testId: "work-order-detail-result", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("blockquote", { className: "work-orders__quote", children: result }),
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note", children: "In the words of whoever held the work. It is their report, not a check of it." })
           ] }) : null,
-          work ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
-          terms.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
-          history.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("ol", { className: "work-orders__history", children: history.map((step2, index3) => /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("li", { "data-testid": "work-order-step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "work-orders__step", children: step2.text }),
-            step2.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("time", { className: "work-orders__when", dateTime: new Date(step2.atMs).toISOString(), children: formatAbsoluteTime(step2.atMs) }) : null,
-            step2.reason ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "work-orders__note", children: step2.reason }) : null,
-            step2.note ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("blockquote", { className: "work-orders__quote", children: step2.note }) : null
+          work ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(DrawerSection, { label: "The work", testId: "work-order-detail-work", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__text", children: work }) }) : null,
+          terms.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(DrawerSection, { label: "Terms of the offer", testId: "work-order-detail-terms", children: terms.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__text", children: line }, index3)) }) : null,
+          history.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(DrawerSection, { label: "History", count: history.length, testId: "work-order-detail-history", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("ol", { className: "work-orders__history", children: history.map((step2, index3) => /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("li", { "data-testid": "work-order-step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-orders__step", children: step2.text }),
+            step2.atMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("time", { className: "work-orders__when", dateTime: new Date(step2.atMs).toISOString(), children: formatAbsoluteTime(step2.atMs) }) : null,
+            step2.reason ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-orders__note", children: step2.reason }) : null,
+            step2.note ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("blockquote", { className: "work-orders__quote", children: step2.note }) : null
           ] }, index3)) }) }) : null
         ]
       },
@@ -100077,15 +100113,15 @@ function WorkOrdersPanel({
     const shown = workOrderShown(order2, viewer, formatAbsoluteTime);
     const changed = workOrderLastChangeMs(order2);
     const waits = workOrderWaitsForCaller(listed2);
-    return /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       ListRow,
       {
         testId: "work-order:".concat(placeOf(order2, viewer)),
-        title: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(WorkOrderTitle, { order: order2, titleOf, readTitles }),
-        subtitle: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
-        meta: /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
-          waits ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
-          changed !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RelativeTime, { value: changed, now: now3?.() }) : null
+        title: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(WorkOrderTitle, { order: order2, titleOf, readTitles }),
+        subtitle: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-testid": "work-order-parties", children: workOrderPartiesWords(listed2, memberTitle) }),
+        meta: /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
+          waits ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(StatusPill, { tone: "warn", testId: "work-order-needs-answer", children: "Needs your answer" }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(StatusPill, { tone: TONE2[shown.tone] ?? "neutral", variant: "quiet", testId: "work-order-state", children: shown.label }),
+          changed !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RelativeTime, { value: changed, now: now3?.() }) : null
         ] }),
         onActivate: () => select(selected === order2.id ? null : order2.id),
         selected: selected === order2.id,
@@ -100098,7 +100134,7 @@ function WorkOrdersPanel({
     { key: "total", text: figures.total, testId: "work-orders-total" },
     figures.waitingForCaller ? { key: "waiting", text: figures.waitingForCaller, tone: "warn", testId: "work-orders-waiting-for-you" } : null
   ] : [];
-  const header = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+  const header = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
     PanelHeader,
     {
       title: "Work orders",
@@ -100107,7 +100143,7 @@ function WorkOrdersPanel({
       freshness: anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : void 0,
       refreshing: refreshing && !firstLoad,
       actions: teamControl,
-      tools: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", busy: refreshing, onClick: reread, "data-testid": "work-orders-reread" }),
+      tools: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", busy: refreshing, onClick: reread, "data-testid": "work-orders-reread" }),
       menu: {
         label: "More actions for Work orders",
         triggerTestId: "work-orders-menu",
@@ -100126,35 +100162,35 @@ function WorkOrdersPanel({
   );
   let body;
   if (firstLoad) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(LoadingState, { label: "Loading work orders", rows: 4, testId: "work-orders-loading" });
+    body = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LoadingState, { label: "Loading work orders", rows: 4, testId: "work-orders-loading" });
   } else if (!anyPage && noLedger) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       EmptyState,
       {
         kind: "not-configured",
         illustration: "not-configured",
         role: "status",
         title: "This team keeps no work orders",
-        body: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "work-orders-refused-text", children: workOrderReadRefusalWords(noLedger) }),
+        body: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-testid": "work-orders-refused-text", children: workOrderReadRefusalWords(noLedger) }),
         testId: "work-orders-unavailable"
       }
     );
   } else if (!anyPage) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       EmptyState,
       {
         kind: "error",
         illustration: "error",
         role: "status",
         title: "Couldn't load work orders",
-        body: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { "data-testid": "work-orders-refused-text", children: failureWords2 }),
-        action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Retry" }),
+        body: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-testid": "work-orders-refused-text", children: failureWords2 }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Retry" }),
         details: refusal?.detail ? [{ label: "Error", value: refusal.detail, plain: true }] : void 0,
         testId: "work-orders-error"
       }
     );
   } else if (orders.length === 0) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       EmptyState,
       {
         illustration: "work",
@@ -100164,26 +100200,26 @@ function WorkOrdersPanel({
       }
     );
   } else {
-    const main = /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-orders__main", ref: listRef, children: [
-      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-orders__more", "data-testid": "work-orders-more-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "work-orders__note", children: searching ? "Search covers loaded orders only." : "There are more than are shown here." }),
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: more === "reading" ? "Loading\u2026" : "Load more" })
+    const main = /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-orders__main", ref: listRef, children: [
+      withMore.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-orders__more", "data-testid": "work-orders-more-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-orders__note", children: searching ? "Search covers loaded orders only." : "There are more than are shown here." }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", disabled: more === "reading" || refreshing, onClick: showMore, "data-testid": "work-orders-more", children: more === "reading" ? "Loading\u2026" : "Load more" })
       ] }) : null,
-      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note work-orders__foot", role: "status", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null,
-      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: visible.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+      more === "unread" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note work-orders__foot", role: "status", "data-testid": "work-orders-more-unread", children: "The next work orders could not be read." }) : null,
+      shownOrders.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RowList, { className: "work-orders__rows", testId: "work-orders-rows", children: visible.map(row) }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
         EmptyState,
         {
           kind: "filtered",
           illustration: "search",
           title: searching ? withMore.length ? "No matches in loaded orders" : "No matching work orders" : workOrdersNoneShownWords(shownBy),
-          action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: clearFilters, "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
+          action: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: clearFilters, "data-testid": "work-orders-filter-clear", children: "Clear filters" }),
           testId: "work-orders-none"
         }
       ),
-      notShownWords.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-unreadable", children: notShownWords.unreadable }) : null,
-      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null
+      notShownWords.unreadable ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-unreadable", children: notShownWords.unreadable }) : null,
+      notShownWords.repeated ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note work-orders__foot", "data-testid": "work-orders-repeated", children: notShownWords.repeated }) : null
     ] });
-    body = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       DrawerLayout,
       {
         main,
@@ -100197,16 +100233,16 @@ function WorkOrdersPanel({
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", density, showTechnicalIds, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", density, showTechnicalIds, children: [
     header,
-    teamNote ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("p", { className: "work-orders__note work-orders__band", "data-testid": "work-orders-team-note", children: teamNote }) : null,
-    anyPage && orders.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    teamNote ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-orders__note work-orders__band", "data-testid": "work-orders-team-note", children: teamNote }) : null,
+    anyPage && orders.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       FilterBar,
       {
         className: filtersOpen ? "work-orders__filters is-expanded" : "work-orders__filters",
         testId: "work-orders-filters",
         ariaLabel: "Filter work orders",
-        afterSearch: hasSearch ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(
+        afterSearch: hasSearch ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
           Button,
           {
             className: "work-orders__refine",
@@ -100215,9 +100251,9 @@ function WorkOrdersPanel({
             "data-testid": "work-orders-refine",
             onClick: () => setFiltersOpen((value) => !value),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "filter" }),
+              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "filter" }),
               " Filters",
-              filterCount ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "cc-count", children: filterCount }) : null
+              filterCount ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "cc-count", children: filterCount }) : null
             ]
           }
         ) : null,
@@ -100262,25 +100298,25 @@ function WorkOrdersPanel({
         ],
         modified: shownBy.groups.length > 0 || shownBy.mine,
         onClear: clearFilters,
-        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RangePager, { range, label: "work orders", onChange: goToPage }) : searching ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { className: "record-pages__count", role: "status", children: plural(shownOrders.length, "match", "matches") }) : null
+        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RangePager, { range, label: "work orders", onChange: goToPage }) : searching ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "record-pages__count", role: "status", children: plural(shownOrders.length, "match", "matches") }) : null
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", "aria-busy": refreshing, children: [
-      anyPage && failures.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-orders", "data-testid": "work-orders", "aria-busy": refreshing, children: [
+      anyPage && failures.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
         Notice,
         {
           tone: "warn",
           role: "status",
           className: "work-orders__band",
           testId: "work-orders-partial",
-          action: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Read again" }),
-          children: /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { "data-testid": "work-orders-partial-text", children: [
+          action: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", onClick: reread, "data-testid": "work-orders-retry", children: "Read again" }),
+          children: /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { "data-testid": "work-orders-partial-text", children: [
             "Some work orders could not be read, so this list may be incomplete. ",
             failureWords2
           ] })
         }
       ) : null,
-      unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "work-orders__band", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
+      unlisted.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "work-orders__band", "data-testid": "work-orders-said-unlisted", "aria-label": "Answers about work orders that are no longer listed", children: unlisted.map((at) => notice(at)) }) : null,
       body
     ] })
   ] });
@@ -101144,7 +101180,7 @@ function bitCount(word) {
 }
 
 // src/panels/WorkGraphLinks.tsx
-var import_jsx_runtime137 = require("react/jsx-runtime");
+var import_jsx_runtime138 = require("react/jsx-runtime");
 var import_react115 = require("react");
 var MODES = [{ id: "trace", label: "Trace" }, { id: "list", label: "List" }];
 var WITH_IMPACT = [MODES[0], { id: "impact", label: "Impact", title: "Rank blockers by dependent work" }, MODES[1]];
@@ -101159,7 +101195,7 @@ function JumpNumber({ value, max, label: label2, onChange }) {
     if (Number.isInteger(next) && next >= 1 && next <= max && next !== value) onChange(next);
     setDraft(null);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
     "input",
     {
       type: "number",
@@ -101185,21 +101221,21 @@ function JumpNumber({ value, max, label: label2, onChange }) {
 }
 function LinkPages({ range, label: label2, onChange }) {
   if (range.total < 2) return null;
-  if (range.size === 1 && range.total <= 6) return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: [
+  if (range.size === 1 && range.total <= 6) return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: [
     range.index + 1,
     " of ",
     range.total
   ] });
-  if (range.total <= 60) return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RangePager, { range, label: label2, onChange });
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__jump", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-links__page-label", children: "Page" }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(JumpNumber, { value: range.index + 1, max: range.total, label: "Page of ".concat(label2), onChange: (value) => onChange(value - 1) }),
+  if (range.total <= 60) return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(RangePager, { range, label: label2, onChange });
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(PageControls, { index: range.index, total: range.total, label: label2, onChange, children: /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__jump", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-links__page-label", children: "Page" }),
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(JumpNumber, { value: range.index + 1, max: range.total, label: "Page of ".concat(label2), onChange: (value) => onChange(value - 1) }),
     "of ",
     range.total.toLocaleString()
   ] }) });
 }
 function Arrow2({ directed }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("svg", { className: "work-links__tip", width: "8", height: "12", viewBox: "0 0 8 12", "aria-hidden": "true", children: directed ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("path", { d: "M1 1L6 6L1 11", fill: "none", stroke: "currentColor", strokeWidth: "1.6" }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("circle", { cx: "5", cy: "6", r: "2.5", fill: "currentColor" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("svg", { className: "work-links__tip", width: "8", height: "12", viewBox: "0 0 8 12", "aria-hidden": "true", children: directed ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("path", { d: "M1 1L6 6L1 11", fill: "none", stroke: "currentColor", strokeWidth: "1.6" }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("circle", { cx: "5", cy: "6", r: "2.5", fill: "currentColor" }) });
 }
 var IMPACT_METRICS = [
   { value: "downstream", label: "Downstream", hint: "Open items that depend on this work, counted once each." },
@@ -101214,8 +101250,8 @@ function Impact(props) {
   const options = [{ id: "item", label: "Items" }];
   if (index3.holder) options.push({ id: "holder", label: "Holders" });
   if (index3.goal) options.push({ id: "goal", label: "Goals" });
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact", "data-testid": "workgraph-impact", children: [
-    options.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact", "data-testid": "workgraph-impact", children: [
+    options.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
       SegmentedControl,
       {
         options,
@@ -101224,7 +101260,7 @@ function Impact(props) {
         onChange: (by) => setGroup(by === "item" ? null : { by, page: 0 })
       }
     ) : null,
-    grouping ? /* @__PURE__ */ (0, import_react115.createElement)(ImpactPairs, { ...props, key: grouping.by, group: grouping, index: index3, changeGroup: setGroup }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(ImpactRows, { ...props })
+    grouping ? /* @__PURE__ */ (0, import_react115.createElement)(ImpactPairs, { ...props, key: grouping.by, group: grouping, index: index3, changeGroup: setGroup }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(ImpactRows, { ...props })
   ] });
 }
 function ImpactPairs(props) {
@@ -101256,26 +101292,26 @@ function ImpactPairs(props) {
     const entry = groups.get(id);
     return entry.detail ? entry.label + " \xB7 " + entry.detail : entry.label;
   };
-  if (pair) return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__detail", ref: root4, onKeyDown: (event) => {
+  if (pair) return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__detail", ref: root4, onKeyDown: (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
     event.stopPropagation();
     event.preventDefault();
     back();
   }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__tools", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("button", { type: "button", className: "work-map__back", onClick: back, children: [
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "arrow-right" }),
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("button", { type: "button", className: "work-map__back", onClick: back, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "arrow-right" }),
         " Back to ",
         names
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { children: plural(pair.links.length, "link") })
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("strong", { children: plural(pair.links.length, "link") })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("p", { className: "work-impact__hint", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("p", { className: "work-impact__hint", children: [
       caption(pair.from.id),
       " \u2192 ",
       caption(pair.to.id)
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
       LinkList,
       {
         ...props,
@@ -101285,16 +101321,16 @@ function ImpactPairs(props) {
       }
     )
   ] });
-  const side = (id, count3, waiting) => /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-flow__party", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-map__name", children: [
-      by === "holder" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(AgentAvatar, { name: groups.get(id).label }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "flag" }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(NumberedName, { children: caption(id) }) })
+  const side = (id, count3, waiting) => /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-flow__party", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__name", children: [
+      by === "holder" ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(AgentAvatar, { name: groups.get(id).label }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "flag" }),
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(NumberedName, { children: caption(id) }) })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-map__summary", children: waiting ? count3.toLocaleString() + " waiting" : plural(count3, "blocker") })
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__summary", children: waiting ? count3.toLocaleString() + " waiting" : plural(count3, "blocker") })
   ] });
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { ref: root4, className: "work-impact__pairs", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__tools", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { ref: root4, className: "work-impact__pairs", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
         SearchPicker,
         {
           noun: by,
@@ -101308,9 +101344,9 @@ function ImpactPairs(props) {
           onChange: (value) => changeGroup({ by, filter: value ? value.slice(1) : void 0, page: 0 })
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LinkPages, { range, label: "".concat(by, " pairs"), onChange: (page2) => changeGroup({ by, filter, page: page2 }) })
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(LinkPages, { range, label: "".concat(by, " pairs"), onChange: (page2) => changeGroup({ by, filter, page: page2 }) })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("p", { className: "work-impact__hint", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("p", { className: "work-impact__hint", children: [
       "Direct dependencies between ",
       names,
       ", ranked by items waiting. Select a row to see the work."
@@ -101318,7 +101354,7 @@ function ImpactPairs(props) {
     filtered.slice(range.start, range.end).map((row) => {
       const label2 = "".concat(caption(row.from.id), ", ").concat(plural(row.blockers, "blocker"), " \u2192 ").concat(caption(row.to.id), ", ").concat(row.waiting, " waiting");
       const path2 = highlightCriticalPath && row.links.some((link3) => critical.has(link3.id));
-      return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
         "button",
         {
           className: "work-map__card work-flow",
@@ -101332,12 +101368,12 @@ function ImpactPairs(props) {
           },
           children: [
             side(row.from.id, row.blockers, false),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-flow__link", "data-critical": path2 || void 0, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: plural(row.links.length, "link") }),
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-flow__arrow", style: { height: 1 + 4 * (row.waiting - 1) / Math.max(1, maximum - 1) } })
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-flow__link", "data-critical": path2 || void 0, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: plural(row.links.length, "link") }),
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-flow__arrow", style: { height: 1 + 4 * (row.waiting - 1) / Math.max(1, maximum - 1) } })
             ] }),
             side(row.to.id, row.waiting, true),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "chevron" })
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "chevron" })
           ]
         },
         row.key
@@ -101361,10 +101397,10 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
     target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     restore.current = null;
   }, [restore]);
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__items", ref: root4, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__tools", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { children: plural(rows2.length, "blocker") }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__items", ref: root4, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__tools", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("strong", { children: plural(rows2.length, "blocker") }),
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
         SelectField,
         {
           variant: "chip",
@@ -101375,12 +101411,12 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
           onChange: (value) => change({ order: value, page: 0 })
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LinkPages, { range, label: "blockers", onChange: (page2) => change({ order: order2, page: page2 }) })
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(LinkPages, { range, label: "blockers", onChange: (page2) => change({ order: order2, page: page2 }) })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("p", { className: "work-impact__hint", children: IMPACT_METRICS.find((metric) => metric.value === order2)?.hint }),
-    rows2.slice(range.start, range.end).map((row) => /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-impact__row", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("p", { className: "work-impact__hint", children: IMPACT_METRICS.find((metric) => metric.value === order2)?.hint }),
+    rows2.slice(range.start, range.end).map((row) => /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-impact__row", children: [
       card(row.item),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
         "button",
         {
           type: "button",
@@ -101389,25 +101425,25 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
           title: "Trace this item\u2019s links",
           onClick: () => trace(row.item.id),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "cc-visually-hidden", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "cc-visually-hidden", children: [
               "Trace from ",
               row.item.title,
               ". "
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-impact__counts", children: IMPACT_METRICS.map(({ value, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { "data-ranked": value === order2 || void 0, children: value === "sole" ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-impact__counts", children: IMPACT_METRICS.map(({ value, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { "data-ranked": value === order2 || void 0, children: value === "sole" ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { children: [
                 "Only blocker",
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-impact__for", children: " for" })
+                /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-impact__for", children: " for" })
               ] }),
               " ",
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("b", { children: row.sole.toLocaleString() })
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("b", { children: row[value].toLocaleString() }),
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("b", { children: row.sole.toLocaleString() })
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("b", { children: row[value].toLocaleString() }),
               " ",
               label2.toLowerCase()
             ] }) }, value)) }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-impact__bar", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { style: { width: "".concat(100 * row[order2] / maximum, "%") } }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "graph" })
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-impact__bar", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { style: { width: "".concat(100 * row[order2] / maximum, "%") } }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "graph" })
           ]
         }
       )
@@ -101416,19 +101452,19 @@ function ImpactRows({ model, links, card, view, change, trace, restore }) {
 }
 function LinkList({ model, links, card, critical, highlightCriticalPath, page, setPage }) {
   const range = pageRange(links.length, 6, page);
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-    range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "work-links__list-pages", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LinkPages, { range, label: "links", onChange: setPage }) }) : null,
-    links.slice(range.start, range.end).map((link3) => /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__pair", "data-testid": "workgraph-overview-link", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+    range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: "work-links__list-pages", children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(LinkPages, { range, label: "links", onChange: setPage }) }) : null,
+    links.slice(range.start, range.end).map((link3) => /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__pair", "data-testid": "workgraph-overview-link", children: [
       card(model.items.get(link3.from)),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
         "span",
         {
           className: "work-map__line",
           "data-critical": highlightCriticalPath && critical.has(link3.id) || void 0,
           "data-directed": isDirected(link3) || void 0,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: workGraphEdgeWord(link3.kind) }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Arrow2, { directed: isDirected(link3) })
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: workGraphEdgeWord(link3.kind) }),
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(Arrow2, { directed: isDirected(link3) })
           ]
         }
       ),
@@ -101469,13 +101505,13 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
   const label2 = before ? "incoming links" : "outgoing links";
   const target = (link3) => model.items.get(before ? link3.from : link3.to);
   const isCritical = (link3) => highlightCriticalPath && critical.has(link3.id);
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links__branch", "data-side": side, role: "group", "aria-label": "".concat(links.length, " ").concat(label2), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "work-links__rows", children: visible.map((link3, index3) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links__branch", "data-side": side, role: "group", "aria-label": "".concat(links.length, " ").concat(label2), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: "work-links__rows", children: visible.map((link3, index3) => {
       const item = target(link3);
       const directed = isDirected(link3);
       const y4 = (index3 + 0.5) * 100 / visible.length;
       const curve = before ? "M0 ".concat(y4, " H57 C85 ").concat(y4, " 78 50 100 50") : "M0 50 C22 50 15 ".concat(y4, " 43 ").concat(y4, " H100");
-      return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
         "div",
         {
           className: "work-links__row",
@@ -101483,9 +101519,9 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
           "data-testid": "workgraph-trace-link",
           "data-neighbor-id": item.id,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links__node", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links__node", children: [
               card(item),
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
                 IconButton,
                 {
                   size: "sm",
@@ -101496,7 +101532,7 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
                 }
               )
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("svg", { className: "work-links__curve", viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("svg", { className: "work-links__curve", viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
               "path",
               {
                 d: curve,
@@ -101507,18 +101543,18 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
                 strokeDasharray: directed ? void 0 : "4 3"
               }
             ) }),
-            /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__word", title: workGraphEdgeWord(link3.kind), children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: workGraphEdgeWord(link3.kind) }),
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Arrow2, { directed })
+            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__word", title: workGraphEdgeWord(link3.kind), children: [
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: workGraphEdgeWord(link3.kind) }),
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(Arrow2, { directed })
             ] })
           ]
         },
         link3.id
       );
     }) }),
-    size === 1 || range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links__pages", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: before ? "Incoming" : "Outgoing" }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LinkPages, { range, label: label2, onChange: (index3) => {
+    size === 1 || range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links__pages", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: before ? "Incoming" : "Outgoing" }),
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(LinkPages, { range, label: label2, onChange: (index3) => {
         offsets.set(key, index3 * size);
         setOffset(index3 * size);
       } })
@@ -101543,20 +101579,20 @@ function PathPosition({ model, route, id, choose, jump }) {
   const alerts = import_react114.default.useMemo(() => pathAlerts(model, route), [model, route]);
   const step = route.indexOf(id);
   if (!route.length) return null;
-  if (step === -1) return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => jump(route[0]), children: [
+  if (step === -1) return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => jump(route[0]), children: [
     "Show critical path \xB7 ",
     plural(route.length, "step")
   ] });
   const item = model.items.get(id);
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links__path", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__caption", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links__path", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__caption", children: [
       "Critical path",
       alerts.map(({ status, steps }) => {
         const next = steps.find((value) => value > step) ?? steps[0];
         const selected = next === step;
         const destination = route[next];
         const count3 = "".concat(steps.length.toLocaleString(), " ").concat(status);
-        return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
           "button",
           {
             type: "button",
@@ -101569,19 +101605,19 @@ function PathPosition({ model, route, id, choose, jump }) {
               if (!selected) jump(destination);
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "work-map__mark" }),
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__mark" }),
               count3,
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: selected ? "check" : "arrow-right" })
+              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: selected ? "check" : "arrow-right" })
             ]
           },
           status
         );
       })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__slider", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__rail", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { style: { width: "".concat(step * 100 / (route.length - 1), "%") } }),
-        alerts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("svg", { viewBox: "0 0 256 16", preserveAspectRatio: "none", children: alerts.map(({ status, d: d2 }) => /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__slider", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__rail", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { style: { width: "".concat(step * 100 / (route.length - 1), "%") } }),
+        alerts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("svg", { viewBox: "0 0 256 16", preserveAspectRatio: "none", children: alerts.map(({ status, d: d2 }) => /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
           "path",
           {
             "data-state": status,
@@ -101594,7 +101630,7 @@ function PathPosition({ model, route, id, choose, jump }) {
           status
         )) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
         "input",
         {
           type: "range",
@@ -101607,9 +101643,9 @@ function PathPosition({ model, route, id, choose, jump }) {
         }
       )
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__jump", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__jump", children: [
       "Step ",
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(JumpNumber, { value: step + 1, max: route.length, label: "Jump to step", onChange: (value) => choose(route[value - 1]) }),
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(JumpNumber, { value: step + 1, max: route.length, label: "Jump to step", onChange: (value) => choose(route[value - 1]) }),
       "of ",
       route.length.toLocaleString()
     ] })
@@ -101691,15 +101727,15 @@ function WorkGraphLinks(props) {
       onTrace: (id) => choose(id, true)
     }
   ) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("section", { "data-section": "links", ref: measure, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__head", "data-link-modes": trace || void 0, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h3", { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Linked work" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("section", { "data-section": "links", ref: measure, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__head", "data-link-modes": trace || void 0, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("h3", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: "Linked work" }),
         " ",
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("small", { children: plural(links.length, "link") })
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("small", { children: plural(links.length, "link") })
       ] }),
-      trace ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+      trace ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
           SearchPicker,
           {
             noun: "linked item",
@@ -101725,7 +101761,7 @@ function WorkGraphLinks(props) {
             })
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
           SegmentedControl,
           {
             ariaLabel: "Linked work",
@@ -101737,7 +101773,7 @@ function WorkGraphLinks(props) {
         )
       ] }) : null
     ] }),
-    showImpact ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+    showImpact ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
       Impact,
       {
         ...props,
@@ -101748,9 +101784,9 @@ function WorkGraphLinks(props) {
         trace: (id) => choose(id, true),
         restore: restoreImpact
       }
-    ) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links__navigation", ref: controls, children: [
-        last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
+    ) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links__navigation", ref: controls, children: [
+        last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
           const previous3 = trail2[last];
           if (previous3.fromImpact && index3.hasImpact) {
             restoreImpact.current = previous3.fromImpact.id;
@@ -101762,20 +101798,20 @@ function WorkGraphLinks(props) {
           setCursor(previous3.id);
           setTrail(trail2.slice(0, last));
         }, "data-testid": "workgraph-trace-back", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "arrow-right" }),
+          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "arrow-right" }),
           " Back"
         ] }) : null,
-        highlightCriticalPath && index3.route.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(PathPosition, { model, route: index3.route, id: current.id, choose: setCursor, jump: choose }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "work-links__hint", children: [
+        highlightCriticalPath && index3.route.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(PathPosition, { model, route: index3.route, id: current.id, choose: setCursor, jump: choose }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-links__hint", children: [
           plural(current.before.length + current.after.length, "link"),
           " on this item",
           " \xB7 ",
           "Follow a link with ",
-          /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "graph" })
+          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "graph" })
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-links", "data-before": hasBefore || void 0, "data-after": hasAfter || void 0, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-links", "data-before": hasBefore || void 0, "data-after": hasAfter || void 0, children: [
         shape !== "stacked" && incoming,
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("div", { className: "work-links__center", ref: primary, "data-testid": "workgraph-trace-center", children: card(active) }),
+        /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: "work-links__center", ref: primary, "data-testid": "workgraph-trace-center", children: card(active) }),
         shape === "stacked" && incoming,
         hasAfter ? /* @__PURE__ */ (0, import_react115.createElement)(
           Branches,
@@ -101791,12 +101827,12 @@ function WorkGraphLinks(props) {
           }
         ) : null
       ] })
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(LinkList, { ...props, page: listPage, setPage: setListPage })
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(LinkList, { ...props, page: listPage, setPage: setListPage })
   ] });
 }
 
 // src/panels/WorkGraphOverview.tsx
-var import_jsx_runtime138 = require("react/jsx-runtime");
+var import_jsx_runtime139 = require("react/jsx-runtime");
 var GROUP_PAGE_SIZE = 24;
 var GROUP_CARD_COUNT = GROUP_PAGE_SIZE * 5;
 function groupCardPage(group, anchor, requested = 0) {
@@ -101827,7 +101863,7 @@ function useMapCards({ model, context, selectedId, onSelect, returnTarget }, und
     const label2 = state === "other" ? workGraphStatusWord(item.status) : workStateLabel(state);
     const parent = item.goalId && !item.isGoal ? model.items.get(item.goalId)?.title : void 0;
     const selected = selectedId === item.id;
-    return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
       "button",
       {
         type: "button",
@@ -101840,18 +101876,18 @@ function useMapCards({ model, context, selectedId, onSelect, returnTarget }, und
           onSelect?.(selected ? null : item.id);
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__name", children: [
-            item.isGoal ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "flag" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__title", children: item.title })
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-map__name", children: [
+            item.isGoal ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "flag" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__title", children: item.title })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__status", "data-state": state, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-map__meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-map__status", "data-state": state, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__mark" }),
               label2
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { title: holder.name, children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(NumberedName, { children: holder.name }) }),
-            parent && !underGoal ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__parent", children: parent }) : null,
-            context?.has(item.id) ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: "Context" }) : null
+            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { title: holder.name, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: holder.name }) }),
+            parent && !underGoal ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__parent", children: parent }) : null,
+            context?.has(item.id) ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: "Context" }) : null
           ] })
         ]
       },
@@ -101863,7 +101899,7 @@ function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, reveal,
   const { model } = props;
   const card = useMapCards(props);
   const ordered = import_react116.default.useMemo(() => orderWorkLinks(model, links), [model, links]);
-  return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
     "div",
     {
       className: "work-map work-map--focus",
@@ -101871,7 +101907,7 @@ function WorkGraphDependencyMap({ links, focusId, highlightCriticalPath, reveal,
       role: "region",
       "aria-label": "Dependencies",
       tabIndex: -1,
-      children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
         WorkGraphLinks,
         {
           model,
@@ -101889,7 +101925,7 @@ function GroupCard({ group, onOpen }) {
   const breakdown = groupBreakdown(group);
   const summary = breakdown.map(({ count: count3, label: label2 }) => count3.toLocaleString() + " " + label2.toLowerCase()).join(" \xB7 ");
   const byStatus = group.type === "status";
-  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
     "button",
     {
       type: "button",
@@ -101899,15 +101935,15 @@ function GroupCard({ group, onOpen }) {
       "data-group": group.key,
       "aria-label": "Open ".concat(group.name, ", ").concat(plural(group.items.length, "item")).concat(byStatus ? "" : ", " + summary),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__name", children: [
-          group.type === "goal" ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "flag" }) : byStatus ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__mark", "data-state": breakdown[0]?.state }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(AgentAvatar, { name: group.name }),
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(NumberedName, { children: group.name }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("strong", { children: group.items.length.toLocaleString() }),
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "chevron" })
+        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-map__name", children: [
+          group.type === "goal" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "flag" }) : byStatus ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__mark", "data-state": breakdown[0]?.state }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(AgentAvatar, { name: group.name }),
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__title", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: group.name }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { children: group.items.length.toLocaleString() }),
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "chevron" })
         ] }),
-        !byStatus ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__bar", "aria-hidden": "true", children: breakdown.map(({ state, count: count3 }) => /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { "data-state": state, style: { flexGrow: count3 } }, state)) }),
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "work-map__summary", children: summary })
+        !byStatus ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__bar", "aria-hidden": "true", children: breakdown.map(({ state, count: count3 }) => /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { "data-state": state, style: { flexGrow: count3 } }, state)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-map__summary", children: summary })
         ] }) : null
       ]
     }
@@ -102003,7 +102039,7 @@ function WorkGraphOverview({
   };
   const page = (key, count3, size, label2) => {
     const range = pageRange(count3, size, pages[key] ?? 0);
-    const controls = /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
+    const controls = /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
       setPages((current) => ({ ...current, [key]: index3 }));
       const root4 = scroll.current;
       const section = root4?.querySelector('[data-section="'.concat(key, '"]'));
@@ -102027,24 +102063,24 @@ function WorkGraphOverview({
   };
   const groups = (list5, range) => {
     const preview3 = !map4.links.length && (list5.length <= 4 || !map4.goals.length && list5 === map4.status);
-    return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: preview3 ? "work-map__grid work-map__lanes" : "work-map__grid", children: list5.slice(range.start, range.end).map((row) => {
-      const header = /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(GroupCard, { group: row, onOpen: () => enter(row) }, row.key);
+    return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: preview3 ? "work-map__grid work-map__lanes" : "work-map__grid", children: list5.slice(range.start, range.end).map((row) => {
+      const header = /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(GroupCard, { group: row, onOpen: () => enter(row) }, row.key);
       if (!preview3) return header;
       const entries = row.type === "status" ? row.items : orderedGroupItems(row).filter((item) => !item.isGoal);
-      return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__lane", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-map__lane", children: [
         header,
         entries.slice(0, 5).map(card),
-        entries.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length.toLocaleString(), " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
+        entries.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(Button, { size: "sm", variant: "ghost", "aria-label": "Show all ".concat(row.items.length.toLocaleString(), " \xB7 ").concat(row.name), onClick: () => enter(row), children: [
           "Show all ",
           row.items.length.toLocaleString(),
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "arrow-right" })
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "arrow-right" })
         ] }) : null
       ] }, row.key);
     }) });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
       "div",
       {
         hidden,
@@ -102056,7 +102092,7 @@ function WorkGraphOverview({
         tabIndex: -1,
         onKeyDown: leaveGroup,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
             WorkGraphLinks,
             {
               model,
@@ -102068,66 +102104,66 @@ function WorkGraphOverview({
               card
             }
           ),
-          inCards ? null : group ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("section", { "data-section": "items", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__head", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "arrow-right" }),
+          inCards ? null : group ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("section", { "data-section": "items", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-map__head", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "arrow-right" }),
                 " Overview"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("h3", { title: group.name, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(NumberedName, { children: group.name }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("h3", { title: group.name, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: group.name }) }),
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("small", { children: plural(items.length, "item") })
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: plural(items.length, "item") })
               ] }),
               detail.controls
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: "work-map__grid work-map__items", children: items.slice(detail.start, detail.end).map(card) })
-          ] }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(import_jsx_runtime138.Fragment, { children: [
-            map4.goals.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("section", { "data-section": "goals", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("h3", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "work-map__grid work-map__items", children: items.slice(detail.start, detail.end).map(card) })
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+            map4.goals.length ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("section", { "data-section": "goals", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("h3", { children: [
                   "Goals ",
-                  /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("small", { children: plural(map4.goalCount, "item") })
+                  /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: plural(map4.goalCount, "item") })
                 ] }),
                 goals.controls
               ] }),
               groups(map4.goals, goals)
             ] }) : null,
-            map4.otherCount ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("section", { "data-section": by, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("h3", { children: [
+            map4.otherCount ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("section", { "data-section": by, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("h3", { children: [
                   map4.goalCount ? "Other work" : "Work by " + by,
                   " ",
-                  /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("small", { children: plural(map4.otherCount, "item") })
+                  /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: plural(map4.otherCount, "item") })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(SegmentedControl, { options: GROUP_OPTIONS, value: by, onChange: setBy, ariaLabel: "Group work by" }),
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(SegmentedControl, { options: GROUP_OPTIONS, value: by, onChange: setBy, ariaLabel: "Group work by" }),
                 other.controls
               ] }),
               groups(map4[by], other)
             ] }) : null,
-            map4.outside.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("section", { "data-section": "outside", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("h3", { children: [
+            map4.outside.length ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("section", { "data-section": "outside", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-map__head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("h3", { children: [
                   "Work outside these links ",
-                  /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("small", { children: plural(map4.outside.length, "item") })
+                  /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: plural(map4.outside.length, "item") })
                 ] }),
                 outside.controls
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("div", { className: "work-map__grid work-map__items", children: map4.outside.slice(outside.start, outside.end).map(card) })
+              /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "work-map__grid work-map__items", children: map4.outside.slice(outside.start, outside.end).map(card) })
             ] }) : null
           ] })
         ]
       }
     ),
-    hidden ? null : /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "workgraph-graph__footer work-map__footer", onKeyDown: leaveGroup, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("div", { className: "workgraph-graph__bar", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "work-map__note", children: [
+    hidden ? null : /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__footer work-map__footer", onKeyDown: leaveGroup, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__bar", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-map__note", children: [
           group ? group.name : map4.links.length || map4.goalCount ? "Overview" : "No visible links",
           " \xB7 ",
           plural(group ? items.length : map4.goalCount + map4.otherCount, "item")
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: openCards, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "graph" }),
+        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: openCards, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "graph" }),
           " Card view"
         ] })
       ] }),
@@ -102137,15 +102173,15 @@ function WorkGraphOverview({
 }
 
 // src/panels/WorkGraphGraphView.tsx
-var import_jsx_runtime139 = require("react/jsx-runtime");
+var import_jsx_runtime140 = require("react/jsx-runtime");
 function WorkGraphPerson({
   person,
   avatar,
   className
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: className ? "cc-agent ".concat(className) : "cc-agent", title: person.key || void 0, children: [
-    avatar ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(AgentAvatar, { name: person.name, size: avatar }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: person.name }) })
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: className ? "cc-agent ".concat(className) : "cc-agent", title: person.key || void 0, children: [
+    avatar ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(AgentAvatar, { name: person.name, size: avatar }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NumberedName, { children: person.name }) })
   ] });
 }
 function workGraphItemActions(item, itemId2, canManage, { onClaim, onClose, onRelease, canRelease }, options = {}) {
@@ -102157,8 +102193,8 @@ function workGraphItemActions(item, itemId2, canManage, { onClaim, onClose, onRe
   const release = options.release && canManage && onRelease && status === "in_progress" && (canRelease?.(item) ?? true);
   if (!claim && !close && !release) return null;
   const variant = options.variant ?? "ghost";
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
-    release ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+    release ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       Button,
       {
         size: "sm",
@@ -102170,7 +102206,7 @@ function workGraphItemActions(item, itemId2, canManage, { onClaim, onClose, onRe
         children: "Release"
       }
     ) : null,
-    claim ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    claim ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       Button,
       {
         size: "sm",
@@ -102182,7 +102218,7 @@ function workGraphItemActions(item, itemId2, canManage, { onClaim, onClose, onRe
         children: "Claim"
       }
     ) : null,
-    close ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    close ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       Button,
       {
         size: "sm",
@@ -102216,9 +102252,9 @@ function WorkGraphAgents({ className, bindings, goalRevisionOf, canManage, handl
     label: "agents",
     testId: "workgraph-agents-search"
   });
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { ref: section, className: "record-pages workgraph-agents ".concat(className), children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { ref: section, className: "record-pages workgraph-agents ".concat(className), children: [
     filters,
-    visible.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    visible.map((binding, index3) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       WorkGraphAttentionRow,
       {
         binding,
@@ -102267,31 +102303,31 @@ function WorkGraphAttentionRow({
     reassignButton.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
   const pausedUntil = isPaused ? binding.status?.until : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-binding", "data-testid": bindingId ? "workgraph-panel-binding:".concat(bindingId) : void 0, "data-state": state, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-binding__line", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-binding__summary", children: [
-        target ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(AgentAvatar, { name: target.name, size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusDot, { tone: statusTone(state), bound: true }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-binding__text", children: [
-          target ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphPerson, { person: target, className: "workgraph-binding__agent" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-binding", "data-testid": bindingId ? "workgraph-panel-binding:".concat(bindingId) : void 0, "data-state": state, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-binding__line", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-binding__summary", children: [
+        target ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(AgentAvatar, { name: target.name, size: 18 }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusDot, { tone: statusTone(state), bound: true }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-binding__text", children: [
+          target ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphPerson, { person: target, className: "workgraph-binding__agent" }),
             " \xB7 "
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-binding__mode", title: "Attention mode: ".concat(binding.mode || "pursue"), children: workGraphModeWord(binding.mode) }),
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-binding__mode", title: "Attention mode: ".concat(binding.mode || "pursue"), children: workGraphModeWord(binding.mode) }),
           " \xB7 ",
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-binding__state is-".concat(state), children: workGraphBindingStateText(binding, now3) }),
-          subject ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-binding__state is-".concat(state), children: workGraphBindingStateText(binding, now3) }),
+          subject ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
             " \xB7 on ",
             subject
           ] }) : null
         ] }),
-        pausedUntil ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-binding__countdown", title: "Resumes ".concat(formatAbsoluteTime(pausedUntil)), children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Countdown, { to: pausedUntil, chip: true }) }) : null
+        pausedUntil ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-binding__countdown", title: "Resumes ".concat(formatAbsoluteTime(pausedUntil)), children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Countdown, { to: pausedUntil, chip: true }) }) : null
       ] }),
-      pause || resume || confirm || requestClose || reassignable ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-binding__actions", children: [
-        pause ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", title: "Pause this goal for its agent", onClick: () => onAttentionPause?.(bindingInput), children: "Pause" }) : null,
-        resume ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", title: "Resume this goal for its agent", onClick: () => onAttentionResume?.(bindingInput), children: "Resume" }) : null,
-        confirm ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", title: "Confirm the goal is complete", onClick: () => onGoalConfirm?.(goalInput), children: "Confirm" }) : null,
-        requestClose ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", title: "Ask to close the goal", onClick: () => onGoalRequestClose?.(goalInput), children: "Request close" }) : null,
-        reassignable ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      pause || resume || confirm || requestClose || reassignable ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-binding__actions", children: [
+        pause ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", title: "Pause this goal for its agent", onClick: () => onAttentionPause?.(bindingInput), children: "Pause" }) : null,
+        resume ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", title: "Resume this goal for its agent", onClick: () => onAttentionResume?.(bindingInput), children: "Resume" }) : null,
+        confirm ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", title: "Confirm the goal is complete", onClick: () => onGoalConfirm?.(goalInput), children: "Confirm" }) : null,
+        requestClose ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", title: "Ask to close the goal", onClick: () => onGoalRequestClose?.(goalInput), children: "Request close" }) : null,
+        reassignable ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           Button,
           {
             size: "sm",
@@ -102305,7 +102341,7 @@ function WorkGraphAttentionRow({
         ) : null
       ] }) : null
     ] }),
-    reassignOpen && reassignable ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    reassignOpen && reassignable ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       ReassignAgent,
       {
         id: inputId,
@@ -102334,7 +102370,7 @@ function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
     assign({ bindingId, revision: initialRevision, identity });
     onCancel();
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
     "div",
     {
       ref: editor,
@@ -102349,9 +102385,9 @@ function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-binding__choose", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("label", { htmlFor: id, children: "New agent" }),
-          agents.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-binding__choose", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("label", { htmlFor: id, children: "New agent" }),
+          agents.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
             SearchPicker,
             {
               noun: "agent",
@@ -102366,7 +102402,7 @@ function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           "input",
           {
             id,
@@ -102387,9 +102423,9 @@ function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
             "data-testid": "workgraph-panel-reassign-input:".concat(bindingId)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { id: "".concat(id, "-status"), className: "workgraph-binding__selection", role: "status", "data-error": problem ? "" : void 0, children: problem || (agent ? agent.label : "") }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "cc-btn-row", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { id: "".concat(id, "-status"), className: "workgraph-binding__selection", role: "status", "data-error": problem ? "" : void 0, children: problem || (agent ? agent.label : "") }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "cc-btn-row", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
             Button,
             {
               size: "sm",
@@ -102400,7 +102436,7 @@ function ReassignAgent({ id, bindingId, revision, choices, assign, onCancel }) {
               children: "Assign"
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, children: "Cancel" })
         ] })
       ]
     }
@@ -102422,16 +102458,16 @@ function WorkGraphActivityList({
     testId: onSelectItem ? "workgraph-activity-search" : "workgraph-item-events-search",
     placeholder: "Search activity"
   });
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-history record-pages", ref: section, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-history record-pages", ref: section, children: [
     filters,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RowList, { className: "workgraph-activity", testId, children: visible.map((event, index3) => {
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RowList, { className: "workgraph-activity", testId, children: visible.map((event, index3) => {
       const sentence3 = describe3(event);
       const itemId2 = workGraphEventItemId(event);
       const open = onSelectItem && itemId2 && titleOf(itemId2) ? () => {
         const row = section.current?.querySelectorAll(".workgraph-event")[index3];
         onSelectItem(itemId2, row ?? null);
       } : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         ListRow,
         {
           dense: true,
@@ -102440,25 +102476,25 @@ function WorkGraphActivityList({
           titleAttr: sentence3,
           onActivate: open,
           dataAttributes: { "data-seq": event.seq?.toString() },
-          meta: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-event__time", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RelativeTime, { value: event.at, title: formatAbsoluteTime(event.at) }),
-            open ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "chevron", className: "workgraph-event__open" }) : null
+          meta: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-event__time", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: event.at, title: formatAbsoluteTime(event.at) }),
+            open ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "chevron", className: "workgraph-event__open" }) : null
           ] })
         },
         event.seq ?? range.start + index3
       );
     }) }),
-    !visible.length && shown.length ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(EmptyState, { inline: true, title: "No matching activity" }) : null
+    !visible.length && shown.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(EmptyState, { inline: true, title: "No matching activity" }) : null
   ] });
 }
 function ItemCopyIcon({ name: name2 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(CopyGlyph, { state: name2 === "i-check" ? "copied" : "idle" });
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(CopyGlyph, { state: name2 === "i-check" ? "copied" : "idle" });
 }
 function ItemLinkRow({ entry, meta: meta3, onSelect }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("li", { className: "workgraph-drawer__link", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusSquare, { status: entry.status, size: 12 }),
-    onSelect ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("button", { type: "button", className: "workgraph-drawer__link-title", onClick: () => onSelect(entry.id), title: entry.title, children: entry.title }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-drawer__link-title", children: entry.title }),
-    meta3 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-drawer__link-meta", children: meta3 }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("li", { className: "workgraph-drawer__link", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusSquare, { status: entry.status, size: 12 }),
+    onSelect ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("button", { type: "button", className: "workgraph-drawer__link-title", onClick: () => onSelect(entry.id), title: entry.title, children: entry.title }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-drawer__link-title", children: entry.title }),
+    meta3 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-drawer__link-meta", children: meta3 }) : null
   ] });
 }
 function linkMeta(entry, directory) {
@@ -102473,11 +102509,11 @@ function WorkGraphLinks2({ ids, model, label: label2, testId, onSelect }) {
     return entry ? [entry.title, linkMeta(entry, directory), id].join(" ") : "An item outside this view";
   }, [directory, model]);
   const { section, filters, visible } = useRecordPages(ids, describe3, { size: 12, label: label2, testId });
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "record-pages", ref: section, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "record-pages", ref: section, children: [
     filters,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("ul", { className: "workgraph-drawer__links", children: visible.map((id) => {
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("ul", { className: "workgraph-drawer__links", children: visible.map((id) => {
       const entry = model.items.get(id);
-      return entry ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ItemLinkRow, { entry, meta: linkMeta(entry, directory), onSelect }, id) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
+      return entry ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(ItemLinkRow, { entry, meta: linkMeta(entry, directory), onSelect }, id) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("li", { className: "workgraph-drawer__link is-missing", children: "An item outside this view" }, id);
     }) })
   ] });
 }
@@ -102490,23 +102526,23 @@ function WorkGraphEvidence({ records }) {
     label: "evidence",
     testId: "workgraph-evidence-search"
   });
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "record-pages", ref: section, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "record-pages", ref: section, children: [
     filters,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("ul", { className: "workgraph-drawer__evidence", children: visible.map((evidence, index3) => /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("li", { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
-      evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("ul", { className: "workgraph-drawer__evidence", children: visible.map((evidence, index3) => /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("li", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-drawer__evidence-label", children: evidence.label || humanizeEnum(evidence.kind) || "Evidence" }),
+      evidence.summary ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-drawer__evidence-summary", children: evidence.summary }) : null
     ] }, "".concat(evidence.kind ?? "", ":").concat(evidence.id ?? index3))) })
   ] });
 }
 function timing(item) {
-  const at = (value, label2, key) => value ? { key, label: label2, value: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RelativeTime, { value, title: formatAbsoluteTime(value) }) } : null;
+  const at = (value, label2, key) => value ? { key, label: label2, value: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value, title: formatAbsoluteTime(value) }) } : null;
   const finishDay = formatLocalDay(item.finish_by);
   const finishBy = finishDay ? {
     key: "finish-by",
     label: "Finish by",
-    value: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+    value: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
       "".concat(finishDay).concat(!isWorkGraphTerminal(item.status) && isPastTime(item.finish_by) ? " (passed)" : "", ", "),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RelativeTime, { value: item.finish_by, title: formatAbsoluteTime(item.finish_by) })
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: item.finish_by, title: formatAbsoluteTime(item.finish_by) })
     ] })
   } : null;
   return [
@@ -102525,31 +102561,31 @@ function ItemDetails({ itemId: itemId2, item, bindings }) {
   const technical = [
     {
       label: "ID",
-      value: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "cc-tech-id workgraph-graph__detail-id", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("code", { children: itemId2 }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(CopyButton, { text: itemId2, label: "Copy work item ID", copiedLabel: "Work item ID copied", Icon: ItemCopyIcon })
+      value: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "cc-tech-id workgraph-graph__detail-id", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("code", { children: itemId2 }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(CopyButton, { text: itemId2, label: "Copy work item ID", copiedLabel: "Work item ID copied", Icon: ItemCopyIcon })
       ] })
     },
     item?.labels?.length ? {
       label: "Labels",
-      value: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "cc-chips", children: item.labels.map((label2) => /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Chip, { mono: true, children: label2 }, label2)) })
+      value: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-chips", children: item.labels.map((label2) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Chip, { mono: true, children: label2 }, label2)) })
     } : null,
     typeof item?.revision === "number" ? { label: "Revision", value: item.revision } : null,
     ...bindings.flatMap((binding) => binding.binding_id ? [{ label: "Attention binding ID", value: binding.binding_id }] : [])
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(TechnicalDetails, { className: "workgraph-graph__metadata", summary: "Item details", items: technical });
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(TechnicalDetails, { className: "workgraph-graph__metadata", summary: "Item details", items: technical });
 }
 function ItemActivity({ events, activity: activity2, itemId: itemId2, titleOf }) {
   const [all2, setAll] = import_react117.default.useState(false);
   const own9 = events.filter((event) => workGraphEventItemId(event) === itemId2);
   if (activity2 && activity2.readAt === null && activity2.state !== "read") {
-    return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity2.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
+    return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-drawer__empty", "data-testid": "workgraph-drawer-activity-state", children: activity2.state === "failed" ? "Activity could not be read." : "Reading activity\u2026" });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
-    activity2?.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-history__warning", role: "status", children: "Refresh failed. Showing activity from the last successful read." }) : null,
-    activity2?.cut ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-drawer__empty", children: "The most recent events may be missing." }) : null,
-    own9.length ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphActivityList, { events: own9, titleOf, limit: all2 ? void 0 : 5 }, all2 ? "all" : "latest") : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-drawer__empty", children: activity2?.cut ? "No activity for this item in the events shown." : "No activity in the recent window." }),
-    own9.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own9.length) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+    activity2?.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-history__warning", role: "status", children: "Refresh failed. Showing activity from the last successful read." }) : null,
+    activity2?.cut ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-drawer__empty", children: "The most recent events may be missing." }) : null,
+    own9.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphActivityList, { events: own9, titleOf, limit: all2 ? void 0 : 5 }, all2 ? "all" : "latest") : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-drawer__empty", children: activity2?.cut ? "No activity for this item in the events shown." : "No activity in the recent window." }),
+    own9.length > 5 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-drawer__more", onClick: () => setAll((value) => !value), children: all2 ? "Show fewer" : "Show all ".concat(own9.length) }) : null
   ] });
 }
 function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, items, doneBy, canManage, handlers: handlers2, onSelect, onFollow, onFocus, returnFocus }) {
@@ -102567,32 +102603,32 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.filter((id) => model.items.has(id)) ?? [];
-  const ownerValue = owner ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphPerson, { person: owner, avatar: 18 }) : status === "completed" ? doneBy.get(itemId2) ? "Done by ".concat(doneBy.get(itemId2)) : "Done" : isWorkGraphTerminal(status) ? workGraphStatusWord(status) : "Unassigned";
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+  const ownerValue = owner ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphPerson, { person: owner, avatar: 18 }) : status === "completed" ? doneBy.get(itemId2) ? "Done by ".concat(doneBy.get(itemId2)) : "Done" : isWorkGraphTerminal(status) ? workGraphStatusWord(status) : "Unassigned";
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
     DetailDrawer,
     {
       testId: "workgraph-graph-detail",
       title: item?.title || (item ? "Untitled work item" : "Work item unavailable in this snapshot"),
       titleClassName: "workgraph-graph__detail-title",
-      mark: goal ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "flag" }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusSquare, { status, size: 16 }),
-      status: item ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-graph__detail-status", "data-status": status, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) }) }) : void 0,
+      mark: goal ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "flag" }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusSquare, { status, size: 16 }),
+      status: item ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-graph__detail-status", "data-status": status, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) }) }) : void 0,
       subtitle,
       onClose: () => onSelect?.(null),
       returnFocus,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-drawer__facts", children: [
-          priority ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Chip, { tone: priority, variant: "outline", children: humanizeEnum(item?.priority) }) : null,
-          entry?.ready && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Chip, { tone: "ok", mark: true, children: status === "in_progress" ? "Ready to reclaim" : "Ready" }) : null,
-          entry?.critical ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Chip, { tone: "live", variant: "quiet", children: "On the critical path" }) : null,
-          item?.created_at ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-drawer__created", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-drawer__facts", children: [
+          priority ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Chip, { tone: priority, variant: "outline", children: humanizeEnum(item?.priority) }) : null,
+          entry?.ready && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Chip, { tone: "ok", mark: true, children: status === "in_progress" ? "Ready to reclaim" : "Ready" }) : null,
+          entry?.critical ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Chip, { tone: "live", variant: "quiet", children: "On the critical path" }) : null,
+          item?.created_at ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-drawer__created", children: [
             "created ",
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RelativeTime, { value: item.created_at })
+            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: item.created_at })
           ] }) : null
         ] }),
-        item?.description ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-graph__detail-description", children: item.description }) : null,
-        goal ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(DrawerSection, { label: "Progress", testId: "workgraph-drawer:progress", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-drawer__progress", children: [
-            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        item?.description ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-graph__detail-description", children: item.description }) : null,
+        goal ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(DrawerSection, { label: "Progress", testId: "workgraph-drawer:progress", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-drawer__progress", children: [
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
               ProgressRing,
               {
                 done: goal.progress.completed,
@@ -102602,7 +102638,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
                 size: 24
               }
             ) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { children: [
               joinMeta(
                 model.finishedHeld ? "".concat(goal.progress.completed, " done") : "",
                 goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
@@ -102614,12 +102650,12 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
               model.finishedHeld ? null : " \xB7 finished items are not shown"
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("p", { className: "workgraph-drawer__policy", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("p", { className: "workgraph-drawer__policy", children: [
             "Completion: ",
             workGraphCompletionPolicyText(item?.completion_policy, directory)
           ] })
         ] }) : null,
-        entry && entry.bindings.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: goal ? "Agents on this goal" : "Agents on this item", count: entry.bindings.length, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        entry && entry.bindings.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: goal ? "Agents on this goal" : "Agents on this item", count: entry.bindings.length, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           WorkGraphAgents,
           {
             className: "workgraph-drawer__bindings",
@@ -102629,17 +102665,17 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             handlers: handlers2
           }
         ) }) : null,
-        goal && goal.allItemIds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Items", count: goal.allItemIds.length, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphLinks2, { ids: goal.allItemIds, model, label: "items", testId: "workgraph-items-search", onSelect: select }) }) : null,
-        blockers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Blocked by", count: blockers.length, testId: "workgraph-drawer:blocked-by", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphLinks2, { ids: blockers, model, label: "blockers", testId: "workgraph-blockers-search", onSelect: select }) }) : null,
+        goal && goal.allItemIds.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Items", count: goal.allItemIds.length, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphLinks2, { ids: goal.allItemIds, model, label: "items", testId: "workgraph-items-search", onSelect: select }) }) : null,
+        blockers.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Blocked by", count: blockers.length, testId: "workgraph-drawer:blocked-by", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphLinks2, { ids: blockers, model, label: "blockers", testId: "workgraph-blockers-search", onSelect: select }) }) : null,
         entry?.waitsUnseen ? (
           // The runtime says the item waits, on nothing the panel holds. Over
           // the working set a failed or cancelled item is the likely cause,
           // named as likely and not as the fact: an item this person is not
           // shown, and one beyond a cut read, bring the same state.
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld || !model.liveComplete ? "An item that is not shown here." : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items." }) })
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Waits on", testId: "workgraph-drawer:waits-unseen", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-drawer__empty", children: model.finishedHeld || !model.liveComplete ? "An item that is not shown here." : "An item that is not shown here. Most often one that failed or was cancelled: it still holds this item back and is hidden with the finished items." }) })
         ) : null,
-        dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphLinks2, { ids: dependents, model, label: "dependents", testId: "workgraph-dependents-search", onSelect: select }) }) : null,
-        onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        dependents.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Unblocks", count: dependents.length, testId: "workgraph-drawer:unblocks", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphLinks2, { ids: dependents, model, label: "dependents", testId: "workgraph-dependents-search", onSelect: select }) }) : null,
+        onFocus && entry && (blockers.some((id) => model.items.has(id)) || dependents.length > 0) ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-drawer__focus", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           Button,
           {
             size: "sm",
@@ -102649,7 +102685,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             children: "Show its dependencies"
           }
         ) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Owner and timing", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Owner and timing", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           KeyValueList,
           {
             className: "workgraph-graph__detail-facts",
@@ -102660,10 +102696,10 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             ]
           }
         ) }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(WorkGraphEvidence, { records: item.evidence_refs }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ItemActivity, { events, activity: activity2, itemId: itemId2, titleOf }) }),
-        actions ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphEvidence, { records: item.evidence_refs }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(ItemActivity, { events, activity: activity2, itemId: itemId2, titleOf }) }),
+        actions ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
     },
     itemId2
@@ -102682,7 +102718,7 @@ function WorkGraphItemDrawer({
 }) {
   const directory = useAgentDirectory();
   const doneBy = import_react117.default.useMemo(() => workGraphDoneBy(events, directory), [events, directory]);
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
     WorkItemDrawer,
     {
       model,
@@ -102718,9 +102754,9 @@ function WorkGraphZoomBar({
   const [scale, setScale] = import_react117.default.useState(() => graphRef.current?.viewport().scale ?? 1);
   import_react117.default.useEffect(() => listen(setScale), [listen]);
   const percent = "".concat(Math.round(scale * 100), "%");
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__bar", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__zoom", role: "toolbar", "aria-label": "Zoom", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__bar", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__zoom", role: "toolbar", "aria-label": "Zoom", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         IconButton,
         {
           label: "Zoom out",
@@ -102731,7 +102767,7 @@ function WorkGraphZoomBar({
           onClick: () => graphRef.current?.zoomBy(1 / ZOOM.buttonStep)
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         "button",
         {
           type: "button",
@@ -102740,10 +102776,10 @@ function WorkGraphZoomBar({
           title: "Reset to 100%",
           "data-testid": "workgraph-graph-zoom:reset",
           onClick: () => graphRef.current?.zoomBy(1 / scale),
-          children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "cc-viz-zoom-value", children: percent })
+          children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-viz-zoom-value", children: percent })
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         IconButton,
         {
           label: "Zoom in",
@@ -102754,7 +102790,7 @@ function WorkGraphZoomBar({
           onClick: () => graphRef.current?.zoomBy(ZOOM.buttonStep)
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         IconButton,
         {
           label: "Fit the whole picture",
@@ -102766,12 +102802,12 @@ function WorkGraphZoomBar({
         }
       )
     ] }),
-    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : inGroup ? "Back to group" : "Overview" }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-graph__hint", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: "Drag to move, pinch to zoom" })
+    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : inGroup ? "Back to group" : "Overview" }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-graph__hint", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { children: "Drag to move, pinch to zoom" })
     ] }),
-    crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+    crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
       "span",
       {
         className: "workgraph-graph__links-note",
@@ -102779,11 +102815,11 @@ function WorkGraphZoomBar({
         title: "A link between two goals is drawn when you select one of its items. The number on a card counts its links to other goals.",
         children: [
           plural(crossFrameHidden, "link"),
-          /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { children: " between goals" })
+          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { children: " between goals" })
         ]
       }
     ) : null,
-    notDrawn > 0 && onShowOutline ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+    notDrawn > 0 && onShowOutline ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
       Button,
       {
         size: "sm",
@@ -102798,7 +102834,7 @@ function WorkGraphZoomBar({
           " more \xB7 Outline"
         ]
       }
-    ) : notDrawn > 0 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    ) : notDrawn > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       "span",
       {
         className: "workgraph-graph__overflow",
@@ -102815,10 +102851,10 @@ function renderNodeDecor(node2, box, twoLines = Boolean(node2.sublabel), overvie
   let ring = null;
   if (data.bound) {
     if (node2.kind === "goal") {
-      ring = /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: -box.w / 2 + 14, cy: 0, r: 10 });
+      ring = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: -box.w / 2 + 14, cy: 0, r: 10 });
     } else {
       const { square } = itemCardGeometry(box.w, box.h, twoLines);
-      ring = /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: square.x, cy: square.y, r: 10 });
+      ring = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("circle", { className: "workgraph-graph__node-goal-ring", cx: square.x, cy: square.y, r: 10 });
     }
   }
   const links = data.crossLinks ?? 0;
@@ -102826,13 +102862,13 @@ function renderNodeDecor(node2, box, twoLines = Boolean(node2.sublabel), overvie
   const compact3 = overview || box.h < 32 || twoLines && box.h < 44;
   const label2 = String(links);
   const width = 12 + label2.length * 6;
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
     ring,
-    links > 0 && compact3 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("circle", { className: "workgraph-graph__node-link-dot", cx: box.w / 2 - 2, cy: -box.h / 2 + 1, r: 2.25 }) : links > 0 ? (
+    links > 0 && compact3 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("circle", { className: "workgraph-graph__node-link-dot", cx: box.w / 2 - 2, cy: -box.h / 2 + 1, r: 2.25 }) : links > 0 ? (
       // On the card's top right corner, half over its edge.
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("g", { className: "workgraph-graph__node-links", transform: "translate(".concat(box.w / 2 - width / 2 - 8, " ").concat(-box.h / 2, ")"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("rect", { x: -width / 2, y: -7, width, height: 14, rx: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("text", { x: 0, y: 0, textAnchor: "middle", dominantBaseline: "central", children: label2 })
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("g", { className: "workgraph-graph__node-links", transform: "translate(".concat(box.w / 2 - width / 2 - 8, " ").concat(-box.h / 2, ")"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("rect", { x: -width / 2, y: -7, width, height: 14, rx: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("text", { x: 0, y: 0, textAnchor: "middle", dominantBaseline: "central", children: label2 })
       ] })
     ) : null
   ] });
@@ -103129,20 +103165,20 @@ function WorkGraphGraphView({
     plural(graph.edges.length, "link")
   ).replace(/ · /g, ", ");
   if (model.items.size === 0) {
-    return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(EmptyState, { inline: true, title: "No work items yet" });
+    return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(EmptyState, { inline: true, title: "No work items yet" });
   }
-  const drawer = selectedId || aside ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: [
-    aside ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "workgraph-activity-host", hidden: Boolean(selectedId), children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+  const drawer = selectedId || aside ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-drawer", "data-testid": "workgraph-drawer", children: [
+    aside ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-activity-host", hidden: Boolean(selectedId), children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       DetailDrawer,
       {
         testId: aside.testId,
         title: aside.title,
-        mark: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "clock" }),
+        mark: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "clock" }),
         onClose: aside.onClose,
         children: aside.content
       }
     ) }) : null,
-    selectedId ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    selectedId ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       WorkItemDrawer,
       {
         model,
@@ -103171,7 +103207,7 @@ function WorkGraphGraphView({
       }
     ) : null
   ] }) : null;
-  const main = /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onClickCapture: rememberPosition, onKeyDown: (event) => {
+  const main = /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onClickCapture: rememberPosition, onKeyDown: (event) => {
     if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview && !cardGroup) return;
     if (selectedId) onSelect?.(null);
     else if (trace) onFocus?.(null);
@@ -103180,20 +103216,20 @@ function WorkGraphGraphView({
     event.preventDefault();
     event.stopPropagation();
   }, children: [
-    graph.focus ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__focus", "data-testid": "workgraph-focus", "data-focus-id": graph.focus.id, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" }),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "workgraph-graph__focus-text", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-graph__focus-label", children: "Dependencies of" }),
+    graph.focus ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__focus", "data-testid": "workgraph-focus", "data-focus-id": graph.focus.id, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-exit", onClick: () => onFocus?.(null), children: "Back to all work" }),
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-graph__focus-text", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-graph__focus-label", children: "Dependencies of" }),
         " ",
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { className: "workgraph-graph__focus-title", title: graph.focus.title, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: graph.focus.title }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-graph__focus-counts", children: joinMeta(
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("strong", { className: "workgraph-graph__focus-title", title: graph.focus.title, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NumberedName, { children: graph.focus.title }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-graph__focus-counts", children: joinMeta(
           graph.focus.blockers ? "".concat(graph.focus.blockers, " before it") : "nothing before it",
           graph.focus.dependents ? "".concat(graph.focus.dependents, " after it") : "nothing after it"
         ) })
       ] }),
-      trace ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-cards", onClick: () => switchView(true), children: "Card view" }) : null
+      trace ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", "data-testid": "workgraph-focus-cards", onClick: () => switchView(true), children: "Card view" }) : null
     ] }) : null,
-    trace ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    trace ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       WorkGraphDependencyMap,
       {
         focusId: trace.focus.id,
@@ -103207,18 +103243,18 @@ function WorkGraphGraphView({
       },
       trace.focus.id
     ) : null,
-    cardGroup ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__focus is-group", "data-testid": "workgraph-card-group", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { className: "workgraph-graph__focus-title", title: cardGroup.name, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: cardGroup.name }) }),
-      page && page.range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(RangePager, { range: page.range, label: "cards in this group", onChange: (index3) => {
+    cardGroup ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__focus is-group", "data-testid": "workgraph-card-group", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("strong", { className: "workgraph-graph__focus-title", title: cardGroup.name, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(NumberedName, { children: cardGroup.name }) }),
+      page && page.range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RangePager, { range: page.range, label: "cards in this group", onChange: (index3) => {
         if (selectedId) onSelect?.(null);
         setCardOrigin({ key, group: cardGroup.key, page: index3 });
-      } }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "workgraph-graph__focus-counts", children: plural(cardGroup.items.length, "item") }),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", "data-testid": "workgraph-all-cards", onClick: () => {
+      } }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-graph__focus-counts", children: plural(cardGroup.items.length, "item") }),
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", "data-testid": "workgraph-all-cards", onClick: () => {
         setCardOrigin({ key });
         mainRef.current?.querySelector('[data-testid="workgraph-show-overview"]')?.focus();
       }, children: "All cards" })
     ] }) : null,
-    map4 ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    map4 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       WorkGraphOverview,
       {
         filterKey,
@@ -103235,8 +103271,8 @@ function WorkGraphGraphView({
         footer: footer2
       }
     ) : null,
-    !overview && !trace ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+    !overview && !trace ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
         GraphView,
         {
           ref: graphRef,
@@ -103293,8 +103329,8 @@ function WorkGraphGraphView({
           className: "workgraph-graph__view"
         }
       ) }),
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "workgraph-graph__footer is-canvas", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-graph__footer is-canvas", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           WorkGraphZoomBar,
           {
             graphRef,
@@ -103316,7 +103352,7 @@ function WorkGraphGraphView({
     ] }) : null,
     trace ? footer2 : null
   ] });
-  return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, "data-focus": graph.focus ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-graph", "data-lod": graph.lod ? "true" : void 0, "data-focus": graph.focus ? "true" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
     DrawerLayout,
     {
       main,
@@ -103372,7 +103408,7 @@ function useMapPosition(main, active, drawer) {
 }
 
 // src/panels/WorkGraphPanel.tsx
-var import_jsx_runtime140 = require("react/jsx-runtime");
+var import_jsx_runtime141 = require("react/jsx-runtime");
 var workGraphViewModeMemory = null;
 var workGraphCriticalPathMemory = null;
 var workGraphFilterMemory = WORKGRAPH_DEFAULT_FILTER;
@@ -103469,7 +103505,7 @@ function workGraphOutlinePages(groups) {
 function PriorityChip({ priority, className }) {
   const tone = priorityTone(priority);
   if (!tone) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Chip, { tone, outline: tone === "crit", className, children: humanizeEnum(priority) });
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Chip, { tone, outline: tone === "crit", className, children: humanizeEnum(priority) });
 }
 var MAX_INDENT_DEPTH = 8;
 function ItemRow2({
@@ -103493,7 +103529,7 @@ function ItemRow2({
   const owner = workGraphItemOwner(item, directory);
   const actions = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const age = workGraphAge(item.created_at, Math.floor(now3 / 6e4) * 6e4);
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
     ListRow,
     {
       dense: true,
@@ -103506,18 +103542,18 @@ function ItemRow2({
       },
       onActivate: onOpen ? () => onOpen(itemId2) : void 0,
       selected,
-      lead: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusSquare, { status, size: 12 }),
+      lead: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusSquare, { status, size: 12 }),
       title: item.title || "Untitled work item",
       titleAttr: item.description || item.title || void 0,
       subtitle: isWorkGraphTerminal(status) ? void 0 : ready && status === "in_progress" ? "Lease expired \xB7 Ready to reclaim" : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
-      meta: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
-        owner ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
-        age ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
+      meta: /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
+        owner ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
+        age ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
       ] }),
       actions: actions ?? void 0,
-      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         WorkGraphAgents,
         {
           className: "workgraph-row__bindings",
@@ -103559,7 +103595,7 @@ function GoalCard({
     if (binding.binding_id) technical.push({ label: "Attention binding ID", value: binding.binding_id });
     if (binding.target?.session_id) technical.push({ label: "Session ID", value: binding.target.session_id });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
     "article",
     {
       className: cx("workgraph-goal", context && "is-context", selectedId === itemId2 && "is-selected"),
@@ -103568,10 +103604,10 @@ function GoalCard({
       "data-state": frame2?.state,
       "data-context": context ? "true" : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-goal__head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-goal__name", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-goal__head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-goal__name", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
               "button",
               {
                 type: "button",
@@ -103583,8 +103619,8 @@ function GoalCard({
               }
             ) })
           ] }),
-          progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-goal__progress", children: [
-            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+          progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-goal__progress", children: [
+            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
               ProgressRing,
               {
                 done: progress.completed,
@@ -103596,7 +103632,7 @@ function GoalCard({
             ) : null,
             model.finishedHeld ? "".concat(progress.completed.toLocaleString(), " of ").concat(progress.total.toLocaleString(), " done") : "".concat(workGraphProgressOpen(progress).toLocaleString(), " open")
           ] }) : null,
-          group.part ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-goal__part", children: [
+          group.part ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-goal__part", children: [
             "Items ",
             (group.part.start + 1).toLocaleString(),
             "\u2013",
@@ -103604,16 +103640,16 @@ function GoalCard({
             " of ",
             group.part.total.toLocaleString()
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-goal__chips", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PriorityChip, { priority: item.priority }),
-            status === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-goal__chips", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PriorityChip, { priority: item.priority }),
+            status === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
           ] }),
-          actions ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
-          owner ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
+          actions ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
+          owner ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
         ] }),
-        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
-        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
+        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           WorkGraphAgents,
           {
             className: "workgraph-goal__bindings",
@@ -103623,7 +103659,7 @@ function GoalCard({
             handlers: bindingHandlers
           }
         ) : null,
-        group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           ItemRow2,
           {
             row,
@@ -103641,8 +103677,8 @@ function GoalCard({
           },
           row.itemId
         )) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-goal__foot", children: [
-          finished ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-goal__foot", children: [
+          finished ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             Button,
             {
               size: "sm",
@@ -103653,7 +103689,7 @@ function GoalCard({
               children: finished.opened ? "Hide finished items" : finished.hidden === null ? "Show finished items" : "Show ".concat(plural(finished.hidden, "finished item"))
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             TechnicalDetails,
             {
               className: "workgraph-goal__tech",
@@ -103675,7 +103711,7 @@ function ActivityBars2({ days }) {
   const width = days.length * slot;
   const label2 = "Items created and closed per day over the last ".concat(days.length, " days: ").concat(days.map((day) => "".concat(new Date(day.start).toLocaleDateString(void 0, { weekday: "short" }), " ").concat(day.created, " created, ").concat(day.closed, " closed")).join("; "));
   const heightOf = (value) => value > 0 ? Math.max(2, Math.round(value / max * height)) : 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
     "svg",
     {
       className: "workgraph-strip__bars",
@@ -103686,14 +103722,14 @@ function ActivityBars2({ days }) {
       role: "img",
       "aria-label": label2,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("line", { className: "workgraph-strip__base", x1: 0, x2: width, y1: height + 0.5, y2: height + 0.5 }),
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("line", { className: "workgraph-strip__base", x1: 0, x2: width, y1: height + 0.5, y2: height + 0.5 }),
         days.map((day, index3) => {
           const x3 = index3 * slot + 4;
           const created = heightOf(day.created);
           const closed = heightOf(day.closed);
-          return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("g", { children: [
-            created ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("rect", { className: "workgraph-strip__created", x: x3, y: height - created, width: bar, height: created, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("rect", { className: "workgraph-strip__zero", x: x3, y: height - 1, width: bar, height: 1 }),
-            closed ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("rect", { className: "workgraph-strip__closed", x: x3 + bar + 1, y: height - closed, width: bar, height: closed, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("rect", { className: "workgraph-strip__zero", x: x3 + bar + 1, y: height - 1, width: bar, height: 1 })
+          return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("g", { children: [
+            created ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("rect", { className: "workgraph-strip__created", x: x3, y: height - created, width: bar, height: created, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("rect", { className: "workgraph-strip__zero", x: x3, y: height - 1, width: bar, height: 1 }),
+            closed ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("rect", { className: "workgraph-strip__closed", x: x3 + bar + 1, y: height - closed, width: bar, height: closed, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("rect", { className: "workgraph-strip__zero", x: x3 + bar + 1, y: height - 1, width: bar, height: 1 })
           ] }, day.start);
         })
       ]
@@ -103703,12 +103739,12 @@ function ActivityBars2({ days }) {
 function activityOffer(activity2, onRead) {
   if (activity2.state === "read" || activity2.readAt !== null) return null;
   if (activity2.state === "reading") {
-    return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
+    return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
   }
   const label2 = activity2.state === "failed" ? "Try again" : "Show activity";
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
-    onRead ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       Button,
       {
         size: "sm",
@@ -103718,10 +103754,10 @@ function activityOffer(activity2, onRead) {
         "aria-label": label2,
         title: label2,
         onClick: onRead,
-        children: activity2.state === "failed" ? label2 : /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "clock" }),
+        children: activity2.state === "failed" ? label2 : /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "clock" }),
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { children: label2 })
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { children: label2 })
         ] })
       }
     ) : null
@@ -103749,37 +103785,37 @@ function ActivityStrip({
     onRead();
   }));
   if (offer) {
-    return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
+    return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-strip__chart", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(ActivityBars2, { days }),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-strip__legend", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__key is-created" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-strip__chart", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(ActivityBars2, { days }),
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-strip__legend", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__key is-created" }),
         "created",
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__key is-closed" }),
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__key is-closed" }),
         "closed"
       ] })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph-strip__latest", children: [
-      activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-history__warning", role: "status", children: "Refresh failed" }) : null,
-      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity2) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-strip__event", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph-strip__latest", children: [
+      activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-history__warning", role: "status", children: "Refresh failed" }) : null,
+      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity2) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-strip__event", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
         " \xB7 ",
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: event.at })
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RelativeTime, { value: event.at })
       ] }, "".concat(event.seq ?? index3))),
-      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
-      onRead ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph-strip__asof", children: [
-        activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
+      onRead ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph-strip__asof", children: [
+        activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
           "read ",
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() }),
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() }),
           " \xB7 "
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
           Button,
           {
             size: "sm",
@@ -103790,8 +103826,8 @@ function ActivityStrip({
             disabled: activity2.state === "reading",
             onClick: onRead,
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "refresh", className: "workgraph-strip__refresh" }),
-              /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { children: activity2.state === "reading" ? "Reading\u2026" : "Read again" })
+              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "refresh", className: "workgraph-strip__refresh" }),
+              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { children: activity2.state === "reading" ? "Reading\u2026" : "Read again" })
             ]
           }
         )
@@ -104123,9 +104159,9 @@ function WorkGraphPanel({
     showTechnicalIds
   };
   if (data.unavailable) {
-    return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(PanelShell, { ...shellProps, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelHeader, { className: "workgraph__head", title: "WorkGraph", scope: runtimeControl || void 0 }),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelBody, { children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(PanelShell, { ...shellProps, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PanelHeader, { className: "workgraph__head", title: "WorkGraph", scope: runtimeControl || void 0 }),
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PanelBody, { children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         EmptyState,
         {
           kind: "not-configured",
@@ -104189,9 +104225,9 @@ function WorkGraphPanel({
     const itemId2 = binding.work_ref?.item_id;
     if (!itemId2) return void 0;
     const title = titleOf(itemId2);
-    return title || /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(TechnicalId, { value: itemId2, label: "Work item ID" });
+    return title || /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(TechnicalId, { value: itemId2, label: "Work item ID" });
   };
-  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
     WorkGraphAgents,
     {
       className: "workgraph__attention",
@@ -104202,7 +104238,7 @@ function WorkGraphPanel({
       subjectOf: bindingSubject
     }
   );
-  const activityList = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+  const activityList = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
     WorkGraphActivityList,
     {
       events: data.events,
@@ -104215,20 +104251,20 @@ function WorkGraphPanel({
     }
   );
   const activityUnread = activityOffer(activity2, readActivity);
-  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-    activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("p", { className: "workgraph-history__warning", role: "status", children: [
+  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+    activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("p", { className: "workgraph-history__warning", role: "status", children: [
       "Refresh failed. Showing activity from the last successful read",
-      activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
+      activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
         " \xB7 ",
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() })
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() })
       ] }) : null
     ] }) : null,
-    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("p", { className: "workgraph__activity-note", children: "The most recent events may be missing." }) : null,
-    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) })
+    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "workgraph__activity-note", children: "The most recent events may be missing." }) : null,
+    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) })
   ] });
   let content3;
   if (data.denied) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       EmptyState,
       {
         kind: "no-access",
@@ -104238,9 +104274,9 @@ function WorkGraphPanel({
       }
     );
   } else if (loading) {
-    content3 = viewChoice === "graph" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(LoadingState, { variant: "graph", label: "Loading work items" }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Loading work items" });
+    content3 = viewChoice === "graph" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(LoadingState, { variant: "graph", label: "Loading work items" }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Loading work items" });
   } else if (!loaded2 && data.error && model.items.size === 0) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       EmptyState,
       {
         kind: "error",
@@ -104250,8 +104286,8 @@ function WorkGraphPanel({
       }
     );
   } else if (!ledgerHasItems) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         EmptyState,
         {
           illustration: "work",
@@ -104260,34 +104296,34 @@ function WorkGraphPanel({
           testId: "workgraph-empty"
         }
       ),
-      data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
+      data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
     ] });
   } else if (nothingShown && finishedPending) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
   } else if (nothingShown) {
-    content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       EmptyState,
       {
         kind: "filtered",
         illustration: "search",
         testId: "workgraph-nothing-shown",
         title: ledgerNotice ? "No loaded items match these filters" : "No work items match these filters",
-        action: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       EmptyState,
       {
         illustration: "work",
         testId: "workgraph-nothing-shown",
         title: "No open work",
         body: shownView.hidden.total > 0 ? "Every item here is finished: ".concat(plural(shownView.hidden.total, "finished item"), " hidden.") : "Finished items are hidden.",
-        action: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
       }
     );
   } else if (measuring) {
     content3 = null;
   } else if (viewMode === "graph") {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       WorkGraphGraphView,
       {
         items: data.items,
@@ -104318,7 +104354,7 @@ function WorkGraphPanel({
         cacheKey: "panel",
         hiddenRelations,
         revealRequest: revealRequest && revealRequest.id === selected ? revealRequest : null,
-        footer: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        footer: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           ActivityStrip,
           {
             events: data.events,
@@ -104343,10 +104379,10 @@ function WorkGraphPanel({
     );
   } else {
     const openItem = (itemId2) => select(selected === itemId2 ? null : itemId2);
-    const outlineList = /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph__outline", ref: listRef, children: [
-      goals.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { className: "workgraph__goals", children: goals.map((group) => {
+    const outlineList = /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph__outline", ref: listRef, children: [
+      goals.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "workgraph__goals", children: goals.map((group) => {
         const goalId = group.root.itemId;
-        return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           GoalCard,
           {
             group,
@@ -104367,7 +104403,7 @@ function WorkGraphPanel({
           goalId
         );
       }) }) : null,
-      looseItems.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelSection, { label: goalTotal ? "Other work" : "Work items", count: otherCount, testId: "workgraph-other", children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RowList, { children: looseItems.map((group) => /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      looseItems.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PanelSection, { label: goalTotal ? "Other work" : "Work items", count: otherCount, testId: "workgraph-other", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RowList, { children: looseItems.map((group) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         ItemRow2,
         {
           row: group.root,
@@ -104385,14 +104421,14 @@ function WorkGraphPanel({
         },
         group.root.itemId
       )) }) }) : null,
-      otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         PanelSection,
         {
           label: "Activity",
           count: activityUnread ? null : data.events.length || null,
           className: "workgraph__activity",
-          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             Button,
             {
               size: "sm",
@@ -104407,12 +104443,12 @@ function WorkGraphPanel({
         }
       )
     ] });
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       DrawerLayout,
       {
         className: "workgraph__split",
         main: outlineList,
-        drawer: selected ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        drawer: selected ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           WorkGraphItemDrawer,
           {
             model,
@@ -104510,7 +104546,7 @@ function WorkGraphPanel({
     const caption = !chosen.length ? word : "".concat(word, ": ").concat(options.get(chosen[0])?.label ?? chosen[0]).concat(chosen.length > 1 ? " +".concat(chosen.length - 1) : "");
     const trigger = cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed");
     if (listed2.length > 12) {
-      return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         SearchPicker,
         {
           noun: kind,
@@ -104539,7 +104575,7 @@ function WorkGraphPanel({
         }
       );
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       OverflowMenu,
       {
         label: "Filter by ".concat(word.toLowerCase()),
@@ -104548,16 +104584,16 @@ function WorkGraphPanel({
         items: listed2.map((facet) => ({
           kind: "checkbox",
           id: "".concat(kind, ":").concat(facet.id),
-          label: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph__facet-entry", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph__facet-name", children: facet.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-count", children: facet.count })
+          label: /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph__facet-entry", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph__facet-name", children: facet.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-count", children: facet.count })
           ] }),
           textValue: facet.label,
           checked: chosen.includes(facet.id),
           onChange: (on) => setFilter(workGraphFilterToggle(filter, key, facet.id, on)),
           testId: "workgraph-filter-".concat(kind, ":").concat(facet.id === WORKGRAPH_NOBODY ? "unassigned" : facet.id)
         })),
-        renderTrigger: (props) => /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+        renderTrigger: (props) => /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
           "button",
           {
             type: "button",
@@ -104565,8 +104601,8 @@ function WorkGraphPanel({
             className: trigger,
             "data-testid": "workgraph-filter-".concat(kind),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-filter-chip__label", children: caption }),
-              /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "chevron", className: "cc-filter-chip__glyph" })
+              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-filter-chip__label", children: caption }),
+              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "chevron", className: "cc-filter-chip__glyph" })
             ]
           }
         )
@@ -104596,7 +104632,7 @@ function WorkGraphPanel({
     };
   };
   const failureFilter = statusControl("failed");
-  const failures = finishedFigures.failed > 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+  const failures = finishedFigures.failed > 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
     "button",
     {
       type: "button",
@@ -104611,8 +104647,8 @@ function WorkGraphPanel({
       ]
     }
   ) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(PanelShell, { ...shellProps, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(PanelShell, { ...shellProps, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       PanelHeader,
       {
         className: "workgraph__head",
@@ -104637,7 +104673,7 @@ function WorkGraphPanel({
             { id: "tree", label: "Outline", glyph: "tree", ariaLabel: "Outline", testId: "workgraph-view-toggle:tree" }
           ]
         },
-        tools: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        tools: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           IconButton,
           {
             label: "Refresh work items",
@@ -104672,15 +104708,15 @@ function WorkGraphPanel({
         }
       }
     ),
-    showFigures ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
-      finishedHeld && !hiddenHistory ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    showFigures ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
+      finishedHeld && !hiddenHistory ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Done",
           value: counts.completed,
           of: ledgerTotal,
-          meter: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+          meter: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             ProgressRing,
             {
               done: counts.completed,
@@ -104690,9 +104726,9 @@ function WorkGraphPanel({
               size: 24
             }
           ),
-          foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph__ended", children: [
+          foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph__ended", children: [
             failures,
-            doneToday ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { children: [
+            doneToday ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { children: [
               "+$",
               doneToday.toLocaleString(),
               " today"
@@ -104703,14 +104739,14 @@ function WorkGraphPanel({
       ) : finishedFigures.known ? (
         // The finished rows are not held: the runtime says how many items
         // finished and how many of those failed, not how each one ended.
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           FigureTile,
           {
             hero: true,
             label: "Finished",
             value: finishedTotal,
             of: ledgerTotal,
-            meter: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+            meter: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
               ProgressRing,
               {
                 done: finishedTotal - finishedFigures.failed,
@@ -104720,13 +104756,13 @@ function WorkGraphPanel({
                 size: 24
               }
             ),
-            foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph__ended", children: failures }) : "none failed",
+            foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph__ended", children: failures }) : "none failed",
             testId: "workgraph-glance:done"
           }
         )
       ) : (
         // The runtime did not count the finished items: the open ones lead.
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           FigureTile,
           {
             hero: true,
@@ -104737,7 +104773,7 @@ function WorkGraphPanel({
           }
         )
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         FigureTile,
         {
           label: "In progress",
@@ -104749,7 +104785,7 @@ function WorkGraphPanel({
           testId: "workgraph-glance:in_progress"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         FigureTile,
         {
           label: "Blocked",
@@ -104760,7 +104796,7 @@ function WorkGraphPanel({
           testId: "workgraph-glance:blocked"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         FigureTile,
         {
           label: "Ready",
@@ -104772,13 +104808,13 @@ function WorkGraphPanel({
           testId: "workgraph-glance:ready"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
         FigureTile,
         {
           label: "Longest chain",
           value: chainLength,
           unit: chainLength === 1 ? "step" : "steps",
-          foot: chainLength < 2 ? chainLength ? "no dependency chain" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+          foot: chainLength < 2 ? chainLength ? "no dependency chain" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             Button,
             {
               size: "sm",
@@ -104789,11 +104825,11 @@ function WorkGraphPanel({
               "data-testid": "workgraph-critical-path",
               disabled: viewMode === "tree" && nothingShown,
               onClick: viewMode === "tree" ? showPath : () => setHighlightCriticalPath(!highlightCriticalPath),
-              children: viewMode === "tree" ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "graph" }),
+              children: viewMode === "tree" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "graph" }),
                 " View path"
-              ] }) : /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
-                highlightCriticalPath ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "check" }) : null,
+              ] }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(import_jsx_runtime141.Fragment, { children: [
+                highlightCriticalPath ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "check" }) : null,
                 " Critical path"
               ] })
             }
@@ -104802,13 +104838,13 @@ function WorkGraphPanel({
         }
       )
     ] }) : null,
-    ledgerNotice ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    ledgerNotice ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       Notice,
       {
         tone: "warn",
         flush: true,
         testId: "workgraph-truncated",
-        action: canLoadMore ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        action: canLoadMore ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           Button,
           {
             size: "sm",
@@ -104828,14 +104864,14 @@ function WorkGraphPanel({
         children: ledgerNotice
       }
     ) : null,
-    showFilters ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph__filters", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+    showFilters ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph__filters", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
         FilterBar,
         {
           testId: "workgraph-filters",
           ariaLabel: "Filter work items",
           className: cx("workgraph__filterbar", filtersOpen && "is-expanded"),
-          afterSearch: /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+          afterSearch: /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
             Button,
             {
               size: "sm",
@@ -104844,9 +104880,9 @@ function WorkGraphPanel({
               "data-testid": "workgraph-refine",
               onClick: () => setFiltersOpen((open) => !open),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(KitGlyph, { name: "filter" }),
+                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "filter" }),
                 "Filters",
-                filterCount ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "cc-count", children: filterCount }) : null
+                filterCount ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-count", children: filterCount }) : null
               ]
             }
           ),
@@ -104875,10 +104911,10 @@ function WorkGraphPanel({
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: cx("workgraph__scope", narrowed && "is-filtered"), children: [
-        viewMode === "tree" && range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("div", { className: "workgraph__pages", "data-testid": "workgraph-outline-pages", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RangePager, { label: "outline rows", range, onChange: changeOutlinePage }),
-          goalTotal > 1 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: cx("workgraph__scope", narrowed && "is-filtered"), children: [
+        viewMode === "tree" && range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "workgraph__pages", "data-testid": "workgraph-outline-pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RangePager, { label: "outline rows", range, onChange: changeOutlinePage }),
+          goalTotal > 1 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
             SearchPicker,
             {
               noun: "goal",
@@ -104909,15 +104945,15 @@ function WorkGraphPanel({
             }
           ) : null
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", "aria-busy": applied !== filter || void 0, children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, applied, Boolean(data.truncated)) }),
-        viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", "aria-busy": applied !== filter || void 0, children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, applied, Boolean(data.truncated)) }),
+        viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
           shownView.inScope.toLocaleString(),
           " open \xB7 ",
           shownView.hidden.total.toLocaleString(),
           " hidden",
           shownView.hidden.failed ? " (".concat(shownView.hidden.failed.toLocaleString(), " failed)") : ""
         ] }) : null,
-        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
           Button,
           {
             size: "sm",
@@ -104931,7 +104967,7 @@ function WorkGraphPanel({
         ) : null
       ] })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
       StatusRow,
       {
         mode: "toast",
@@ -104941,7 +104977,7 @@ function WorkGraphPanel({
         onRetry: onRefresh
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
       PanelBody,
       {
         className: cx(
@@ -104955,7 +104991,7 @@ function WorkGraphPanel({
           (data.denied || !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0) || !loading && model.items.size > 0 && nothingShown) && "is-state"
         ),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
           content3
         ]
       }
@@ -105210,7 +105246,7 @@ function failureSentence(view, recipientName) {
 }
 
 // src/panels/RoutingPanel.tsx
-var import_jsx_runtime141 = require("react/jsx-runtime");
+var import_jsx_runtime142 = require("react/jsx-runtime");
 var ROUTE_PAGE_SIZE = 24;
 var DELIVERY_PAGE_SIZE = 12;
 function routeSections(groups, expanded, filtering) {
@@ -105244,46 +105280,46 @@ function routeKeysTitle(route) {
 }
 function DeliveryTime({ view, title }) {
   if (!view.at) return null;
-  if (view.clock === "epoch") return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RelativeTime, { value: view.at, title, className: "routing-flow__time" });
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-time routing-flow__time", title: title ?? "Time since the runtime started", children: runtimeOffsetWords(view.at) });
+  if (view.clock === "epoch") return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RelativeTime, { value: view.at, title, className: "routing-flow__time" });
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-time routing-flow__time", title: title ?? "Time since the runtime started", children: runtimeOffsetWords(view.at) });
 }
 function deliveryTimeWords(view) {
   if (!view.at) return "";
   return view.clock === "epoch" ? formatAbsoluteTime(view.at) : runtimeOffsetWords(view.at);
 }
 function ChannelMark({ active }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("svg", { className: cx("routing-flow__channel-mark", active && "is-active"), viewBox: "0 0 12 12", width: "12", height: "12", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("rect", { x: "1.6", y: "1.6", width: "8.8", height: "8.8", rx: "1" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("svg", { className: cx("routing-flow__channel-mark", active && "is-active"), viewBox: "0 0 12 12", width: "12", height: "12", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("rect", { x: "1.6", y: "1.6", width: "8.8", height: "8.8", rx: "1" }) });
 }
 function RecipientMark({ kind }) {
   if (kind === "email" || kind === "phone") {
-    return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("circle", { cx: "8", cy: "8", r: "5.5", className: "routing-flow__mark-ring" }),
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("circle", { cx: "8", cy: "8", r: "2", className: "routing-flow__mark-dot" })
+    return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("circle", { cx: "8", cy: "8", r: "5.5", className: "routing-flow__mark-ring" }),
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("circle", { cx: "8", cy: "8", r: "2", className: "routing-flow__mark-dot" })
     ] });
   }
   if (kind === "url") {
-    return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("circle", { cx: "8", cy: "8", r: "6.5", className: "routing-flow__mark-ring routing-flow__mark-ring--dashed" }),
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("circle", { cx: "8", cy: "8", r: "3.5", className: "routing-flow__mark-dot" })
+    return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("circle", { cx: "8", cy: "8", r: "6.5", className: "routing-flow__mark-ring routing-flow__mark-ring--dashed" }),
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("circle", { cx: "8", cy: "8", r: "3.5", className: "routing-flow__mark-dot" })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("circle", { cx: "8", cy: "8", r: "4", className: "routing-flow__mark-dot" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("circle", { cx: "8", cy: "8", r: "4", className: "routing-flow__mark-dot" }) });
 }
 function RecipientName({ view, link: link3, prefix }) {
   const nameOf = useRecipientName();
   const recipient = view.route.recipient;
-  const hidden = prefix ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-visually-hidden", children: prefix }) : null;
+  const hidden = prefix ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-visually-hidden", children: prefix }) : null;
   if (view.recipientKind === "agent") {
-    return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__agent-wrap", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(AgentAvatar, { name: nameOf(view), size: 22 }),
+    return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__agent-wrap", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(AgentAvatar, { name: nameOf(view), size: 22 }),
       hidden,
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(AgentName, { id: recipient, link: link3, className: "routing-flow__agent" })
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(AgentName, { id: recipient, link: link3, className: "routing-flow__agent" })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__address", title: recipient, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RecipientMark, { kind: view.recipientKind }),
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__address", title: recipient, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RecipientMark, { kind: view.recipientKind }),
     hidden,
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__address-text", children: recipient })
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__address-text", children: recipient })
   ] });
 }
 function useRecipientName() {
@@ -105294,10 +105330,10 @@ function useRecipientName() {
   );
 }
 function Connector({ failing, chevron, className }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: cx("routing-flow__edge", failing && "is-failing", className), "aria-hidden": "true", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__edge-line" }),
-    failing ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusMark, { tone: "crit", className: "routing-flow__edge-mark" }) : null,
-    chevron ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("svg", { className: "routing-flow__edge-head", viewBox: "0 0 8 10", width: "8", height: "10", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("path", { d: "M1.5 1.5 6 5 1.5 8.5" }) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: cx("routing-flow__edge", failing && "is-failing", className), "aria-hidden": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__edge-line" }),
+    failing ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: "crit", className: "routing-flow__edge-mark" }) : null,
+    chevron ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("svg", { className: "routing-flow__edge-head", viewBox: "0 0 8 10", width: "8", height: "10", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("path", { d: "M1.5 1.5 6 5 1.5 8.5" }) }) : null
   ] });
 }
 function stripItems(deliveries, recipientName) {
@@ -105327,7 +105363,7 @@ function DeliveryStrip({
   matched
 }) {
   if (!deliveries.length) {
-    return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__dots routing-flow__dots--empty", "data-testid": testId, children: "No deliveries yet" });
+    return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__dots routing-flow__dots--empty", "data-testid": testId, children: "No deliveries yet" });
   }
   const shown = Math.min(deliveries.length, STRIP_DELIVERIES);
   const delivered = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "delivered").length;
@@ -105338,7 +105374,7 @@ function DeliveryStrip({
     failed ? "".concat(failed, " failed") : null,
     matched ? "matched by recipient" : null
   );
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
     DotStrip,
     {
       className: "routing-flow__dots",
@@ -105356,12 +105392,12 @@ function DeliveryStrip({
   );
 }
 function RouteStatus({ view }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__status", "data-tone": view.tone, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__status-words", children: [
-      view.total ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusMark, { tone: view.tone }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__status", "data-tone": view.tone, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__status-words", children: [
+      view.total ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: view.tone }) : null,
       view.statusWords
     ] }),
-    view.last ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(DeliveryTime, { view: view.last }) : null
+    view.last ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(DeliveryTime, { view: view.last }) : null
   ] });
 }
 function RouteRow({
@@ -105373,7 +105409,7 @@ function RouteRow({
   const nameOf = useRecipientName();
   const recipientName = nameOf(view);
   const failing = view.failed > 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
     "div",
     {
       role: "listitem",
@@ -105387,10 +105423,10 @@ function RouteRow({
         onSelect(view.key);
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Connector, { className: "routing-flow__edge--in", failing: false }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__route", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(view.channelLabel, ": ") }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Connector, { className: "routing-flow__edge--in", failing: false }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__route", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(view.channelLabel, ": ") }),
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
             "button",
             {
               type: "button",
@@ -105399,13 +105435,13 @@ function RouteRow({
               "aria-expanded": selected,
               title: routeKeysTitle(view.route),
               onClick: () => onSelect(view.key),
-              children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(NumberedName, { children: view.key })
+              children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(NumberedName, { children: view.key })
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Connector, { className: "routing-flow__edge--out", failing, chevron: true }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__recipient", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RecipientName, { view, link: true, prefix: "Delivers to " }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Connector, { className: "routing-flow__edge--out", failing, chevron: true }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__recipient", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RecipientName, { view, link: true, prefix: "Delivers to " }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
           DeliveryStrip,
           {
             deliveries: view.deliveries,
@@ -105416,7 +105452,7 @@ function RouteRow({
             onSelect: (id) => onSelect(view.key, id)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RouteStatus, { view })
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RouteStatus, { view })
       ]
     }
   );
@@ -105448,16 +105484,16 @@ function ChannelBlock({
   const nameOf = useRecipientName();
   const summary = import_react119.default.useMemo(() => folded ? foldedSummary(group) : null, [folded, group]);
   const collapsible = group.foldable && !folded && canFold;
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
     "div",
     {
       className: cx("routing-flow__group", folded && "is-folded", visible.length > 1 && !folded && "is-fan"),
       "data-channel": group.channel,
       "data-testid": "routing-channel:".concat(group.channel),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": collapsible ? void 0 : true, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(ChannelMark, { active: live }),
-          collapsible ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": collapsible ? void 0 : true, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ChannelMark, { active: live }),
+          collapsible ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
             "button",
             {
               type: "button",
@@ -105467,14 +105503,14 @@ function ChannelBlock({
               title: "Fold ".concat(group.label),
               onClick: onToggle,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "collapse" })
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KitGlyph, { name: "collapse" })
               ]
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__channel-label", title: group.label, children: group.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__channel-edge" })
+          ) : /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__channel-label", title: group.label, children: group.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__channel-edge" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: summary ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: summary ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
           "div",
           {
             role: "listitem",
@@ -105484,10 +105520,10 @@ function ChannelBlock({
               if (!event.target.closest("button")) onToggle();
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Connector, { className: "routing-flow__edge--in" }),
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__route", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Connector, { className: "routing-flow__edge--in" }),
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__route", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -105496,19 +105532,19 @@ function ChannelBlock({
                     "aria-label": "Show the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label),
                     onClick: onToggle,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
                       plural(group.routes.length, "route")
                     ]
                   }
                 )
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Connector, { className: "routing-flow__edge--out", failing: summary.status.failed > 0, chevron: true }),
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: summary.agents.map((view) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
-                /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__many-words", children: summary.words })
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Connector, { className: "routing-flow__edge--out", failing: summary.status.failed > 0, chevron: true }),
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: summary.agents.map((view) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
+                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__many-words", children: summary.words })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
                 DeliveryStrip,
                 {
                   deliveries: summary.deliveries,
@@ -105516,10 +105552,10 @@ function ChannelBlock({
                   testId: "routing-dots:fold:".concat(group.channel)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RouteStatus, { view: summary.status })
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RouteStatus, { view: summary.status })
             ]
           }
-        ) : visible.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+        ) : visible.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
           RouteRow,
           {
             view,
@@ -105575,15 +105611,15 @@ function RouteDrawer({
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
     { key: "rate", label: "Rate limit", value: route.rate_limit_per_minute ? "".concat(route.rate_limit_per_minute, " per minute") : "" }
   ].filter((item) => item.value);
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
     DetailDrawer,
     {
       className: "routing__detail",
       testId: "routing-drawer",
       closeTestId: "routing-drawer-close",
       title: view.key,
-      mark: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KitGlyph, { name: "route", className: "routing-drawer__mark" }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusPill, { tone: view.tone, children: view.statusWords }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KitGlyph, { name: "route", className: "routing-drawer__mark" }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusPill, { tone: view.tone, children: view.statusWords }),
       subtitle: "".concat(view.channelLabel, " to ").concat(recipientName),
       ariaLabel: "Route ".concat(view.key),
       onClose,
@@ -105595,36 +105631,36 @@ function RouteDrawer({
         { label: "Module", value: route.target_module }
       ],
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(DrawerSection, { label: "Flow", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("ol", { className: "routing__steps", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__step-label", children: "From" }),
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing__step-value", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(ChannelMark, {}),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(DrawerSection, { label: "Flow", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("ol", { className: "routing__steps", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__step-label", children: "From" }),
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing__step-value", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ChannelMark, {}),
               view.channelLabel
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__step-label", children: "Route" }),
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__step-value", title: route.route_key, children: route.route_key })
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__step-label", children: "Route" }),
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__step-value", title: route.route_key, children: route.route_key })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__step-label", children: "To" }),
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__step-value", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RecipientName, { view, link: true }) })
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__step-label", children: "To" }),
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__step-value", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RecipientName, { view, link: true }) })
           ] })
         ] }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(DrawerSection, { label: "Policy", children: [
-          policy.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(KeyValueList, { items: policy }) : null,
-          !policy.length ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "routing__quiet", children: "Default delivery policy." }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(DrawerSection, { label: "Policy", children: [
+          policy.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(KeyValueList, { items: policy }) : null,
+          !policy.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "routing__quiet", children: "Default delivery policy." }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(DrawerSection, { label: "Recent deliveries", count: view.total || null, children: [
-          view.match === "recipient" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("p", { className: "routing__note", "data-testid": "routing-drawer-matched", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(DrawerSection, { label: "Recent deliveries", count: view.total || null, children: [
+          view.match === "recipient" ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("p", { className: "routing__note", "data-testid": "routing-drawer-matched", children: [
             "Matched by recipient: deliveries don't name their route yet, so this lists every recent delivery to ",
             recipientName,
             view.sharedWith.length ? ", which ".concat(plural(view.sharedWith.length, "other route"), " also reaches") : "",
             "."
           ] }) : null,
-          view.total > DELIVERY_PAGE_SIZE || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "routing__delivery-controls", children: [
-            view.failed || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+          view.total > DELIVERY_PAGE_SIZE || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "routing__delivery-controls", children: [
+            view.failed || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
               FilterChip,
               {
                 label: "Failed",
@@ -105638,9 +105674,9 @@ function RouteDrawer({
                 testId: "routing-deliveries-failed"
               }
             ) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RangePager, { range, label: "deliveries", onChange: changePage })
+            /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RangePager, { range, label: "deliveries", onChange: changePage })
           ] }) : null,
-          deliveries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(EmptyState, { inline: true, title: failuresOnly ? "No failed deliveries." : "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: deliveries.slice(range.start, range.end).map((item) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+          deliveries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(EmptyState, { inline: true, title: failuresOnly ? "No failed deliveries." : "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: deliveries.slice(range.start, range.end).map((item) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
             DeliveryRow,
             {
               delivery: item,
@@ -105650,7 +105686,7 @@ function RouteDrawer({
             item.id
           )) })
         ] }),
-        model.window && model.window.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "routing__quiet routing__clock-note", children: "Delivery times count from when the runtime started." }) : null
+        model.window && model.window.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "routing__quiet routing__clock-note", children: "Delivery times count from when the runtime started." }) : null
       ]
     }
   );
@@ -105658,7 +105694,7 @@ function RouteDrawer({
 function DeliveryRow({ delivery, recipientName, selectedRef }) {
   const failed = delivery.outcome === "failed";
   const hover = joinMeta(deliveryTimeWords(delivery), "Delivery ".concat(delivery.id));
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
     "li",
     {
       ref: selectedRef,
@@ -105668,14 +105704,14 @@ function DeliveryRow({ delivery, recipientName, selectedRef }) {
       "data-testid": "routing-drawer-delivery:".concat(delivery.id),
       "data-outcome": delivery.outcome,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusMark, { tone: delivery.tone, className: "routing__delivery-mark" }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing__delivery-main", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__delivery-title", children: delivery.summary || "To ".concat(recipientName) }),
-          failed ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing__delivery-why", children: failureSentence(delivery, recipientName) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: delivery.tone, className: "routing__delivery-mark" }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing__delivery-main", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__delivery-title", children: delivery.summary || "To ".concat(recipientName) }),
+          failed ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing__delivery-why", children: failureSentence(delivery, recipientName) }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing__delivery-meta", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusPill, { tone: delivery.tone, variant: "quiet", title: "Delivery ".concat(delivery.id), children: delivery.word }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(DeliveryTime, { view: delivery, title: hover })
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing__delivery-meta", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusPill, { tone: delivery.tone, variant: "quiet", title: "Delivery ".concat(delivery.id), children: delivery.word }),
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(DeliveryTime, { view: delivery, title: hover })
         ] })
       ]
     }
@@ -105684,8 +105720,8 @@ function DeliveryRow({ delivery, recipientName, selectedRef }) {
 function UnmatchedBlock({ deliveries }) {
   if (!deliveries.length) return null;
   const failed = deliveries.filter((delivery) => delivery.outcome === "failed").length;
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "routing-flow__unmatched", "data-testid": "routing-unmatched", children: /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "routing-flow__unmatched-words", children: [
-    failed ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusMark, { tone: "crit" }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("div", { className: "routing-flow__unmatched", "data-testid": "routing-unmatched", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "routing-flow__unmatched-words", children: [
+    failed ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: "crit" }) : null,
     "".concat(plural(deliveries.length, "recent delivery", "recent deliveries"), " match no route here"),
     failed ? " (".concat(failed, " failed)") : ""
   ] }) });
@@ -105850,7 +105886,7 @@ function RoutingPanel({
   }
   let body;
   if (denied) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       EmptyState,
       {
         kind: "no-access",
@@ -105863,7 +105899,7 @@ function RoutingPanel({
       }
     );
   } else if (unavailable) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       EmptyState,
       {
         kind: "not-configured",
@@ -105875,9 +105911,9 @@ function RoutingPanel({
       }
     );
   } else if (!hasData && loading) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(LoadingState, { label: "Loading routes", rows: 4 });
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(LoadingState, { label: "Loading routes", rows: 4 });
   } else if (!hasData && error48) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       EmptyState,
       {
         kind: "error",
@@ -105885,12 +105921,12 @@ function RoutingPanel({
         role: "status",
         title: "Couldn't load routes",
         body: "The routes or the delivery history could not be read. Your access may have changed, or the runtime is busy.",
-        action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Retry" }) : void 0,
+        action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Retry" }) : void 0,
         details: [{ label: "Error", value: error48, plain: true }]
       }
     );
   } else if (!hasData) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       EmptyState,
       {
         illustration: "routes",
@@ -105899,23 +105935,23 @@ function RoutingPanel({
       }
     );
   } else {
-    const main = /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "routing-flow", ref: flowRef, "data-testid": "routing-flow", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "routing-flow__head", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__head-channel", children: "Channel" }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__head-route", children: "Route" }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__head-recipient", children: "Recipient" }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__head-dots", children: "Recent deliveries" }),
-        /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { className: "routing-flow__head-status", children: "Status" })
+    const main = /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "routing-flow", ref: flowRef, "data-testid": "routing-flow", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "routing-flow__head", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__head-channel", children: "Channel" }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__head-route", children: "Route" }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__head-recipient", children: "Recipient" }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__head-dots", children: "Recent deliveries" }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "routing-flow__head-status", children: "Status" })
       ] }),
-      groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+      groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
         EmptyState,
         {
           kind: "filtered",
           illustration: "search",
           title: needle ? 'No routes match "'.concat(query.trim(), '"').concat(failingOnly ? " and Failing" : "") : "No route is failing",
-          action: /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
+          action: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
         }
-      ) : sections.filter((section) => section.start < range.end && section.end > range.start).map(({ group, start: start2, folded }) => /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+      ) : sections.filter((section) => section.start < range.end && section.end > range.start).map(({ group, start: start2, folded }) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
         ChannelBlock,
         {
           group,
@@ -105929,13 +105965,13 @@ function RoutingPanel({
         },
         group.channel
       )),
-      !filtering ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(UnmatchedBlock, { deliveries: model.unmatched }) : null,
-      model.approximate || model.window?.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("p", { className: "routing-flow__foot", "data-testid": "routing-flow-note", children: joinMeta(
+      !filtering ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(UnmatchedBlock, { deliveries: model.unmatched }) : null,
+      model.approximate || model.window?.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "routing-flow__foot", "data-testid": "routing-flow-note", children: joinMeta(
         model.approximate ? "Deliveries are matched by recipient: delivery records don't name their route yet" : null,
         model.window?.clock === "runtime" ? "Delivery times count from when the runtime started" : null
       ) }) : null
     ] });
-    body = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       DrawerLayout,
       {
         main,
@@ -105944,12 +105980,12 @@ function RoutingPanel({
         persistKey: "routing",
         backLabel: "All routes",
         backTestId: "routing-drawer-back",
-        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RouteDrawer, { view: active, model, delivery, onClose: close }, active.key) : null
+        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RouteDrawer, { view: active, model, delivery, onClose: close }, active.key) : null
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)(PanelShell, { className: "routing", testId: "routing-panel", density, showTechnicalIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(PanelShell, { className: "routing", testId: "routing-panel", density, showTechnicalIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       PanelHeader,
       {
         title: "Routing",
@@ -105957,7 +105993,7 @@ function RoutingPanel({
         summaryTestId: "routing-summary",
         freshness: updatedAtMs && !denied ? { at: updatedAtMs, updating: loading && hasData } : void 0,
         refreshing: loading && hasData,
-        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", busy: loading, "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
+        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", busy: loading, "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
         menu: {
           label: "More actions for Routing",
           triggerTestId: "routing-menu",
@@ -105974,7 +106010,7 @@ function RoutingPanel({
         }
       }
     ),
-    hasData && !denied && !unavailable ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(
+    hasData && !denied && !unavailable ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
       FilterBar,
       {
         className: "routing__filters",
@@ -105997,14 +106033,14 @@ function RoutingPanel({
         }] : [],
         modified: failingOnly,
         onClear: clear,
-        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("div", { className: "routing__pages", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { children: "Rows" }),
-          /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RangePager, { range, label: "route rows", onChange: changePage })
+        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "routing__pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { children: "Rows" }),
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RangePager, { range, label: "route rows", onChange: changePage })
         ] }) : null
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(StatusRow, { mode: "toast", error: hasData && error48 ? "Couldn't refresh routing (".concat(error48, ").") : null, errorTestId: "routing-error", updatedAt: updatedAtMs ?? void 0, onRetry: onRefresh }),
-    /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("div", { className: "routing__body", children: body })
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusRow, { mode: "toast", error: hasData && error48 ? "Couldn't refresh routing (".concat(error48, ").") : null, errorTestId: "routing-error", updatedAt: updatedAtMs ?? void 0, onRetry: onRefresh }),
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("div", { className: "routing__body", children: body })
   ] });
 }
 
@@ -106013,7 +106049,7 @@ var import_react121 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/charts/severity-strip.tsx
 var import_react120 = require("react");
-var import_jsx_runtime142 = require("react/jsx-runtime");
+var import_jsx_runtime143 = require("react/jsx-runtime");
 var DRAG_PX = 4;
 var AXIS_H2 = 13;
 function plural4(n2, one3, many = "".concat(one3, "s")) {
@@ -106148,8 +106184,8 @@ function SeverityStrip({
   const gap = slot >= 4 ? 1 : 0;
   const barW = Math.max(1, slot - gap);
   const activeBin = active !== null ? bins[active] : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { ref: rootRef, className: cx("cc-sevstrip", className), "data-testid": testId ?? tid("severity-strip"), style: { height }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { ref: rootRef, className: cx("cc-sevstrip", className), "data-testid": testId ?? tid("severity-strip"), style: { height }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
       "svg",
       {
         ref: svgRef,
@@ -106176,8 +106212,8 @@ function SeverityStrip({
         onFocus: () => setActive(Math.min(focus, bins.length - 1)),
         onBlur: () => setActive(null),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("line", { className: "cc-sevstrip__base", x1: 0, x2: width, y1: plotH - 0.5, y2: plotH - 0.5 }),
-          band ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("rect", { className: "cc-sevstrip__band", x: band.x, y: 0, width: band.w, height: plotH }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("line", { className: "cc-sevstrip__base", x1: 0, x2: width, y1: plotH - 0.5, y2: plotH - 0.5 }),
+          band ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("rect", { className: "cc-sevstrip__band", x: band.x, y: 0, width: band.w, height: plotH }) : null,
           bins.map((bin, index3) => {
             const x3 = index3 * slot + gap / 2;
             const total = bin.info + bin.warn + bin.crit;
@@ -106191,7 +106227,7 @@ function SeverityStrip({
               { kind: "warn", h: warnH },
               { kind: "info", h: infoH }
             ];
-            return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
               "g",
               {
                 className: cx("cc-sevstrip__bin", active === index3 && "is-active", focus === index3 && "is-focus"),
@@ -106200,25 +106236,25 @@ function SeverityStrip({
                 "data-warn": bin.warn || void 0,
                 "data-crit": bin.crit || void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("rect", { className: "cc-sevstrip__hit", x: index3 * slot, y: 0, width: slot, height: plotH }),
-                  total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("rect", { className: "cc-sevstrip__zero", x: x3, y: plotH - 2, width: barW, height: 1 }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("rect", { className: "cc-sevstrip__hit", x: index3 * slot, y: 0, width: slot, height: plotH }),
+                  total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("rect", { className: "cc-sevstrip__zero", x: x3, y: plotH - 2, width: barW, height: 1 }) : null,
                   segments.map((segment) => {
                     if (!segment.h) return null;
                     y4 -= segment.h;
-                    return /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("rect", { className: "cc-sevstrip__seg cc-sevstrip__seg--".concat(segment.kind), x: x3, y: y4, width: barW, height: segment.h }, segment.kind);
+                    return /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("rect", { className: "cc-sevstrip__seg cc-sevstrip__seg--".concat(segment.kind), x: x3, y: y4, width: barW, height: segment.h }, segment.kind);
                   })
                 ]
               },
               index3
             );
           }),
-          marker ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("line", { className: "cc-sevstrip__now", x1: marker.x - 0.5, x2: marker.x - 0.5, y1: 0, y2: plotH }) : null,
-          ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("text", { className: "cc-viz-tick", x: tick2.x, y: height - 2, textAnchor: "middle", children: tick2.label }, tick2.t)),
-          marker ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("text", { className: "cc-viz-tick", x: width, y: height - 2, textAnchor: "end", children: "now" }) : null
+          marker ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("line", { className: "cc-sevstrip__now", x1: marker.x - 0.5, x2: marker.x - 0.5, y1: 0, y2: plotH }) : null,
+          ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("text", { className: "cc-viz-tick", x: tick2.x, y: height - 2, textAnchor: "middle", children: tick2.label }, tick2.t)),
+          marker ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("text", { className: "cc-viz-tick", x: width, y: height - 2, textAnchor: "end", children: "now" }) : null
         ]
       }
     ),
-    activeBin ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(ChartTooltip, { x: (active ?? 0) * slot + slot / 2, y: 0, width, children: severityBinWords(activeBin) }) : null
+    activeBin ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(ChartTooltip, { x: (active ?? 0) * slot + slot / 2, y: 0, width, children: severityBinWords(activeBin) }) : null
   ] });
 }
 
@@ -106401,7 +106437,7 @@ function formatLogDuration(ms) {
 }
 
 // src/panels/LogsPanel.tsx
-var import_jsx_runtime143 = require("react/jsx-runtime");
+var import_jsx_runtime144 = require("react/jsx-runtime");
 function inLogRange(ms, range) {
   return ms >= range.start && (ms < range.end || range.includeEnd && ms === range.end);
 }
@@ -106415,22 +106451,22 @@ function levelTone(level) {
 function DetailFacts({ entry, directory }) {
   const frame2 = entry.frame;
   const identity = frame2.identity?.trim();
-  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "logline__facts", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__fact-label", children: "Agent" }),
-      identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(AgentName, { id: identity, avatar: 18, link: true, directory }) : /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: "System" })
+  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "logline__facts", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__fact-label", children: "Agent" }),
+      identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentName, { id: identity, avatar: 18, link: true, directory }) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { children: "System" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__fact-label", children: "Event" }),
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("code", { className: "logline__code", children: frame2.event })
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__fact-label", children: "Event" }),
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("code", { className: "logline__code", children: frame2.event })
     ] }),
-    entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__fact-label", children: "Interaction" }),
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(TechnicalId, { value: entry.interactionId, label: "interaction ID" })
+    entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__fact-label", children: "Interaction" }),
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(TechnicalId, { value: entry.interactionId, label: "interaction ID" })
     ] }) : null,
-    entry.atMs ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__fact-label", children: "Time" }),
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("time", { dateTime: new Date(entry.atMs).toISOString(), title: formatAbsoluteTime(entry.atMs), children: "".concat(formatShortDate(entry.atMs), " ").concat(formatLogTime(entry.atMs)) })
+    entry.atMs ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__fact-label", children: "Time" }),
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("time", { dateTime: new Date(entry.atMs).toISOString(), title: formatAbsoluteTime(entry.atMs), children: "".concat(formatShortDate(entry.atMs), " ").concat(formatLogTime(entry.atMs)) })
     ] }) : null
   ] });
 }
@@ -106443,7 +106479,7 @@ function logWords(entry, actor, sentence3, nameOf) {
 function LogsPanel({ historyFrames: source, ...props }) {
   const [internal, setInternal] = usePanelPreference("meta-console-logs-internal", "off", ["on", "off"]);
   const historyFrames = typeof source === "function" ? source(internal === "on") : source;
-  return /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(LogEvents, { ...props, historyFrames, source, internal, setInternal });
+  return /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(LogEvents, { ...props, historyFrames, source, internal, setInternal });
 }
 var LogEvents = import_react121.default.memo(function LogEvents2({
   frames,
@@ -106670,7 +106706,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
     const lineId = frame2.id || item.key;
     const sentence3 = entrySentence(entry, nameOf);
     const duration3 = formatLogDuration(entry.durationMs);
-    return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
       "div",
       {
         className: [
@@ -106682,7 +106718,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
         ].filter(Boolean).join(" "),
         "data-testid": "log-line:".concat(lineId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
             "button",
             {
               type: "button",
@@ -106694,40 +106730,40 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
               "aria-expanded": isOpen,
               "data-testid": "log-line:".concat(lineId, ":toggle"),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
                   LEVEL_WORDS[rowLevel]
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "cc-agent logline__src", title: identity || void 0, children: [
-                  identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(AgentAvatar, { name: nameOf(identity), size: 18 }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(NumberedName, { children: identity && identity !== "_system" ? nameOf(identity) : "System" }) })
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "cc-agent logline__src", title: identity || void 0, children: [
+                  identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentAvatar, { name: nameOf(identity), size: 18 }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(NumberedName, { children: identity && identity !== "_system" ? nameOf(identity) : "System" }) })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity, sentence3, nameOf) }),
-                  entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
-                  hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity, sentence3, nameOf) }),
+                  entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
+                  hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__dur", children: duration3 })
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__dur", children: duration3 })
               ]
             }
           ),
-          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(DetailFacts, { entry, directory: agentDirectory }),
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("p", { className: "logline__words", children: [
+          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(DetailFacts, { entry, directory: agentDirectory }),
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("p", { className: "logline__words", children: [
               sentence3,
-              entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
+              entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "logline__actions", children: [
-              canOpenChat && identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(Button, { size: "sm", onClick: () => openChat(identity), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(KitGlyph, { name: "chat" }),
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "logline__actions", children: [
+              canOpenChat && identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(Button, { size: "sm", onClick: () => openChat(identity), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(KitGlyph, { name: "chat" }),
                 "Open in chat"
               ] }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
                 TechnicalDetails,
                 {
                   className: "logline__tech",
@@ -106755,27 +106791,27 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
     const lead = group.entries[group.entries.length - 1];
     const actor = group.actor;
     const span2 = group.endMs - group.startMs;
-    return /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       "div",
       {
         className: ["logs__group", "logs__group--".concat(group.level), open ? "is-open" : "", target === item.key ? "is-target" : ""].filter(Boolean).join(" "),
         "data-testid": "logs-group:".concat(group.interactionId ?? group.key),
-        children: /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
+        children: /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
           if (!open) makeRoom(item, event.currentTarget);
           toggleGroup(group.key);
         }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(StatusMark, { tone: levelTone(group.level) }),
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(StatusMark, { tone: levelTone(group.level) }),
             LEVEL_WORDS[group.level]
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "cc-agent logline__src", children: [
-            actor ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(AgentAvatar, { name: nameOf(actor), size: 18 }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(NumberedName, { children: actor ? nameOf(actor) : "System" }) })
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "cc-agent logline__src", children: [
+            actor ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentAvatar, { name: nameOf(actor), size: 18 }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(NumberedName, { children: actor ? nameOf(actor) : "System" }) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor, entrySentence(lead, nameOf), nameOf) }),
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "logs__group-meta", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor, entrySentence(lead, nameOf), nameOf) }),
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "logs__group-meta", children: [
             plural(group.entries.length, "event"),
             span2 >= 1e3 ? " \xB7 ".concat(formatLogDuration(span2)) : ""
           ] })
@@ -106796,16 +106832,16 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
       announce: false
     }
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(PanelShell, { className: "logs", testId: "logs-panel", density, showTechnicalIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(PanelShell, { className: "logs", testId: "logs-panel", density, showTechnicalIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       PanelHeader,
       {
         title: "Logs",
         summary: summaryFacts,
         summaryTestId: "logs-summary",
         refreshing: history.loading,
-        actions: /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(import_jsx_runtime143.Fragment, { children: [
-          range ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+        actions: /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
+          range ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
             Button,
             {
               size: "sm",
@@ -106815,12 +106851,12 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
               "aria-label": "Clear the time range ".concat(formatTimeRange(range)),
               onClick: () => setRange(null),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { children: formatTimeRange(range) }),
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(KitGlyph, { name: "close" })
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { children: formatTimeRange(range) }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(KitGlyph, { name: "close" })
               ]
             }
           ) : null,
-          follow && reading && arrivals > 0 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+          follow && reading && arrivals > 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
             Button,
             {
               size: "sm",
@@ -106830,13 +106866,13 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
               onClick: resume,
               "data-testid": "logs-new",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(KitGlyph, { name: "arrow-right" }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(KitGlyph, { name: "arrow-right" }),
                 arrivals.toLocaleString(),
                 " new"
               ]
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
             Button,
             {
               size: "sm",
@@ -106850,9 +106886,9 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
               },
               "data-testid": "logs-follow",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
                 follow ? "Pause" : "Resume",
-                !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "cc-count", children: [
+                !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "cc-count", children: [
                   newWhilePaused.toLocaleString(),
                   " new"
                 ] }) : null
@@ -106863,7 +106899,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
         menu: { label: "More actions for Logs", items: menuItems, triggerTestId: "logs-menu" }
       }
     ),
-    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(GlanceStrip, { className: "logs__strip", ariaLabel: "Activity by time", disclosureLabel: "chart", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(GlanceStrip, { className: "logs__strip", ariaLabel: "Activity by time", disclosureLabel: "chart", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       SeverityStrip,
       {
         bins,
@@ -106877,13 +106913,13 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
         testIdPrefix: "logs"
       }
     ) }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       FilterBar,
       {
         className: "logs__toolbar",
         ariaLabel: "Filter logs",
         search: { label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" },
-        afterSearch: searchAgents ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+        afterSearch: searchAgents ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
           ActivityAgentPicker,
           {
             agents,
@@ -106896,7 +106932,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
             paused: Boolean(paused),
             coverage: history.coverage
           }
-        ) : /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+        ) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
           SelectField,
           {
             label: "Agent",
@@ -106922,25 +106958,25 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
         onClear: clearFilters
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "logs__body", ref: measureBody, children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "logs__stream", ref: streamRef, onScroll: (event) => {
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__body", ref: measureBody, children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__stream", ref: streamRef, onScroll: (event) => {
       const away = event.currentTarget.scrollTop > 0;
       if (away === scrolled.current) return;
       scrolled.current = away;
       setReading(away ? rows2 : null);
-    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(import_jsx_runtime143.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
-      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
-      /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
-    ] }) }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
+      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
+    ] }) }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       EmptyState,
       {
         kind: "filtered",
         illustration: "search",
         title: "No matching events",
         body: historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters.",
-        action: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       EmptyState,
       {
         illustration: "timeline",
@@ -106953,7 +106989,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
 
 // src/panels/Topbar.tsx
 var import_react122 = __toESM(require("react"));
-var import_jsx_runtime144 = require("react/jsx-runtime");
+var import_jsx_runtime145 = require("react/jsx-runtime");
 function postSignOut(href) {
   const form = document.createElement("form");
   form.method = "post";
@@ -106968,16 +107004,16 @@ function PanelGlyph({ side, open }) {
   const point4 = open ? dividerLeft ? 1 : -1 : dividerLeft ? -1 : 1;
   const x1 = cx6 + point4 * 1.6;
   const x22 = cx6 - point4 * 1.6;
-  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
     "svg",
     {
       viewBox: "0 0 24 24",
       "aria-hidden": "true",
       focusable: "false",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "1.5" }),
-        /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("path", { d: dividerLeft ? "M9 5 L9 19" : "M15 5 L15 19" }),
-        /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("path", { d: "M".concat(x1, " 9.5 L").concat(x22, " 12 L").concat(x1, " 14.5") })
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "1.5" }),
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("path", { d: dividerLeft ? "M9 5 L9 19" : "M15 5 L15 19" }),
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("path", { d: "M".concat(x1, " 9.5 L").concat(x22, " 12 L").concat(x1, " 14.5") })
       ]
     }
   );
@@ -106996,8 +107032,8 @@ function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
   const id = "".concat(import_react122.default.useId(), "-team");
   const state = teamStateWords(mobStatus);
   const label2 = [mobName, state, environment].filter(Boolean).join(" \xB7 ");
-  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
       "button",
       {
         type: "button",
@@ -107010,17 +107046,17 @@ function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
         title: label2,
         onClick: () => setOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "meta-topbar__mob meta-topbar__team", "data-testid": "topbar-team", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__mob-status", "data-status": mobStatus, "aria-hidden": "true" }),
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__team-name", children: mobName }),
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__team-state", children: state }),
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Icon, { name: "i-chevron", className: "meta-topbar__team-chevron" })
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "meta-topbar__mob meta-topbar__team", "data-testid": "topbar-team", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__mob-status", "data-status": mobStatus, "aria-hidden": "true" }),
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__team-name", children: mobName }),
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__team-state", children: state }),
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-chevron", className: "meta-topbar__team-chevron" })
           ] }),
-          environment ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__env", "data-testid": "topbar-environment", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Chip, { tone: "neutral", title: "Environment: ".concat(environment), children: environment }) }) : null
+          environment ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__env", "data-testid": "topbar-environment", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Chip, { tone: "neutral", title: "Environment: ".concat(environment), children: environment }) }) : null
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       Popover,
       {
         id,
@@ -107031,17 +107067,17 @@ function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
         ariaLabel: "Team details",
         className: "meta-topbar__team-popover",
         width: 280,
-        children: /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("dl", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dt", { children: "Team" }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dd", { children: mobName }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dt", { children: "Status" }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dd", { children: state }),
-          environment ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dt", { children: "Environment" }),
-            /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dd", { children: environment })
+        children: /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("dl", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dt", { children: "Team" }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dd", { children: mobName }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dt", { children: "Status" }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dd", { children: state }),
+          environment ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dt", { children: "Environment" }),
+            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dd", { children: environment })
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dt", { children: "Console" }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dd", { children: brandLabel })
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dt", { children: "Console" }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("dd", { children: brandLabel })
         ] })
       }
     )
@@ -107101,14 +107137,14 @@ function DisplayOptions({
       hint: display.motion === "reduced" ? "Pulses and movement stop." : "Follows your system setting."
     }
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       IconButton,
       {
         ref: triggerRef,
         label: "Display",
         title: "Display settings",
-        icon: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Icon, { name: "i-sliders" }),
+        icon: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-sliders" }),
         badge: chosen,
         "aria-haspopup": "dialog",
         "aria-expanded": open,
@@ -107118,7 +107154,7 @@ function DisplayOptions({
         onClick: () => setOpen((value) => !value)
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       ViewOptions,
       {
         open,
@@ -107156,8 +107192,8 @@ function IdentityChip({ identity }) {
     setLeaving(true);
     void pending.then(leave, leave);
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "meta-topbar__identity", "data-testid": "identity-chip", "data-kind": identity.kind, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "meta-topbar__identity", "data-testid": "identity-chip", "data-kind": identity.kind, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
       "button",
       {
         ref: triggerRef,
@@ -107170,13 +107206,13 @@ function IdentityChip({ identity }) {
         title: "".concat(identity.label, " (").concat(identity.detail, ")"),
         onClick: () => setOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Icon, { name: "i-person", className: "meta-topbar__identity-icon" }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__identity-mark", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__identity-label", children: identity.label })
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-person", className: "meta-topbar__identity-icon" }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__identity-mark", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__identity-label", children: identity.label })
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
       Popover,
       {
         open,
@@ -107189,19 +107225,19 @@ function IdentityChip({ identity }) {
         className: "meta-topbar__identity-popover",
         width: 260,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("p", { className: "meta-topbar__identity-name", children: identity.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("p", { className: "meta-topbar__identity-detail", children: identity.detail }),
-          signOut && identity.onSignOut ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("p", { id: warningId, className: "meta-topbar__identity-warning", children: "Signing out clears your queued messages and drafts across all tabs of this console in this browser." }) : null,
-          signOut?.method === "post" ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("p", { className: "meta-topbar__identity-name", children: identity.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("p", { className: "meta-topbar__identity-detail", children: identity.detail }),
+          signOut && identity.onSignOut ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("p", { id: warningId, className: "meta-topbar__identity-warning", children: "Signing out clears your queued messages and drafts across all tabs of this console in this browser." }) : null,
+          signOut?.method === "post" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
             "form",
             {
               method: "post",
               action: signOut.href,
               className: "meta-topbar__identity-sign-out",
               onSubmit: (event) => signOutThen(event, () => postSignOut(signOut.href)),
-              children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Button, { type: "submit", size: "sm", disabled: leaving, "aria-describedby": identity.onSignOut ? warningId : void 0, children: leaving ? "Signing out\u2026" : "Sign out" })
+              children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Button, { type: "submit", size: "sm", disabled: leaving, "aria-describedby": identity.onSignOut ? warningId : void 0, children: leaving ? "Signing out\u2026" : "Sign out" })
             }
-          ) : signOut ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+          ) : signOut ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
             "a",
             {
               className: "cc-btn cc-btn--sm meta-topbar__identity-sign-out",
@@ -107238,13 +107274,13 @@ function Topbar({
   onToggleSidebar,
   onToggleRail
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("header", { className: "meta-topbar", "data-testid": "meta-topbar", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("h1", { className: "cc-visually-hidden", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("header", { className: "meta-topbar", "data-testid": "meta-topbar", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("h1", { className: "cc-visually-hidden", children: [
       brandLabel,
       " \xB7 ",
       mobName
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       "button",
       {
         type: "button",
@@ -107254,31 +107290,31 @@ function Topbar({
         "aria-label": sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
         title: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
         "data-testid": "sidebar-collapse-toggle",
-        children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(PanelGlyph, { side: "left", open: !sidebarCollapsed })
+        children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(PanelGlyph, { side: "left", open: !sidebarCollapsed })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "meta-topbar__brand", children: [
-      brandLogoUrl ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("img", { className: "meta-topbar__brand-logo", src: brandLogoUrl, alt: brandLogoAlt || brandLabel }) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "meta-topbar__brand-mark" }),
-      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { title: brandLabel, children: brandLabel })
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "meta-topbar__brand", children: [
+      brandLogoUrl ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("img", { className: "meta-topbar__brand-logo", src: brandLogoUrl, alt: brandLogoAlt || brandLabel }) : /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "meta-topbar__brand-mark" }),
+      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { title: brandLabel, children: brandLabel })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(TeamDetails, { mobName, mobStatus, environment, brandLabel }),
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "meta-topbar__spacer" }),
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(TeamDetails, { mobName, mobStatus, environment, brandLabel }),
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "meta-topbar__spacer" }),
     connectionStatus,
-    identity ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(IdentityChip, { identity }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "meta-topbar__util", children: [
-      display && onChooseDisplay && onResetDisplay ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(DisplayOptions, { display, chosen: displayChosen, onChoose: onChooseDisplay, onReset: onResetDisplay }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    identity ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(IdentityChip, { identity }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "meta-topbar__util", children: [
+      display && onChooseDisplay && onResetDisplay ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(DisplayOptions, { display, chosen: displayChosen, onChoose: onChooseDisplay, onReset: onResetDisplay }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
         IconButton,
         {
           label: "Switch to ".concat(theme === "dark" ? "light" : "dark", " mode"),
-          icon: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Icon, { name: theme === "dark" ? "i-sun" : "i-moon" }),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: theme === "dark" ? "i-sun" : "i-moon" }),
           className: "meta-topbar__icon",
           "data-testid": "theme-toggle",
           onClick: onToggleTheme
         }
       )
     ] }),
-    railVisible ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    railVisible ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       "button",
       {
         type: "button",
@@ -107288,7 +107324,7 @@ function Topbar({
         "aria-label": railCollapsed ? "Expand signals rail" : "Collapse signals rail",
         title: railCollapsed ? "Expand signals rail" : "Collapse signals rail",
         "data-testid": "signals-rail-collapse-toggle",
-        children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(PanelGlyph, { side: "right", open: !railCollapsed })
+        children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(PanelGlyph, { side: "right", open: !railCollapsed })
       }
     ) : null
   ] });
@@ -107523,7 +107559,7 @@ function lowerBound(values, needle) {
 }
 
 // src/panels/Sidebar.tsx
-var import_jsx_runtime145 = require("react/jsx-runtime");
+var import_jsx_runtime146 = require("react/jsx-runtime");
 var ALL_NAV = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
 var NAV_LABEL = {
   topology: "Topology",
@@ -108674,40 +108710,40 @@ function sidebarDragPreviewRows(rows2, item) {
 function renderSidebarDragPreviewRows(rows2) {
   return rows2.map((row) => {
     if (row.kind === "section") {
-      return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
         "div",
         {
           className: "sidebar__drag-preview-section",
           "data-pinned": row.pinned ? "true" : void 0,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-spacer" }),
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-spacer" }),
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-count", children: row.count })
           ]
         },
         "preview:".concat(row.key)
       );
     }
     if (row.kind === "subgroup") {
-      return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__drag-preview-subgroup", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: row.label }),
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-spacer" }),
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+      return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__drag-preview-subgroup", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: row.label }),
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-spacer" }),
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-count", children: row.count })
       ] }, "preview:".concat(row.key));
     }
     if (row.kind === "empty") {
-      return /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "sidebar__drag-preview-empty", children: row.sectionConfig?.empty_title || row.sectionConfig?.empty_text || "No agents" }, "preview:".concat(row.key));
+      return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("div", { className: "sidebar__drag-preview-empty", children: row.sectionConfig?.empty_title || row.sectionConfig?.empty_text || "No agents" }, "preview:".concat(row.key));
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
       "div",
       {
         className: "sidebar__drag-preview-agent ".concat(row.row.childOfHost ? "sidebar__drag-preview-agent--child" : ""),
         "data-depth": row.row.childOfHost ? String(Math.min(row.row.depth, 3)) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(StatusMark, { tone: agentRowStatus(row.row.agent).tone, className: "agent__mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "sidebar__drag-preview-agent-body", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(NumberedName, { children: sidebarAgentTitle(row.row.agent) }) }),
-            agentKindLabel(row.row.agent) ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__detail", children: agentKindLabel(row.row.agent) }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone: agentRowStatus(row.row.agent).tone, className: "agent__mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "sidebar__drag-preview-agent-body", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(NumberedName, { children: sidebarAgentTitle(row.row.agent) }) }),
+            agentKindLabel(row.row.agent) ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__detail", children: agentKindLabel(row.row.agent) }) : null
           ] })
         ]
       },
@@ -108804,8 +108840,8 @@ function AgentActionsMenu({ id, title, identity, pinned, toggle }) {
     const timer3 = window.setTimeout(() => setResult(null), 1600);
     return () => window.clearTimeout(timer3);
   }, [result]);
-  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_jsx_runtime146.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       OverflowMenu,
       {
         label: "Actions for ".concat(title),
@@ -108827,7 +108863,7 @@ function AgentActionsMenu({ id, title, identity, pinned, toggle }) {
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "cc-visually-hidden", role: "status", children: result === null ? "" : result ? "Identity copied" : "Could not copy identity" })
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "cc-visually-hidden", role: "status", children: result === null ? "" : result ? "Identity copied" : "Could not copy identity" })
   ] });
 }
 function renderAgentRow({
@@ -108850,9 +108886,9 @@ function renderAgentRow({
   const identity = agent.identity || agent.member_id;
   const inbox = inboxCount(agent);
   const recent = !shortActions && activity2.some((value) => value > 0);
-  const unread = inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { "aria-hidden": "true", children: inbox > 999 ? "999+" : inbox }),
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "cc-visually-hidden", children: [
+  const unread = inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { "aria-hidden": "true", children: inbox > 999 ? "999+" : inbox }),
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "cc-visually-hidden", children: [
       inbox,
       " unread"
     ] })
@@ -108861,13 +108897,13 @@ function renderAgentRow({
   const pinned = isAgentPinned2(agent, pinnedAgentIds);
   const title = sidebarAgentTitle(agent);
   const movable = reorder?.enabled === true;
-  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
     "div",
     {
       className: "agent-row ".concat(childOfHost ? "agent-row--child" : ""),
       "data-depth": childOfHost ? String(Math.min(depth, 3)) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
           "div",
           {
             className: "agent ".concat(childOfHost ? "agent--child" : "", " ").concat(agent.member_id === selectedMemberId ? "is-active" : ""),
@@ -108898,7 +108934,7 @@ function renderAgentRow({
             role: "button",
             tabIndex: 0,
             children: [
-              movable ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              movable ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 "span",
                 {
                   className: "agent__grip",
@@ -108909,8 +108945,8 @@ function renderAgentRow({
                   onClick: (event) => event.stopPropagation()
                 }
               ) : null,
-              reorder?.dragOver ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__drop-line", "data-where": reorder.dragOver, "aria-hidden": "true" }) : null,
-              branches ? [0, 1, 2].map((level) => branches & 1 << level ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              reorder?.dragOver ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__drop-line", "data-where": reorder.dragOver, "aria-hidden": "true" }) : null,
+              branches ? [0, 1, 2].map((level) => branches & 1 << level ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 "span",
                 {
                   className: "agent__branch",
@@ -108920,15 +108956,15 @@ function renderAgentRow({
                 },
                 level
               ) : null) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
-              /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__body", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__title-line", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__name", title, children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(NumberedName, { children: title }) }),
-                  badges.length > 0 || agent.side_chat_of ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__badges", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
+              /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__body", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__title-line", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__name", title, children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(NumberedName, { children: title }) }),
+                  badges.length > 0 || agent.side_chat_of ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__badges", children: [
                     agent.side_chat_of ? (
                       // A chat glyph in a small pill; the words are its tooltip
                       // and its text for assistive tech, so the name keeps the room.
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                         "span",
                         {
                           className: "agent__badge agent__badge--icon",
@@ -108936,21 +108972,21 @@ function renderAgentRow({
                           "data-testid": "sidebar-side-chat:".concat(agent.member_id),
                           title: "Side chat of ".concat(agent.side_chat_of),
                           children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-chat", className: "agent__badge-icon" }),
-                            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "cc-visually-hidden", children: "Side chat" })
+                            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-chat", className: "agent__badge-icon" }),
+                            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "cc-visually-hidden", children: "Side chat" })
                           ]
                         }
                       )
                     ) : null,
-                    badges.map((badge) => /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                    badges.map((badge) => /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                       "span",
                       {
                         className: "agent__badge",
                         "data-tone": badge.tone || "neutral",
                         title: "".concat(badge.label, ": ").concat(badge.value),
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: badge.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("strong", { children: badge.value })
+                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: badge.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("strong", { children: badge.value })
                         ]
                       },
                       badge.id
@@ -108959,15 +108995,15 @@ function renderAgentRow({
                 ] }),
                 status.kind || status.status ? (
                   // The kind gives way first, so the status always shows in a narrow roster.
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__detail", "data-testid": "sidebar-agent-detail:".concat(agent.member_id), children: [
-                    status.kind ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__detail-kind", title: status.kind, children: status.kind }) : null,
-                    status.kind && status.status ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__detail-separator", children: " \xB7 " }) : null,
-                    status.status ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__detail-status", children: status.status }) : null
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__detail", "data-testid": "sidebar-agent-detail:".concat(agent.member_id), children: [
+                    status.kind ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__detail-kind", title: status.kind, children: status.kind }) : null,
+                    status.kind && status.status ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__detail-separator", children: " \xB7 " }) : null,
+                    status.status ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__detail-status", children: status.status }) : null
                   ] })
                 ) : null
               ] }),
-              !shortActions && (recent || unread || lastActivityMs !== void 0) ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__meta", children: [
-                recent ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              !shortActions && (recent || unread || lastActivityMs !== void 0) ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__meta", children: [
+                recent ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                   Sparkline,
                   {
                     values: activity2,
@@ -108978,17 +109014,17 @@ function renderAgentRow({
                     label: activitySeriesLabel(activity2)
                   }
                 ) }) : null,
-                inbox > 0 || lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__meta-line", children: [
+                inbox > 0 || lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__meta-line", children: [
                   unread,
-                  lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(RelativeTime, { value: lastActivityMs, className: "agent__time" }) : null
+                  lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(RelativeTime, { value: lastActivityMs, className: "agent__time" }) : null
                 ] }) : null
               ] }) : null
             ]
           }
         ),
-        shortActions ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__actions agent__actions--menu", "data-pinned": pinned || void 0, children: [
+        shortActions ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__actions agent__actions--menu", "data-pinned": pinned || void 0, children: [
           unread,
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             AgentActionsMenu,
             {
               id: agent.member_id,
@@ -108998,14 +109034,14 @@ function renderAgentRow({
               toggle: onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : void 0
             }
           )
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "agent__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "agent__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             "span",
             {
               className: "agent__copy",
               "data-testid": "sidebar-agent-copy-identity:".concat(agent.member_id),
               onClick: (event) => event.stopPropagation(),
-              children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 CopyButton,
                 {
                   text: identity,
@@ -109015,7 +109051,7 @@ function renderAgentRow({
               )
             }
           ),
-          onTogglePinnedAgent ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+          onTogglePinnedAgent ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             "button",
             {
               type: "button",
@@ -109030,7 +109066,7 @@ function renderAgentRow({
                 event.stopPropagation();
                 onTogglePinnedAgent(agent, familyPinIds);
               },
-              children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-pin", className: "agent__pin-icon" })
+              children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-pin", className: "agent__pin-icon" })
             }
           ) : null
         ] })
@@ -109080,8 +109116,8 @@ function WorkbenchScroll({ listRef, toggleRef, count: count3 }) {
     const list5 = listRef.current;
     if (list5) list5.scrollTop += direction * list5.clientHeight;
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__nav-pager", ref: pager, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__nav-pager", ref: pager, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       IconButton,
       {
         quiet: true,
@@ -109094,7 +109130,7 @@ function WorkbenchScroll({ listRef, toggleRef, count: count3 }) {
         }
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       IconButton,
       {
         quiet: true,
@@ -110075,7 +110111,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         testId: "sidebar-mob-copy:".concat(node2.mobId)
       }
     ];
-    return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
       "div",
       {
         className: "sidebar__section sidebar__mob cc-reveal-host",
@@ -110085,7 +110121,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         "data-testid": "sidebar-mob:".concat(node2.mobId),
         style: { "--sidebar-mob-indent": "".concat(mobIndentPx(header.depth), "px") },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
             "button",
             {
               type: "button",
@@ -110106,18 +110142,18 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                 });
               },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "sidebar__mob-title", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(StatusMark, { tone: mobStateTone(node2.state), className: "sidebar__mob-mark" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-label sidebar__mob-label", children: node2.name }),
-                  node2.detail ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__mob-detail", "data-testid": "sidebar-mob-detail:".concat(node2.mobId), children: node2.detail }) : null,
-                  node2.loaded ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-count", "data-testid": "sidebar-mob-count:".concat(node2.mobId), children: row.count }) : null
+                /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "sidebar__mob-title", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone: mobStateTone(node2.state), className: "sidebar__mob-mark" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-label sidebar__mob-label", children: node2.name }),
+                  node2.detail ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__mob-detail", "data-testid": "sidebar-mob-detail:".concat(node2.mobId), children: node2.detail }) : null,
+                  node2.loaded ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-count", "data-testid": "sidebar-mob-count:".concat(node2.mobId), children: row.count }) : null
                 ] }),
-                node2.state !== "running" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__mob-state", "data-testid": "sidebar-mob-state:".concat(node2.mobId), children: stateWords }) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-chevron" }) })
+                node2.state !== "running" ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__mob-state", "data-testid": "sidebar-mob-state:".concat(node2.mobId), children: stateWords }) : null,
+                /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-chevron" }) })
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             OverflowMenu,
             {
               label: "More actions for ".concat(fullName),
@@ -110130,7 +110166,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
               testId: "sidebar-mob-actions:".concat(node2.mobId)
             }
           ),
-          mobCopy?.mobId === node2.mobId ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+          mobCopy?.mobId === node2.mobId ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             "span",
             {
               className: "sidebar__mob-copied",
@@ -110145,20 +110181,20 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
     );
   };
   if (collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       "aside",
       {
         className: "sidebar sidebar--collapsed",
         "data-collapsed": "true",
         "data-testid": "sidebar-root",
-        children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show navigation", title: "Expand sidebar", onClick: onExpand, disabled: inactive, children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("i", { className: "sidebar__grip", "aria-hidden": "true" }) })
+        children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show navigation", title: "Expand sidebar", onClick: onExpand, disabled: inactive, children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("i", { className: "sidebar__grip", "aria-hidden": "true" }) })
       }
     );
   }
   const statuses = visibleRows.map((row) => row.kind === "agent" ? agentRowStatus(row.row.agent, agentOpenRun(ledger, row.row.agent)) : null);
   const liveMarks = statuses.reduce((count3, status) => count3 + Number(status?.tone === "live"), 0);
-  return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("aside", { className: "sidebar", "aria-label": "Navigation and roster", tabIndex: -1, inert: inactive, "data-testid": "sidebar-root", "data-density": density, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("aside", { className: "sidebar", "aria-label": "Navigation and roster", tabIndex: -1, inert: inactive, "data-testid": "sidebar-root", "data-density": density, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       "div",
       {
         "aria-live": "polite",
@@ -110177,16 +110213,16 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         children: orderAnnouncement
       }
     ),
-    approvals || hostAttentionCount || attentionReplyCount || questionSetCount || alertCount || questionSetStatus === "stale" || questionSetStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(ApprovalAttention, { snapshot: approvals, hostItems: hostAttentionCount, replies: attentionReplyCount, questionSets: questionSetCount, questionStatus: questionSetStatus, alerts: alertCount, onOpen: onOpenApproval || (() => onOpenControl("gating")) }) : null,
-    (navKinds.length > 0 || customSidebarButtons.length > 0 || customPanels.length > 0) && /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+    approvals || hostAttentionCount || attentionReplyCount || questionSetCount || alertCount || questionSetStatus === "stale" || questionSetStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(ApprovalAttention, { snapshot: approvals, hostItems: hostAttentionCount, replies: attentionReplyCount, questionSets: questionSetCount, questionStatus: questionSetStatus, alerts: alertCount, onOpen: onOpenApproval || (() => onOpenControl("gating")) }) : null,
+    (navKinds.length > 0 || customSidebarButtons.length > 0 || customPanels.length > 0) && /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
       "nav",
       {
         className: "sidebar__section sidebar__section--nav",
         "aria-label": "Workbench",
         "data-collapsed": workbenchCollapsed ? "true" : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__nav-bar", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__nav-bar", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
               "button",
               {
                 type: "button",
@@ -110197,17 +110233,17 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                 "data-testid": "sidebar-workbench-toggle",
                 onClick: toggleWorkbench,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
-                  workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(StatusMark, { tone: workbenchAttention.tone }),
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
+                  workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone: workbenchAttention.tone }),
                     workbenchAttention.count
                   ] }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-spacer" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-chevron" }) })
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-spacer" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-chevron" }) })
                 ]
               }
             ),
-            !workbenchCollapsed && /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+            !workbenchCollapsed && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
               WorkbenchScroll,
               {
                 listRef: workbenchList,
@@ -110216,19 +110252,19 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
               }
             )
           ] }),
-          workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { id: "".concat(navDescriptionId, "-workbench"), hidden: true, children: [
+          workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { id: "".concat(navDescriptionId, "-workbench"), hidden: true, children: [
             workbenchAttention.count,
             " ",
             workbenchAttention.count === 1 ? "thing needs" : "things need",
             " attention"
           ] }) : null,
-          workbenchCollapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__navlist", ref: workbenchList, onKeyDown: moveWorkbenchFocus, children: [
+          workbenchCollapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__navlist", ref: workbenchList, onKeyDown: moveWorkbenchFocus, children: [
             navKinds.map((kind) => {
               const attention2 = attentionByKind[kind];
               const descriptionId = "".concat(navDescriptionId, "-").concat(kind);
               const active = activeControl === kind;
-              return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_react124.default.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_react124.default.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -110237,9 +110273,9 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                     onClick: () => onOpenControl(kind),
                     "data-testid": "nav:".concat(kind),
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: NAV_ICON[kind], className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__navlabel", children: NAV_LABEL[kind] }),
-                      attention2 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: NAV_ICON[kind], className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__navlabel", children: NAV_LABEL[kind] }),
+                      attention2 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                         "span",
                         {
                           className: "sidebar__navbadge",
@@ -110248,7 +110284,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                           title: attention2.description,
                           "aria-hidden": "true",
                           children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(StatusMark, { tone: attention2.tone }),
+                            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone: attention2.tone }),
                             attention2.count
                           ]
                         }
@@ -110256,10 +110292,10 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                     ]
                   }
                 ),
-                attention2 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { id: descriptionId, hidden: true, children: attention2.description }) : null
+                attention2 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { id: descriptionId, hidden: true, children: attention2.description }) : null
               ] }, kind);
             }),
-            customPanels.map((panel) => /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+            customPanels.map((panel) => /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
               "button",
               {
                 type: "button",
@@ -110268,8 +110304,8 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                 "data-testid": "nav-custom-panel:".concat(panel.id),
                 onClick: () => onOpenCustomPanel?.(panel.id),
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-cube", className: "sidebar__navicon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__navlabel", children: panel.title })
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-cube", className: "sidebar__navicon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__navlabel", children: panel.title })
                 ]
               },
               panel.id
@@ -110277,7 +110313,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
             customSidebarButtons.map((button) => {
               if (button.panel) {
                 if (!operatorPanelPath(button.panel) || !onOpenOperatorPanel) return null;
-                return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -110286,8 +110322,8 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                     "data-testid": "nav-panel:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-open", className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-open", className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -110295,7 +110331,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
               }
               const control = normalizeNavKind(button.control);
               if (control) {
-                return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -110304,8 +110340,8 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                     "data-testid": "nav-custom:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: NAV_ICON[control], className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: NAV_ICON[control], className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -110318,7 +110354,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                 }
                 const target = button.target || void 0;
                 const rel = target === "_blank" ? "noopener noreferrer" : void 0;
-                return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                   "a",
                   {
                     className: "sidebar__navitem",
@@ -110328,8 +110364,8 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                     "data-testid": "nav-custom:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-link", className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-link", className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -110341,22 +110377,22 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__head cc-reveal-host", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__mast", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__mast-text", "data-filtered": !viewIsDefault || void 0, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "sidebar__mast-title", children: "Roster" }),
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__head cc-reveal-host", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__mast", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__mast-text", "data-filtered": !viewIsDefault || void 0, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("div", { className: "sidebar__mast-title", children: "Roster" }),
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
             "div",
             {
               className: "sidebar__mast-sub",
               title: viewIsDefault ? void 0 : [mastNumbers + mastUnit, ...viewSummary].join(" \xB7 "),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: [
                   mastNumbers,
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__mast-unit", children: mastUnit })
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__mast-unit", children: mastUnit })
                 ] }),
-                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__view-choice", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__view-choice", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                     "button",
                     {
                       type: "button",
@@ -110368,12 +110404,12 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                       "data-testid": "sidebar-view-summary",
                       onClick: () => setViewMenuOpen(true),
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__view-sep", "aria-hidden": "true", children: " \xB7 " }),
+                        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__view-sep", "aria-hidden": "true", children: " \xB7 " }),
                         viewSummary.join(" \xB7 ")
                       ]
                     }
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                     IconButton,
                     {
                       label: "Reset roster view",
@@ -110393,7 +110429,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
           IconButton,
           {
             ref: viewTriggerRef,
@@ -110412,7 +110448,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
             onClick: () => setViewMenuOpen((open) => !open)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
           ViewOptions,
           {
             open: viewMenuOpen,
@@ -110427,7 +110463,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
             hint: multipleMobs && onSelectMob ? (
               // The mob choice, under every grouping: All mobs, or one mob
               // with the mobs nested under it, in tree order.
-              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 SelectField,
                 {
                   label: "Mob",
@@ -110451,7 +110487,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "sidebar__search", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("div", { className: "sidebar__search", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
         SearchField,
         {
           ref: searchRef,
@@ -110466,7 +110502,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         }
       ) })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
       "div",
       {
         className: "sidebar__virtual-list",
@@ -110480,12 +110516,12 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
             // the chosen mob when one is chosen. The roster says which mob it
             // looked in and how many matches the other mobs hold, and offers
             // the other mobs beside clearing every filter.
-            /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__empty sidebar__empty--filtered", role: "status", "data-testid": "sidebar-empty-filtered", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__empty sidebar__empty--filtered", role: "status", "data-testid": "sidebar-empty-filtered", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { children: [
                 chosenMob ? "".concat(searchActive ? "No matching agents" : "No agents", " in ").concat(mobFullName(chosenMob), ".") : "No matching agents.",
                 matchesInOtherMobs > 0 ? " ".concat(matchesInOtherMobs, " in other mobs.") : ""
               ] }),
-              hiddenMatches > 0 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+              hiddenMatches > 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                 "button",
                 {
                   type: "button",
@@ -110503,7 +110539,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                   ]
                 }
               ) : null,
-              chosenMob && onSelectMob ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              chosenMob && onSelectMob ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 "button",
                 {
                   type: "button",
@@ -110513,7 +110549,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                   children: searchActive ? "Search all mobs" : "Show all mobs"
                 }
               ) : null,
-              searchActive ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+              searchActive ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                 "button",
                 {
                   type: "button",
@@ -110531,7 +110567,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
               ) : null
             ] })
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
             "div",
             {
               className: "sidebar__virtual-space",
@@ -110541,7 +110577,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                 const rowIndex = visibleRange.start + index3;
                 const top = virtualOffsets.offsets[rowIndex] || 0;
                 const height = virtualRowHeight(row, density);
-                return /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+                return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                   "div",
                   {
                     className: "sidebar__virtual-row sidebar__virtual-row--".concat(row.kind),
@@ -110551,14 +110587,14 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                       height: "".concat(height, "px"),
                       ...row.kind === "agent" && mobIndentByBucket.get(row.bucket) ? { "--sidebar-mob-indent": "".concat(mobIndentByBucket.get(row.bucket), "px") } : {}
                     },
-                    children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+                    children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                       "div",
                       {
                         className: "sidebar__section",
                         "data-collapsed": row.collapsed ? "true" : void 0,
                         "data-pinned": row.pinned ? "true" : void 0,
                         "data-drag-over": dragOverOrder?.kind === "section" && dragOverOrder.id === row.bucket ? dragOverOrder.where : void 0,
-                        children: /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                        children: /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                           "button",
                           {
                             type: "button",
@@ -110583,26 +110619,26 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                             },
                             "data-testid": "sidebar-section-toggle:".concat(row.bucket),
                             children: [
-                              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
-                              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
-                              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-spacer" }),
-                              /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+                              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
+                              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
+                              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-spacer" }),
+                              /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
                                 "span",
                                 {
                                   className: "sidebar__sec-chevron cc-reveal",
                                   "aria-hidden": "true",
                                   "data-testid": "sidebar-section-collapse:".concat(row.bucket),
-                                  children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Icon, { name: "i-chevron" })
+                                  children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-chevron" })
                                 }
                               )
                             ]
                           }
                         )
                       }
-                    ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
-                      row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
-                      /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
-                    ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(
+                    ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
+                      row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
+                      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
+                    ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
                       "button",
                       {
                         type: "button",
@@ -110629,9 +110665,9 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
                           });
                         },
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: row.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-spacer" }),
-                          /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: row.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-spacer" }),
+                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "sidebar__sec-count", children: row.count })
                         ]
                       }
                     ) : renderAgentRow({
@@ -110672,7 +110708,7 @@ var Sidebar = import_react124.default.memo(function Sidebar2({
         ]
       }
     ),
-    dragPreview && dragPreviewRows.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
+    dragPreview && dragPreviewRows.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
       "div",
       {
         className: "sidebar__drag-preview",
@@ -111217,7 +111253,7 @@ function groupMatchesPreset(group, preset, watchedIdentities) {
 }
 
 // src/panels/SignalsRail.tsx
-var import_jsx_runtime146 = require("react/jsx-runtime");
+var import_jsx_runtime147 = require("react/jsx-runtime");
 var SEVERITY_TONE = {
   critical: "crit",
   warning: "warn",
@@ -111267,23 +111303,23 @@ function SignalPulse({ list: list5, latest }) {
     [ledger, endMs]
   );
   const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
-  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_jsx_runtime146.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "rail__head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "rail__title", children: "Signals" }),
-      away ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, title: "Back to latest", "aria-label": "Back to latest", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(KitGlyph, { name: "chevron" }),
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: "Back to latest" })
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "rail__sub", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "rail__head", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "rail__title", children: "Signals" }),
+      away ? /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, title: "Back to latest", "aria-label": "Back to latest", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(KitGlyph, { name: "chevron" }),
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: "Back to latest" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "rail__sub", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { children: [
           pulseTotal.toLocaleString(),
           " ",
           pulseTotal === 1 ? "event" : "events"
         ] }),
         " ",
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: "in 15m" })
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: "in 15m" })
       ] })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       ActivityBars,
       {
         values: pulse,
@@ -111476,19 +111512,19 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
     });
   }
   if (collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       "aside",
       {
         className: "rail rail--collapsed",
         "data-collapsed": "true",
         "data-testid": "signals-rail",
-        children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show signals", title: "Expand signals rail", onClick: onExpand, children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("i", { className: "rail__grip", "aria-hidden": "true" }) })
+        children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show signals", title: "Expand signals rail", onClick: onExpand, children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("i", { className: "rail__grip", "aria-hidden": "true" }) })
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(SignalPulse, { list: list5, latest: () => focusSignal(0) }),
-    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(SignalPulse, { list: list5, latest: () => focusSignal(0) }),
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       SegmentedControl,
       {
         className: "rail__filters",
@@ -111498,14 +111534,14 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
         onChange: selectPreset,
         options: presets.map((preset) => ({
           id: preset.id,
-          label: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "rail__filter-label", children: preset.label }),
+          label: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "rail__filter-label", children: preset.label }),
           title: preset.label,
           count: counts.get(preset.id) || 0,
           testId: "signals-filter:".concat(preset.id)
         }))
       }
     ),
-    groups.length > 10 || query || searchFocused ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+    groups.length > 10 || query || searchFocused ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
       SearchField,
       {
         className: "rail__search",
@@ -111529,13 +111565,13 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
         }
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("ol", { className: "rail__list", ref: list5, tabIndex: -1, role: "list", "aria-label": "Recent signals", onKeyDown: moveBetweenSignals, children: [
-      shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("li", { className: "rail__empty", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
-        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
-        query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("ol", { className: "rail__list", ref: list5, tabIndex: -1, role: "list", "aria-label": "Recent signals", onKeyDown: moveBetweenSignals, children: [
+      shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("li", { className: "rail__empty", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
+        query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
         VirtualRows,
         {
           items: shown,
@@ -111546,8 +111582,8 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
           initialRows: 14,
           overscanPx: 340,
           preserveAnchor: true,
-          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_jsx_runtime146.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
+          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
             shown.slice(start2, end).map(({ key, group: s }, offset) => {
               const index3 = start2 + offset;
               const expanded = expandedGroups.has(s.id);
@@ -111563,7 +111599,7 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
               const Label = actionable ? "button" : "span";
               const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
               const tone = signalTone(s);
-              return /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(
                 "li",
                 {
                   ref: measureRef(key),
@@ -111582,11 +111618,11 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                     toggleGroup(s);
                   },
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__bar" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__body", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__head", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(StatusMark, { tone, className: "signal__mark" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__bar" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__body", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__head", children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone, className: "signal__mark" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
                           Label,
                           {
                             type: actionable ? "button" : void 0,
@@ -111595,24 +111631,24 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                             "aria-expanded": grouped ? expanded : void 0,
                             "aria-describedby": detailId,
                             onClick: actionable ? () => toggleGroup(s) : void 0,
-                            children: /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__label", children: [
-                              grouped && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
+                            children: /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__label", children: [
+                              grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
                               s.title,
-                              grouped && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__count", children: s.items.length })
+                              grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__count", children: s.items.length })
                             ] })
                           }
                         ),
-                        s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
+                        s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
                       ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
-                        risk && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
+                        risk && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
                         s.detail,
-                        /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
                       ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__foot", children: [
-                        agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
-                        /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("span", { className: "signal__actions", children: [
-                          approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__foot", children: [
+                        agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__actions", children: [
+                          approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
                             Button,
                             {
                               size: "sm",
@@ -111626,7 +111662,7 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                               children: "Review"
                             }
                           ) : null,
-                          memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+                          memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
                             "button",
                             {
                               type: "button",
@@ -111640,7 +111676,7 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                               children: "Open in Memory"
                             }
                           ) : null,
-                          showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+                          showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
                             IconButton,
                             {
                               reveal: true,
@@ -111658,15 +111694,15 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                           ) : null
                         ] })
                       ] }),
-                      s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
-                        const content3 = /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_jsx_runtime146.Fragment, { children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__event-label", children: item.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__event-detail", children: item.detail })
+                      s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
+                        const content3 = /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
+                          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-label", children: item.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-detail", children: item.detail })
                         ] });
                         if (!canOpen(item.target) && !onSelect) {
-                          return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { className: "signal__event", children: content3 }, item.id);
+                          return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event", children: content3 }, item.id);
                         }
-                        return /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(
+                        return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
                           "button",
                           {
                             className: "signal__event",
@@ -111687,8 +111723,8 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
                 key
               );
             }),
-            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
-            /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(SignalFocus, { restore: focusMounted })
+            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
+            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(SignalFocus, { restore: focusMounted })
           ] })
         },
         JSON.stringify([activePreset.id, query])
@@ -111762,7 +111798,7 @@ function voiceContextFailureMessage(reason) {
 }
 
 // src/panels/VoiceBar.tsx
-var import_jsx_runtime147 = require("react/jsx-runtime");
+var import_jsx_runtime148 = require("react/jsx-runtime");
 var TALK_READY_STATUS = "Listening, you can talk";
 var CONTEXT_STAGE_TITLES = {
   capturing: "being read",
@@ -111770,7 +111806,7 @@ var CONTEXT_STAGE_TITLES = {
   delivering: "being sent to the voice model"
 };
 function Glyph({ name: name2 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Icon, { name: name2 }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Icon, { name: name2 }) });
 }
 function VoiceButton({
   agentLabel,
@@ -111780,7 +111816,7 @@ function VoiceButton({
   onClick
 }) {
   const label2 = active ? "End voice with ".concat(agentLabel) : checking ? "Start voice with ".concat(agentLabel, " (checking availability)") : "Start voice with ".concat(agentLabel);
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
     "button",
     {
       type: "button",
@@ -111793,7 +111829,7 @@ function VoiceButton({
       onClick,
       "data-testid": "voice-start",
       "data-readiness": checking ? "checking" : "confirmed",
-      children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Glyph, { name: "i-voice" })
+      children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Glyph, { name: "i-voice" })
     }
   );
 }
@@ -111805,7 +111841,7 @@ function VoiceUnavailable({
   reason,
   onExplain
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
     "button",
     {
       type: "button",
@@ -111815,7 +111851,7 @@ function VoiceUnavailable({
       title: reason,
       onClick: () => onExplain?.(),
       "data-testid": "voice-unavailable",
-      children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Glyph, { name: "i-voice" })
+      children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Glyph, { name: "i-voice" })
     }
   );
 }
@@ -111906,7 +111942,7 @@ function AudioWaveform({
       canvas.removeAttribute("data-speaking");
     };
   }, [active, sampleWaveform, source, reduced, tokens]);
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("canvas", { className: "voice-waveform voice-waveform--".concat(source), ref: canvasRef, "aria-hidden": "true" });
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("canvas", { className: "voice-waveform voice-waveform--".concat(source), ref: canvasRef, "aria-hidden": "true" });
 }
 var VoiceBar = import_react126.default.memo(function VoiceBar2({
   state,
@@ -111928,7 +111964,7 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
   const contextLabel = contextState === null ? null : contextState === "status_unavailable" ? "Context status unavailable" : contextState === "checking" || contextState === "preparing" ? "Context arriving" : contextState === "provider_acknowledged" ? "Context supplied" : contextState === "not_requested" ? "No summary pending" : "Context unavailable";
   const contextTitle = contextState === "checking" ? "Checking whether the agent's context is on its way. You can talk now." : contextState === "preparing" ? "The agent's context is ".concat(CONTEXT_STAGE_TITLES[preparation.stage], ". You can talk now; the model receives it as it arrives.") : contextState === "provider_acknowledged" ? "The voice provider acknowledged the initial context. This does not confirm recall or speech completion." : contextState === "not_requested" ? "No concurrent context preparation was requested for this call." : void 0;
   const contextMessage = !active ? null : state.contextStatusError ?? (preparation?.phase === "failed" ? voiceContextFailureMessage(preparation.reason) : null);
-  return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(
     "section",
     {
       className: "voice-bar",
@@ -111936,19 +111972,19 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
       "data-testid": "voice-bar",
       "data-phase": state.phase,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-bar__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Icon, { name: "i-voice" }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__titles", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-bar__name", title: state.target?.label, children: state.target ? /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__heading", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-bar__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Icon, { name: "i-voice" }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__titles", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-bar__name", title: state.target?.label, children: state.target ? /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
                 "Voice with ",
-                /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("strong", { children: state.target.label })
+                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("strong", { children: state.target.label })
               ] }) : "Voice" }),
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "voice-bar__status", role: "status", "data-testid": "voice-status", "data-tone": statusTone3, "data-talk-ready": talkReady || void 0, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone: statusTone3, className: "voice-bar__mark" }),
-                /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-bar__status-text", children: status }),
-                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-bar__sep", "aria-hidden": "true", children: "\xB7" }),
-                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("span", { className: "voice-bar__status", role: "status", "data-testid": "voice-status", "data-tone": statusTone3, "data-talk-ready": talkReady || void 0, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusMark, { tone: statusTone3, className: "voice-bar__mark" }),
+                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-bar__status-text", children: status }),
+                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-bar__sep", "aria-hidden": "true", children: "\xB7" }),
+                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
                   "span",
                   {
                     className: "voice-bar__context",
@@ -111961,8 +111997,8 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
               ] })
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__controls", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__controls", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
               "button",
               {
                 className: "voice-bar__control",
@@ -111972,10 +112008,10 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
                 "aria-pressed": state.microphoneMuted,
                 disabled: !active,
                 onClick: onToggleMicrophone,
-                children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Glyph, { name: state.microphoneMuted ? "i-mic-off" : "i-mic" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Glyph, { name: state.microphoneMuted ? "i-mic-off" : "i-mic" })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
               "button",
               {
                 className: "voice-bar__control",
@@ -111985,11 +112021,11 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
                 "aria-pressed": state.speakerMuted,
                 disabled: !active,
                 onClick: onToggleSpeaker,
-                children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Glyph, { name: state.speakerMuted ? "i-speaker-off" : "i-speaker" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Glyph, { name: state.speakerMuted ? "i-speaker-off" : "i-speaker" })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "voice-bar__separator", "aria-hidden": "true" }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "voice-bar__separator", "aria-hidden": "true" }),
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
               "button",
               {
                 className: "voice-bar__control voice-bar__control--close",
@@ -111998,36 +112034,36 @@ var VoiceBar = import_react126.default.memo(function VoiceBar2({
                 title: active || transitioning ? "End voice conversation" : "Dismiss voice",
                 onClick: onClose,
                 disabled: state.phase === "closing",
-                children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Glyph, { name: "i-close" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Glyph, { name: "i-close" })
               }
             )
           ] })
         ] }),
-        (active || transitioning) && /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__channels", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__channel", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__channel-label", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "voice-bar__channel-who", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
+        (active || transitioning) && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__channels", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__channel", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__channel-label", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("span", { className: "voice-bar__channel-who", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
                 "You"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: state.microphoneMuted ? "Muted" : "Microphone" })
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { children: state.microphoneMuted ? "Muted" : "Microphone" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(AudioWaveform, { source: "microphone", sampleWaveform, active: active && !state.microphoneMuted })
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(AudioWaveform, { source: "microphone", sampleWaveform, active: active && !state.microphoneMuted })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__channel", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "voice-bar__channel-label", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "voice-bar__channel-who", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
+          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__channel", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "voice-bar__channel-label", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("span", { className: "voice-bar__channel-who", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
                 "Agent"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: state.speakerMuted ? "Speakers muted" : "Live audio" })
+              /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { children: state.speakerMuted ? "Speakers muted" : "Live audio" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(AudioWaveform, { source: "speaker", sampleWaveform, active })
+            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(AudioWaveform, { source: "speaker", sampleWaveform, active })
           ] })
         ] }),
-        state.error && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
-        contextMessage && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
-        state.notice && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("p", { className: "voice-bar__message", role: "status", children: state.notice })
+        state.error && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
+        contextMessage && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
+        state.notice && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { className: "voice-bar__message", role: "status", children: state.notice })
       ]
     }
   );
@@ -112122,7 +112158,7 @@ function composerFits(contentHeight, lineHeight) {
 }
 
 // src/panels/transcript-window.ts
-var React84 = __toESM(require("react"));
+var React85 = __toESM(require("react"));
 var RESIZE_QUIET_MS = 100;
 var WIDTH_BATCH = 24;
 var TURN_WINDOW_OVERSCAN = 1.5;
@@ -112208,14 +112244,14 @@ function turnSlots(turns, mounted, measurements, gap, parked = []) {
 }
 var NO_ACTIONABLE_TURNS = /* @__PURE__ */ new Set();
 function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIONABLE_TURNS) {
-  const measurements = React84.useRef(/* @__PURE__ */ new Map());
-  const widthTimer = React84.useRef(null);
-  const geometry = React84.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
-  const turnsRef = React84.useRef(turns);
+  const measurements = React85.useRef(/* @__PURE__ */ new Map());
+  const widthTimer = React85.useRef(null);
+  const geometry = React85.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
+  const turnsRef = React85.useRef(turns);
   turnsRef.current = turns;
-  const keys2 = React84.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
-  const indexes = React84.useRef(/* @__PURE__ */ new Map());
-  const indexById = React84.useMemo(() => {
+  const keys2 = React85.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
+  const indexes = React85.useRef(/* @__PURE__ */ new Map());
+  const indexById = React85.useMemo(() => {
     const current = indexes.current;
     if (!enabled) return current;
     if (current.size === turns.length && turns.every((turn, index3) => current.get(turn.id) === index3)) return current;
@@ -112224,7 +112260,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     return next;
   }, [enabled, turns]);
   indexes.current = indexById;
-  React84.useLayoutEffect(() => {
+  React85.useLayoutEffect(() => {
     if (!enabled) {
       measurements.current.clear();
       return;
@@ -112233,15 +112269,15 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       if (!indexById.has(id)) measurements.current.delete(id);
     }
   }, [enabled, indexById]);
-  const keysRef = React84.useRef(keys2);
+  const keysRef = React85.useRef(keys2);
   keysRef.current = keys2;
-  const pins = React84.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
-  const actionableRef = React84.useRef(actionable);
+  const pins = React85.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
+  const actionableRef = React85.useRef(actionable);
   actionableRef.current = actionable;
-  const [plan, setPlan] = React84.useState(null);
-  const planRef = React84.useRef(plan);
+  const [plan, setPlan] = React85.useState(null);
+  const planRef = React85.useRef(plan);
   planRef.current = plan;
-  const replan = React84.useCallback(() => {
+  const replan = React85.useCallback(() => {
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
@@ -112271,8 +112307,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
     setPlan(indexed);
   }, [bodyRef, enabled]);
-  const observeMounted = React84.useRef(null);
-  React84.useLayoutEffect(() => {
+  const observeMounted = React85.useRef(null);
+  React85.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
     const indexOf = /* @__PURE__ */ new Map();
@@ -112386,7 +112422,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       body.removeEventListener("focusout", onFocus);
     };
   }, [bodyRef, enabled, replan]);
-  React84.useLayoutEffect(() => {
+  React85.useLayoutEffect(() => {
     if (!enabled) return;
     const body = bodyRef.current;
     if (body) {
@@ -112400,20 +112436,20 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     }
   }, [turns, keys2, enabled, bodyRef, indexById]);
   const actionableKey = [...actionable].sort().join("\n");
-  const actionableKeyRef = React84.useRef(actionableKey);
-  React84.useEffect(() => {
+  const actionableKeyRef = React85.useRef(actionableKey);
+  React85.useEffect(() => {
     if (actionableKeyRef.current === actionableKey) return;
     actionableKeyRef.current = actionableKey;
     replan();
   }, [actionableKey, replan]);
-  const mount = React84.useCallback((index3) => {
+  const mount = React85.useCallback((index3) => {
     if (index3 < 0 || index3 >= turnsRef.current.length) return false;
     pins.current.jump = /* @__PURE__ */ new Set([turnsRef.current[index3].id]);
     replan();
     return true;
   }, [replan]);
-  const pendingFocus = React84.useRef(null);
-  const focusTurn = React84.useCallback((id) => {
+  const pendingFocus = React85.useRef(null);
+  const focusTurn = React85.useCallback((id) => {
     pendingFocus.current = id;
     const index3 = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index3 >= 0) {
@@ -112426,8 +112462,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       element2.focus();
     }
   }, [bodyRef, enabled, mount]);
-  const committed = React84.useRef(null);
-  const slots = React84.useMemo(() => {
+  const committed = React85.useRef(null);
+  const slots = React85.useMemo(() => {
     if (!enabled || !plan) return turns.map((_2, index3) => ({ kind: "turn", index: index3 }));
     const previous3 = committed.current;
     const tail = turns.length - 1;
@@ -112447,13 +112483,13 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
-  React84.useLayoutEffect(() => {
+  React85.useLayoutEffect(() => {
     observeMounted.current?.();
   }, [slots]);
-  React84.useLayoutEffect(() => {
+  React85.useLayoutEffect(() => {
     committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length ? { plan, positions: indexById, keys: keys2, width: geometry.current.width, gap: geometry.current.gap, slots } : null;
   }, [enabled, plan, slots, indexById, keys2]);
-  React84.useLayoutEffect(() => {
+  React85.useLayoutEffect(() => {
     const id = pendingFocus.current;
     if (!id) return;
     const element2 = bodyRef.current?.querySelector(':scope > [data-conversation-turn-id="'.concat(CSS.escape(id), '"]:not([hidden])'));
@@ -112461,7 +112497,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     pendingFocus.current = null;
     element2.focus();
   });
-  return React84.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
+  return React85.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
 }
 
 // src/panels/visible-turns.ts
@@ -112555,7 +112591,7 @@ function turnRailRange(count3, latestStart, visible) {
 
 // src/panels/chat-header.tsx
 var import_react128 = __toESM(require("react"));
-var import_jsx_runtime148 = require("react/jsx-runtime");
+var import_jsx_runtime149 = require("react/jsx-runtime");
 var PEER_TOOL_VERBS = {
   send_message: "Messaging",
   send_request: "Asking",
@@ -112636,7 +112672,7 @@ function useElapsedClock(sinceMs) {
 }
 function Elapsed({ sinceMs }) {
   const now3 = useElapsedClock(sinceMs);
-  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__elapsed", title: "Since ".concat(formatClockTime(sinceMs)), children: formatDuration(Math.max(0, now3 - sinceMs)) });
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__elapsed", title: "Since ".concat(formatClockTime(sinceMs)), children: formatDuration(Math.max(0, now3 - sinceMs)) });
 }
 function openToolStart(spans, callId) {
   const open = spans.filter((span2) => span2.endMs === void 0 && span2.startMs !== void 0);
@@ -112647,17 +112683,17 @@ function openToolStart(spans, callId) {
   return open.length === 1 ? open[0].startMs : void 0;
 }
 function HeaderAction({ id, label: label2, icon, identity, onClick, disabledReason }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
     Button,
     {
       className: "conv__action",
-      icon: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Icon, { name: icon }),
+      icon: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Icon, { name: icon }),
       onClick,
       disabled: Boolean(disabledReason),
       "aria-label": label2,
       title: disabledReason ? "".concat(label2, " - ").concat(disabledReason) : "".concat(label2, " - ").concat(identity),
       "data-testid": "conv-action:".concat(id),
-      children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__action-label", children: label2 })
+      children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__action-label", children: label2 })
     }
   );
 }
@@ -112677,7 +112713,7 @@ function ConfirmStrip({
   import_react128.default.useEffect(() => {
     confirmRef.current?.focus();
   }, [action]);
-  return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
     "div",
     {
       className: "conv__confirm",
@@ -112693,9 +112729,9 @@ function ConfirmStrip({
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusMark, { tone: action === "retire" ? "warn" : "info", className: "conv__confirm-mark" }),
-        /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("p", { className: "conv__confirm-text", id: questionId, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("strong", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusMark, { tone: action === "retire" ? "warn" : "info", className: "conv__confirm-mark" }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { className: "conv__confirm-text", id: questionId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("strong", { children: [
             label2,
             " ",
             agentLabel,
@@ -112704,8 +112740,8 @@ function ConfirmStrip({
           " ",
           CONSEQUENCE[action]
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__confirm-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__confirm-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
             Button,
             {
               ref: confirmRef,
@@ -112716,7 +112752,7 @@ function ConfirmStrip({
               children: label2
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, "data-testid": "conv-confirm-cancel:".concat(action), children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, "data-testid": "conv-confirm-cancel:".concat(action), children: "Cancel" })
         ] })
       ]
     }
@@ -112757,7 +112793,7 @@ var ChatHeader = import_react128.default.memo(function ChatHeader2({
     toolStartMs: phase2 === "tool-executing" ? openToolStart(ledger.toolSpans(identity), toolCallId) : void 0,
     runStartMs: live.openRun?.startMs
   }) : null;
-  const statusPill = status ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusPill, { tone: status.tone, className: "conv__status", testId: "conv-status:".concat(identity), children: status.word }) : null;
+  const statusPill = status ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusPill, { tone: status.tone, className: "conv__status", testId: "conv-status:".concat(identity), children: status.word }) : null;
   const statusIsActivity = activity2 && activity2.text === status?.word;
   const roleGroup = chatRoleGroupWords(agent, agentLabel);
   const lastActiveMs = agent?.last_activity_ms ?? live.lastActivityMs;
@@ -112781,36 +112817,36 @@ var ChatHeader = import_react128.default.memo(function ChatHeader2({
   if (onRetire) {
     menuItems.push({ kind: "item", id: "retire", label: "".concat(retireLabel, "\u2026"), textValue: retireLabel, destructive: true, onSelect: () => setConfirm("retire"), testId: "conv-action:retire" });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__head-frame", ref: frameRef, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__head-frame", ref: frameRef, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
       "div",
       {
         className: "conv__head".concat(compact3 ? " conv__head--compact" : ""),
         "data-working": working ? "true" : void 0,
         "data-testid": "conv-head:".concat(identity),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(AgentAvatar, { name: agentLabel, size: 28, live: working, className: "conv__avatar" }),
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__target", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__title-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__title", title: identity, children: agentLabel }),
-              roleGroup ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__role", children: roleGroup }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(AgentAvatar, { name: agentLabel, size: 28, live: working, className: "conv__avatar" }),
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__target", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__title-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__title", title: identity, children: agentLabel }),
+              roleGroup ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__role", children: roleGroup }) : null,
               statusIsActivity ? null : statusPill
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv__live", "data-live": activity2 ? "true" : void 0, "data-testid": "conv-live:".concat(identity), children: activity2 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
-              statusIsActivity ? statusPill : /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(StatusMark, { tone: "live", className: "conv__live-mark" }),
-                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__live-text", title: activity2.detail, children: activity2.text })
+            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { className: "conv__live", "data-live": activity2 ? "true" : void 0, "data-testid": "conv-live:".concat(identity), children: activity2 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+              statusIsActivity ? statusPill : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusMark, { tone: "live", className: "conv__live-mark" }),
+                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__live-text", title: activity2.detail, children: activity2.text })
               ] }),
-              activity2.sinceMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__sep", "aria-hidden": "true", children: "\xB7" }),
-                /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Elapsed, { sinceMs: activity2.sinceMs })
+              activity2.sinceMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__sep", "aria-hidden": "true", children: "\xB7" }),
+                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Elapsed, { sinceMs: activity2.sinceMs })
               ] }) : null
-            ] }) : lastActiveMs ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(RelativeTime, { value: lastActiveMs, prefix: "Last active", className: "conv__last-active" }) : /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("span", { className: "conv__last-active", children: "No activity seen yet" }) })
+            ] }) : lastActiveMs ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RelativeTime, { value: lastActiveMs, prefix: "Last active", className: "conv__last-active" }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "conv__last-active", children: "No activity seen yet" }) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__actions", children: [
             transcriptTools,
-            onInspect ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(HeaderAction, { id: "details", label: inspectLabel, icon: "i-info", identity, onClick: onInspect }) : null,
-            onForkSideChat ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+            onInspect ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(HeaderAction, { id: "details", label: inspectLabel, icon: "i-info", identity, onClick: onInspect }) : null,
+            onForkSideChat ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
               HeaderAction,
               {
                 id: "fork-side-chat",
@@ -112821,8 +112857,8 @@ var ChatHeader = import_react128.default.memo(function ChatHeader2({
                 disabledReason: forkSideChatDisabledReason
               }
             ) : null,
-            onStopRun ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(HeaderAction, { id: "stop-run", label: stopRunLabel, icon: "i-stop", identity, onClick: onStopRun }) : null,
-            menuItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+            onStopRun ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(HeaderAction, { id: "stop-run", label: stopRunLabel, icon: "i-stop", identity, onClick: onStopRun }) : null,
+            menuItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
               OverflowMenu,
               {
                 label: "More actions for ".concat(agentLabel),
@@ -112837,7 +112873,7 @@ var ChatHeader = import_react128.default.memo(function ChatHeader2({
         ]
       }
     ),
-    confirm && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+    confirm && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
       ConfirmStrip,
       {
         action: confirm,
@@ -112919,7 +112955,7 @@ function transcriptMatchRanges(row, query) {
 
 // src/panels/TranscriptFindBar.tsx
 var import_react129 = __toESM(require("react"));
-var import_jsx_runtime149 = require("react/jsx-runtime");
+var import_jsx_runtime150 = require("react/jsx-runtime");
 var FIND_HIGHLIGHT = "transcript-find";
 function highlightRow(body, rowId, query, onJump) {
   const row = [...body.querySelectorAll("[data-conversation-row-id]")].find((candidate) => candidate.dataset.conversationRowId === rowId);
@@ -113029,9 +113065,9 @@ function TranscriptFindBar({
   };
   const pending = !!loading || deferredQuery !== query;
   const count3 = matches.length ? "".concat(current + 1, " of ").concat(matches.length) : action ? "No matches here" : "No matches";
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__find", role: "search", "aria-label": label2, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__find-query", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv__find", role: "search", "aria-label": label2, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv__find-query", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
         "input",
         {
           "aria-label": label2,
@@ -113058,20 +113094,20 @@ function TranscriptFindBar({
           value: query
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { "aria-live": "polite", className: "conv__find-count", "data-testid": identity ? "chat-find-count:".concat(identity) : void 0, children: query.trim() && !pending ? count3 : "" })
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { "aria-live": "polite", className: "conv__find-count", "data-testid": identity ? "chat-find-count:".concat(identity) : void 0, children: query.trim() && !pending ? count3 : "" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "conv__find-actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("button", { "aria-label": "Previous match", title: "Previous match (Shift + Enter)", disabled: !matches.length || pending, onClick: () => step(-1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-up" }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("button", { "aria-label": "Next match", title: "Next match (Enter)", disabled: !matches.length || pending, onClick: () => step(1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-down" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv__find-actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("button", { "aria-label": "Previous match", title: "Previous match (Shift + Enter)", disabled: !matches.length || pending, onClick: () => step(-1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-up" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("button", { "aria-label": "Next match", title: "Next match (Enter)", disabled: !matches.length || pending, onClick: () => step(1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-down" }) }),
       action,
-      onClose && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("button", { "aria-label": "Close find", title: "Close find (Esc)", onClick: onClose, type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Icon, { name: "i-close" }) })
+      onClose && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("button", { "aria-label": "Close find", title: "Close find (Esc)", onClick: onClose, type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Icon, { name: "i-close" }) })
     ] })
   ] });
 }
 
 // src/panels/EarlierHistoryDialog.tsx
 var import_react130 = __toESM(require("react"));
-var import_jsx_runtime150 = require("react/jsx-runtime");
+var import_jsx_runtime151 = require("react/jsx-runtime");
 var SEARCH_PAGES = 5;
 var noMatches = () => [];
 function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onClose, children }) {
@@ -113146,7 +113182,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
     setRequest(null);
     setResult(latest.current);
   }
-  const action = scanning ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("button", { className: "conv__find-earlier", type: "button", onClick: stop, children: "Stop search" }) : older && query.trim() && !failed ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+  const action = scanning ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("button", { className: "conv__find-earlier", type: "button", onClick: stop, children: "Stop search" }) : older && query.trim() && !failed ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
     "button",
     {
       "aria-label": "Search earlier messages",
@@ -113159,7 +113195,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
     }
   ) : null;
   const checked = result && result.search === query.trim() && result.checked > 1 ? "Checked pages ".concat(trail2.length - result.checked + 1, "\u2013").concat(trail2.length) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
     "dialog",
     {
       className: "conv-history",
@@ -113183,14 +113219,14 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv-history__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("h2", { id: title, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-history__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("h2", { id: title, children: [
             "Earlier history \xB7 ",
             agentLabel
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(IconButton, { ref: close, label: "Close earlier history", icon: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Icon, { name: "i-close" }), onClick: onClose })
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(IconButton, { ref: close, label: "Close earlier history", icon: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Icon, { name: "i-close" }), onClick: onClose })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
           TranscriptFindBar,
           {
             inputRef: input,
@@ -113206,14 +113242,14 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
             action
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv-history__nav", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", disabled: !older || loading || !!failed, onClick: () => {
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-history__nav", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: !older || loading || !!failed, onClick: () => {
             if (older) navigate([...trail2, older]);
           }, children: "Older" }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { role: "status", children: scanning ? "Searching page ".concat(reading, "\u2026") : loading ? "Loading history\u2026" : trail2.length ? "Page ".concat(trail2.length) : "Search stopped" }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", disabled: loading || trail2.length < 2, onClick: () => navigate(trail2.slice(0, -1)), children: "Newer" })
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { role: "status", children: scanning ? "Searching page ".concat(reading, "\u2026") : loading ? "Loading history\u2026" : trail2.length ? "Page ".concat(trail2.length) : "Search stopped" }),
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: loading || trail2.length < 2, onClick: () => navigate(trail2.slice(0, -1)), children: "Newer" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
           "div",
           {
             className: "conv-history__body",
@@ -113223,19 +113259,19 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
             tabIndex: 0,
             ref: body,
             children: [
-              failed && /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv-history__message", role: "alert", children: [
+              failed && /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-history__message", role: "alert", children: [
                 "Couldn\u2019t load this page.",
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: () => navigate(failed.trail, failed.search === query.trim() ? failed.search : ""), children: "Try again" })
+                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", onClick: () => navigate(failed.trail, failed.search === query.trim() ? failed.search : ""), children: "Try again" })
               ] }),
-              loading && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("div", { className: "conv-history__message", "aria-hidden": "true", children: scanning ? "Searching earlier messages\u2026" : "Loading history\u2026" }),
-              !page && !failed && !loading && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("div", { className: "conv-history__message", children: "Choose Older to read the first page." }),
-              page && (page.entries.length ? children(page.entries) : /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { className: "conv-history__message", children: older ? "No messages on this page." : "You\u2019ve reached the beginning of the conversation." }))
+              loading && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv-history__message", "aria-hidden": "true", children: scanning ? "Searching earlier messages\u2026" : "Loading history\u2026" }),
+              !page && !failed && !loading && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv-history__message", children: "Choose Older to read the first page." }),
+              page && (page.entries.length ? children(page.entries) : /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "conv-history__message", children: older ? "No messages on this page." : "You\u2019ve reached the beginning of the conversation." }))
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "conv-history__footer", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { role: "status", children: checked ?? (page && !older ? "Beginning of history" : "Read-only") }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: onClose, children: "Back to live chat" })
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-history__footer", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { role: "status", children: checked ?? (page && !older ? "Beginning of history" : "Read-only") }),
+          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", onClick: onClose, children: "Back to live chat" })
         ] })
       ]
     }
@@ -113243,7 +113279,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
 }
 
 // src/panels/ChatPane.tsx
-var import_jsx_runtime151 = require("react/jsx-runtime");
+var import_jsx_runtime152 = require("react/jsx-runtime");
 var NO_TURN_IDS = /* @__PURE__ */ new Set();
 var NO_INTERACTIONS = [];
 var NO_TURNS = [];
@@ -113382,8 +113418,8 @@ var TurnMarker = import_react131.default.memo(function TurnMarker2({
 }) {
   const preview3 = chatTurnPreview(turn);
   const title = preview3.title.length > 120 ? preview3.title.slice(0, 120) + "\u2026" : preview3.title;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("li", { className: "conv-turn-rail__item", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("li", { className: "conv-turn-rail__item", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       "button",
       {
         "aria-current": active ? "true" : void 0,
@@ -113398,20 +113434,20 @@ var TurnMarker = import_react131.default.memo(function TurnMarker2({
           if (event.detail > 0) event.currentTarget.blur();
         },
         type: "button",
-        children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "conv-turn-rail__tick", "aria-hidden": "true" })
+        children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "conv-turn-rail__tick", "aria-hidden": "true" })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-turn-preview__head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv-turn-preview__title", children: title }),
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-turn-preview__position", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv-turn-preview__head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv-turn-preview__title", children: title }),
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv-turn-preview__position", children: [
           "Turn ",
           index3 + 1,
           " of ",
           total
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv-turn-preview__body", children: preview3.body.slice(0, 320) })
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv-turn-preview__body", children: preview3.body.slice(0, 320) })
     ] })
   ] });
 });
@@ -113463,8 +113499,8 @@ var TurnRail = import_react131.default.memo(function TurnRail2({
     const direction = earlier ? "earlier" : "later";
     const caption = "".concat(count3, " ").concat(direction, " ").concat(count3 === 1 ? "turn" : "turns");
     const active = earlier && readingEarlier;
-    return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("li", { className: "conv-turn-rail__item", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("li", { className: "conv-turn-rail__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         "button",
         {
           type: "button",
@@ -113483,7 +113519,7 @@ var TurnRail = import_react131.default.memo(function TurnRail2({
             } else if (event.detail > 0) event.currentTarget.blur();
             onJump(first.scrollRowId ?? first.id);
           },
-          children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("svg", { width: "10", height: "8", viewBox: "0 0 10 8", "aria-hidden": "true", className: "conv-turn-rail__more", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("svg", { width: "10", height: "8", viewBox: "0 0 10 8", "aria-hidden": "true", className: "conv-turn-rail__more", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             "path",
             {
               d: earlier ? "M1.5 6L5 2.5L8.5 6" : "M1.5 2L5 5.5L8.5 2",
@@ -113496,9 +113532,9 @@ var TurnRail = import_react131.default.memo(function TurnRail2({
           ) })
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv-turn-preview__title", children: caption }),
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv-turn-preview__body", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv-turn-preview__title", children: caption }),
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv-turn-preview__body", children: [
           "Jump to turn ",
           target + 1,
           " of ",
@@ -113507,7 +113543,7 @@ var TurnRail = import_react131.default.memo(function TurnRail2({
       ] })
     ] }, direction);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     "nav",
     {
       className: "conv-turn-rail",
@@ -113518,9 +113554,9 @@ var TurnRail = import_react131.default.memo(function TurnRail2({
       "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
       onKeyDown: moveBetweenMarkers,
       "data-overflowing": overflowing === false || !fits ? "false" : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("ol", { className: "conv-turn-rail__list", children: [
+      children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("ol", { className: "conv-turn-rail__list", children: [
         edge(true),
-        turns.slice(start2, end).map((turn, offset) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        turns.slice(start2, end).map((turn, offset) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           TurnMarker,
           {
             turn,
@@ -113563,7 +113599,7 @@ function LiveTranscriptFind({
 }) {
   const [query, setQuery] = import_react131.default.useState("");
   const find3 = import_react131.default.useCallback((text18) => transcriptFindMatches(messages, text18), [messages]);
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     TranscriptFindBar,
     {
       identity,
@@ -113573,7 +113609,7 @@ function LiveTranscriptFind({
       bodyRef,
       onJump,
       onClose,
-      action: onEarlier && query.trim() ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+      action: onEarlier && query.trim() ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         "button",
         {
           "aria-haspopup": "dialog",
@@ -113965,7 +114001,7 @@ function CopyInlineButton({
     resetTimer.current = setTimeout(() => setOutcome("idle"), 1400);
   }
   const title = outcome === "copied" ? "Copied" : outcome === "failed" ? "Copy failed" : label2;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     "button",
     {
       "aria-label": title,
@@ -113979,7 +114015,7 @@ function CopyInlineButton({
       },
       title,
       type: "button",
-      children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(CopyGlyph, { state: outcome })
+      children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(CopyGlyph, { state: outcome })
     }
   );
 }
@@ -113987,7 +114023,7 @@ function messageRowPropsEqual(prev, next) {
   return prev.suppressWorked === next.suppressWorked && prev.workGraphActions === next.workGraphActions && prev.markdownUrlPolicy === next.markdownUrlPolicy && (prev.message === next.message || rowKey(prev.message) === rowKey(next.message));
 }
 function UntrustedBadge() {
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     "span",
     {
       "aria-label": "Untrusted source. ".concat(UNTRUSTED_SOURCE_DESCRIPTION),
@@ -114002,7 +114038,7 @@ function UntrustedBadge() {
 }
 function MessageTime({ message }) {
   if (!message.time) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("time", { className: "msg__time", dateTime: message.createdAt, title: formatFullTimestamp(message.createdAt), children: message.time });
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("time", { className: "msg__time", dateTime: message.createdAt, title: formatFullTimestamp(message.createdAt), children: message.time });
 }
 function runtimeEventJson(payload) {
   try {
@@ -114013,11 +114049,11 @@ function runtimeEventJson(payload) {
 }
 function EventRow({ message: m3 }) {
   if (m3.operationFeedback) {
-    return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(OperationFeedbackView, { feedback: m3.operationFeedback, createdAt: m3.createdAt }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(OperationFeedbackView, { feedback: m3.operationFeedback, createdAt: m3.createdAt }) });
   }
   const sentence3 = m3.source?.sentence || m3.text || "";
   const payloadJson = m3.runtimeEvent ? runtimeEventJson(m3.runtimeEvent.payload) : "";
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     "div",
     {
       "aria-label": m3.source?.label,
@@ -114025,16 +114061,16 @@ function EventRow({ message: m3 }) {
       "data-source-kind": m3.source?.kind,
       "data-conversation-row-id": m3.scrollRowId ?? m3.id,
       "data-testid": m3.kind === "event" ? "chat-event:".concat(m3.runtimeEvent?.eventType ?? "") : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg__bubble", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg__event-line", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { "aria-hidden": "true", className: "msg__event-mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__event-text", children: sentence3 }),
-          m3.source?.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(UntrustedBadge, {}) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(MessageTime, { message: m3 })
+      children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg__bubble", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg__event-line", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { "aria-hidden": "true", className: "msg__event-mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__event-text", children: sentence3 }),
+          m3.source?.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(UntrustedBadge, {}) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(MessageTime, { message: m3 })
         ] }),
-        payloadJson ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(RowDetails, { part: "event-details", className: "msg__event-details", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("summary", { children: "Event details" }),
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("pre", { children: payloadJson })
+        payloadJson ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(RowDetails, { part: "event-details", className: "msg__event-details", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("summary", { children: "Event details" }),
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("pre", { children: payloadJson })
         ] }) : null
       ] })
     }
@@ -114043,12 +114079,12 @@ function EventRow({ message: m3 }) {
 function MessageHeader({ message: m3, copyLabel }) {
   const source = m3.source;
   if (!source) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg__head", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__source", children: source.label }),
-    source.detail ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__source-detail", children: source.detail }) : null,
-    source.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(UntrustedBadge, {}) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(MessageTime, { message: m3 }),
-    copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg__head", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__source", children: source.label }),
+    source.detail ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__source-detail", children: source.detail }) : null,
+    source.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(UntrustedBadge, {}) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(MessageTime, { message: m3 }),
+    copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
   ] });
 }
 var MessageRow = import_react131.default.memo(function MessageRow2({
@@ -114058,21 +114094,21 @@ var MessageRow = import_react131.default.memo(function MessageRow2({
   markdownUrlPolicy
 }) {
   countRender("MessageRow");
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
 }, messageRowPropsEqual);
 var ChatTeamNotLoadedContext = import_react131.default.createContext(null);
 function McpAppNotLoaded({ team, toolCallId, fallback }) {
   const name2 = team.name || "This agent's team";
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "console-mcp-app__why", children: team.unavailable ? "".concat(name2, " is unavailable, so this interactive view cannot be loaded.") : "".concat(name2, " is asleep, so this interactive view was not loaded. Loading it wakes the team.") }),
-    !team.unavailable && team.onWake ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("button", { type: "button", className: "console-mcp-app__wake", disabled: team.waking === true, onClick: team.onWake, children: team.waking ? "Waking" : "Wake and load the view" }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "console-mcp-app__why", children: team.unavailable ? "".concat(name2, " is unavailable, so this interactive view cannot be loaded.") : "".concat(name2, " is asleep, so this interactive view was not loaded. Loading it wakes the team.") }),
+    !team.unavailable && team.onWake ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("button", { type: "button", className: "console-mcp-app__wake", disabled: team.waking === true, onClick: team.onWake, children: team.waking ? "Waking" : "Wake and load the view" }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
   ] });
 }
 function McpAppUnavailable({ reason, toolCallId, fallback }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-unavailable:".concat(toolCallId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "console-mcp-app__why", children: reason }),
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-unavailable:".concat(toolCallId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "console-mcp-app__why", children: reason }),
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
   ] });
 }
 function interactiveViewsLimitedReason(agentLabel, launchTeamName) {
@@ -114091,9 +114127,9 @@ function McpAppRow({ message: m3 }) {
   const entry = m3.mcpAppEntry;
   if (!entry?.mcpApp) return null;
   const fallback = m3.text ?? "Tool result";
-  if (appsUnavailable) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(McpAppUnavailable, { reason: appsUnavailable, toolCallId: entry.mcpApp.toolCallId, fallback });
-  if (teamNotLoaded) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(McpAppNotLoaded, { team: teamNotLoaded, toolCallId: entry.mcpApp.toolCallId, fallback });
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConsoleMcpAppView, { locator: { ...entry.mcpApp, identity: entry.identity.id }, fallback });
+  if (appsUnavailable) return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(McpAppUnavailable, { reason: appsUnavailable, toolCallId: entry.mcpApp.toolCallId, fallback });
+  if (teamNotLoaded) return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(McpAppNotLoaded, { team: teamNotLoaded, toolCallId: entry.mcpApp.toolCallId, fallback });
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConsoleMcpAppView, { locator: { ...entry.mcpApp, identity: entry.identity.id }, fallback });
 }
 function MessageRowBody({
   message: m3,
@@ -114101,24 +114137,24 @@ function MessageRowBody({
   workGraphActions,
   markdownUrlPolicy
 }) {
-  if (m3.mcpAppEntry?.mcpApp) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(McpAppRow, { message: m3 });
+  if (m3.mcpAppEntry?.mcpApp) return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(McpAppRow, { message: m3 });
   if (m3.kind === "event" || m3.kind === "origin") {
-    return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(EventRow, { message: m3 });
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(EventRow, { message: m3 });
   }
   const copyLabel = m3.kind === "user" || m3.kind === "agent" ? "Copy ".concat(m3.kind === "user" ? "message" : "reply") : null;
   const header = m3.showHeader && m3.source;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg msg--".concat(m3.kind), "data-source-kind": m3.source?.kind, "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: [
-    header ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(MessageHeader, { copyLabel, message: m3 }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg__bubble", children: [
-      !header && copyLabel && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(CopyInlineButton, { label: copyLabel, text: msgCopyText(m3) }),
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg msg--".concat(m3.kind), "data-source-kind": m3.source?.kind, "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: [
+    header ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(MessageHeader, { copyLabel, message: m3 }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg__bubble", children: [
+      !header && copyLabel && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(CopyInlineButton, { label: copyLabel, text: msgCopyText(m3) }),
       m3.kind === "council" && m3.councilEntry ? (
         // No actions prop: council participants are destroyed
         // before the tool returns, so the card is observational
         // by construction.
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(CouncilCard, { entry: m3.councilEntry })
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(CouncilCard, { entry: m3.councilEntry })
       ) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { "data-quote-message-id": m3.kind === "user" || m3.kind === "agent" ? m3.sourceEntryId ?? m3.id : void 0, "data-quote-source": m3.kind === "user" || m3.kind === "agent" ? msgCopyText(m3) : void 0, children: m3.kind === "workgraph" && m3.workGraphEntry ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(WorkGraphCard, { entry: m3.workGraphEntry, actions: workGraphActions }) : m3.contextMessage ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(DeliveredContextMessage, { message: m3.contextMessage }) : m3.blocks && m3.blocks.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationRichContent, { blocks: m3.blocks, displayNormalization: false, markdownUrlPolicy }) : m3.text && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__text", children: m3.text }) }),
-      m3.workedFor && !suppressWorked && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "msg__worked", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { "data-quote-message-id": m3.kind === "user" || m3.kind === "agent" ? m3.sourceEntryId ?? m3.id : void 0, "data-quote-source": m3.kind === "user" || m3.kind === "agent" ? msgCopyText(m3) : void 0, children: m3.kind === "workgraph" && m3.workGraphEntry ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(WorkGraphCard, { entry: m3.workGraphEntry, actions: workGraphActions }) : m3.contextMessage ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(DeliveredContextMessage, { message: m3.contextMessage }) : m3.blocks && m3.blocks.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationRichContent, { blocks: m3.blocks, displayNormalization: false, markdownUrlPolicy }) : m3.text && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__text", children: m3.text }) }),
+      m3.workedFor && !suppressWorked && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "msg__worked", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { children: [
         "Worked for ",
         m3.workedFor
       ] }) })
@@ -114163,19 +114199,19 @@ var TranscriptTurn = import_react131.default.memo(function TranscriptTurn2({
     if (!next || next === day) return null;
     day = next;
     const label2 = transcriptDayLabel(next, dayLabelNow);
-    return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       "div",
       {
         "aria-label": label2,
         className: "conv__day",
         "data-testid": "chat-day:".concat(identity, ":").concat(next),
         role: "separator",
-        children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { children: label2 })
+        children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: label2 })
       },
       "day:".concat(next, ":").concat(message.renderKey ?? message.id)
     );
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
     "div",
     {
       "aria-label": "Turn ".concat(turnIndex + 1),
@@ -114190,13 +114226,13 @@ var TranscriptTurn = import_react131.default.memo(function TranscriptTurn2({
       tabIndex: -1,
       children: [
         groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
-          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_react131.default.Fragment, { children: [
+          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_react131.default.Fragment, { children: [
             daySeparator(m3),
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
-          return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(import_react131.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
+          return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(import_react131.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
         }),
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
       ]
     }
   );
@@ -114213,7 +114249,7 @@ var EarlierMessages = import_react131.default.memo(function EarlierMessages2({ e
   const { turns } = extendChatMessages(null, entries, { resolvePeerLabel });
   const days = precedingDays(turns);
   const now3 = /* @__PURE__ */ new Date();
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ChatAppsUnavailableContext.Provider, { value: "Interactive apps are unavailable in earlier history.", children: turns.map((turn, index3) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ChatAppsUnavailableContext.Provider, { value: "Interactive apps are unavailable in earlier history.", children: turns.map((turn, index3) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     TranscriptTurn,
     {
       turn,
@@ -114290,7 +114326,7 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
-    return turn ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    return turn ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       TranscriptTurn,
       {
         turn,
@@ -114312,7 +114348,7 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
       turn.id
     ) : null;
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
     "div",
     {
       "aria-busy": isLoadingHistory || loadingOlderHistory,
@@ -114325,7 +114361,7 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
       role: windowedTurns.length ? "feed" : "region",
       tabIndex: 0,
       children: [
-        (windowStart > 0 || hasOlderHistory) && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv__updates", role: "article", "aria-label": "Earlier history", children: windowStart > 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        (windowStart > 0 || hasOlderHistory) && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv__updates", role: "article", "aria-label": "Earlier history", children: windowStart > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           "button",
           {
             className: "conv__history",
@@ -114334,9 +114370,9 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
             type: "button",
             children: "Show earlier messages"
           }
-        ) : hasOlderHistory && /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
-          olderHistoryFailed && !onBrowseEarlier && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "conv__history-error", role: "alert", children: "Couldn\u2019t load older messages." }),
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        ) : hasOlderHistory && /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+          olderHistoryFailed && !onBrowseEarlier && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "conv__history-error", role: "alert", children: "Couldn\u2019t load older messages." }),
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             "button",
             {
               className: "conv__history",
@@ -114349,27 +114385,27 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
             onBrowseEarlier ? "archive" : "prepend"
           )
         ] }) }),
-        messages.length === 0 && isLoadingHistory && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        messages.length === 0 && isLoadingHistory && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           "div",
           {
             className: "msg msg--origin",
             "data-testid": "chat-loading-history:".concat(identity),
             "aria-live": "polite",
             "aria-busy": "true",
-            children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "msg__typing", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {}),
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {}),
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {})
+            children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "msg__typing", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {}),
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {}),
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {})
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__typing-label", children: "Loading conversation\u2026" })
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__typing-label", children: "Loading conversation\u2026" })
             ] }) })
           }
         ),
         emptyState,
         turnWindow.slots.map((slot) => slot.kind === "spacer" ? (
           // Stands for unmounted turns at their measured height (see transcript-window).
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             "div",
             {
               "aria-hidden": "true",
@@ -114380,47 +114416,47 @@ var TranscriptView = import_react131.default.memo(function TranscriptView2({
             "spacer:".concat(windowedTurns[slot.from].id)
           )
         ) : renderTurn(slot.index, slot.kind === "parked" ? slot.height : void 0)),
-        /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv__updates", role: "article", "aria-label": "Conversation updates", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, questionReceiptIds: questionReceipts.unplaced }),
-          liveSpeech && liveSpeech.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv__updates", role: "article", "aria-label": "Conversation updates", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, questionReceiptIds: questionReceipts.unplaced }),
+          liveSpeech && liveSpeech.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             "div",
             {
               role: "group",
               "aria-label": "Live speech",
               className: "conv-turn conv-turn--live",
               "data-testid": "chat-live-speech:".concat(identity),
-              children: liveSpeech.map((item) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+              children: liveSpeech.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
                 "div",
                 {
                   className: "msg msg--live msg--live-".concat(item.speaker),
                   "data-live-final": item.final ? "true" : "false",
                   "data-testid": "chat-live-row:".concat(identity, ":").concat(item.itemId),
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "msg__head", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__source", children: item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__live-label", children: "live" })
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "msg__head", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__source", children: item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__live-label", children: "live" })
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__text", children: item.text }) })
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__text", children: item.text }) })
                   ]
                 },
                 "".concat(item.speaker, ":").concat(item.itemId)
               ))
             }
           ),
-          phase2 && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          phase2 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             "div",
             {
               className: "msg msg--typing",
               "data-testid": "chat-typing:".concat(identity),
               role: "status",
               "aria-label": "".concat(agentLabel, " is ").concat(phaseLabel(phase2)),
-              children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "msg__typing", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {}),
-                  /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {}),
-                  /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", {})
+              children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "msg__typing", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {}),
+                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {}),
+                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", {})
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "msg__typing-label", children: phaseLabel(phase2) })
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "msg__typing-label", children: phaseLabel(phase2) })
               ] }) })
             }
           )
@@ -114506,10 +114542,10 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
       input.removeAttribute("data-fits");
     };
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "composer__input", ref: inputRef, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "composer__measure", ref: measureRef, "data-value": value, "aria-hidden": "true" }),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__input", ref: inputRef, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__measure", ref: measureRef, "data-value": value, "aria-hidden": "true" }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         "textarea",
         {
           ref: textareaRef,
@@ -114534,21 +114570,21 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
         }
       )
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "composer__row", children: [
-      canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__row", children: [
+      canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         IconButton,
         {
           label: "Attach images",
           title: "Attach up to ".concat(MAX_ATTACHMENTS, " images \xB7 PNG, JPEG, WebP or GIF \xB7 25 MiB each"),
-          icon: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Icon, { name: "i-image" }),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-image" }),
           className: "composer__attach",
           disabled: stagedCount >= MAX_ATTACHMENTS,
           onClick: () => fileInputRef.current?.click()
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "composer__chip", title: agentRole || void 0, children: humanizeEnum(agentRole || "agent") }),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "composer__spacer" }),
-      onVoiceToggle && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "composer__chip", title: agentRole || void 0, children: humanizeEnum(agentRole || "agent") }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "composer__spacer" }),
+      onVoiceToggle && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         VoiceButton,
         {
           agentLabel,
@@ -114558,8 +114594,8 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
           onClick: onVoiceToggle
         }
       ),
-      !onVoiceToggle && voiceUnavailableReason && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(VoiceUnavailable, { reason: voiceUnavailableReason, onExplain: onVoiceUnavailable }),
-      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+      !onVoiceToggle && voiceUnavailableReason && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(VoiceUnavailable, { reason: voiceUnavailableReason, onExplain: onVoiceUnavailable }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
         "button",
         {
           className: "composer__send",
@@ -114575,7 +114611,7 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
           children: [
             sendLabel,
             " ",
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { "aria-hidden": "true", children: "\u23CE" })
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { "aria-hidden": "true", children: "\u23CE" })
           ]
         }
       )
@@ -114585,13 +114621,13 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
 function SideChatSourceName({ id, label: label2 }) {
   const navigation = useConsoleNavigation();
   const directory = import_react131.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
-  if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(import_jsx_runtime151.Fragment, { children: label2 });
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
+  if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(import_jsx_runtime152.Fragment, { children: label2 });
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
 }
 function FooterFact({ tone, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "composer__sep", "aria-hidden": "true", children: "\xB7" }),
-    tone ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusMark, { tone }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "composer__sep", "aria-hidden": "true", children: "\xB7" }),
+    tone ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone }) : null,
     children
   ] });
 }
@@ -114866,8 +114902,8 @@ function ChatPane({
   }, []);
   const copySource = import_react131.default.useRef(messages);
   copySource.current = messages;
-  const transcriptTools = import_react131.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv__tools", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  const transcriptTools = import_react131.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv__tools", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       IconButton,
       {
         label: "Find in transcript",
@@ -114875,10 +114911,10 @@ function ChatPane({
         "data-testid": "chat-find-open:".concat(identity),
         onClick: openFind,
         title: "Find in transcript (Ctrl+Shift+F)",
-        icon: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Icon, { name: "i-search" })
+        icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-search" })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       CopyInlineButton,
       {
         label: "Copy transcript",
@@ -114988,7 +115024,7 @@ function ChatPane({
     observer.observe(body);
     return () => observer.disconnect();
   }, [messages, visibleLiveSpeech, phase2]);
-  const turnRail = turns.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  const turnRail = turns.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     TurnRail,
     {
       body: bodyRef,
@@ -115153,8 +115189,8 @@ function ChatPane({
     }
   };
   const sideChatAudience = sideChatOfLabel ? sideChatAudienceText(agent, sideChatOfLabel) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationPresentationProvider, { labels: presentationLabels, viewportKey, autoFold: scroll.mode === "following-end", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ConversationBlobReaderProvider, { reader: blobReader, children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ChatTeamNotLoadedContext.Provider, { value: teamNotLoaded, children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(ChatAppsUnavailableContext.Provider, { value: appsUnavailableReason, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationPresentationProvider, { labels: presentationLabels, viewportKey, autoFold: scroll.mode === "following-end", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ConversationBlobReaderProvider, { reader: blobReader, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ChatTeamNotLoadedContext.Provider, { value: teamNotLoaded, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(ChatAppsUnavailableContext.Provider, { value: appsUnavailableReason, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
       "div",
       {
         className: "conv",
@@ -115169,7 +115205,7 @@ function ChatPane({
           }
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             ChatHeader,
             {
               identity,
@@ -115194,23 +115230,23 @@ function ChatPane({
               retireLabel
             }
           ),
-          sideChatOfLabel ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv__notice conv__notice--side-chat", role: "note", "data-testid": "side-chat-banner:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "conv__notice-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Icon, { name: "i-branch" }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "conv__notice-text", children: [
+          sideChatOfLabel ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv__notice conv__notice--side-chat", role: "note", "data-testid": "side-chat-banner:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "conv__notice-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-branch" }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "conv__notice-text", children: [
               "Side chat of ",
-              /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(SideChatSourceName, { id: agent?.side_chat_of, label: sideChatOfLabel }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("strong", { children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(SideChatSourceName, { id: agent?.side_chat_of, label: sideChatOfLabel }) }),
               ". It started from the agent's conversation; the agent itself is unchanged.",
-              sideChatAudience ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
+              sideChatAudience ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { "data-testid": "side-chat-audience:".concat(identity), children: sideChatAudience })
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { "data-testid": "side-chat-audience:".concat(identity), children: sideChatAudience })
               ] }) : null
             ] }),
-            onCloseSideChat ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+            onCloseSideChat ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
               Button,
               {
                 size: "sm",
                 className: "conv__notice-action",
-                icon: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Icon, { name: "i-close" }),
+                icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-close" }),
                 onClick: onCloseSideChat,
                 "aria-label": closeSideChatLabel,
                 "data-testid": "side-chat-close:".concat(identity),
@@ -115218,15 +115254,15 @@ function ChatPane({
               }
             ) : null
           ] }) : null,
-          sideChatNotice ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "side-chat-notice:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusMark, { tone: "info", className: "conv__notice-mark" }),
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "conv__notice-text", children: sideChatNotice })
+          sideChatNotice ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "side-chat-notice:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone: "info", className: "conv__notice-mark" }),
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "conv__notice-text", children: sideChatNotice })
           ] }) : null,
-          runStopNotice ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "run-stop-notice:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusMark, { tone: "neutral", className: "conv__notice-mark" }),
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "conv__notice-text", children: runStopNotice })
+          runStopNotice ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "run-stop-notice:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone: "neutral", className: "conv__notice-mark" }),
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "conv__notice-text", children: runStopNotice })
           ] }) : null,
-          findOpen ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          findOpen ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             LiveTranscriptFind,
             {
               identity,
@@ -115238,17 +115274,17 @@ function ChatPane({
             },
             identity
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             TranscriptView,
             {
-              emptyState: empty4 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+              emptyState: empty4 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
                 EmptyState,
                 {
                   illustration: "conversation",
                   className: "conv__empty",
                   title: "No messages yet",
                   body: hold ?? (readOnly || sendWithheld ? "New messages will appear here." : "Send a message to ".concat(agentLabel, " to start the conversation.")),
-                  action: hold && onInspect ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", onClick: onInspect, children: inspectLabel }) : void 0
+                  action: hold && onInspect ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", onClick: onInspect, children: inspectLabel }) : void 0
                 }
               ) : null,
               identity,
@@ -115281,16 +115317,16 @@ function ChatPane({
             }
           ),
           turnRail,
-          scroll.revealingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv__history-status", role: "status", children: "Restoring earlier position..." }) : null,
-          scroll.missingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "conv__history-status", role: "status", children: "Earlier position is unavailable. Load older history to see more." }) : null,
-          onQuoteSelection ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(QuoteSelectionAction, { viewportRef: bodyRef, onQuote: onQuoteSelection, onError: setQuoteError, disabled: readOnly }, "".concat(identity, ":").concat(conversationId ?? "", ":").concat(viewportKey?.authority ?? "")) : null,
-          scroll.awayFromEnd ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(JumpToLatest, { onClick: scroll.jumpToLatest, working: phase2 !== null }) : null,
+          scroll.revealingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv__history-status", role: "status", children: "Restoring earlier position..." }) : null,
+          scroll.missingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "conv__history-status", role: "status", children: "Earlier position is unavailable. Load older history to see more." }) : null,
+          onQuoteSelection ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(QuoteSelectionAction, { viewportRef: bodyRef, onQuote: onQuoteSelection, onError: setQuoteError, disabled: readOnly }, "".concat(identity, ":").concat(conversationId ?? "", ":").concat(viewportKey?.authority ?? "")) : null,
+          scroll.awayFromEnd ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(JumpToLatest, { onClick: scroll.jumpToLatest, working: phase2 !== null }) : null,
           stackSlot,
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "composer", children: [
-            quoteError ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { role: "alert", children: quoteError }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer", children: [
+            quoteError ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { role: "alert", children: quoteError }) : null,
             contextSlot,
             voiceSlot,
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
               "div",
               {
                 className: "composer__shell".concat(dragActive && canAttachImages ? " is-drag-active" : ""),
@@ -115343,11 +115379,11 @@ function ChatPane({
                   }
                 },
                 children: [
-                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { className: "composer__attachments", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "composer__attachment", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
-                    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("button", { "aria-label": "Remove attachment", title: "Remove ".concat(item.file.name), onClick: () => removeAttachment(item.id), type: "button", children: "\xD7" })
+                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__attachments", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__attachment", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("button", { "aria-label": "Remove attachment", title: "Remove ".concat(item.file.name), onClick: () => removeAttachment(item.id), type: "button", children: "\xD7" })
                   ] }, item.id)) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
                     ComposerTextarea,
                     {
                       identity,
@@ -115373,7 +115409,7 @@ function ChatPane({
                       onSubmit: submitComposer
                     }
                   ),
-                  canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+                  canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
                     "input",
                     {
                       ref: fileInputRef,
@@ -115392,26 +115428,26 @@ function ChatPane({
                 ]
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "composer__footer", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "composer__fact composer__to", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__footer", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "composer__fact composer__to", children: [
                 "To: ",
-                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("b", { title: identity, children: agentLabel })
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("b", { title: identity, children: agentLabel })
               ] }),
-              voiceActive && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { children: "text to background agent" }),
-              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
-              state && state !== "running" && state !== "active" && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { tone: statusTone(state), children: humanizeEnum(state) }),
-              phase2 && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
-              readOnly && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { tone: "locked", children: "view only" }),
-              !readOnly && sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { tone: "locked", children: "send not permitted" }),
-              !readOnly && !modelSeesImages && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { children: "model cannot see images" }),
-              imagesNotOffered && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { children: IMAGES_NOT_OFFERED_FACT }),
-              attachmentError && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(FooterFact, { tone: "crit", children: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { role: "alert", children: attachmentError }) })
+              voiceActive && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { children: "text to background agent" }),
+              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
+              state && state !== "running" && state !== "active" && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { tone: statusTone(state), children: humanizeEnum(state) }),
+              phase2 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
+              readOnly && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { tone: "locked", children: "view only" }),
+              !readOnly && sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { tone: "locked", children: "send not permitted" }),
+              !readOnly && !modelSeesImages && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { children: "model cannot see images" }),
+              imagesNotOffered && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { children: IMAGES_NOT_OFFERED_FACT }),
+              attachmentError && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(FooterFact, { tone: "crit", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { role: "alert", children: attachmentError }) })
             ] })
           ] })
         ]
       }
     ),
-    historyQuery !== null && earlierHistory && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    historyQuery !== null && earlierHistory && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       EarlierHistoryDialog,
       {
         source: earlierHistory,
@@ -115419,7 +115455,7 @@ function ChatPane({
         indexPage: earlierIndex,
         agentLabel,
         onClose: () => setHistoryQuery(null),
-        children: (page) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(EarlierMessages, { entries: page, identity, resolvePeerLabel, markdownUrlPolicy })
+        children: (page) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(EarlierMessages, { entries: page, identity, resolvePeerLabel, markdownUrlPolicy })
       }
     )
   ] }) }) }) });
@@ -115427,7 +115463,7 @@ function ChatPane({
 
 // src/panels/MetaDock.tsx
 var import_react132 = __toESM(require("react"));
-var import_jsx_runtime152 = require("react/jsx-runtime");
+var import_jsx_runtime153 = require("react/jsx-runtime");
 function shortcutHint(label2, key, shift = false) {
   const apple = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform);
   const modifier = apple ? shift ? "\u2318\u21E7" : "\u2318" : shift ? "Ctrl+Shift+" : "Ctrl+";
@@ -115458,12 +115494,12 @@ function WorkspaceTabs({
     restoreFocus.current = true;
     onCloseTab(id);
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workspace-bar", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "cc-tabs wstabs", ...strip, role: "tablist", "aria-label": "Workspaces", children: tabs.map((t) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "workspace-bar", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "cc-tabs wstabs", ...strip, role: "tablist", "aria-label": "Workspaces", children: tabs.map((t) => {
       const isActive = t.id === activeId;
       const count3 = tabPanelCount(t.layout);
       const title = t.title || "untitled";
-      return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
         "div",
         {
           "data-tab-item": "",
@@ -115471,7 +115507,7 @@ function WorkspaceTabs({
           className: "wstab cc-reveal-host ".concat(isActive ? "is-active is-selected" : ""),
           "data-testid": "wstab:".concat(t.id),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
               "button",
               {
                 type: "button",
@@ -115488,16 +115524,16 @@ function WorkspaceTabs({
                 onClick: () => onSelectTab(t.id),
                 title,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "wstab__mark", "aria-hidden": "true" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "wstab__name", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(NumberedName, { children: title }) }),
-                  count3 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "wstab__count", title: "".concat(count3, " panes"), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "wstab__mark", "aria-hidden": "true" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "wstab__name", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(NumberedName, { children: title }) }),
+                  count3 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "wstab__count", title: "".concat(count3, " panes"), children: [
                     count3,
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-visually-hidden", children: " panes" })
+                    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-visually-hidden", children: " panes" })
                   ] }) : null
                 ]
               }
             ),
-            tabs.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+            tabs.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
               IconButton,
               {
                 label: "Close workspace ".concat(title),
@@ -115519,7 +115555,7 @@ function WorkspaceTabs({
         t.id
       );
     }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       IconButton,
       {
         label: "New workspace",
@@ -115562,15 +115598,15 @@ function PaneSwitcher({ layout, viewState, onFocusPanel }) {
     const id = ids[(at + offset + ids.length) % ids.length];
     if (id) onFocusPanel(id);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "pane-switcher", role: "group", "aria-label": "Split panes", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(IconButton, { size: "sm", label: "Previous pane", glyph: "chevron", onClick: () => move(-1) }),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { "aria-live": "polite", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "pane-switcher", role: "group", "aria-label": "Split panes", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(IconButton, { size: "sm", label: "Previous pane", glyph: "chevron", onClick: () => move(-1) }),
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { "aria-live": "polite", children: [
       "Pane ",
       at + 1,
       " of ",
       ids.length
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(IconButton, { size: "sm", label: "Next pane", glyph: "chevron", onClick: () => move(1) })
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(IconButton, { size: "sm", label: "Next pane", glyph: "chevron", onClick: () => move(1) })
   ] });
 }
 function useSplitFocus(dock, tab2, focused) {
@@ -115691,20 +115727,20 @@ function MetaDock({
     view?.addEventListener("keydown", listener);
     return () => view?.removeEventListener("keydown", listener);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", "data-maximized": maximized || void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", "data-maximized": maximized || void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       WorkspaceTabs,
       {
         tabs,
         activeId: activeTab?.id,
         workspaceId,
-        switcher: compact3 && activeTab && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PaneSwitcher, { layout: activeTab.layout, viewState, onFocusPanel }),
+        switcher: compact3 && activeTab && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PaneSwitcher, { layout: activeTab.layout, viewState, onFocusPanel }),
         onSelectTab,
         onCloseTab,
         onCreateTab
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || maximized || void 0, role: maximized ? "region" : "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || maximized || void 0, role: maximized ? "region" : "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       DockLayout,
       {
         node: activeTab.layout,
@@ -115741,7 +115777,7 @@ function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
   function place(branch, box) {
     if (branch.kind === "panel") {
       elements.push(
-        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "dock__slot", style: size ? box : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StablePane, { ...props, panelId: branch.panelId }) }, "pane:".concat(branch.panelId))
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "dock__slot", style: size ? box : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StablePane, { ...props, panelId: branch.panelId }) }, "pane:".concat(branch.panelId))
       );
       return;
     }
@@ -115757,12 +115793,12 @@ function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
     const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
     place(branch.first, { ...box, [axis]: offset });
     elements.push(
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
         "div",
         {
           className: horizontal ? "split split--h" : "split split--v",
           style: { ...box, [property]: "".concat(offset, "px 6px auto") },
-          children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             ResizeHandle,
             {
               className: horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v",
@@ -115793,7 +115829,7 @@ function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
     place(branch.second, { ...box, [start2]: box[start2] + offset + 6, [axis]: span2 - offset });
   }
   place(node2, { left: 0, top: 0, width: size?.width ?? 0, height: size?.height ?? 0 });
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(import_jsx_runtime152.Fragment, { children: elements });
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(import_jsx_runtime153.Fragment, { children: elements });
 }
 function paneTargetIcon(target) {
   if (!target) return null;
@@ -115835,7 +115871,7 @@ function PaneView({
   const icon = paneTargetIcon(target);
   const expanded = isFocused && maximized;
   const expandLabel = expanded ? "Restore layout" : "Maximize pane";
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     "div",
     {
       className: "pane ".concat(isFocused ? "is-focused" : ""),
@@ -115850,8 +115886,8 @@ function PaneView({
       "data-testid": "pane:".concat(panelId),
       "data-focused": isFocused ? "true" : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "pane__bar cc-reveal-host", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "pane__bar cc-reveal-host", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
             "button",
             {
               ref: titleRef,
@@ -115868,13 +115904,13 @@ function PaneView({
               "aria-keyshortcuts": isFocused ? "Control+k Meta+k" : void 0,
               title: shortcutHint("Choose a view or agent", "K"),
               children: [
-                icon ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: icon, className: "pane__title-icon" }) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane__title-text", title: subId, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(NumberedName, { children: title }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-chevron", className: "pane__caret" })
+                icon ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: icon, className: "pane__title-icon" }) : null,
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane__title-text", title: subId, children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(NumberedName, { children: title }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-chevron", className: "pane__caret" })
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             PaneMenu,
             {
               open: menuOpen,
@@ -115894,13 +115930,13 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane__spacer" }),
-          onMaximize ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane__spacer" }),
+          onMaximize ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             IconButton,
             {
               label: expandLabel,
               title: shortcutHint(expandLabel, "Enter", true),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: expanded ? "i-collapse" : "i-expand" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: expanded ? "i-collapse" : "i-expand" }),
               size: "sm",
               reveal: !isFocused,
               className: "pane__btn pane__maximize",
@@ -115913,12 +115949,12 @@ function PaneView({
               }
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             IconButton,
             {
               label: "Split right",
               title: shortcutHint("Split right", "D"),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-split-right" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-split-right" }),
               size: "sm",
               reveal: true,
               className: "pane__btn",
@@ -115929,12 +115965,12 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             IconButton,
             {
               label: "Split down",
               title: shortcutHint("Split down", "D", true),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-split-down" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-split-down" }),
               size: "sm",
               reveal: true,
               className: "pane__btn",
@@ -115945,7 +115981,7 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             IconButton,
             {
               label: "Close pane",
@@ -115962,12 +115998,12 @@ function PaneView({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "pane__body", children: target ? renderPanelBody({ id: panelId, target }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane__body", children: target ? renderPanelBody({ id: panelId, target }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           EmptyState,
           {
             title: "Choose a view or agent",
             body: "Open a panel or start a conversation in this pane.",
-            action: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { onClick: () => setMenu("all"), children: "Browse views and agents" })
+            action: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { onClick: () => setMenu("all"), children: "Browse views and agents" })
           }
         ) }) })
       ]
@@ -115976,9 +116012,9 @@ function PaneView({
 }
 function PaneMenuIdentity({ value }) {
   const parts = splitTechnicalId(value);
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "pane-menu__id", title: value, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__id-head", children: parts.head }),
-    parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__id-tail", children: parts.tail }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "pane-menu__id", title: value, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__id-head", children: parts.head }),
+    parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__id-tail", children: parts.tail }) : null
   ] });
 }
 var PANE_MENU_ROW_HEIGHT = 30;
@@ -115991,7 +116027,7 @@ function paneMenuRowHeight(row) {
 }
 function PaneMenu({ open, ...rest }) {
   if (!open) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PaneMenuBody, { ...rest });
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PaneMenuBody, { ...rest });
 }
 function PaneMenuBody({
   agentsOnly,
@@ -116111,7 +116147,7 @@ function PaneMenuBody({
       if (activeOption && !event.repeat) pick2(activeOption.row);
     }
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     Popover,
     {
       open: true,
@@ -116126,7 +116162,7 @@ function PaneMenuBody({
       className: "pane-menu",
       initialFocus: (popover) => popover.querySelector("input"),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "pane-menu__search", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane-menu__search", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           SearchField,
           {
             label: prompt,
@@ -116148,7 +116184,7 @@ function PaneMenuBody({
             testId: "pane-menu-search"
           }
         ) }),
-        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           "div",
           {
             ref: listRef,
@@ -116157,14 +116193,14 @@ function PaneMenuBody({
             role: rows2.length ? "listbox" : void 0,
             "aria-label": rows2.length ? agentsOnly ? "Agents" : "Views and agents" : void 0,
             onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
-            children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "pane-menu__empty", role: "status", children: needle ? 'Nothing matches "'.concat(query.trim(), '".') : agentsOnly ? "No agents available." : "No views or agents available." }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "pane-menu__space", style: { height: "".concat(total, "px") }, children: rows2.slice(start2, end).map((row, offset) => {
+            children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane-menu__empty", role: "status", children: needle ? 'Nothing matches "'.concat(query.trim(), '".') : agentsOnly ? "No agents available." : "No views or agents available." }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane-menu__space", style: { height: "".concat(total, "px") }, children: rows2.slice(start2, end).map((row, offset) => {
               const index3 = start2 + offset;
               const top = tops[index3] ?? 0;
               const style = { transform: "translateY(".concat(top, "px)") };
               if (row.kind === "label") {
-                return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "pane-menu__label", style, role: "presentation", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: row.text }),
-                  row.count !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__count", children: row.count }) : null
+                return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "pane-menu__label", style, role: "presentation", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { children: row.text }),
+                  row.count !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__count", children: row.count }) : null
                 ] }, row.key);
               }
               const optionIndex = optionIndexes[index3];
@@ -116187,41 +116223,41 @@ function PaneMenuBody({
                 onClick: () => pick2(row)
               };
               if (row.kind === "view") {
-                return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { ...common, "data-testid": "pane-menu-view:".concat(row.nav), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: NAV_ICON[row.nav], className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__name", children: NAV_LABEL[row.nav] })
+                return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { ...common, "data-testid": "pane-menu-view:".concat(row.nav), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: NAV_ICON[row.nav], className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__name", children: NAV_LABEL[row.nav] })
                 ] }, row.key);
               }
               if (row.kind === "custom") {
-                return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { ...common, "data-testid": "pane-menu-custom-panel:".concat(row.panel.id), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-cube", className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__name", children: row.panel.title })
+                return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { ...common, "data-testid": "pane-menu-custom-panel:".concat(row.panel.id), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-cube", className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__name", children: row.panel.title })
                 ] }, row.key);
               }
               if (row.kind === "operator") {
-                return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { ...common, "data-testid": "pane-menu-operator:".concat(row.button.id), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-open", className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__name", children: row.button.label })
+                return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { ...common, "data-testid": "pane-menu-operator:".concat(row.button.id), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-open", className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__name", children: row.button.label })
                 ] }, row.key);
               }
               const health = agentHealth(row.agent);
               const working = isAgentWorking(row.agent);
-              return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
                 "div",
                 {
                   ...common,
                   "data-state": (row.agent.state || "").toLowerCase(),
                   "data-testid": "pane-menu-agent:".concat(row.agent.member_id),
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
                       StatusMark,
                       {
                         tone: health.problem ? health.tone : working ? "live" : health.tone,
                         className: "pane-menu__mark"
                       }
                     ),
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(NumberedName, { children: row.title }) }),
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PaneMenuIdentity, { value: row.agent.identity || row.agent.member_id })
+                    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(NumberedName, { children: row.title }) }),
+                    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PaneMenuIdentity, { value: row.agent.identity || row.agent.member_id })
                   ]
                 },
                 row.key
@@ -116236,7 +116272,7 @@ function PaneMenuBody({
 
 // src/panels/PendingStack.tsx
 var import_react133 = __toESM(require("react"));
-var import_jsx_runtime153 = require("react/jsx-runtime");
+var import_jsx_runtime154 = require("react/jsx-runtime");
 function sameMessage(a2, b2) {
   return a2 === b2 || a2.id === b2.id && a2.scope === b2.scope && a2.destination === b2.destination && a2.idempotencyKey === b2.idempotencyKey && a2.state === b2.state && a2.text === b2.text && a2.envelopeJson === b2.envelopeJson && JSON.stringify(a2.contexts) === JSON.stringify(b2.contexts);
 }
@@ -116289,8 +116325,8 @@ function StackHead({
   onToggleCollapsed,
   onClear
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stack__head cc-reveal-host", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stack__head cc-reveal-host", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
       "button",
       {
         type: "button",
@@ -116300,23 +116336,23 @@ function StackHead({
         "aria-label": collapsed ? "Expand pending queue" : "Collapse pending queue",
         title: collapsed ? "Expand queue" : "Collapse queue",
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__head-chev", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-chevron" }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__head-title", children: "Queue" }),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__head-count", children: count3 })
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__head-chev", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-chevron" }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__head-title", children: "Queue" }),
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__head-count", children: count3 })
         ]
       }
     ),
-    !collapsed && count3 > 1 && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__head-hint", children: "\xB7 sends top to bottom" }),
-    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__head-spacer" }),
-    collapsed && needsAttention > 0 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "stack__head-phase", role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: "warn" }),
+    !collapsed && count3 > 1 && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__head-hint", children: "\xB7 sends top to bottom" }),
+    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__head-spacer" }),
+    collapsed && needsAttention > 0 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "stack__head-phase", role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(StatusMark, { tone: "warn" }),
       needsAttention,
       " to review"
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "stack__head-phase ".concat(agentBusy ? "" : "is-idle"), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: agentBusy ? "live" : "neutral" }),
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "stack__head-phase ".concat(agentBusy ? "" : "is-idle"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(StatusMark, { tone: agentBusy ? "live" : "neutral" }),
       agentBusy ? "Agent busy" : "Agent idle"
     ] }),
-    count3 > 0 && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+    count3 > 0 && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
       "button",
       {
         type: "button",
@@ -116429,7 +116465,7 @@ function StackItem({
     dropHint === "below" ? "drop-target drop-below" : ""
   ].filter(Boolean).join(" ");
   const longText = item.contexts.length > 0 || item.text.length > 90 || /\n/.test(item.text);
-  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
     "li",
     {
       className: cls,
@@ -116462,19 +116498,19 @@ function StackItem({
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stk-item__lead", children: [
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "stk-item__grip", "aria-hidden": "true", title: "Drag to reorder", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", {})
+        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stk-item__lead", children: [
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "stk-item__grip", "aria-hidden": "true", title: "Drag to reorder", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {})
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone, size: "md", className: "stk-item__mark" })
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(StatusMark, { tone, size: "md", className: "stk-item__mark" })
         ] }),
-        item.editing ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stk-item__edit", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        item.editing ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stk-item__edit", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "textarea",
             {
               ref: taRef,
@@ -116491,19 +116527,19 @@ function StackItem({
               "data-testid": "pending-item-edit:".concat(item.id)
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stk-item__edit-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-kbd", children: "Esc" }),
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stk-item__edit-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-kbd", children: "Esc" }),
               " cancel"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-kbd", children: "\u21B5" }),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-kbd", children: "\u21B5" }),
               " save \xB7 ",
-              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-kbd", children: "\u21E7\u21B5" }),
+              /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-kbd", children: "\u21E7\u21B5" }),
               " newline"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-item__edit-spacer" }),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-item__edit-spacer" }),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
               "button",
               {
                 type: "button",
@@ -116512,7 +116548,7 @@ function StackItem({
                 children: "Cancel"
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
               "button",
               {
                 type: "button",
@@ -116523,19 +116559,19 @@ function StackItem({
               }
             )
           ] })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stk-item__body", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "stk-item__meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-item__state", "data-tone": tone, role: needsAcceptance ? "status" : void 0, children: copy.label }),
-            isHead && isDraft && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-item__head-tag", children: "Next" }),
-            item.contexts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "stk-item__quotes", children: [
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stk-item__body", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "stk-item__meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-item__state", "data-tone": tone, role: needsAcceptance ? "status" : void 0, children: copy.label }),
+            isHead && isDraft && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-item__head-tag", children: "Next" }),
+            item.contexts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "stk-item__quotes", children: [
               item.contexts.length,
               " ",
               item.contexts.length === 1 ? "quote" : "quotes"
             ] }),
-            item.status === "promoting" && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-item__sending", children: "Sending..." }),
-            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RelativeTime, { value: item.addedAt, className: "stk-item__age" })
+            item.status === "promoting" && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-item__sending", children: "Sending..." }),
+            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(RelativeTime, { value: item.addedAt, className: "stk-item__age" })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "div",
             {
               id: previewId,
@@ -116546,7 +116582,7 @@ function StackItem({
               children: item.text
             }
           ),
-          item.expanded && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+          item.expanded && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             QuoteContextChips,
             {
               records: item.contexts,
@@ -116557,17 +116593,17 @@ function StackItem({
               onReorder: item.state === "draft" ? (contextId, direction) => onReorderContext(item.id, contextId, direction) : void 0
             }
           ),
-          copy.title && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "stk-item__title", "data-testid": "pending-title:".concat(item.id), children: copy.title }),
-          copy.detail && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "stk-item__explanation", "data-testid": "pending-explanation:".concat(item.id), children: copy.detail }),
-          check2 && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "stk-item__explanation stk-item__check", role: "status", "data-testid": "pending-check:".concat(item.id), children: check2.phase === "checking" ? "Checking..." : check2.text })
+          copy.title && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "stk-item__title", "data-testid": "pending-title:".concat(item.id), children: copy.title }),
+          copy.detail && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "stk-item__explanation", "data-testid": "pending-explanation:".concat(item.id), children: copy.detail }),
+          check2 && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "stk-item__explanation stk-item__check", role: "status", "data-testid": "pending-check:".concat(item.id), children: check2.phase === "checking" ? "Checking..." : check2.text })
         ] }),
         !item.editing && // A row that needs a decision keeps its recovery actions in view; the
         // others show theirs on hover and focus (and always without hover).
-        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: settledFailure ? "stk-item__actions" : "stk-item__actions cc-reveal", children: [
-          needsAcceptance && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("button", { type: "button", className: "stk-btn stk-btn--primary", disabled: checking, onClick: () => onReconcile(item.id), children: "Check" }),
-          canResend && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("button", { type: "button", className: "stk-btn", disabled: checking, onClick: () => onRetry(item.id), children: "Send again" }),
-          longText && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("button", { type: "button", className: "stk-btn stk-btn--expand", "aria-expanded": Boolean(item.expanded), "aria-controls": previewId, onClick: () => onToggleExpand(item.id), children: item.expanded ? "Hide saved message" : "Show saved message" }),
-          isDraft && count3 > 1 && [-1, 1].map((direction) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: settledFailure ? "stk-item__actions" : "stk-item__actions cc-reveal", children: [
+          needsAcceptance && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "stk-btn stk-btn--primary", disabled: checking, onClick: () => onReconcile(item.id), children: "Check" }),
+          canResend && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "stk-btn", disabled: checking, onClick: () => onRetry(item.id), children: "Send again" }),
+          longText && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "stk-btn stk-btn--expand", "aria-expanded": Boolean(item.expanded), "aria-controls": previewId, onClick: () => onToggleExpand(item.id), children: item.expanded ? "Hide saved message" : "Show saved message" }),
+          isDraft && count3 > 1 && [-1, 1].map((direction) => /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "button",
             {
               type: "button",
@@ -116576,11 +116612,11 @@ function StackItem({
               disabled: position3 + direction < 0 || position3 + direction >= count3,
               "aria-label": direction < 0 ? "Move message up" : "Move message down",
               title: direction < 0 ? "Move up (Alt+\u2191)" : "Move down (Alt+\u2193)",
-              children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-arrow-right" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-arrow-right" }) })
             },
             direction
           )),
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
             "button",
             {
               type: "button",
@@ -116590,12 +116626,12 @@ function StackItem({
               title: "Send now and interrupt at the next cooperative pause",
               "data-testid": "pending-steer:".concat(item.id),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-bolt" }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-bolt" }) }),
                 " Steer"
               ]
             }
           ),
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "button",
             {
               type: "button",
@@ -116605,10 +116641,10 @@ function StackItem({
               "aria-label": "Edit message",
               title: "Edit message",
               "data-testid": "pending-edit:".concat(item.id),
-              children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-compose" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-compose" }) })
             }
           ),
-          isDraft ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+          isDraft ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "button",
             {
               type: "button",
@@ -116617,9 +116653,9 @@ function StackItem({
               "aria-label": "Remove from queue",
               title: "Remove from queue",
               "data-testid": "pending-trash:".concat(item.id),
-              children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-close" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-close" }) })
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
             "button",
             {
               type: "button",
@@ -116756,7 +116792,7 @@ function PendingStack3({
     setDragId(null);
     setDropTarget({ id: null, where: null });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
     "section",
     {
       className: "stack stack--console ".concat(collapsed ? "is-collapsed" : "", " ").concat(reducedMotion ? "reduced-motion" : ""),
@@ -116770,7 +116806,7 @@ function PendingStack3({
       "aria-label": "Pending message queue",
       "data-testid": "pending-stack",
       children: [
-        visibleItems2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        visibleItems2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
           StackHead,
           {
             count: visibleItems2.length,
@@ -116781,7 +116817,7 @@ function PendingStack3({
             onClear: () => setReview(visibleItems2)
           }
         ),
-        review && reviewCurrent && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        review && reviewCurrent && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
           ConfirmAction,
           {
             title: "Clear queue",
@@ -116794,12 +116830,12 @@ function PendingStack3({
             }
           }
         ),
-        notices.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("ul", { className: "stack__delivered", "aria-label": "Delivered messages", children: notices.map((notice) => /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("li", { className: "stack__delivered-item", "data-testid": "pending-delivered:".concat(notice.id), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: "ok", size: "md", className: "stk-item__mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stack__delivered-text", role: "status", children: notice.text }),
-          onDismissDelivered && /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("button", { type: "button", className: "stk-btn stk-btn--icon", "aria-label": "Dismiss", onClick: () => onDismissDelivered(notice.id), children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Icon, { name: "i-close" }) }) })
+        notices.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("ul", { className: "stack__delivered", "aria-label": "Delivered messages", children: notices.map((notice) => /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("li", { className: "stack__delivered-item", "data-testid": "pending-delivered:".concat(notice.id), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(StatusMark, { tone: "ok", size: "md", className: "stk-item__mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stack__delivered-text", role: "status", children: notice.text }),
+          onDismissDelivered && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "stk-btn stk-btn--icon", "aria-label": "Dismiss", onClick: () => onDismissDelivered(notice.id), children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-close" }) }) })
         ] }, notice.id)) }),
-        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("ol", { className: "stack__list", role: "list", children: visibleItems2.map((item, i2) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("ol", { className: "stack__list", role: "list", children: visibleItems2.map((item, i2) => /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
           StackItem,
           {
             item,
@@ -116961,10 +116997,10 @@ function buildConsoleNavigation(host, offered) {
 }
 
 // src/lib/use-manual-panel-refresh.ts
-var React92 = __toESM(require("react"));
+var React93 = __toESM(require("react"));
 function useManualPanelRefresh(scope, read) {
-  const active = React92.useRef(null);
-  const [pending, setPending] = React92.useState(null);
+  const active = React93.useRef(null);
+  const [pending, setPending] = React93.useState(null);
   const refresh = async () => {
     if (active.current?.scope === scope) return;
     const request = { scope };
@@ -117058,7 +117094,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "27f5aa624477".trim() : "";
+  const named = true ? "9588e7132b60".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119031,7 +119067,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
 }
 
 // src/ConsoleApp.tsx
-var import_jsx_runtime154 = require("react/jsx-runtime");
+var import_jsx_runtime155 = require("react/jsx-runtime");
 var EMPTY_GATING_DATA = { scope: "", audit: [] };
 var GATING_AUDIT_LIMIT = 50;
 var DECISION_PAGE_LIMIT = 100;
@@ -119405,7 +119441,7 @@ function emptyWorkGraphPanelData() {
 var HOME_GATEWAY_NAME = "This gateway";
 function ConsoleApp(props) {
   const hostKey = import_react138.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleAppPage, { ...props }, hostKey);
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleAppPage, { ...props }, hostKey);
 }
 function ConsoleAppPage(props) {
   const [listing, setListing] = import_react138.default.useState({ gateways: [], homeName: "" });
@@ -119423,7 +119459,7 @@ function ConsoleAppPage(props) {
   const onDisplay = import_react138.default.useCallback((next) => {
     setPageDisplay((current) => current && current.scope === next.scope && current.configured.theme === next.configured.theme && current.configured.variant === next.configured.variant ? current : next);
   }, []);
-  const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+  const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
     GatewayStrip,
     {
       homeName: listing.homeName || HOME_GATEWAY_NAME,
@@ -119436,7 +119472,7 @@ function ConsoleAppPage(props) {
   ) : null;
   const scope = shown ? { baseUrl: shown.baseUrl, markdownUrlPolicy: props.markdownUrlPolicy } : props;
   const instanceKey = import_react138.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
 }
 var SIGN_OUT_PURGE_WAIT_MS = 1500;
 function ConsoleAppAuthority(props) {
@@ -119575,83 +119611,83 @@ function ConsoleAppAuthority(props) {
   import_react138.default.useLayoutEffect(() => {
     if (signedOut && !listed2) forgetListed([], "");
   }, [signedOut, listed2, forgetListed]);
-  if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
-  if (signedOut) return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleSignInState, { reason: signedOut, onRetry: () => restart(false), gateway: listed2, strip: props.gateway.strip, look: props.gateway.display });
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleAppInstance, { ...props, callerHandlers: handlers2 }, generation);
+  if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
+  if (signedOut) return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleSignInState, { reason: signedOut, onRetry: () => restart(false), gateway: listed2, strip: props.gateway.strip, look: props.gateway.display });
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleAppInstance, { ...props, callerHandlers: handlers2 }, generation);
 }
 function usePageLook(look) {
   return useConsoleDisplay(look ? look.configured : {}, look ? look.scope : null);
 }
 function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }) {
   const display = usePageLook(look);
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("main", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, "aria-live": "assertive", "aria-atomic": "true", children })
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("main", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, "aria-live": "assertive", "aria-atomic": "true", children })
   ] });
 }
 function ConsoleReachRefusedState({ gateway, strip, look, onRetry }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-reach-refused", reason: "access_control_off", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("h1", { className: "console-sign-in__title", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-reach-refused", reason: "access_control_off", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " does not answer this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text", children: "Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway." }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("div", { className: "console-sign-in__actions", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" }) })
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text", children: "Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway." }),
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "console-sign-in__actions", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" }) })
   ] });
 }
 function ConsoleListedGatewayLoading({ strip, look }) {
   const display = usePageLook(look);
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("main", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {})
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("main", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {}),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {}),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {})
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { children: "Loading console\u2026" })
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: "Loading console\u2026" })
     ] })
   ] });
 }
 function ConsoleGatewayUnreadState({ gateway, strip, look, detail, onRetry }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-gateway-unread", reason: "unread", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("h1", { className: "console-sign-in__title", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-gateway-unread", reason: "unread", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " cannot be read from this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text", children: "The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here." }),
-    detail ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text console-gateway-state__detail", "data-testid": "console-gateway-unread-detail", children: detail }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "console-sign-in__actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Open gateway, ".concat(gateway.name, " (new tab)"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text", children: "The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here." }),
+    detail ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text console-gateway-state__detail", "data-testid": "console-gateway-unread-detail", children: detail }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "console-sign-in__actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Open gateway, ".concat(gateway.name, " (new tab)"), children: [
         "Open gateway ",
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(KitGlyph, { name: "open" })
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(KitGlyph, { name: "open" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
     ] })
   ] });
 }
 function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
   const display = useConsoleDisplay({}, null);
   if (gateway) {
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-sign-in", reason, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("h1", { className: "console-sign-in__title", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-sign-in", reason, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("h1", { className: "console-sign-in__title", children: [
         "Sign in at ",
         gateway.name
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text", children: "This gateway manages its own access. Sign in there, then return to this tab." }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "console-sign-in__actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Sign in at ".concat(gateway.name, " (new tab)"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text", children: "This gateway manages its own access. Sign in there, then return to this tab." }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "console-sign-in__actions", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Sign in at ".concat(gateway.name, " (new tab)"), children: [
           "Sign in ",
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(KitGlyph, { name: "open" })
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(KitGlyph, { name: "open" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
       ] })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
     "main",
     {
       className: "cc-theme-scope console-sign-in",
@@ -119662,11 +119698,11 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
       "aria-live": "assertive",
       "aria-atomic": "true",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("h1", { className: "console-sign-in__title", children: reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended" }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text", children: reason === "signed_out" ? "Your queued messages and drafts were removed from this browser, and other tabs of this console signed out too. Sign in to use the console again." : "Sign in again to continue. Nothing from the ended sign-in is shown, and messages you queued stay saved in this browser." }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "console-sign-in__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: () => window.location.reload(), children: "Sign in" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("h1", { className: "console-sign-in__title", children: reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended" }),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text", children: reason === "signed_out" ? "Your queued messages and drafts were removed from this browser, and other tabs of this console signed out too. Sign in to use the console again." : "Sign in again to continue. Nothing from the ended sign-in is shown, and messages you queued stay saved in this browser." }),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "console-sign-in__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: () => window.location.reload(), children: "Sign in" }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
         ] })
       ]
     }
@@ -119861,9 +119897,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setPanelRuntimeSelection((current) => current?.scope === persistentSendScope && current.key === panelRuntimeKey ? current : { scope: persistentSendScope, key: panelRuntimeKey });
     savePanelRuntimeSelection(browserLocalStorage(), persistentSendScope, panelRuntimeKey);
   }, [persistentSendScope, panelRuntimeKey]);
-  const panelRuntimeKeyRef = import_react138.default.useRef(panelRuntimeKey);
+  const accessScope = import_react138.default.useMemo(
+    () => createConsoleId("panel-visit"),
+    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]
+  );
+  const accessScopeRef = import_react138.default.useRef(accessScope);
+  accessScopeRef.current = accessScope;
+  const teamVisit = import_react138.default.useMemo(
+    () => createConsoleId("panel-team"),
+    [accessScope, panelRuntimeKey, emptyPanelRegistry]
+  );
+  const teamVisitRef = import_react138.default.useRef(teamVisit);
   const memoryDetailRequestRef = import_react138.default.useRef(0);
-  panelRuntimeKeyRef.current = panelRuntimeKey;
+  teamVisitRef.current = teamVisit;
   const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react138.default.useState("");
   const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react138.default.useState("");
   const [agents, setAgents] = import_react138.default.useState([]);
@@ -119915,7 +119961,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const workGraphReadMemoryRef = import_react138.default.useRef(null);
   const workGraphEventMarkRef = import_react138.default.useRef(void 0);
   const workGraphActivityAskedRef = import_react138.default.useRef(false);
-  import_react138.default.useEffect(() => {
+  import_react138.default.useLayoutEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
@@ -119927,7 +119973,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workGraphReadMemoryRef.current = null;
     workGraphEventMarkRef.current = void 0;
     workGraphActivityAskedRef.current = false;
-  }, [panelRuntimeKey]);
+  }, [teamVisit]);
   const [topologyQueryResult, setTopologyQueryResult] = import_react138.default.useState(null);
   const [topologyCapabilities, setTopologyCapabilities] = import_react138.default.useState(null);
   const [topologyOperations, setTopologyOperations] = import_react138.default.useState([]);
@@ -120273,9 +120319,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   function runtimeScopedPanel(kind, render) {
     const title = kind === "memory" ? "Memory" : "WorkGraph";
-    if (emptyPanelRegistry) return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(PanelShell, { className: "runtime-panel-empty", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelHeader, { title }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    if (emptyPanelRegistry) return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(PanelShell, { className: "runtime-panel-empty", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { title }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         EmptyState,
         {
           kind: "not-configured",
@@ -120286,26 +120332,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       )
     ] });
     const runtimes = experience?.panel_runtimes;
-    if (!runtimes) return render(null);
+    if (!runtimes) return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(import_react138.default.Fragment, { children: render(null) }, teamVisit);
     const loaded2 = (kind === "memory" ? memoryDataRuntimeKey : workGraphDataRuntimeKey) === panelRuntimeKey;
-    const runtimeControl = /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
-      SelectField,
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+      TeamPanel,
       {
-        className: "runtime-panel-control",
-        label: "Team",
-        ariaLabel: "".concat(kind === "memory" ? "Memory" : "Work Graph", " team"),
+        name: "".concat(kind === "memory" ? "Memory" : "Work Graph", " team"),
         value: panelRuntimeKey,
         options: [
           ...runtimes.some((runtime) => runtime.key === panelRuntimeKey) ? [] : [{ value: panelRuntimeKey, label: "Runtime unavailable" }],
           ...runtimes.map((runtime) => ({ value: runtime.key, label: runtime.label }))
         ],
-        onChange: (key) => setPanelRuntimeSelection({ scope: persistentSendScope, key })
+        onChange: (key) => setPanelRuntimeSelection({ scope: persistentSendScope, key }),
+        children: (picker) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "runtime-scoped-panel", children: loaded2 ? render(picker) : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(PanelShell, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { title, scope: picker }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(LoadingState, { label: "Loading ".concat(kind === "memory" ? "memory" : "work graph"), rows: 5 })
+        ] }) }, "".concat(kind, ":").concat(teamVisit))
       }
     );
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("div", { className: "runtime-scoped-panel", children: loaded2 ? render(runtimeControl) : /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(PanelShell, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelHeader, { title, actions: runtimeControl }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(LoadingState, { label: "Loading ".concat(kind === "memory" ? "memory" : "work graph"), rows: 5 })
-    ] }) }, "".concat(kind, ":").concat(panelRuntimeKey));
   }
   async function executeHeadlessCommand(command, target, params, by) {
     const automatic = by?.automatic === true;
@@ -122074,12 +122118,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
     return dock.viewState.panels.filter((panel) => visible.has(panel.id)).map((panel) => panel.target).filter(Boolean);
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
-  const accessScope = import_react138.default.useMemo(
-    () => createConsoleId("panel-visit"),
-    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]
-  );
-  const accessScopeRef = import_react138.default.useRef(accessScope);
-  accessScopeRef.current = accessScope;
   const accessRefreshVersion = import_react138.default.useRef(0);
   const accessSettledScope = import_react138.default.useRef(null);
   const accessRevisionRef = import_react138.default.useRef(void 0);
@@ -122141,10 +122179,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     });
   }, [panelRefreshFlight, baseUrl, accessScope]);
-  const refreshMemoryData = import_react138.default.useCallback((signal) => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
-    if (emptyPanelRegistry) return;
+  async function readTeamPanel(...args) {
+    if (teamVisitRef.current !== teamVisit) throw new DOMException("The selected team changed.", "AbortError");
+    return executeHeadlessCommand(...args);
+  }
+  const refreshMemoryData = import_react138.default.useCallback((signal) => panelRefreshFlight("memory:".concat(teamVisit), async () => {
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     if (memoryNotSetUp(experience?.memory)) {
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
       return;
@@ -122156,7 +122197,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let nextCursor = null;
       let recordsDenied = false;
       try {
-        const recordsResult = await executeHeadlessCommand(
+        const recordsResult = await readTeamPanel(
           CONSOLE_COMMAND_NAMES2.listMemoryRecords,
           memoryTarget2
         );
@@ -122166,7 +122207,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       } catch (err) {
         const outcome = memoryListingOutcome(err, experience?.memory?.available);
         if (outcome === "unavailable") {
-          if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+          if (teamVisitRef.current !== teamVisit) return;
           setMemoryDataRuntimeKey(panelRuntimeKey);
           setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
           return;
@@ -122179,7 +122220,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (!recordsDenied) {
         const probeScope = async (scope) => {
           try {
-            await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listMemoryRecords, memoryTarget2, {
+            await readTeamPanel(CONSOLE_COMMAND_NAMES2.listMemoryRecords, memoryTarget2, {
               scope,
               limit: 1
             });
@@ -122215,7 +122256,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.decideMemoryQuarantine)
         );
         try {
-          const quarantineResult = await executeHeadlessCommand(
+          const quarantineResult = await readTeamPanel(
             CONSOLE_COMMAND_NAMES2.listMemoryQuarantine,
             memoryTarget2
           );
@@ -122231,7 +122272,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let dreamsDenied = false;
       let dreamsWithheld = false;
       try {
-        const dreamsResult = await executeHeadlessCommand(
+        const dreamsResult = await readTeamPanel(
           CONSOLE_COMMAND_NAMES2.listMemoryDreams,
           memoryTarget2
         );
@@ -122243,7 +122284,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       const section = async (command, empty4, pick2) => {
         try {
-          const result = await executeHeadlessCommand(command, memoryTarget2);
+          const result = await readTeamPanel(command, memoryTarget2);
           return { value: pick2(result), denied: false };
         } catch (err) {
           if (memorySectionOutcome(err) !== "denied") throw err;
@@ -122285,7 +122326,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           (result) => result?.verdicts || []
         )
       ]);
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       setMemoryData((current) => ({
         ...current,
@@ -122322,7 +122363,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         loaded: true
       }));
     } catch (err) {
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setMemoryDataRuntimeKey(panelRuntimeKey);
       if (jsonRpcErrorCode(err) === -32601) {
         setMemoryData((current) => ({ ...current, unavailable: true, error: null, loaded: true }));
@@ -122330,23 +122371,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
-  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
-  const manualMemory = useManualPanelRefresh(panelRuntimeKey, () => refreshMemoryData());
+  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  const manualMemory = useManualPanelRefresh(teamVisit, () => refreshMemoryData());
   const queueWorkGraphRead = import_react138.default.useMemo(
-    () => createWorkGraphReadQueue(panelRefreshFlight, panelRuntimeKey),
-    [panelRefreshFlight, panelRuntimeKey]
+    () => createWorkGraphReadQueue(panelRefreshFlight, teamVisit),
+    [panelRefreshFlight, teamVisit]
   );
-  const workGraphRefreshSequencerRef = import_react138.default.useRef(createWorkGraphRefreshSequencer());
+  const workGraphRefreshSequencer = import_react138.default.useMemo(createWorkGraphRefreshSequencer, []);
   const workGraphSignalRefreshRef = import_react138.default.useRef(async () => {
   });
   const workGraphRefreshScheduleRef = import_react138.default.useRef(null);
-  if (!workGraphRefreshScheduleRef.current) {
-    workGraphRefreshScheduleRef.current = createWorkGraphRefreshSchedule({
+  import_react138.default.useLayoutEffect(() => {
+    const schedule = createWorkGraphRefreshSchedule({
       refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
-  }
-  const readWorkGraphActivityData = import_react138.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(panelRuntimeKey), async () => {
-    if (emptyPanelRegistry) return;
+    workGraphRefreshScheduleRef.current = schedule;
+    return () => {
+      schedule.stop();
+      workGraphRefreshScheduleRef.current = null;
+    };
+  }, [teamVisit]);
+  const readWorkGraphActivityData = import_react138.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(teamVisit), async () => {
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     workGraphActivityAskedRef.current = true;
     setWorkGraphData((current) => ({
@@ -122355,31 +122401,32 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     try {
       const activity2 = await readWorkGraphActivity(
-        async (params) => await executeHeadlessCommand(
+        async (params) => await readTeamPanel(
           CONSOLE_COMMAND_NAMES2.workgraphEvents,
           workGraphTarget,
           params
         ),
         { highWaterMark: workGraphEventMarkRef.current, limit: WORKGRAPH_EVENTS_LIMIT }
       );
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setWorkGraphData((current) => ({
         ...current,
         events: activity2.events,
         activity: { state: "read", cut: activity2.cut, readAt: Date.now(), fromStart: activity2.fromStart }
       }));
     } catch {
-      if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (teamVisitRef.current !== teamVisit) return;
       setWorkGraphData((current) => ({
         ...current,
         activity: { state: "failed", cut: current.activity?.cut ?? false, readAt: current.activity?.readAt ?? null }
       }));
     }
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry]);
+  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry]);
   const refreshWorkGraphData = import_react138.default.useCallback((mode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
-    if (emptyPanelRegistry) return;
+    if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
-    const isCurrent = workGraphRefreshSequencerRef.current.begin();
+    const latest = workGraphRefreshSequencer.begin();
+    const isCurrent = () => teamVisitRef.current === teamVisit && latest();
     const startedAt = Date.now();
     const finished = workGraphFinishedWishesRef.current.size > 0;
     const includeFailures = [...workGraphFinishedWishesRef.current.values()].includes("failed");
@@ -122389,7 +122436,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       let denied = false;
       try {
         read = await readWorkGraphPanel(
-          async (params) => await executeHeadlessCommand(
+          async (params) => await readTeamPanel(
             CONSOLE_COMMAND_NAMES2.workgraphSnapshot,
             workGraphTarget,
             params
@@ -122406,7 +122453,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             keep: [...workGraphKeptItemsRef.current.values()],
             readItem: async (id) => {
               try {
-                const answer = await executeHeadlessCommand(
+                const answer = await readTeamPanel(
                   CONSOLE_COMMAND_NAMES2.workgraphGet,
                   workGraphTarget,
                   { id }
@@ -122424,7 +122471,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         if (jsonRpcErrorCode(err) !== -32030) throw err;
         denied = true;
       }
-      if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (!isCurrent()) return;
       const ledger = read?.ledger ?? null;
       if (ledger?.finishedHeld && !includeFailures && (!ledger.more || ledger.moved || !hasUnloadedFailures(ledger, read?.finishedCounts ?? null))) {
         workGraphFinishedAskedRef.current = "complete";
@@ -122473,7 +122520,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         });
       }
     } catch (err) {
-      if (!isCurrent() || panelRuntimeKeyRef.current !== panelRuntimeKey) return;
+      if (!isCurrent()) return;
       setWorkGraphDataRuntimeKey(panelRuntimeKey);
       const code4 = jsonRpcErrorCode(err);
       const capabilityMissing = err instanceof Error && err.message.startsWith("Meta capability missing");
@@ -122483,9 +122530,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setWorkGraphData((current) => ({ ...current, error: errorMessage(err) }));
     } finally {
-      workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
+      if (isCurrent()) workGraphRefreshScheduleRef.current?.ended(Date.now() - startedAt);
     }
-  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, emptyPanelRegistry, readWorkGraphActivityData]);
+  }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
   const requestWorkGraphRead = import_react138.default.useCallback((mode) => {
     const pages = workGraphPages.current;
@@ -122579,10 +122626,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           chain: result.chain || [],
           injections: result.injections || []
         } : null;
-        if (panelRuntimeKeyRef.current !== panelRuntimeKey || request !== memoryDetailRequestRef.current) return;
+        if (teamVisitRef.current !== teamVisit || request !== memoryDetailRequestRef.current) return;
         setMemoryData((current) => ({ ...current, detail, detailLoading: false }));
       } catch (err) {
-        if (panelRuntimeKeyRef.current !== panelRuntimeKey || request !== memoryDetailRequestRef.current) return;
+        if (teamVisitRef.current !== teamVisit || request !== memoryDetailRequestRef.current) return;
         setMemoryData((current) => ({
           ...current,
           detail: preserveDetail ? current.detail : null,
@@ -122592,7 +122639,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [baseUrl, panelRuntimeKey]
+    [baseUrl, panelRuntimeKey, teamVisit]
   );
   const decideMemoryQuarantine = import_react138.default.useCallback(
     async (realm, record15, verdict, rationale) => {
@@ -123266,7 +123313,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         window.clearTimeout(timer3);
       if (memoryRefreshTimerRef.current !== null)
         window.clearTimeout(memoryRefreshTimerRef.current);
-      workGraphRefreshScheduleRef.current?.stop();
     };
   }, []);
   function openAgentChat(agent, intent = "replace_focused") {
@@ -124287,12 +124333,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => experience?.console_config?.rail?.filter_presets?.length ? experience.console_config.rail.filter_presets : railPresetsFromActivityFeed(activityFeedPresets),
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets]
   );
-  if (gateway.listed && loading) return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleListedGatewayLoading, { strip: gateway.strip, look: gateway.display });
+  if (gateway.listed && loading) return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleListedGatewayLoading, { strip: gateway.strip, look: gateway.display });
   if (gateway.listed && error48) {
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleGatewayUnreadState, { gateway: gateway.listed, strip: gateway.strip, look: gateway.display, detail: error48.message, onRetry: readListedGatewayAgain });
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleGatewayUnreadState, { gateway: gateway.listed, strip: gateway.strip, look: gateway.display, detail: error48.message, onRetry: readListedGatewayAgain });
   }
   if (loading || error48) {
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       "div",
       {
         className: "cc-theme-scope console-start".concat(display.settings.motion === "reduced" ? " reduced-motion" : ""),
@@ -124301,21 +124347,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         "data-testid": loading ? "console-loading" : "console-error",
         role: loading ? "status" : "alert",
         "aria-busy": loading,
-        children: loading ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "console-start__loading", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", {})
+        children: loading ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "console-start__loading", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", {})
           ] }),
           "Loading console\u2026"
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("h1", { className: "console-sign-in__title", children: "Couldn\u2019t load the console" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "console-sign-in__text", children: error48?.status === 403 ? "Access was denied. Check your sign-in or ask the operator for access." : "Check your connection. The console will retry automatically." }),
-          error48?.message && /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("details", { className: "console-start__details", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("summary", { children: "Technical details" }),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { children: error48.message })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("h1", { className: "console-sign-in__title", children: "Couldn\u2019t load the console" }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "console-sign-in__text", children: error48?.status === 403 ? "Access was denied. Check your sign-in or ask the operator for access." : "Check your connection. The console will retry automatically." }),
+          error48?.message && /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("details", { className: "console-start__details", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("summary", { children: "Technical details" }),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { children: error48.message })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: retryLoad, children: "Try again" })
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: retryLoad, children: "Try again" })
         ] })
       }
     );
@@ -124337,7 +124383,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     retire: actionVisible(actionConfig, "show_retire"),
     reset: actionVisible(actionConfig, "show_reset")
   };
-  const voiceBar = /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+  const voiceBar = /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
     VoiceBar,
     {
       state: voiceState,
@@ -124415,14 +124461,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const canCloseSideChat = sideChatOf !== null && !consoleReadOnly && agent?.affordances?.can_retire === true;
     const voiceLimitReason = hasVoiceHost && voice !== null && !consoleReadOnly && agent?.affordances?.can_send_message === true && memberDoorForRequest(identity).mobId !== null ? voiceLimitedToLaunchMobReason(agentLabel, launchMobName) : null;
     const teamNotLoaded = teamNotLoadedOf(identity);
-    const stackSlot = /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
-      hasLegacyQueue && /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "queue-import", role: "group", "aria-label": "Older queued messages", "data-testid": "legacy-queue-import", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "queue-import__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-clock" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "queue-import__text", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "queue-import__title", children: "Older queued messages" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { children: "Resume them with this agent in this account." })
+    const stackSlot = /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
+      hasLegacyQueue && /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "queue-import", role: "group", "aria-label": "Older queued messages", "data-testid": "legacy-queue-import", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "queue-import__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-clock" }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "queue-import__text", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "queue-import__title", children: "Older queued messages" }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: "Resume them with this agent in this account." })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           "button",
           {
             type: "button",
@@ -124437,17 +124483,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // A message waiting in the queue is not sent on the console's own to
         // a mob that is not loaded: it waits, and says why, until a person
         // opens the mob (or writes: a send wakes it).
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "queue-waiting", role: "status", "data-testid": "pending-waiting:".concat(identity), children: teamNotLoaded?.unavailable ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "queue-waiting", role: "status", "data-testid": "pending-waiting:".concat(identity), children: teamNotLoaded?.unavailable ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
           "Waiting: ",
           heldBackTeamName(identity) || "this agent's team",
           " is unavailable. Queued messages are sent when the team is available again."
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
           "Waiting: ",
           heldBackTeamName(identity) || "this agent's team",
           " is asleep. Queued messages are sent when the team is open."
         ] }) })
       ) : null,
-      stackItems.length > 0 || (deliveredNotices[identity]?.length ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      stackItems.length > 0 || (deliveredNotices[identity]?.length ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         PendingStack3,
         {
           items: stackItems,
@@ -124479,8 +124525,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onToggleExpand: (itemId2) => onStackToggleExpand(identity, itemId2)
         }
       ) : null,
-      stackItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("small", { className: "queue-storage-note", role: "status", children: persistentSendScopeRef.current ? "Saved in this browser until sent" : "Not saved: these messages are lost if you reload" }) : null,
-      pendingStorageErrorRef.current[identity] && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "queue-storage-error", role: "alert", children: pendingStorageErrorRef.current[identity] })
+      stackItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("small", { className: "queue-storage-note", role: "status", children: persistentSendScopeRef.current ? "Saved in this browser until sent" : "Not saved: these messages are lost if you reload" }) : null,
+      pendingStorageErrorRef.current[identity] && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { className: "queue-storage-error", role: "alert", children: pendingStorageErrorRef.current[identity] })
     ] });
     const submittedRowId = submittedFrames[draftKey2];
     const addQuote = (quote) => {
@@ -124504,7 +124550,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setActionError(errorMessage(error49));
       }
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       ChatPane,
       {
         agent,
@@ -124520,7 +124566,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         viewportKey: { authority: sendScope, identity, conversation: identity, pane: panel.id },
         submittedRowId,
         onQuoteSelection: addQuote,
-        contextSlot: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(QuoteContextChips, { records: quotedContexts, destinationLabel: agentLabel, onEdit: (id, quote) => {
+        contextSlot: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(QuoteContextChips, { records: quotedContexts, destinationLabel: agentLabel, onEdit: (id, quote) => {
           if (sendScope !== sendScopeRef.current || !lifetimeRef.current.active) throw new Error("This draft is no longer active.");
           const latest = storedComposerDraft(identity, panelKey);
           const next = editConsoleContextQuote(latest.contexts, id, quote);
@@ -124612,7 +124658,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const canRespawn = !consoleReadOnly && configuredActionVisibility.respawn && agent?.affordances?.can_respawn === true && restartOffered(agent);
     const canRetire = !consoleReadOnly && configuredActionVisibility.retire && agent?.affordances?.can_retire === true;
     const canReset = !consoleReadOnly && configuredActionVisibility.reset && experience?.runtime_capabilities?.can_retire_members === true && resetOffered(agent);
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       AgentDetailsPanel,
       {
         identity: target.identity,
@@ -124644,8 +124690,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         rosterListingSuperseded: agentRecordOffered && rosterListingSuperseded[target.identity] === true,
         asleepTeam: identityHeldBack(target.identity) ? heldBackTeamName(target.identity) : void 0,
         teamUnavailable: teamNotLoadedOf(target.identity)?.unavailable === true,
-        children: /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(AgentDirectoryProvider, { directory: agentDirectoryOfDoor(memberDoorForRequest(target.identity).mobId), children: [
-          agentRecordOffered && !identityHeldBack(target.identity) ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        children: /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(AgentDirectoryProvider, { directory: agentDirectoryOfDoor(memberDoorForRequest(target.identity).mobId), children: [
+          agentRecordOffered && !identityHeldBack(target.identity) ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
             AgentRecordFacts,
             {
               load: loadAgentRecord,
@@ -124654,7 +124700,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             },
             "record:".concat(target.identity)
           ) : null,
-          inboxServedFor(target.identity) && !identityHeldBack(target.identity) ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+          inboxServedFor(target.identity) && !identityHeldBack(target.identity) ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
             AgentInboxSection,
             {
               identity: target.identity,
@@ -124663,7 +124709,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             },
             "inbox:".concat(target.identity)
           ) : null,
-          scheduleOffer.list ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+          scheduleOffer.list ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
             SchedulesSection,
             {
               identity: target.identity,
@@ -124687,7 +124733,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   function renderHealthPanel(snapshot) {
     const openable = new Set(agents.flatMap((agent) => [agent.identity, agent.member_id]));
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       HealthPanel,
       {
         identities: snapshot?.identities || [],
@@ -124731,16 +124777,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function renderPanelBody(panel, browseAgents) {
     const target = panel.target;
     if (!target) return null;
-    if (target.kind === "custom/panel") return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleCustomPanel, { target, focused: dock.viewState.focusedPanelId === panel.id });
+    if (target.kind === "custom/panel") return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleCustomPanel, { target, focused: dock.viewState.focusedPanelId === panel.id });
     if (target.kind === "agent-chat") return renderChatPanel(panel);
     if (target.kind === "operator-panel") {
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(OperatorPanel, { buttonId: target.buttonId, buttons: experience?.console_config?.sidebar?.buttons });
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(OperatorPanel, { buttonId: target.buttonId, buttons: experience?.console_config?.sidebar?.buttons });
     }
     if (target.kind === "identity-inspect") {
       return renderInspectPanel(target);
     }
     if ((target.kind === "gating" || target.kind === "gates") && !hasMobControlSurface && (hostAttentionSources?.length || consoleAttention?.items.length)) {
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         GatingInboxPanel,
         {
           pending: [],
@@ -124759,7 +124805,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if ((target.kind === "routing" || target.kind === "gating" || target.kind === "gates") && !hasMobControlSurface) {
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         EmptyState,
         {
           kind: "unavailable",
@@ -124770,7 +124816,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (target.kind === "routing") {
       const read = routingRead.scope === accessScope ? routingRead : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         RoutingPanel,
         {
           data: read ? routingData : { routes: [], deliveries: [] },
@@ -124787,7 +124833,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if (target.kind === "gating")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         GatingInboxPanel,
         {
           pending: activeApprovals?.requests.map((request) => request.raw) || [],
@@ -124832,7 +124878,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         listedMobIds: new Set(mobTree.map((mob) => mob.mobId))
       });
       const shownTeamName = chosenMob ? mobFullName(chosenMob) : mobTree.length > 1 ? "All mobs" : teamKey ? teamName(teamKey) : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         TopologyPanel,
         {
           nodes: shown.nodes,
@@ -124885,7 +124931,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target.kind === "health")
       return renderHealthPanel(experience?.health_overview?.live_snapshot);
     if (target.kind === "timeline")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         TimelinePanel,
         {
           onBrowseAgents: browseAgents,
@@ -124898,7 +124944,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target.kind === "roster")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         RosterPanel,
         {
           agents,
@@ -124921,7 +124967,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target.kind === "gates")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         GatingInboxPanel,
         {
           pending: activeApprovals?.requests.map((request) => request.raw) || [],
@@ -124956,7 +125002,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target.kind === "logs")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         LogsPanel,
         {
           frames: timelineScope.activity.history(),
@@ -124968,7 +125014,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target.kind === "access")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         AccessPanel,
         {
           status: experience?.access?.can_administer === true ? visibleAccessData?.status ?? null : null,
@@ -124999,7 +125045,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target.kind === "memory")
       return runtimeScopedPanel(
         "memory",
-        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           MemoryPanel,
           {
             runtimeControl,
@@ -125065,7 +125111,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const workGraphPanelHandlers = makeWorkGraphOperatorHandlers();
       return runtimeScopedPanel(
         "workgraph",
-        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           WorkGraphPanel,
           {
             runtimeControl,
@@ -125103,53 +125149,51 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target.kind === "workorders" && workOrdersShown) {
       const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
-      if (!team) return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelHeader, { title: "Work orders" }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(EmptyState, { kind: "not-configured", role: "status", title: "No teams are running.", body: "Finish setting up a team to see its work orders." })
+      if (!team) return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { title: "Work orders" }),
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(EmptyState, { kind: "not-configured", role: "status", title: "No teams are running.", body: "Finish setting up a team to see its work orders." })
       ] });
       const teamsNote = workOrderTeamsNote(workOrderTeamList, team);
       const waking = workOrderTeamWaking;
       const teamItems = workOrderTeamItems(team, { items: workGraphData.items, runtimeKey: workGraphDataRuntimeKey });
-      const teamControl = workOrderTeamList.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
-        SelectField,
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+        TeamPanel,
         {
-          className: "runtime-panel-control",
-          label: "Team",
-          ariaLabel: "Work orders team",
+          name: "Work orders team",
           testId: "work-orders-team",
           value: team.key,
-          options: workOrderTeamList.map((listed2) => workOrderTeamOption(listed2)),
-          onChange: chooseWorkOrderTeam
-        }
-      ) : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
-        WorkOrdersTeamMount,
-        {
-          asleep: team.standing === "asleep" && !waking,
-          onNotTheChoice: forgetWorkOrderTeamChoice,
-          fallback: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
-          children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
-            WorkOrdersPanel,
+          options: workOrderTeamList.length > 1 ? workOrderTeamList.map(workOrderTeamOption) : [],
+          onChange: chooseWorkOrderTeam,
+          children: (teamControl) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+            WorkOrdersTeamMount,
             {
-              api: consoleWorkOrdersApi({
-                door,
-                run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-                team
-              }),
-              memberTitle: (ownerId) => workOrderOwnerTitle(ownerId, agentDirectory),
-              itemTitle: workOrderItemTitles(teamItems),
-              readTitles: workOrderReadTitlesOf(team.key),
-              actKeys: workOrderKeysOf(team.key),
-              teamControl,
-              teamNote: teamsNote
-            },
-            team.key
+              asleep: team.standing === "asleep" && !waking,
+              onNotTheChoice: forgetWorkOrderTeamChoice,
+              fallback: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
+              children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+                WorkOrdersPanel,
+                {
+                  api: consoleWorkOrdersApi({
+                    door,
+                    run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+                    team
+                  }),
+                  memberTitle: (ownerId) => workOrderOwnerTitle(ownerId, agentDirectory),
+                  itemTitle: workOrderItemTitles(teamItems),
+                  readTitles: workOrderReadTitlesOf(team.key),
+                  actKeys: workOrderKeysOf(team.key),
+                  teamControl,
+                  teamNote: teamsNote
+                },
+                team.key
+              )
+            }
           )
         }
       );
     }
     if (target.kind === "schedules")
-      return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
         SchedulesPanel,
         {
           agents,
@@ -125161,9 +125205,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           refreshToken: Math.floor(Date.now() / 6e4)
         }
       );
-    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(EmptyState, { kind: "unavailable", title: "This panel isn't available in this console" }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(EmptyState, { kind: "unavailable", title: "This panel isn't available in this console" }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleMcpAppsProvider, { value: effectiveMcpAppsHost ? { host: effectiveMcpAppsHost, authority: sendScope, readOnly: consoleReadOnly } : null, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsolePanelsProvider, { value: panelProvider, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(AgentDirectoryProvider, { directory: agentDirectory, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ActivityLedgerProvider, { ledger: timelineScope.ledger, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleNavigationProvider, { value: consoleNavigation, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(NavigationFocusProvider, { value: navigationFocus.value, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelPreferencesProvider, { scope: sidebarPreferenceScope, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(HostDecideSourcesProvider, { value: hostAttentionSources, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ApprovalViewerProvider, { value: approvalViewer, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(QuestionSetsProvider, { value: questionSets, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(AlertsProvider, { value: alerts, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleMcpAppsProvider, { value: effectiveMcpAppsHost ? { host: effectiveMcpAppsHost, authority: sendScope, readOnly: consoleReadOnly } : null, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsolePanelsProvider, { value: panelProvider, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(AgentDirectoryProvider, { directory: agentDirectory, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ActivityLedgerProvider, { ledger: timelineScope.ledger, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleNavigationProvider, { value: consoleNavigation, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(NavigationFocusProvider, { value: navigationFocus.value, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelPreferencesProvider, { scope: sidebarPreferenceScope, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(HostDecideSourcesProvider, { value: hostAttentionSources, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ApprovalViewerProvider, { value: approvalViewer, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(QuestionSetsProvider, { value: questionSets, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(AlertsProvider, { value: alerts, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
     "div",
     {
       className: "cc-theme-scope meta-shell".concat(display.settings.motion === "reduced" ? " reduced-motion" : ""),
@@ -125172,8 +125216,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       "data-cc-variant": variant,
       "data-testid": "meerkat-console",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(SpriteSheet, {}),
-        !layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(SpriteSheet, {}),
+        !layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           "a",
           {
             className: "shell__skip",
@@ -125186,7 +125230,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           }
         ),
         gateway.strip,
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           ConsoleNotices,
           {
             panelErrors: panelState.errors,
@@ -125195,10 +125239,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dismiss: () => setActionError("")
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           Topbar,
           {
-            connectionStatus: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ConsoleTransportStatus, { state: transportState, onRetry: () => setTransportRetry((value) => value + 1) }),
+            connectionStatus: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleTransportStatus, { state: transportState, onRetry: () => setTransportRetry((value) => value + 1) }),
             identity: identityChip,
             mobName,
             brandLabel: brand?.label,
@@ -125225,7 +125269,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             } : layout.toggleRail
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
           "div",
           {
             ref: layout.attach,
@@ -125238,7 +125282,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             "data-sidebar-collapsed": sidebarCollapsed ? "true" : "false",
             "data-rail-collapsed": railCollapsed ? "true" : "false",
             children: [
-              layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+              layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
                 "button",
                 {
                   type: "button",
@@ -125248,7 +125292,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                   onClick: layout.dismiss
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
                 Sidebar,
                 {
                   onExpand: layout.toggleSidebar,
@@ -125307,12 +125351,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                   navAttention: sidebarNavAttention
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "shell__sizes", role: "region", "aria-label": "Side panel sizes", children: [
-                !sidebarCollapsed && layout.layout !== "phone" && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PaneResizer, { side: "sidebar", scope: browserPreferenceScope }),
-                railVisible && !railCollapsed && layout.layout === "desktop" && /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PaneResizer, { side: "rail", scope: browserPreferenceScope })
+              /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "shell__sizes", role: "region", "aria-label": "Side panel sizes", children: [
+                !sidebarCollapsed && layout.layout !== "phone" && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PaneResizer, { side: "sidebar", scope: browserPreferenceScope }),
+                railVisible && !railCollapsed && layout.layout === "desktop" && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PaneResizer, { side: "rail", scope: browserPreferenceScope })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("main", { className: "main", id: workspaceId, tabIndex: -1, inert: !!layout.drawer, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelDensityDefaultProvider, { density: display.settings.density, children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("main", { className: "main", id: workspaceId, tabIndex: -1, inert: !!layout.drawer, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelDensityDefaultProvider, { density: display.settings.density, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
                   MetaDock,
                   {
                     maximized,
@@ -125343,7 +125387,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 ) }),
                 dock.focusedTarget?.kind !== "agent-chat" ? voiceBar : null
               ] }),
-              railVisible ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+              railVisible ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
                 SignalsRail,
                 {
                   onExpand: layout.toggleRail,
@@ -125369,14 +125413,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 }
 
 // src/index.tsx
-var import_jsx_runtime155 = require("react/jsx-runtime");
+var import_jsx_runtime156 = require("react/jsx-runtime");
 function createConsoleApp(target, options = {}) {
   if (!target) {
     throw new Error("target element is required");
   }
   const baseUrl = options.baseUrl || "";
   const root4 = (0, import_client2.createRoot)(target);
-  root4.render(/* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ConsoleApp, { mcpAppsHost: options.mcpAppsHost, customPanels: options.customPanels, panelService: options.panelService, baseUrl, storageNamespace: options.storageNamespace, markdownUrlPolicy: options.markdownUrlPolicy }));
+  root4.render(/* @__PURE__ */ (0, import_jsx_runtime156.jsx)(ConsoleApp, { mcpAppsHost: options.mcpAppsHost, customPanels: options.customPanels, panelService: options.panelService, baseUrl, storageNamespace: options.storageNamespace, markdownUrlPolicy: options.markdownUrlPolicy }));
   return {
     unmount() {
       root4.unmount();

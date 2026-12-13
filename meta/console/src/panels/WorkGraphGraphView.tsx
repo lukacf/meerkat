@@ -1013,7 +1013,7 @@ function WorkGraphZoomBar({
           data-testid="workgraph-graph-zoom:reset"
           onClick={() => graphRef.current?.zoomBy(1 / scale)}
         >
-          {percent}
+          <span className="cc-viz-zoom-value">{percent}</span>
         </button>
         <IconButton
           label="Zoom in"
@@ -1272,6 +1272,7 @@ export function WorkGraphGraphView({
     };
   }, []);
   const onViewportChange = React.useCallback((viewport: VizViewport) => {
+    if (latestScale.current === viewport.scale) return;
     latestScale.current = viewport.scale;
     if (scaleFrame.current) return;
     const deliver = () => {

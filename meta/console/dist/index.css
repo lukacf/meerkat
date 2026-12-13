@@ -8770,11 +8770,19 @@ button.topo-roletree__agent:focus-visible {
   color: var(--_cc-foreground);
 }
 .cc-viz-ctl--text {
+  position: relative;
   width: auto;
-  min-width: 46px;
+  min-width: max(46px, 5ch);
   padding: 0 6px;
   font-family: var(--_cc-font-mono);
   font-variant-numeric: tabular-nums;
+}
+.cc-viz-zoom-value {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
 }
 .cc-viz-ctl__glyph {
   width: 16px;
@@ -27976,7 +27984,8 @@ button.memory-flow__hit:focus-visible {
   gap: 2px;
 }
 .workgraph-graph__zoom-level {
-  min-width: 46px;
+  position: relative;
+  min-width: max(46px, 5ch);
   height: 28px;
   padding: 0 6px;
   border: 0;

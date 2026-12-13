@@ -270,7 +270,8 @@
   gap: 2px;
 }
 .workgraph-graph__zoom-level {
-  min-width: 46px;
+  position: relative;
+  min-width: max(46px, 5ch);
   height: 28px;
   padding: 0 6px;
   border: 0;

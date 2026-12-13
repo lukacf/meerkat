@@ -97,7 +97,7 @@ export function ZoomControls({ scale, onZoom, minimap, testIdOf }: ZoomControlsP
         data-testid={testIdOf?.("reset")}
         onClick={() => onZoom("reset")}
       >
-        {percent}
+        <span className="cc-viz-zoom-value">{percent}</span>
       </button>
       <button type="button" className="cc-viz-ctl" aria-label="Zoom in" title="Zoom in (+)" data-testid={testIdOf?.("in")} onClick={() => onZoom("in")}>
         <ControlGlyph name="plus" />

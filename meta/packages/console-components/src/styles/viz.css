@@ -1074,11 +1074,22 @@
 }
 
 .cc-viz-ctl--text {
+  position: relative;
   width: auto;
-  min-width: 46px;
+  min-width: max(46px, 5ch);
   padding: 0 6px;
   font-family: var(--_cc-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* Both zoom readouts change every frame during a pinch. Keep the
+   percentage out of the toolbar's intrinsic sizing and hit testing. */
+.cc-viz-zoom-value {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
 }
 
 .cc-viz-ctl__glyph {

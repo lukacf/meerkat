@@ -56991,7 +56991,7 @@ function ZoomControls({ scale, onZoom, minimap, testIdOf }) {
         title: "Reset to 100%",
         "data-testid": testIdOf?.("reset"),
         onClick: () => onZoom("reset"),
-        children: percent
+        children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("span", { className: "cc-viz-zoom-value", children: percent })
       }
     ),
     /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("button", { type: "button", className: "cc-viz-ctl", "aria-label": "Zoom in", title: "Zoom in (+)", "data-testid": testIdOf?.("in"), onClick: () => onZoom("in"), children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ControlGlyph, { name: "plus" }) }),
@@ -102045,7 +102045,7 @@ function WorkGraphZoomBar({
           title: "Reset to 100%",
           "data-testid": "workgraph-graph-zoom:reset",
           onClick: () => graphRef.current?.zoomBy(1 / scale),
-          children: percent
+          children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "cc-viz-zoom-value", children: percent })
         }
       ),
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
@@ -102296,6 +102296,7 @@ function WorkGraphGraphView({
     };
   }, []);
   const onViewportChange = import_react115.default.useCallback((viewport) => {
+    if (latestScale.current === viewport.scale) return;
     latestScale.current = viewport.scale;
     if (scaleFrame.current) return;
     const deliver = () => {
@@ -116120,7 +116121,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a010476dce50".trim() : "";
+  const named = true ? "fecd51b51139".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

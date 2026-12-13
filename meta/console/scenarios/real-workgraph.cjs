@@ -7,6 +7,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
+const { browserFailureMonitor } = require("./browser-failure-monitor.cjs");
 
 const evidenceDir = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const sender = "router:main";
@@ -233,36 +234,6 @@ async function peerEvidence(fixture, graph, send) {
   return { runId, peerId, body, ownerIncoming, acknowledgement, receipt: results.get("send-peer"), senderFrames, recipientFrames };
 }
 
-function browserMonitor(page) {
-  const errors = [], expected = [];
-  let allowance = null;
-  const admittedCancellations = new WeakMap();
-  page.on("request", request => {
-    if (allowance?.matches(request)) admittedCancellations.set(request, allowance.reason);
-  });
-  page.on("pageerror", error => errors.push(error.message));
-  page.on("requestfailed", request => {
-    const failure = { method: request.method(), url: request.url(), error: request.failure()?.errorText };
-    const reason = allowance?.matches(request) ? allowance.reason : admittedCancellations.get(request);
-    if (failure.error?.includes("ERR_ABORTED") && reason) expected.push({ ...failure, reason });
-    else errors.push({ ...failure, body: request.postData() });
-  });
-  return { errors, expected, async during(reason, action, matches = request => new URL(request.url()).pathname.endsWith("/timeline/stream")) {
-    assert.equal(allowance, null);
-    allowance = { reason, matches };
-    try { return await action(); } finally { allowance = null; }
-  } };
-}
-
-function authoritySetupCancellation(request) {
-  if (new URL(request.url()).pathname.endsWith("/timeline/stream")) return true;
-  try {
-    const body = JSON.parse(request.postData() || "{}");
-    return body.method === "meta/console/query_timeline" && body.params?.mode === "recent"
-      && body.params?.limit === 200 && !body.params?.identity;
-  } catch { return false; }
-}
-
 const pane = (page, host, identity) => page.getByTestId(host === "shared" ? "shared-pane-0" : `chat-pane:${identity}`);
 const transcript = (page, host, identity) => pane(page, host, identity).locator(host === "shared" ? ".cc-conversation-pane__scroll" : ".conv__body");
 
@@ -295,7 +266,9 @@ async function selectIdentity(page, host, identity, monitor) {
     await pane(page, host, identity).waitFor();
     await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
   };
-  if (monitor) return monitor.during(`switch conversation to ${identity}`, action);
+  if (monitor) return monitor.during(page, `switch conversation to ${identity}`, action, {
+    priorRequests: request => new URL(request.url()).pathname === "/console/timeline/stream",
+  });
   return action();
 }
 
@@ -353,15 +326,16 @@ async function composedGraphAndPeer(host) {
   const fixture = await startFixture({ stateDir });
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
-  const monitor = browserMonitor(page);
+  const monitor = browserFailureMonitor(page.context(), { origin: fixture.baseUrl });
   try {
     await waitForMembers(fixture);
     const runId = `graph-${host}-${randomUUID().slice(0, 8)}`;
     const prompt = await configureGraph(fixture, runId);
-    await monitor.during("initial host authority setup", async () => {
-      await page.goto(fixture.baseUrl + (host === "shared" ? "/shared" : "/console"));
+    await monitor.navigation(page, "initial host authority setup", async () => {
+      const response = await page.goto(fixture.baseUrl + (host === "shared" ? "/shared" : "/console"));
       await selectIdentity(page, host, sender);
-    }, authoritySetupCancellation);
+      return response;
+    });
     const accepted = await browserSend(page, host, sender, prompt);
     const graph = await graphEvidence(fixture, runId);
     await transcript(page, host, sender).getByRole("heading", { name: "WorkGraph scenario complete", exact: true }).waitFor();
@@ -416,10 +390,11 @@ async function composedGraphAndPeer(host) {
     await capture(page, `${host}-real-peer-body-1440`);
     await visibleContent(transcript(page, host, recipient).getByText(peer.acknowledgement, { exact: true }), "recipient acknowledgement");
     await capture(page, `${host}-real-peer-recipient-1440`);
-    await monitor.during("reload releases previous stream", async () => {
-      await page.reload();
+    await monitor.navigation(page, "reload WorkGraph", async () => {
+      const response = await page.reload();
       await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
-    }, authoritySetupCancellation);
+      return response;
+    });
     await selectIdentity(page, host, recipient, monitor);
     await incomingBody.waitFor();
     assert.equal(await incomingBody.textContent(), peer.ownerIncoming.content, "reloaded peer body preserves the exact owner content");
@@ -427,14 +402,14 @@ async function composedGraphAndPeer(host) {
     await capture(page, `${host}-real-peer-reloaded-1440`);
     await selectIdentity(page, host, sender, monitor);
     await visibleContent(transcript(page, host, sender).getByRole("heading", { name: "Peer message submitted", exact: true }), "sender peer completion");
-    assert.deepEqual(monitor.errors, []);
+    monitor.assertClean();
     await fs.writeFile(path.join(evidenceDir, `${host}-real-workgraph-peer.json`), JSON.stringify({ accepted, graph, peer, errors: monitor.errors, expectedCancellations: monitor.expected }, null, 2));
   } catch (error) {
     await capture(page, `${host}-real-workgraph-peer-failure`).catch(() => {});
     await captureFailure(fixture, `${host}-real-workgraph-peer-failure`, error, page, monitor).catch(() => {});
     throw error;
   } finally {
-    await browser.close(); await fixture.close(); await fs.rm(stateDir, { recursive: true, force: true });
+    monitor.stop(); await browser.close(); await fixture.close(); await fs.rm(stateDir, { recursive: true, force: true });
   }
 }
 
@@ -468,7 +443,7 @@ async function graphEventPolls() {
   const fixture = await startFixture();
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, timezoneId: "Europe/Stockholm" });
-  const monitor = browserMonitor(page);
+  const monitor = browserFailureMonitor(page.context(), { origin: fixture.baseUrl });
   const evidence = { views: {} };
   const runId = `events-${randomUUID().slice(0, 8)}`;
   const steps = ["create-event-item", "events-first", "events-repeat", "events-empty"];
@@ -478,10 +453,11 @@ async function graphEventPolls() {
       source: "Acknowledged.", delay_ms: 0, chunk_chars: 256,
       scenario: { kind: "workgraph_events", run_id: runId },
     });
-    await monitor.during("initial host authority setup", async () => {
-      await page.goto(`${fixture.baseUrl}/console`);
+    await monitor.navigation(page, "initial host authority setup", async () => {
+      const response = await page.goto(`${fixture.baseUrl}/console`);
       await selectIdentity(page, "stock", sender);
-    }, authoritySetupCancellation);
+      return response;
+    });
     evidence.accepted = await browserSend(page, "stock", sender,
       `[fixture:${runId}] Create a review item, inspect its WorkGraph events twice, and check for newer events.`);
     evidence.frames = await completedTranscript(fixture, sender, heading);
@@ -580,14 +556,15 @@ async function graphEventPolls() {
       await capture(page, `stock-real-workgraph-events-${label}-empty`);
     }
     await inspect("completed");
-    await monitor.during("reload releases previous stream", async () => {
-      await page.reload();
+    await monitor.navigation(page, "reload WorkGraph", async () => {
+      const response = await page.reload();
       await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
-    }, authoritySetupCancellation);
+      return response;
+    });
     await selectIdentity(page, "stock", sender, monitor);
     await inspect("reloaded");
     assert.deepEqual(evidence.views.reloaded, evidence.views.completed, "canonical reload preserves the exact card and only empty fallback");
-    assert.deepEqual(monitor.errors, []);
+    monitor.assertClean();
     const apiFailures = fixture.observations.filter(observation => observation.status >= 400);
     assert.deepEqual(apiFailures, [], "actual API calls succeed");
     Object.assign(evidence, { runId, item, calls, results: Object.fromEntries(results), requests, expectedLines,
@@ -598,7 +575,7 @@ async function graphEventPolls() {
     await captureFailure(fixture, "stock-real-workgraph-events-failure", error, page, monitor).catch(() => {});
     await fs.writeFile(path.join(evidenceDir, "stock-real-workgraph-events-last-probe.json"), JSON.stringify(evidence, null, 2)).catch(() => {});
     throw error;
-  } finally { await browser.close(); await fixture.close(); }
+  } finally { monitor.stop(); await browser.close(); await fixture.close(); }
 }
 
 const apiScenarios = [{ id: "api-real-workgraph-peer-restart", family: "real-workgraph", backend: "real", run: graphOwnerRestart }];

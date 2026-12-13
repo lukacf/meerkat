@@ -56487,7 +56487,13 @@ function useReducedMotion(ref) {
   import_react54.default.useLayoutEffect(() => {
     const element2 = ref.current;
     const query = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_QUERY) : null;
-    const update = () => setReduced(Boolean(query?.matches || element2?.closest(".reduced-motion")));
+    let last;
+    const update = () => {
+      const next = Boolean(query?.matches || element2?.closest(".reduced-motion"));
+      if (next === last) return;
+      last = next;
+      setReduced(next);
+    };
     update();
     query?.addEventListener?.("change", update);
     const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(update);
@@ -57965,6 +57971,7 @@ var NodeView = import_react56.default.memo(function NodeView2(props) {
   return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
     "g",
     {
+      ref: props.tabStopRef,
       className: nodeClass(props),
       transform: "translate(".concat(Math.round(box.x * 10) / 10, " ").concat(Math.round(box.y * 10) / 10, ")"),
       "data-node-id": node2.id,
@@ -57974,7 +57981,7 @@ var NodeView = import_react56.default.memo(function NodeView2(props) {
       "data-selected": props.selected ? "true" : void 0,
       "data-testid": props.testId,
       role: interactive ? "button" : void 0,
-      tabIndex: interactive ? props.tabStop ? 0 : -1 : void 0,
+      tabIndex: interactive ? props.tabStopRef ? 0 : -1 : void 0,
       "aria-label": interactive ? props.ariaName : void 0,
       "aria-pressed": interactive ? props.selected : void 0,
       "aria-hidden": interactive ? void 0 : true,
@@ -58509,9 +58516,12 @@ function useMeasures(ref) {
   import_react57.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2 || typeof getComputedStyle !== "function") return void 0;
+    let last;
     const read = () => {
       const next = getComputedStyle(element2).fontFamily || null;
-      setFamily((previous3) => previous3 === next ? previous3 : next);
+      if (next === last) return;
+      last = next;
+      setFamily(next);
     };
     read();
     if (typeof MutationObserver === "undefined") return void 0;
@@ -59018,8 +59028,9 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const columns = cards && !mostlyGrid;
   const order2 = import_react57.default.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
   const [cardFocused, setCardFocused] = import_react57.default.useState(false);
-  const preferred = focusedId && model.byId.has(focusedId) ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
-  const tabStopId = scrollable && !cardFocused && size.width > 0 && size.height > 0 ? visibleTabStop(order2, preferred, visibleWorld(viewport, size.width, size.height)) : preferred;
+  const hasFocusedNode = focusedId != null && model.byId.has(focusedId);
+  const preferred = hasFocusedNode ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
+  const tabStopId = scrollable && (!cardFocused || !hasFocusedNode) && size.width > 0 && size.height > 0 ? visibleTabStop(order2, preferred, visibleWorld(viewport, size.width, size.height)) : preferred;
   import_react57.default.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
   }, [props.focusId]);
@@ -59325,14 +59336,47 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
     const node2 = model.byId.get(id);
     if (node2) setAnnouncement(nodeAccessibleName(node2, model.degree.get(id) ?? 0));
   }, [model]);
+  const tabButton = import_react57.default.useRef(null);
+  const restoreTab = import_react57.default.useRef(false);
+  const trackTab = import_react57.default.useCallback((next) => {
+    const current = tabButton.current;
+    if (!next && current) restoreTab.current = current.ownerDocument.activeElement === current;
+    tabButton.current = next;
+  }, []);
+  import_react57.default.useLayoutEffect(() => {
+    const button = tabButton.current;
+    const restore = restoreTab.current;
+    restoreTab.current = false;
+    if (!button || !tabStopId) return;
+    const doc = button.ownerDocument;
+    if (restore && doc.activeElement === doc.body) {
+      button.focus({ preventScroll: true });
+      return;
+    }
+    if (useCanvas && button === doc.activeElement && focusedId !== tabStopId) {
+      setFocusedId(tabStopId);
+      reveal(tabStopId);
+      announce(tabStopId);
+    }
+  }, [useCanvas, tabStopId, focusedId, reveal, announce]);
   const focusNode = import_react57.default.useCallback((id) => {
     if (!model.byId.has(id)) return;
     setFocusedId(id);
     reveal(id);
     announce(id);
-    const element2 = useCanvas ? null : nodeElement(id);
-    if (!useCanvas) element2?.focus({ preventScroll: true });
-    else if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => svgRef.current?.querySelector(".cc-viz-proxy")?.focus({ preventScroll: true }));
+    if (!useCanvas) {
+      nodeElement(id)?.focus({ preventScroll: true });
+      return;
+    }
+    const proxy = tabButton.current;
+    const before = proxy?.ownerDocument.activeElement;
+    if (proxy && before !== proxy && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (proxy === tabButton.current && proxy.ownerDocument.activeElement === before && proxy.getAttribute("data-proxy-for") === id) {
+          proxy.focus({ preventScroll: true });
+        }
+      });
+    }
   }, [model, reveal, announce, nodeElement, useCanvas]);
   const fitTo = import_react57.default.useCallback((ids) => {
     let x0 = Infinity;
@@ -59597,7 +59641,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const onKeyDown = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
     if (element2?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
-    const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element2?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
+    const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? tabStopId;
     if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
       if (!fromId || !horizontal && !vertical) return;
       event.preventDefault();
@@ -59667,10 +59711,10 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   };
   const onFocus = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
-    const id = element2?.closest("[data-node-id]")?.getAttribute("data-node-id");
+    const id = element2?.getAttribute("data-proxy-for") ?? element2?.closest("[data-node-id]")?.getAttribute("data-node-id");
     if (id && element2?.getAttribute("role") === "button") {
       if (scrollable) setCardFocused(true);
-      if (scrollable || id !== focusedId) reveal(id);
+      if (scrollable || useCanvas || id !== focusedId) reveal(id);
       if (id !== focusedId) {
         setFocusedId(id);
         announce(id);
@@ -59790,7 +59834,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
         glyphScale,
         testId: exitingNode ? void 0 : nodeTestId(node2),
         ariaName: nodeAccessibleName(node2, model.degree.get(node2.id) ?? 0),
-        tabStop: node2.id === tabStopId,
+        tabStopRef: !exitingNode && node2.id === tabStopId ? trackTab : void 0,
         selected: selectedSet.has(node2.id),
         lit: hovering && highlight.nodes.has(node2.id),
         downstream: hovering && highlight.downstream.has(node2.id),
@@ -59991,6 +60035,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
               proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
                 "g",
                 {
+                  ref: trackTab,
                   className: "cc-viz-proxy",
                   transform: "translate(".concat(proxyBox.x, " ").concat(proxyBox.y, ")"),
                   role: "button",
@@ -117162,7 +117207,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e2eb171e7ee2".trim() : "";
+  const named = true ? "51a2e54d3478".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121446,6 +121491,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const nextAgents = normalizeAgents(experienceJson, loadedModules);
       setError(null);
       setExperience(experienceJson);
+      setTopologyRosterFailure(null);
       if (!gatewayRef.current.listed) {
         gatewayRef.current.onListed(
           listedGatewaysOf(experienceJson, consolePageOrigin()),
@@ -122775,12 +122821,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
   const [topologyRelations, setTopologyRelations] = import_react138.default.useState(EMPTY_TOPOLOGY_RELATIONS);
+  const [topologyRosterFailure, setTopologyRosterFailure] = import_react138.default.useState(null);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   const topologyBackfilledLedgerRef = import_react138.default.useRef(null);
   import_react138.default.useLayoutEffect(() => {
     setTopologyCapabilities(null);
     setTopologyQueryResult(null);
     setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
+    setTopologyRosterFailure(null);
     setTopologyConnectionSourceId(null);
     setTopologyOperations((current) => current.length ? [] : current);
   }, [accessScope]);
@@ -122835,7 +122883,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
-  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {
+  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologySurfaces().catch(() => {
   }));
   const [auditRead, setAuditRead] = import_react138.default.useState();
   const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
@@ -123977,10 +124025,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return executeHeadlessCommand(command, controlWorkbenchTarget("topology"), params);
   }
   async function refreshTopologySurfaces() {
-    await Promise.all([
-      refreshTopologyData(),
-      loadExperience()
-    ]);
+    const readRoster = async () => {
+      await experienceLoadInFlightRef.current?.catch(() => {
+      });
+      if (accessScope !== accessScopeRef.current) return;
+      try {
+        await loadExperience();
+      } catch (error49) {
+        if (accessScope === accessScopeRef.current) {
+          setTopologyRosterFailure((current) => current ?? {
+            error: errorMessage(error49),
+            updatedAtMs: topologyRelations.updatedAtMs
+          });
+        }
+        throw error49;
+      }
+    };
+    const results = await Promise.allSettled([refreshTopologyData(), readRoster()]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
   async function onTopologyMutation(intent) {
     const idempotencyKey = createConsoleId("topology");
@@ -124970,10 +125032,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dock.openTarget(inspect, "split_right");
           },
           onOpenMemory: visibleControls.includes("memory") ? () => dock.openTarget(buildControlTarget2("memory"), "split_right") : void 0,
-          updatedAtMs: topologyRelations.updatedAtMs,
+          updatedAtMs: topologyRosterFailure ? topologyRosterFailure.updatedAtMs : topologyRelations.updatedAtMs,
           refreshing: manualTopology.refreshing,
           loading: topologyRelations.updatedAtMs === null && agents.length === 0,
-          error: topologyRelations.error,
+          error: topologyRosterFailure?.error ?? topologyRelations.error,
           onRefresh: () => void manualTopology.refresh(),
           canWireMembers: experience?.runtime_capabilities?.can_wire_members === true,
           teamName: shownTeamName,

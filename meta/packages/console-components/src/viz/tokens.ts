@@ -178,7 +178,14 @@ export function useReducedMotion(ref: React.RefObject<Element | null>): boolean 
   React.useLayoutEffect(() => {
     const element = ref.current;
     const query = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_QUERY) : null;
-    const update = () => setReduced(Boolean(query?.matches || element?.closest(".reduced-motion")));
+    // Most class changes (focus, density, live work) do not change motion.
+    let last: boolean | undefined;
+    const update = () => {
+      const next = Boolean(query?.matches || element?.closest(".reduced-motion"));
+      if (next === last) return;
+      last = next;
+      setReduced(next);
+    };
     update();
     query?.addEventListener?.("change", update);
     const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(update);

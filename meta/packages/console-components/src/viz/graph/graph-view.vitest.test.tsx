@@ -593,6 +593,87 @@ describe("GraphView", () => {
   });
 });
 
+describe("graph keyboard focus during live updates", () => {
+  const people: VizNode[] = Array.from({ length: 320 }, (_, index) => ({
+    id: `agent-${index}`, label: `Staff ${index}`, kind: "agent", lane: `team-${index % 6}`,
+  }));
+  function tabStop(root: HTMLElement) {
+    return root.querySelector<SVGGElement>('[tabindex="0"][role="button"]:is([data-proxy-for], [data-node-id])')!;
+  }
+  function target(button: SVGGElement) {
+    return button.dataset.proxyFor ?? button.dataset.nodeId;
+  }
+
+  it("opens and selects the agent named by the canvas after a worker leaves", () => {
+    const open = vi.fn();
+    const select = vi.fn();
+    const map = (count: number) => (
+      <GraphView nodes={people.slice(0, count)} edges={[]} layout="clusters" ariaLabel="People"
+        focusId="agent-316" onOpen={open} onSelect={select} />
+    );
+    const { container, rerender } = render(map(320));
+    const proxy = tabStop(container);
+    expect(target(proxy)).toBe("agent-316");
+    act(() => proxy.focus());
+    rerender(map(315));
+    const replacement = target(proxy)!;
+    expect(proxy).toHaveFocus();
+    expect(replacement).not.toBe("agent-316");
+    expect(proxy.getAttribute("aria-label")).toContain(people.find(person => person.id === replacement)!.label);
+    fireEvent.keyDown(proxy, { key: "Enter" });
+    fireEvent.keyDown(proxy, { key: " " });
+    expect(open).toHaveBeenLastCalledWith(replacement);
+    expect(select).toHaveBeenLastCalledWith([replacement]);
+    rerender(map(320));
+    expect(target(tabStop(container))).toBe(replacement);
+  });
+
+  it.each([[301, 300, 65], [300, 301, 65], [120, 95, 105]])(
+    "keeps focus on a current node as the graph moves from %i to %i agents",
+    (from, to, index) => {
+      const open = vi.fn();
+      const id = `agent-${index}`;
+      const map = (count: number) => (
+        <>
+          <button type="button" data-testid="outside">Other panel</button>
+          <GraphView nodes={people.slice(0, count)} edges={[]} layout="clusters" ariaLabel="People" focusId={id} onOpen={open} />
+        </>
+      );
+      const { container, rerender } = render(map(from));
+      act(() => tabStop(container).focus());
+      expect(target(tabStop(container))).toBe(id);
+      rerender(map(to));
+      const button = tabStop(container);
+      expect(button).toHaveFocus();
+      if (index < to) expect(target(button)).toBe(id);
+      else expect(people.slice(0, to).some(person => person.id === target(button))).toBe(true);
+      fireEvent.keyDown(button, { key: "Enter" });
+      expect(open).toHaveBeenLastCalledWith(target(button));
+      const outside = screen.getByTestId("outside");
+      act(() => outside.focus());
+      rerender(map(from));
+      expect(outside).toHaveFocus();
+    },
+  );
+
+  it("lets a keyboard user leave the canvas before the next animation frame", async () => {
+    const { container } = render(<>
+      <GraphView nodes={people} edges={[]} layout="clusters" ariaLabel="People" focusId="agent-316" />
+      <button type="button" data-testid="outside">Other panel</button>
+    </>);
+    const proxy = tabStop(container);
+    const outside = screen.getByTestId("outside");
+    act(() => proxy.focus());
+    fireEvent.keyDown(proxy, { key: "Home" });
+    expect(target(proxy)).not.toBe("agent-316");
+    await act(async () => {
+      outside.focus();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+    expect(outside).toHaveFocus();
+  });
+});
+
 describe("the list twin", () => {
   it("lists every node with its relations in words, sorted by group, connections or messages", () => {
     const { nodes, edges } = team();

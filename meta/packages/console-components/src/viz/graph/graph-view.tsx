@@ -153,9 +153,12 @@ function useMeasures(ref: React.RefObject<HTMLElement | null>): Measures {
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element || typeof getComputedStyle !== "function") return undefined;
+    let last: string | null | undefined;
     const read = () => {
       const next = getComputedStyle(element).fontFamily || null;
-      setFamily((previous) => (previous === next ? previous : next));
+      if (next === last) return;
+      last = next;
+      setFamily(next);
     };
     read();
     if (typeof MutationObserver === "undefined") return undefined;
@@ -741,10 +744,11 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const columns = cards && !mostlyGrid;
   const order = React.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
   const [cardFocused, setCardFocused] = React.useState(false);
-  const preferred = focusedId && model.byId.has(focusedId)
+  const hasFocusedNode = focusedId != null && model.byId.has(focusedId);
+  const preferred = hasFocusedNode
     ? focusedId
     : selection.find((id) => model.byId.has(id)) ?? order[0]?.id ?? null;
-  const tabStopId = scrollable && !cardFocused && size.width > 0 && size.height > 0
+  const tabStopId = scrollable && (!cardFocused || !hasFocusedNode) && size.width > 0 && size.height > 0
     ? visibleTabStop(order, preferred, visibleWorld(viewport, size.width, size.height))
     : preferred;
 
@@ -1088,14 +1092,54 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const node = model.byId.get(id);
     if (node) setAnnouncement(nodeAccessibleName(node, model.degree.get(id) ?? 0));
   }, [model]);
+  // React detaches the old tab stop's ref before removing its DOM node.
+  // Remember focus only across that update, including when a changing
+  // colony crosses the SVG/canvas threshold. Do not follow a user out.
+  const tabButton = React.useRef<SVGGElement | null>(null);
+  const restoreTab = React.useRef(false);
+  const trackTab = React.useCallback((next: SVGGElement | null) => {
+    const current = tabButton.current;
+    if (!next && current) restoreTab.current = current.ownerDocument.activeElement === current;
+    tabButton.current = next;
+  }, []);
+  React.useLayoutEffect(() => {
+    const button = tabButton.current;
+    const restore = restoreTab.current;
+    restoreTab.current = false;
+    if (!button || !tabStopId) return;
+    const doc = button.ownerDocument;
+    if (restore && doc.activeElement === doc.body) {
+      button.focus({ preventScroll: true });
+      return;
+    }
+    // The canvas keeps one button. If its worker left, its label and
+    // keyboard target have changed even though the button still has focus.
+    if (useCanvas && button === doc.activeElement && focusedId !== tabStopId) {
+      setFocusedId(tabStopId);
+      reveal(tabStopId);
+      announce(tabStopId);
+    }
+  }, [useCanvas, tabStopId, focusedId, reveal, announce]);
   const focusNode = React.useCallback((id: string) => {
     if (!model.byId.has(id)) return;
     setFocusedId(id);
     reveal(id);
     announce(id);
-    const element = useCanvas ? null : nodeElement(id);
-    if (!useCanvas) element?.focus({ preventScroll: true });
-    else if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => svgRef.current?.querySelector<SVGGElement>(".cc-viz-proxy")?.focus({ preventScroll: true }));
+    if (!useCanvas) {
+      nodeElement(id)?.focus({ preventScroll: true });
+      return;
+    }
+    // Arrow keys retarget the same proxy. Scheduling another focus would
+    // pull someone back into the map if they Tab out before the next frame.
+    const proxy = tabButton.current;
+    const before = proxy?.ownerDocument.activeElement;
+    if (proxy && before !== proxy && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (proxy === tabButton.current && proxy.ownerDocument.activeElement === before && proxy.getAttribute("data-proxy-for") === id) {
+          proxy.focus({ preventScroll: true });
+        }
+      });
+    }
   }, [model, reveal, announce, nodeElement, useCanvas]);
 
   const fitTo = React.useCallback((ids: readonly string[]) => {
@@ -1388,7 +1432,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
     if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
-    const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
+    const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? tabStopId;
     if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
       if (!fromId || (!horizontal && !vertical)) return;
       event.preventDefault();
@@ -1459,10 +1503,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   };
   const onFocus = (event: React.FocusEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
-    const id = element?.closest("[data-node-id]")?.getAttribute("data-node-id");
+    const id = element?.getAttribute("data-proxy-for") ?? element?.closest("[data-node-id]")?.getAttribute("data-node-id");
     if (id && element?.getAttribute("role") === "button") {
       if (scrollable) setCardFocused(true);
-      if (scrollable || id !== focusedId) reveal(id);
+      if (scrollable || useCanvas || id !== focusedId) reveal(id);
       if (id !== focusedId) {
         setFocusedId(id);
         announce(id);
@@ -1612,7 +1656,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         glyphScale={glyphScale}
         testId={exitingNode ? undefined : nodeTestId(node)}
         ariaName={nodeAccessibleName(node, model.degree.get(node.id) ?? 0)}
-        tabStop={node.id === tabStopId}
+        tabStopRef={!exitingNode && node.id === tabStopId ? trackTab : undefined}
         selected={selectedSet.has(node.id)}
         lit={hovering && highlight!.nodes.has(node.id)}
         downstream={hovering && highlight!.downstream.has(node.id)}
@@ -1824,6 +1868,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
               })}
               {proxyNode && proxyBox ? (
                 <g
+                  ref={trackTab}
                   className="cc-viz-proxy"
                   transform={`translate(${proxyBox.x} ${proxyBox.y})`}
                   role="button"

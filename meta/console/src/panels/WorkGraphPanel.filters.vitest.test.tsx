@@ -594,11 +594,11 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
       fireEvent.click(view.getByTestId("workgraph-panel-item:first13"));
       fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
       await settled();
-      view.getByTestId("workgraph-focus-item").focus();
+      act(() => view.getByTestId("workgraph-focus-item").focus());
       fireEvent.click(view.getByTestId("workgraph-focus-item"));
       await settled();
       expect(graphIds(view)).toEqual(["first13", "then13"]);
-      view.getByTestId("workgraph-focus-exit").focus();
+      act(() => view.getByTestId("workgraph-focus-exit").focus());
       fireEvent.click(view.getByTestId("workgraph-focus-exit"));
       await settled();
       return fit(view);
@@ -695,10 +695,10 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     // nothing from it.
     fireEvent.click(view.getByRole("button", { name: "Close details" }));
     const toOutline = view.getByTestId("workgraph-view-toggle:tree");
-    toOutline.focus();
+    act(() => toOutline.focus());
     fireEvent.click(toOutline);
     const toGraph = view.getByTestId("workgraph-view-toggle:graph");
-    toGraph.focus();
+    act(() => toGraph.focus());
     fireEvent.click(toGraph);
     expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
     expect(document.activeElement).toBe(view.getByTestId("workgraph-view-toggle:graph"));

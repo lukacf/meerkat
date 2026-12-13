@@ -13342,6 +13342,8 @@ button.cc-heat__label:focus-visible {
   .cc-panel-head__view {
     margin-right: 0;
   }
+}
+@container cc-panel (max-width: 359px) {
   .cc-kv {
     grid-template-columns: minmax(0, 1fr);
     row-gap: 2px;
@@ -25229,10 +25231,11 @@ button.agent-connections__peer:focus-visible {
   border-radius: var(--_cc-radius-xs);
 }
 .memory-landscape__sub {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }

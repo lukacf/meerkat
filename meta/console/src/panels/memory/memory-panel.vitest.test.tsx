@@ -182,7 +182,10 @@ describe("Memory panel v2", () => {
         return { records: [], realms: ["lab"], next_cursor: null };
       },
     });
-    await act(async () => { fireEvent.click(view.getByTestId("memory-holdings-scope:identity:lab:billing")); });
+    const row = view.getByTestId("memory-holdings-scope:identity:lab:billing");
+    const owner = row.querySelector("button")!;
+    expect(owner).toHaveAccessibleDescription(/lab space Agent memory .*active/);
+    await act(async () => { fireEvent.click(owner); });
     expect(queries.at(-1)).toMatchObject({ realm: "lab", identity: "billing" });
     expect((view.getByTestId("memory-filter:realm") as HTMLSelectElement).value).toBe("lab");
   });

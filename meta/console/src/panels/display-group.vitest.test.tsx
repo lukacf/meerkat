@@ -88,15 +88,32 @@ function rosterSections(agents: ConsoleAgent[], config?: ConsoleAgentListConfig)
     </AgentDirectoryProvider>,
   );
   const out: Record<string, string> = {};
-  // The roster's group filter lists one segment per section; choosing one
-  // lists exactly that section's members.
-  const options = Array.from(view.container.querySelectorAll<HTMLElement>("[data-testid^='roster-group:']"))
-    .filter((option) => option.getAttribute("data-testid") !== "roster-group:all");
-  for (const option of options) {
-    const section = option.getAttribute("aria-label") || option.textContent || "";
-    fireEvent.click(option);
-    for (const row of Array.from(view.container.querySelectorAll<HTMLElement>("[data-testid^='roster-row:']"))) {
-      out[row.getAttribute("data-testid")!.slice("roster-row:".length)] = section;
+  // A roster with helpers uses the searchable group picker. Read the
+  // actual options and visit each section, as we do for the segment bar.
+  const recordRows = (section: string) => {
+    const rows = view.container.querySelectorAll<HTMLElement>("[data-testid^='roster-row:']");
+    for (const row of Array.from(rows)) {
+      const id = row.getAttribute("data-testid")!.slice("roster-row:".length);
+      expect(out[id], `${id} appears under more than one group`).toBeUndefined();
+      out[id] = section;
+    }
+  };
+  const picker = view.queryByTestId("roster-group-picker");
+  if (picker) {
+    fireEvent.click(picker);
+    const sections = view.getAllByRole("option").map(option => option.title).filter(name => name !== "All groups");
+    for (const [index, section] of sections.entries()) {
+      if (index) fireEvent.click(picker);
+      fireEvent.click(view.getByTitle(section));
+      recordRows(section);
+    }
+  } else {
+    const options = view.container.querySelectorAll<HTMLElement>("[data-testid^='roster-group:']");
+    for (const option of Array.from(options)) {
+      if (option.getAttribute("data-testid") === "roster-group:all") continue;
+      const section = option.getAttribute("aria-label") || option.textContent || "";
+      fireEvent.click(option);
+      recordRows(section);
     }
   }
   view.unmount();

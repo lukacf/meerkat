@@ -369,10 +369,11 @@
 .memory-landscape__name:hover { text-decoration: underline; text-underline-offset: 2px; }
 .memory-landscape__name:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; border-radius: var(--_cc-radius-xs); }
 .memory-landscape__sub {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
 }

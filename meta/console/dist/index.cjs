@@ -85848,6 +85848,7 @@ function LandscapeRow({
   const agent = row.kind === "identity";
   const name2 = scopeOwnerName(row.kind, row.scopeKey, nameOf);
   const counts = scopeCountsText(row);
+  const contextId = import_react88.default.useId();
   const { items, realms } = landscapeItems(lane, now3);
   const sizeMax = floorBytes && floorBytes > 0 ? floorBytes : Math.max(1, maxBytes);
   return /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(
@@ -85869,24 +85870,20 @@ function LandscapeRow({
               {
                 type: "button",
                 className: "memory-landscape__name",
+                "aria-describedby": contextId,
                 onClick: onOpen,
                 title: row.kind === "mob" && row.scopeKey ? row.scopeKey : void 0,
                 children: agent ? /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(AgentName, { id: row.scopeKey }) : name2
               }
             ),
-            multiRealm || !agent ? /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-landscape__sub", children: /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(
-              MetaLine,
-              {
-                parts: [
-                  agent ? null : scopeKindLabel(row.kind),
-                  multiRealm ? /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { title: "Realm ".concat(row.realm), children: realmSpaceName(row.realm) }) : null
-                ]
-              }
-            ) }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-landscape__sub memory-landscape__counts", children: counts.split(", ").map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_react88.default.Fragment, { children: [
-              index3 ? ", " : null,
-              /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { children: label2 })
-            ] }, label2)) })
+            /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)("span", { id: contextId, className: "memory-landscape__sub", children: [
+              multiRealm && /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { title: "Realm ".concat(row.realm), children: realmSpaceName(row.realm) }),
+              /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { children: scopeKindLabel(row.kind) }),
+              /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-landscape__counts", children: counts.split(", ").map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)(import_react88.default.Fragment, { children: [
+                index3 ? ", " : null,
+                /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { children: label2 })
+              ] }, label2)) })
+            ] })
           ] })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime115.jsx)("span", { className: "memory-landscape__composition", children: /* @__PURE__ */ (0, import_jsx_runtime115.jsx)(CompositionBar, { row, maxRecords }) }),
@@ -115103,7 +115100,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3c5b33b49930".trim() : "";
+  const named = true ? "7d1dc3f408ab".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

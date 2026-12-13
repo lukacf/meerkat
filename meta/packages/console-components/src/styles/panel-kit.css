@@ -3137,6 +3137,9 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
     max-width: calc(100cqw - 112px);
   }
   .cc-panel-head__view { margin-right: 0; }
+}
+
+@container cc-panel (max-width: 359px) {
   .cc-kv { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
   .cc-kv dd { margin-bottom: 6px; }
 }

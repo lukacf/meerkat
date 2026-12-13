@@ -305,6 +305,7 @@ function LandscapeRow({
   const agent = row.kind === "identity";
   const name = scopeOwnerName(row.kind, row.scopeKey, nameOf);
   const counts = scopeCountsText(row);
+  const contextId = React.useId();
   const { items, realms } = landscapeItems(lane, now);
   const sizeMax = floorBytes && floorBytes > 0 ? floorBytes : Math.max(1, maxBytes);
   return (
@@ -323,28 +324,23 @@ function LandscapeRow({
           <button
             type="button"
             className="memory-landscape__name"
+            aria-describedby={contextId}
             onClick={onOpen}
             // A team reads by its name; the key it is filed under is the tooltip.
             title={row.kind === "mob" && row.scopeKey ? row.scopeKey : undefined}
           >
             {agent ? <AgentName id={row.scopeKey} /> : name}
           </button>
-          {multiRealm || !agent ? (
-            <span className="memory-landscape__sub">
-              <MetaLine
-                parts={[
-                  agent ? null : scopeKindLabel(row.kind),
-                  multiRealm ? <span title={`Realm ${row.realm}`}>{realmSpaceName(row.realm)}</span> : null,
-                ]}
-              />
+          <span id={contextId} className="memory-landscape__sub">
+            {multiRealm && <span title={`Realm ${row.realm}`}>{realmSpaceName(row.realm)}</span>}
+            <span>{scopeKindLabel(row.kind)}</span>
+            <span className="memory-landscape__counts">
+              {counts.split(", ").map((label, index) => (
+                <React.Fragment key={label}>
+                  {index ? ", " : null}<span>{label}</span>
+                </React.Fragment>
+              ))}
             </span>
-          ) : null}
-          <span className="memory-landscape__sub memory-landscape__counts">
-            {counts.split(", ").map((label, index) => (
-              <React.Fragment key={label}>
-                {index ? ", " : null}<span>{label}</span>
-              </React.Fragment>
-            ))}
           </span>
         </span>
       </span>

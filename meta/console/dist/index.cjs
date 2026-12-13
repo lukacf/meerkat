@@ -69797,6 +69797,19 @@ function agentStateWord(agent) {
 function isAgentRetired(agent) {
   return RETIRED_STATES.has(agentStateWord(agent));
 }
+var AGENT_TYPE_NAMES = {
+  all: "All agents",
+  "long-lived": "Long-lived",
+  helpers: "Helpers",
+  retired: "Retired"
+};
+function agentParentReference(agent, spawnedBy = agent.labels?.spawned_by) {
+  return agent.side_chat_of?.trim() || agent.labels?.side_chat_of?.trim() || spawnedBy?.trim() || "";
+}
+function agentMembership(agent) {
+  if (isAgentRetired(agent)) return "retired";
+  return agentParentReference(agent) ? "helpers" : "long-lived";
+}
 function hasActiveResponsePhase(agent) {
   return typeof agent.response_phase === "string" && ACTIVE_RESPONSE_PHASES.has(agent.response_phase);
 }
@@ -93233,7 +93246,6 @@ var AGENT_CHANGE_WORDS = {
   unarchive: "Unarchive",
   remove: "Remove"
 };
-var TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
 var ROSTER_VIEW_CHOICES = ["auto", "cards", "list"];
 var ROSTER_CARDS_MIN_WIDTH = 720;
 function rosterActivity(agent) {
@@ -93297,7 +93309,7 @@ function spawnedByOf(agent, lineage) {
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
 function rosterEntry(agent, section, ledger, nowMs, spawnedBy, byReference) {
-  const parent = (agent.side_chat_of || agent.labels?.side_chat_of || spawnedBy).trim();
+  const parent = agentParentReference(agent, spawnedBy);
   const knownParent = parent && byReference.get(parent);
   const activity2 = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity2);
@@ -93461,7 +93473,7 @@ function RosterPanel({
   const byType = { all: entries.length, "long-lived": longLived, helpers, retired: retiredCount };
   const types = Object.keys(byType).filter((id) => byType[id] || membership === id).map((id) => ({
     id,
-    label: TYPE_NAMES[id],
+    label: AGENT_TYPE_NAMES[id],
     count: byType[id],
     testId: "roster-type:".concat(id)
   }));
@@ -93536,7 +93548,7 @@ function RosterPanel({
       kind: "filtered",
       title: query.trim() ? 'No agents match "'.concat(query.trim(), '"') : "No agents match these filters",
       body: joinMeta(
-        membership !== "all" ? TYPE_NAMES[membership] : "",
+        membership !== "all" ? AGENT_TYPE_NAMES[membership] : "",
         parentName(parent),
         group,
         stateFilter ? STATE_FILTER_WORDS[stateFilter].label : ""
@@ -107398,9 +107410,10 @@ var ACTIVITY_SUMMARY_WORD = {
   quiet: "Quiet",
   unknown: "Status unknown"
 };
-function sidebarViewSummary(activity2, view, chosenMobName) {
+function sidebarViewSummary(activity2, view, chosenMobName, type = "all") {
   const parts = [];
   if (activity2 !== "all") parts.push(ACTIVITY_SUMMARY_WORD[activity2]);
+  if (type !== "all") parts.push(AGENT_TYPE_NAMES[type]);
   if (chosenMobName) parts.push(chosenMobName);
   if (view.sortBy === "name") parts.push("By name");
   else if (view.sortBy === "activity") parts.push("By last activity");
@@ -108035,7 +108048,7 @@ function sidebarNavigationRows(model) {
 }
 function deriveStateAttr(agent) {
   const state = (agent.state || "").toLowerCase();
-  if (state === "retired" || state === "retiring" || state === "stopped") return "retired";
+  if (isAgentRetired(agent)) return "retired";
   const degraded = agent.labels?.console_degraded === "true" || state.includes("degrade") || state === "needs_repair" || state === "broken";
   if (degraded) return "degraded";
   return "active";
@@ -108553,6 +108566,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
   countRender("Sidebar");
   const [q2, setQ] = import_react122.default.useState("");
   const [activityFilter, setActivityFilter] = import_react122.default.useState("all");
+  const [typeFilter, setTypeFilter] = import_react122.default.useState("all");
   const [viewMenuOpen, setViewMenuOpen] = import_react122.default.useState(false);
   const viewTriggerRef = import_react122.default.useRef(null);
   const searchRef = import_react122.default.useRef(null);
@@ -108650,10 +108664,11 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     () => chosenMobIds ? mobTree.filter((mob) => chosenMobIds.has(mob.mobId)) : mobTree,
     [chosenMobIds, mobTree]
   );
-  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null);
+  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null, typeFilter);
   const viewIsDefault = viewSummary.length === 0;
   const resetView = import_react122.default.useCallback(() => {
     setActivityFilter("all");
+    setTypeFilter("all");
     updateView({ sortBy: defaultView.sortBy, groupBy: view.groupBy === "none" ? defaultView.groupBy : view.groupBy });
     if (selectedMobId) onSelectMob?.(null);
   }, [defaultView, onSelectMob, selectedMobId, updateView, view.groupBy]);
@@ -108680,27 +108695,44 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     lastActivity: (agent) => sortActivity.get(agent.member_id)
   }), [agentOrder, sortActivity, view.sortBy]);
   const flat = view.groupBy === "none";
-  const searchActive = Boolean(q2) || activityFilter !== "all";
+  const filteredByAgent = activityFilter !== "all" || typeFilter !== "all";
+  const searchActive = Boolean(q2.trim()) || filteredByAgent;
+  const agentTypes = import_react122.default.useMemo(() => {
+    const present4 = new Set(agents.map(agentMembership));
+    present4.add(typeFilter);
+    if (typeFilter === "all" && !present4.has("helpers") && !present4.has("retired")) return [];
+    return Object.keys(AGENT_TYPE_NAMES).filter((id) => id === "all" || present4.has(id));
+  }, [agents, typeFilter]);
   const listedMobIds = import_react122.default.useMemo(() => new Set(mobTree.map((mob) => mob.mobId)), [mobTree]);
   const mobShown = import_react122.default.useMemo(
     () => chosenMobIds ? agents.filter((agent) => chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")) : agents,
     [agents, chosenMobIds, listedMobIds, primaryMobId]
   );
   const filterLedger = activityFilter === "all" ? null : ledger;
+  const matchesFilters = import_react122.default.useCallback(
+    (agent) => (typeFilter === "all" || agentMembership(agent) === typeFilter) && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
+    [typeFilter, activityFilter, filterLedger]
+  );
   const shown = import_react122.default.useMemo(
-    () => activityFilter === "all" ? mobShown : mobShown.filter((agent) => sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
-    [mobShown, activityFilter, filterLedger]
+    () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
+    [filteredByAgent, mobShown, matchesFilters]
   );
   const searchWords = import_react122.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
   const filtered = import_react122.default.useMemo(() => {
     if (!searchWords.length) return shown;
     return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
   }, [shown, searchWords]);
+  const hiddenMatches = import_react122.default.useMemo(() => {
+    if (filtered.length || !filteredByAgent || !searchWords.length) return 0;
+    return mobShown.filter((agent) => agentMatchesSearch(agent, searchWords)).length;
+  }, [filtered.length, filteredByAgent, mobShown, searchWords]);
   const matchesInOtherMobs = import_react122.default.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
-    return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter) && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
-  }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
-  const mastCount = !searchActive && !chosenMobIds ? agentCountText(agents.length) : "".concat(filtered.length.toLocaleString(), " of ").concat(agentCountText(agents.length));
+    return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && matchesFilters(agent) && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
+  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
+  const partialCount = searchActive || chosenMobIds !== null;
+  const mastNumbers = partialCount ? "".concat(filtered.length.toLocaleString(), " of ").concat(agents.length.toLocaleString()) : agents.length.toLocaleString();
+  const mastUnit = agents.length === 1 ? " agent" : " agents";
   const sectionOrderStorageKey = import_react122.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
@@ -108810,7 +108842,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     () => categorySequence.map((row) => sidebarAgentOrderKey(row.agent)),
     [categorySequence]
   );
-  const agentReorderBlocked = view.sortBy !== "manual" ? "Choose Manual under Sort by in the roster view options to reorder agents." : searchActive ? "Clear the search and the activity filter to reorder agents." : chosenMobIds ? "Show all mobs to reorder agents." : null;
+  const agentReorderBlocked = view.sortBy !== "manual" ? "Choose Manual under Sort by in the roster view options to reorder agents." : searchActive ? typeFilter !== "all" ? "Clear the search and agent filters to reorder agents." : "Clear the search and the activity filter to reorder agents." : chosenMobIds ? "Show all mobs to reorder agents." : null;
   const completeAgentDrop = import_react122.default.useCallback((target, where, draggedId, container, inputSource) => {
     if (!draggedId || draggedId === target) return;
     const siblings = virtualRowsRef.current.filter(
@@ -109031,7 +109063,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
   import_react122.default.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [q2, activityFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
+  }, [q2, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
   import_react122.default.useEffect(() => {
     if (!draggingOrder || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return void 0;
     let frame2 = 0;
@@ -109305,8 +109337,25 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
         { id: "quiet", label: "Quiet", title: "Not working now", testId: "sidebar-view-activity:quiet" },
         { id: "unknown", label: "Unknown", title: "No status reported", testId: "sidebar-view-activity:unknown" }
       ],
-      onChange: (id) => setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all")
+      onChange: (id) => {
+        if (typeFilter === "retired" && id !== "all") setTypeFilter("all");
+        setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all");
+      }
     },
+    ...agentTypes.length ? [{
+      label: "Agent type",
+      testId: "sidebar-view-type",
+      value: typeFilter,
+      options: agentTypes.map((id) => ({
+        id,
+        label: id === "all" ? "All" : AGENT_TYPE_NAMES[id],
+        testId: "sidebar-view-type:".concat(id)
+      })),
+      onChange: (id) => {
+        if (id === "retired") setActivityFilter("all");
+        setTypeFilter(id);
+      }
+    }] : [],
     {
       label: "Group by",
       testId: "sidebar-view-group",
@@ -109334,7 +109383,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
       onChange: (id) => updateView({ sortBy: normalizeConsoleSidebarSortBy(id) }),
       hint: view.sortBy === "manual" ? "Manual order: drag agents to reorder" : "Switch to Manual to drag agents"
     }
-  ], [activityFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
+  ], [activityFilter, agentTypes, typeFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
   const [mobCopy, setMobCopy] = import_react122.default.useState(null);
   const mobCopyTimerRef = import_react122.default.useRef(null);
   import_react122.default.useEffect(() => () => {
@@ -109654,17 +109703,20 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     ),
     /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__head cc-reveal-host", children: [
       /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__mast", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__mast-text", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__mast-text", "data-filtered": !viewIsDefault || void 0, children: [
           /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "sidebar__mast-title", children: "Roster" }),
           /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
             "div",
             {
               className: "sidebar__mast-sub",
-              title: viewIsDefault ? void 0 : [mastCount, ...viewSummary].join(" \xB7 "),
+              title: viewIsDefault ? void 0 : [mastNumbers + mastUnit, ...viewSummary].join(" \xB7 "),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: mastCount }),
-                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(import_jsx_runtime143.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: [
+                  mastNumbers,
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__mast-unit", children: mastUnit })
+                ] }),
+                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "sidebar__view-choice", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
                     "button",
                     {
                       type: "button",
@@ -109675,7 +109727,10 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
                       "aria-label": "Roster view: ".concat(viewSummary.join(", "), ". Change the view"),
                       "data-testid": "sidebar-view-summary",
                       onClick: () => setViewMenuOpen(true),
-                      children: viewSummary.map((part2) => " \xB7 ".concat(part2)).join("")
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "sidebar__view-sep", "aria-hidden": "true", children: " \xB7 " }),
+                        viewSummary.join(" \xB7 ")
+                      ]
                     }
                   ),
                   /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
@@ -109706,7 +109761,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
             glyph: "ellipsis",
             size: "sm",
             quiet: true,
-            reveal: viewIsDefault,
+            reveal: viewIsDefault && !agentTypes.length,
             badge: !viewIsDefault,
             "aria-haspopup": "dialog",
             "aria-expanded": viewMenuOpen,
@@ -109724,6 +109779,7 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
             anchorRef: viewTriggerRef,
             onClose: () => setViewMenuOpen(false),
             ariaLabel: "Roster view",
+            width: agentTypes.length ? 280 : void 0,
             controls: viewControls,
             onReset: resetView,
             resetDisabled: viewIsDefault,
@@ -109789,6 +109845,24 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
                 chosenMob ? "".concat(searchActive ? "No matching agents" : "No agents", " in ").concat(mobFullName(chosenMob), ".") : "No matching agents.",
                 matchesInOtherMobs > 0 ? " ".concat(matchesInOtherMobs, " in other mobs.") : ""
               ] }),
+              hiddenMatches > 0 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)(
+                "button",
+                {
+                  type: "button",
+                  className: "sidebar__empty-clear",
+                  "data-testid": "sidebar-reveal-matches",
+                  onClick: () => {
+                    setTypeFilter("all");
+                    setActivityFilter("all");
+                    searchRef.current?.focus();
+                  },
+                  children: [
+                    "Show ",
+                    agentCountText(hiddenMatches),
+                    " hidden by filters"
+                  ]
+                }
+              ) : null,
               chosenMob && onSelectMob ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
                 "button",
                 {
@@ -109808,7 +109882,9 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
                   onClick: () => {
                     setQ("");
                     setActivityFilter("all");
+                    setTypeFilter("all");
                     if (chosenMob) onSelectMob?.(null);
+                    searchRef.current?.focus();
                   },
                   children: "Clear filters"
                 }
@@ -116289,7 +116365,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1e4a4bc14a73".trim() : "";
+  const named = true ? "428d370a2bfc".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

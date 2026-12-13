@@ -9,7 +9,11 @@ import { peerDirectory, type FindPeer } from "../lib/agent-peers";
 import { AgentConnections } from "./AgentConnections";
 import { resetOffered, restartOffered } from "../lib/side-chat";
 import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
-import { distinctAgentGroup, agentStateWord as stateWord, isAgentRetired as isRetired, isAgentWorking as isWorking, type AgentHealth } from "../lib/agent-status";
+import {
+  AGENT_TYPE_NAMES as TYPE_NAMES, agentParentReference, agentStateWord as stateWord,
+  distinctAgentGroup, isAgentRetired as isRetired, isAgentWorking as isWorking,
+  type AgentHealth, type AgentTypeFilter as Membership,
+} from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import {
   HOUR_MS,
@@ -141,8 +145,6 @@ const AGENT_CHANGE_WORDS: Record<OpenAgentChange, string> = {
 
 /** A roster section: the one section rule's answer (agent-buckets.ts). */
 type Bucket = string;
-type Membership = "all" | "long-lived" | "helpers" | "retired";
-const TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
 /** A glance figure's filter: who is working, idle, or needs attention. */
 type StateFilter = "working" | "idle" | "attention";
 export type RosterView = "cards" | "list";
@@ -274,7 +276,7 @@ function rosterEntry(
   spawnedBy: string,
   byReference: ReadonlyMap<string, ConsoleAgent>,
 ): RosterEntry {
-  const parent = (agent.side_chat_of || agent.labels?.side_chat_of || spawnedBy).trim();
+  const parent = agentParentReference(agent, spawnedBy);
   const knownParent = parent && byReference.get(parent);
   const activity = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity);

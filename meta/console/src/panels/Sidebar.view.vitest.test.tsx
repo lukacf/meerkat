@@ -200,6 +200,56 @@ describe("Roster view menu (A5)", () => {
     expect(view.queryByRole("dialog") === null).toBe(true);
   });
 
+  it("filters long-lived agents, helpers and retired agents by reported membership", () => {
+    const agents = [
+      ...team, agent("w", "Transfer worker", { labels: { spawned_by: "agent:a" }, response_phase: "generating" }),
+      agent("s", "Quick question", { side_chat_of: "agent:a" }),
+      agent("old", "Old worker", { labels: { spawned_by: "agent:a" }, state: "completed" }),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const trigger = view.getByTestId("sidebar-view-menu");
+    expect(trigger.classList.contains("cc-reveal")).toBe(false);
+    fireEvent.click(trigger);
+    const choose = (id: string) => fireEvent.click(view.getByTestId("sidebar-view-type:" + id));
+    choose("long-lived");
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+    expect(view.getByTestId("sidebar-agent-count").textContent).toBe("3 of 6 agents");
+    choose("helpers");
+    expect(rows(view.container).sort()).toEqual(["s", "w"]);
+    fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
+    expect(rows(view.container)).toEqual(["w"]);
+    expect(view.getByTestId("sidebar-view-summary").textContent).toBe(" · Working · Helpers");
+    choose("retired");
+    expect(rows(view.container)).toEqual(["old"]);
+    expect(view.getByTestId("sidebar-agent:old").getAttribute("data-state")).toBe("retired");
+    fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
+    expect(rows(view.container)).toEqual(["a", "w"]);
+    expect(view.getByTestId("sidebar-view-type:all").getAttribute("aria-pressed")).toBe("true");
+    choose("helpers");
+    view.rerender(<Sidebar {...props} />);
+    expect(rows(view.container)).toEqual([]);
+    expect(view.getByTestId("sidebar-view-type:helpers").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(view.getByTestId("sidebar-view-options-reset"));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
+  it("can reveal a hidden worker without erasing a multi-word search", () => {
+    const agents = [...team, agent("w", "Transfer 519", { labels: { spawned_by: "agent:a" } })];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-type:long-lived"));
+    fireEvent.keyDown(view.getByRole("dialog"), { key: "Escape" });
+    const search = view.getByTestId("sidebar-search") as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "transfer 519" } });
+    expect(rows(view.container)).toEqual([]);
+    const reveal = view.getByTestId("sidebar-reveal-matches");
+    expect(reveal.textContent).toBe("Show 1 agent hidden by filters");
+    fireEvent.click(reveal);
+    expect(document.activeElement).toBe(search);
+    expect(search.value).toBe("transfer 519");
+    expect(rows(view.container)).toEqual(["w"]);
+  });
+
   it("offers Clear filters when nothing matches", () => {
     const view = render(<Sidebar {...props} />);
     fireEvent.change(view.getByTestId("sidebar-search"), { target: { value: "nobody" } });

@@ -73,7 +73,10 @@ import {
   agentSelectorValue,
   spawnChain,
 } from "../lib/agent-buckets";
-import { agentHealth, isAgentWorking, type AgentHealth, type AgentStatusTone } from "../lib/agent-status";
+import {
+  AGENT_TYPE_NAMES, agentHealth, agentMembership, isAgentRetired, isAgentWorking,
+  type AgentHealth, type AgentStatusTone, type AgentTypeFilter,
+} from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import { classifyFrame } from "../lib/frame-classifier";
 import { countRender } from "../lib/render-counts";
@@ -926,9 +929,11 @@ function sidebarViewSummary(
   activity: SidebarActivityFilter,
   view: ConsoleSidebarViewPreferences,
   chosenMobName?: string | null,
+  type: AgentTypeFilter = "all",
 ): string[] {
   const parts: string[] = [];
   if (activity !== "all") parts.push(ACTIVITY_SUMMARY_WORD[activity]);
+  if (type !== "all") parts.push(AGENT_TYPE_NAMES[type]);
   if (chosenMobName) parts.push(chosenMobName);
   if (view.sortBy === "name") parts.push("By name");
   else if (view.sortBy === "activity") parts.push("By last activity");
@@ -1784,7 +1789,7 @@ function sidebarNavigationRows(model: SidebarNavigationModel): SidebarVirtualRow
 
 function deriveStateAttr(agent: ConsoleAgent): "active" | "degraded" | "retired" {
   const state = (agent.state || "").toLowerCase();
-  if (state === "retired" || state === "retiring" || state === "stopped") return "retired";
+  if (isAgentRetired(agent)) return "retired";
   const degraded = agent.labels?.console_degraded === "true" ||
                    state.includes("degrade") ||
                    state === "needs_repair" ||
@@ -2369,6 +2374,7 @@ export const Sidebar = React.memo(function Sidebar({
   countRender("Sidebar");
   const [q, setQ] = React.useState("");
   const [activityFilter, setActivityFilter] = React.useState<SidebarActivityFilter>("all");
+  const [typeFilter, setTypeFilter] = React.useState<AgentTypeFilter>("all");
   const [viewMenuOpen, setViewMenuOpen] = React.useState(false);
   const viewTriggerRef = React.useRef<HTMLButtonElement | null>(null);
   const searchRef = React.useRef<HTMLInputElement | null>(null);
@@ -2506,12 +2512,13 @@ export const Sidebar = React.memo(function Sidebar({
 
   // The roster view (A5): Show is session state; Group by and Sort by
   // persist, and so does the mob choice, which the console keeps.
-  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null);
+  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null, typeFilter);
   const viewIsDefault = viewSummary.length === 0;
   // The reset undoes what the summary lists: the filter, the mob choice, the
   // sort and an ungrouped list. A Category or Mob grouping stays.
   const resetView = React.useCallback(() => {
     setActivityFilter("all");
+    setTypeFilter("all");
     updateView({ sortBy: defaultView.sortBy, groupBy: view.groupBy === "none" ? defaultView.groupBy : view.groupBy });
     if (selectedMobId) onSelectMob?.(null);
   }, [defaultView, onSelectMob, selectedMobId, updateView, view.groupBy]);
@@ -2544,7 +2551,16 @@ export const Sidebar = React.memo(function Sidebar({
     lastActivity: (agent) => sortActivity.get(agent.member_id),
   }), [agentOrder, sortActivity, view.sortBy]);
   const flat = view.groupBy === "none";
-  const searchActive = Boolean(q) || activityFilter !== "all";
+  const filteredByAgent = activityFilter !== "all" || typeFilter !== "all";
+  const searchActive = Boolean(q.trim()) || filteredByAgent;
+  // Stay able to lift a filter even if its last worker leaves while the
+  // menu is open. An ordinary team with no helpers needs no extra row.
+  const agentTypes = React.useMemo(() => {
+    const present = new Set<AgentTypeFilter>(agents.map(agentMembership));
+    present.add(typeFilter);
+    if (typeFilter === "all" && !present.has("helpers") && !present.has("retired")) return [];
+    return (Object.keys(AGENT_TYPE_NAMES) as AgentTypeFilter[]).filter(id => id === "all" || present.has(id));
+  }, [agents, typeFilter]);
 
   // The agents of the chosen mobs; all of them without a choice. A row is
   // in the mob the roster lists it under, so no row is lost to a choice.
@@ -2558,29 +2574,39 @@ export const Sidebar = React.memo(function Sidebar({
   // The Show filter reads the ledger's open runs; with All it never does,
   // so the roster does not re-filter on every ledger change.
   const filterLedger = activityFilter === "all" ? null : ledger;
+  const matchesFilters = React.useCallback((agent: ConsoleAgent) =>
+    (typeFilter === "all" || agentMembership(agent) === typeFilter)
+    && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
+  [typeFilter, activityFilter, filterLedger]);
   const shown = React.useMemo(
-    () => (activityFilter === "all"
-      ? mobShown
-      : mobShown.filter((agent) => sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)),
-    [mobShown, activityFilter, filterLedger],
+    () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
+    [filteredByAgent, mobShown, matchesFilters],
   );
   const searchWords = React.useMemo(() => q.toLowerCase().split(/\s+/).filter(Boolean), [q]);
   const filtered = React.useMemo(() => {
     if (!searchWords.length) return shown;
     return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
   }, [shown, searchWords]);
+  // If a search finds an agent outside the chosen activity or type, let
+  // the person reveal the matches without losing their query or mob.
+  const hiddenMatches = React.useMemo(() => {
+    if (filtered.length || !filteredByAgent || !searchWords.length) return 0;
+    return mobShown.filter(agent => agentMatchesSearch(agent, searchWords)).length;
+  }, [filtered.length, filteredByAgent, mobShown, searchWords]);
   // With a mob chosen and nothing matching in it: how many agents of the
   // other mobs match, so the empty roster can say where the matches are.
   const matchesInOtherMobs = React.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
     return agents.filter((agent) =>
       !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")
-      && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)
+      && matchesFilters(agent)
       && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
-  }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
-  const mastCount = !searchActive && !chosenMobIds
-    ? agentCountText(agents.length)
-    : `${filtered.length.toLocaleString()} of ${agentCountText(agents.length)}`;
+  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
+  const partialCount = searchActive || chosenMobIds !== null;
+  const mastNumbers = partialCount
+    ? `${filtered.length.toLocaleString()} of ${agents.length.toLocaleString()}`
+    : agents.length.toLocaleString();
+  const mastUnit = agents.length === 1 ? " agent" : " agents";
 
   const sectionOrderStorageKey = React.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),
@@ -2726,7 +2752,7 @@ export const Sidebar = React.memo(function Sidebar({
   const agentReorderBlocked = view.sortBy !== "manual"
     ? "Choose Manual under Sort by in the roster view options to reorder agents."
     : searchActive
-      ? "Clear the search and the activity filter to reorder agents."
+      ? typeFilter !== "all" ? "Clear the search and agent filters to reorder agents." : "Clear the search and the activity filter to reorder agents."
       // One order serves every mob: a move made while one mob shows would
       // move agents the person cannot see.
       : chosenMobIds
@@ -2986,7 +3012,7 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [q, activityFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
+  }, [q, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
   // A drag near the list's top or bottom edge scrolls the list, so a row
   // can move past what is on screen.
   React.useEffect(() => {
@@ -3301,8 +3327,23 @@ export const Sidebar = React.memo(function Sidebar({
         { id: "quiet", label: "Quiet", title: "Not working now", testId: "sidebar-view-activity:quiet" },
         { id: "unknown", label: "Unknown", title: "No status reported", testId: "sidebar-view-activity:unknown" },
       ],
-      onChange: (id: string) => setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all"),
+      onChange: (id: string) => {
+        if (typeFilter === "retired" && id !== "all") setTypeFilter("all");
+        setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all");
+      },
     },
+    ...(agentTypes.length ? [{
+      label: "Agent type",
+      testId: "sidebar-view-type",
+      value: typeFilter,
+      options: agentTypes.map(id => ({
+        id, label: id === "all" ? "All" : AGENT_TYPE_NAMES[id], testId: `sidebar-view-type:${id}`,
+      })),
+      onChange: (id: string) => {
+        if (id === "retired") setActivityFilter("all");
+        setTypeFilter(id as AgentTypeFilter);
+      },
+    }] : []),
     {
       label: "Group by",
       testId: "sidebar-view-group",
@@ -3330,7 +3371,7 @@ export const Sidebar = React.memo(function Sidebar({
       onChange: (id: string) => updateView({ sortBy: normalizeConsoleSidebarSortBy(id) }),
       hint: view.sortBy === "manual" ? "Manual order: drag agents to reorder" : "Switch to Manual to drag agents",
     },
-  ], [activityFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
+  ], [activityFilter, agentTypes, typeFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
 
   // Copy mob ID: through the console's clipboard helper, which works on a
   // plain-http origin too, with the outcome said beside the mob for a moment.
@@ -3669,20 +3710,21 @@ export const Sidebar = React.memo(function Sidebar({
         </nav>
       )}
 
-      {/* The roster's mast and search: the view menu's trigger shows while
-          either is hovered or focused, and always while the view is not
-          the default (A5). */}
+      {/* Keep the view menu visible when agent types are available or a
+          filter is applied. Simple rosters reveal it on hover or focus. */}
       <div className="sidebar__head cc-reveal-host">
         <div className="sidebar__mast">
-          <div className="sidebar__mast-text">
+          <div className="sidebar__mast-text" data-filtered={!viewIsDefault || undefined}>
             <div className="sidebar__mast-title">Roster</div>
             <div
               className="sidebar__mast-sub"
-              title={viewIsDefault ? undefined : [mastCount, ...viewSummary].join(" · ")}
+              title={viewIsDefault ? undefined : [mastNumbers + mastUnit, ...viewSummary].join(" · ")}
             >
-              <span className="sidebar__mast-count" data-testid="sidebar-agent-count">{mastCount}</span>
+              <span className="sidebar__mast-count" data-testid="sidebar-agent-count">
+                {mastNumbers}<span className="sidebar__mast-unit">{mastUnit}</span>
+              </span>
               {viewIsDefault ? null : (
-                <>
+                <div className="sidebar__view-choice">
                   <button
                     type="button"
                     className="sidebar__view-summary"
@@ -3693,7 +3735,7 @@ export const Sidebar = React.memo(function Sidebar({
                     data-testid="sidebar-view-summary"
                     onClick={() => setViewMenuOpen(true)}
                   >
-                    {viewSummary.map((part) => ` · ${part}`).join("")}
+                    <span className="sidebar__view-sep" aria-hidden="true"> · </span>{viewSummary.join(" · ")}
                   </button>
                   <IconButton
                     label="Reset roster view"
@@ -3707,7 +3749,7 @@ export const Sidebar = React.memo(function Sidebar({
                       viewTriggerRef.current?.focus();
                     }}
                   />
-                </>
+                </div>
               )}
             </div>
           </div>
@@ -3717,7 +3759,7 @@ export const Sidebar = React.memo(function Sidebar({
             glyph="ellipsis"
             size="sm"
             quiet
-            reveal={viewIsDefault}
+            reveal={viewIsDefault && !agentTypes.length}
             badge={!viewIsDefault}
             aria-haspopup="dialog"
             aria-expanded={viewMenuOpen}
@@ -3732,6 +3774,7 @@ export const Sidebar = React.memo(function Sidebar({
             anchorRef={viewTriggerRef}
             onClose={() => setViewMenuOpen(false)}
             ariaLabel="Roster view"
+            width={agentTypes.length ? 280 : undefined}
             controls={viewControls}
             onReset={resetView}
             resetDisabled={viewIsDefault}
@@ -3793,6 +3836,20 @@ export const Sidebar = React.memo(function Sidebar({
                 : "No matching agents."}
               {matchesInOtherMobs > 0 ? ` ${matchesInOtherMobs} in other mobs.` : ""}
             </span>
+            {hiddenMatches > 0 ? (
+              <button
+                type="button"
+                className="sidebar__empty-clear"
+                data-testid="sidebar-reveal-matches"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setActivityFilter("all");
+                  searchRef.current?.focus();
+                }}
+              >
+                Show {agentCountText(hiddenMatches)} hidden by filters
+              </button>
+            ) : null}
             {chosenMob && onSelectMob ? (
               <button
                 type="button"
@@ -3811,7 +3868,9 @@ export const Sidebar = React.memo(function Sidebar({
                 onClick={() => {
                   setQ("");
                   setActivityFilter("all");
+                  setTypeFilter("all");
                   if (chosenMob) onSelectMob?.(null);
+                  searchRef.current?.focus();
                 }}
               >
                 Clear filters

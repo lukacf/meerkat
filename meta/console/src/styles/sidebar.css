@@ -161,7 +161,7 @@
 /* ── The roster mast (spec A5): "Roster", the count and, when the view
    is not the default, its summary and a reset; the view options trigger
    at the right shows on hover or focus of the mast or the search, and
-   always while the view is customised (it then wears the accent dot). ── */
+   stays visible for mixed rosters or a customised view. ──────────── */
 .sidebar__head {
   flex: none;
   border-bottom: 1px solid var(--_cc-border-soft);
@@ -194,6 +194,31 @@
   white-space: nowrap;
 }
 .sidebar__mast-count { flex: none; }
+.sidebar__view-choice { display: flex; align-items: center; min-width: 0; }
+
+/* Two lines at any width. Move the count next to Roster to give an
+   active filter the whole second line, including its reset button. */
+@container cc-sidebar (max-width: 276px) {
+  .sidebar__mast-text[data-filtered] {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 1px 7px;
+    align-items: center;
+  }
+  .sidebar__mast-text[data-filtered] .sidebar__mast-sub { display: contents; }
+  .sidebar__mast-text[data-filtered] .sidebar__mast-count { overflow: hidden; text-overflow: ellipsis; }
+  .sidebar__view-choice { grid-column: 1 / -1; }
+  .sidebar__view-sep { display: none; }
+}
+@container cc-sidebar (max-width: 224px) {
+  .sidebar__mast-text[data-filtered] .sidebar__mast-unit {
+    position: absolute;
+    width: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
 .sidebar__view-summary {
   flex: 0 1 auto;
   min-width: 0;
@@ -211,13 +236,12 @@
 }
 .sidebar__view-summary:hover { color: var(--_cc-foreground-muted); text-decoration: underline; text-underline-offset: 2px; }
 .sidebar__view-summary:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 1px; }
-/* The reset: a small x after the summary, a 24 px target that does not
-   grow the line. */
+/* Keep the reset reachable without changing either line’s height. */
 .sidebar__view-reset.cc-btn--icon.cc-btn--sm {
   flex: none;
-  width: 20px;
-  height: 20px;
-  margin: -1px -4px -1px 0;
+  width: 24px;
+  height: 24px;
+  margin: -3px -4px -3px 0;
 }
 .sidebar__view-reset .cc-btn__icon .cc-glyph { width: 11px; height: 11px; }
 .sidebar__view-trigger { flex: none; margin-top: -2px; }
@@ -677,6 +701,8 @@
   padding-top: 12px;
 }
 .sidebar__empty-clear {
+  min-height: 24px;
+  text-align: left;
   padding: 0;
   border: 0;
   background: transparent;

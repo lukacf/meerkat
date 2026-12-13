@@ -2755,7 +2755,19 @@ async function runLargeColonyProof() {
 
     // Exercise both ends of a live roster. The drawer can change the
     // column count twice, moving the focused card between DOM parents.
+    await id("sidebar-view-menu").click();
+    await id("sidebar-view-type:helpers").click();
+    assert.equal(await id("sidebar-agent-count").textContent(), "420 of 520 agents");
+    await id("sidebar-view-activity:working").click();
+    assert.equal(await id("sidebar-agent-count").textContent(), "105 of 520 agents");
+    await id("sidebar-view-activity:all").click();
+    await id("sidebar-view-type:long-lived").click();
+    await page.keyboard.press("Escape");
+    assert.equal(await id("sidebar-agent-count").textContent(), "100 of 520 agents");
     await id("sidebar-search").fill("transfer 519");
+    await id("sidebar-reveal-matches").press("Enter");
+    assert.ok(await id("sidebar-search").evaluate(input => input === document.activeElement));
+    assert.equal(await id("sidebar-search").inputValue(), "transfer 519");
     await id("sidebar-agent:operator-519").waitFor();
     assert.match(await id("sidebar-agent-count").textContent(), /1 of 520 agents/);
     await id("sidebar-search").fill("");

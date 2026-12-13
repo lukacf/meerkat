@@ -34,6 +34,26 @@ export function isAgentRetired(agent: Pick<AgentStatusFields, "state">): boolean
   return RETIRED_STATES.has(agentStateWord(agent));
 }
 
+/** Membership in the team, independent of an agent's current activity. */
+export const AGENT_TYPE_NAMES = {
+  all: "All agents",
+  "long-lived": "Long-lived",
+  helpers: "Helpers",
+  retired: "Retired",
+} as const;
+export type AgentTypeFilter = keyof typeof AGENT_TYPE_NAMES;
+
+/** Prefer the owner of the side chat. Use reported lineage, never a guess
+ * from a name, role or wire, to decide whether an agent is a helper. */
+export function agentParentReference(agent: ConsoleAgent, spawnedBy = agent.labels?.spawned_by): string {
+  return agent.side_chat_of?.trim() || agent.labels?.side_chat_of?.trim() || spawnedBy?.trim() || "";
+}
+
+export function agentMembership(agent: ConsoleAgent): Exclude<AgentTypeFilter, "all"> {
+  if (isAgentRetired(agent)) return "retired";
+  return agentParentReference(agent) ? "helpers" : "long-lived";
+}
+
 /** Whether the owner reports a response phase in which the agent is doing something. */
 export function hasActiveResponsePhase(agent: Pick<AgentStatusFields, "response_phase">): boolean {
   return typeof agent.response_phase === "string" && ACTIVE_RESPONSE_PHASES.has(agent.response_phase);

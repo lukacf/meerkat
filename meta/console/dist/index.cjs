@@ -106873,6 +106873,7 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
       item.key
     );
   };
+  const timeLabel = range && formatTimeRange(range);
   const summaryFacts = [
     { key: "events", text: filtered ? "".concat(rows2.length.toLocaleString(), " of ").concat(plural(entries.length, "event")) : plural(entries.length, "event") },
     historyFact(history.coverage, agent, nameOf),
@@ -106894,17 +106895,17 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
         summaryTestId: "logs-summary",
         refreshing: history.loading,
         actions: /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
-          range ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+          timeLabel ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
             Button,
             {
               size: "sm",
               className: "logs__range",
               "data-testid": "logs-range",
-              title: "Clear the time range",
-              "aria-label": "Clear the time range ".concat(formatTimeRange(range)),
+              title: "Clear the time range ".concat(timeLabel),
+              "aria-label": "Clear the time range ".concat(timeLabel),
               onClick: () => setRange(null),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { children: formatTimeRange(range) }),
+                /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { children: timeLabel }),
                 /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(KitGlyph, { name: "close" })
               ]
             }
@@ -117145,7 +117146,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "2046d703fee8".trim() : "";
+  const named = true ? "840f7fd0e952".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -533,6 +533,7 @@ const LogEvents = React.memo(function LogEvents({
     );
   };
 
+  const timeLabel = range && formatTimeRange(range);
   const summaryFacts = [
     { key: "events", text: filtered ? `${rows.length.toLocaleString()} of ${plural(entries.length, "event")}` : plural(entries.length, "event") },
     historyFact(history.coverage, agent, nameOf),
@@ -555,16 +556,16 @@ const LogEvents = React.memo(function LogEvents({
         refreshing={history.loading}
         actions={(
           <>
-            {range ? (
+            {timeLabel ? (
               <Button
                 size="sm"
                 className="logs__range"
                 data-testid="logs-range"
-                title="Clear the time range"
-                aria-label={`Clear the time range ${formatTimeRange(range)}`}
+                title={`Clear the time range ${timeLabel}`}
+                aria-label={`Clear the time range ${timeLabel}`}
                 onClick={() => setRange(null)}
               >
-                <span>{formatTimeRange(range)}</span>
+                <span>{timeLabel}</span>
                 <KitGlyph name="close" />
               </Button>
             ) : null}

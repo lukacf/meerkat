@@ -14,6 +14,9 @@
 .logs__toolbar .cc-filterbar__strip { flex: 0 1 auto; margin-right: auto; }
 /* Pause, time range and chart fit beside each other in short splits. */
 .logs { --_cc-glance-width: 82px; }
+@container cc-pane (max-width: 359px) and (max-height: 460px) {
+  .logs { --_cc-glance-width: 56px; }
+}
 .logs .logs__range {
   gap: 4px;
   min-width: 0;
@@ -39,6 +42,9 @@
   .today__filters .cc-filter-chip { flex: none; padding-inline: 7px; gap: 5px; }
 }
 @container cc-pane (max-height: 460px) {
+  /* Let the time range use the space left by Pause and More. Otherwise
+     a non-overlay scrollbar can move More onto a second row. */
+  .logs .logs__range { flex: 1 1 76px; max-width: max-content; }
   .logs .logs__strip { padding-block: 4px; }
   .logs .logs__toolbar { padding-block: 6px; gap: 4px 6px; }
 }
@@ -111,7 +117,11 @@
 }
 
 @container cc-pane (max-height: 300px) {
-  .logs .logs__toolbar { padding-block: 2px; }
+  .logs .logs__toolbar { padding-block: 2px; row-gap: 1px; }
+  @container cc-panel (max-width: 329px) {
+    /* Keep the two lines of each count, leaving the first match visible. */
+    .logs .logs__toolbar .cc-filter-chip { height: 32px; padding-block: 0; line-height: 14px; }
+  }
   .logs .logs__strip { padding-block: 0 1px; }
   .logs .cc-sevstrip__svg:focus-visible { outline-offset: -1px; }
 }

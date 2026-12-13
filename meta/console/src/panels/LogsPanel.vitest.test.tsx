@@ -110,7 +110,9 @@ describe("Logs v2", () => {
       fireEvent.keyDown(strip, { key: "Home" });
       fireEvent.keyDown(strip, { key: " " });
       expect(selected()).toEqual(["log-line:0"]);
-      expect(view.getByTestId("logs-range").textContent).toMatch(/\d\d:\d\d:\d\d-\d\d:\d\d:\d\d/);
+      const range = view.getByTestId("logs-range");
+      expect(range.title).toBe(`Clear the time range ${range.textContent}`);
+      expect(range.textContent).toMatch(/\d\d:\d\d:\d\d-\d\d:\d\d:\d\d/);
       fireEvent.keyDown(strip, { key: "End" });
       fireEvent.keyDown(strip, { key: " " });
       expect(selected()).toEqual(["log-line:60", "log-line:59"]);

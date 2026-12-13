@@ -459,7 +459,7 @@
 .pane-switcher button:last-child svg { transform: rotate(-90deg); }
 /* Make room for all three tools beside a narrow view switch. */
 @container cc-pane (max-height: 460px) and (max-width: 359px) {
-  :is(.workgraph, .today, .schedules, .roster) {
+  :is(.workgraph, .today, .schedules, .roster, .logs) {
     --_cc-glance-width: 74px;
     & .cc-glance-toggle__verb {
       position: absolute;

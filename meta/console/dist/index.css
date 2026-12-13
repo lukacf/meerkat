@@ -18302,7 +18302,7 @@ svg[data-svg=fit],
   transform: rotate(-90deg);
 }
 @container cc-pane (max-height: 460px) and (max-width: 359px) {
-  :is(.workgraph, .today, .schedules, .roster) {
+  :is(.workgraph, .today, .schedules, .roster, .logs) {
     --_cc-glance-width: 74px;
     & .cc-glance-toggle__verb {
       position: absolute;
@@ -23332,6 +23332,11 @@ button.agent-connections__peer:focus-visible {
 .logs {
   --_cc-glance-width: 82px;
 }
+@container cc-pane (max-width: 359px) and (max-height: 460px) {
+  .logs {
+    --_cc-glance-width: 56px;
+  }
+}
 .logs .logs__range {
   gap: 4px;
   min-width: 0;
@@ -23368,6 +23373,10 @@ button.agent-connections__peer:focus-visible {
   }
 }
 @container cc-pane (max-height: 460px) {
+  .logs .logs__range {
+    flex: 1 1 76px;
+    max-width: max-content;
+  }
   .logs .logs__strip {
     padding-block: 4px;
   }
@@ -23482,6 +23491,14 @@ button.agent-connections__peer:focus-visible {
 @container cc-pane (max-height: 300px) {
   .logs .logs__toolbar {
     padding-block: 2px;
+    row-gap: 1px;
+  }
+  @container cc-panel (max-width: 329px) {
+    .logs .logs__toolbar .cc-filter-chip {
+      height: 32px;
+      padding-block: 0;
+      line-height: 14px;
+    }
   }
   .logs .logs__strip {
     padding-block: 0 1px;

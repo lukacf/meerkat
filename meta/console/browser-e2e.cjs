@@ -1336,6 +1336,23 @@ async function runCompactSchedulesProof() {
       assert.equal(await last.evaluate(node => node === document.activeElement), true);
       assert.equal(await list.evaluate(node => node.scrollTop), top);
     }
+
+    // The menu should fit beside the view switch, even while the
+    // full-width editor replaces the list and its summary toggle.
+    const oneRow = () => week.evaluate(button => {
+      const menu = button.closest(".cc-panel-head").querySelector('[data-testid="schedules-menu"]');
+      const row = button.getBoundingClientRect();
+      const more = menu.getBoundingClientRect();
+      return more.top < row.bottom && more.bottom > row.top && more.right <= innerWidth;
+    });
+    await page.setViewportSize({ width: 320, height: 550 });
+    await page.getByRole("button", { name: "Show summary" }).waitFor();
+    assert.ok(await oneRow(), "compact schedule actions fit on a single row");
+    await page.getByTestId("schedules-new-tool").click();
+    await page.getByTestId("schedule-form-save").waitFor();
+    assert.ok(await oneRow(), "the drawer reclaims the hidden summary space");
+    await page.setViewportSize({ width: 320, height: 812 });
+    assert.ok(await oneRow(), "the drawer keeps its tools in a row in portrait");
   });
 }
 

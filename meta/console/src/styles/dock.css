@@ -447,6 +447,14 @@
 }
 .pane-switcher button:first-child svg { transform: rotate(90deg); }
 .pane-switcher button:last-child svg { transform: rotate(-90deg); }
+/* Make room for all three tools beside a narrow view switch. */
+@container cc-pane (max-height: 460px) and (max-width: 332px) {
+  :is(.workgraph, .today, .schedules, .roster) {
+    --_cc-glance-width: 94px;
+    & > :is(.cc-panel-head, .cc-glance-toggle) { --_cc-panel-pad-x: 7px; }
+  }
+}
+
 /* The pane bar already names the active panel. In a short split, give
    that second title's column to the summary disclosure. Keep the same
    button, reading order, page position and keyboard state across resizes.
@@ -482,6 +490,13 @@
       gap: 4px;
     }
     & .cc-panel-head__view { margin-right: 0; }
+    /* Let the four-way Topology switch keep its own full-width row. */
+    @container cc-panel (max-width: 479px) {
+      &:has(.topo__view-option) {
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        & .cc-panel-head__actions { display: contents; }
+      }
+    }
     & .cc-panel-head__sub { grid-area: 2 / 1 / auto / -1; margin: 0; }
     & + .cc-glance-toggle {
       position: absolute;
@@ -494,6 +509,38 @@
       white-space: nowrap;
       color: var(--_cc-foreground-muted);
       font-weight: 500;
+    }
+  }
+}
+
+/* When details replace the list, give the toolbar the space vacated
+   by the summary disclosure. If there's no view switch, keep the live
+   counts beside Refresh. Leave interactive summaries and scopes alone. */
+@container cc-panel (max-width: 599px) {
+  .pane__body .cc-panel:has(.cc-drawer-layout.has-drawer) > .cc-panel-head--v2:is(:first-child, .roster__measure + *) {
+    &:has(.cc-panel-head__actions):not(:has(.cc-panel-head__lead, .cc-panel-head__scope, .cc-panel-head__sub :is(button, a))) {
+      display: flex;
+      align-items: center;
+      min-height: 40px;
+      padding-block: 5px;
+      & .cc-panel-head__text { display: block; flex: 1 1 0; }
+      & .cc-panel-head__title,
+      &:has(.cc-panel-head__view) .cc-panel-head__text {
+        position: absolute;
+        clip-path: inset(50%);
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+      }
+      & .cc-panel-head__actions {
+        flex: 0 1 auto;
+        max-width: 100%;
+        margin: 0 0 0 auto;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+      }
+      & .cc-panel-head__actions:has(.cc-panel-head__view) { flex-grow: 1; }
+      & .cc-panel-head__view { margin-right: auto; }
     }
   }
 }

@@ -989,10 +989,6 @@ button.workgraph-drawer__link-title:focus-visible {
   .workgraph .cc-glance-toggle { display: flex; }
   .workgraph .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
 }
-@container cc-pane (max-height: 460px) and (max-width: 332px) {
-  .workgraph { --_cc-glance-width: 94px; }
-  .workgraph > :is(.cc-panel-head, .cc-glance-toggle) { --_cc-panel-pad-x: 7px; }
-}
 @container cc-pane (max-height: 460px) {
   .pane__body .cc-panel > .workgraph__body.is-graph:has(.work-map:not([hidden])) { min-height: 200px; }
   .workgraph:has(.cc-glance-toggle[aria-expanded="false"]) .workgraph__head .cc-panel-head__sub {

@@ -3131,7 +3131,12 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
   }
 }
 
+/* Leave room for an extra action beside an icon-only switch. */
 @container cc-panel (max-width: 359px) {
+  .cc-panel-head--v2:has(.cc-panel-head__view) .cc-panel-head__actions {
+    max-width: calc(100cqw - 112px);
+  }
+  .cc-panel-head__view { margin-right: 0; }
   .cc-kv { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
   .cc-kv dd { margin-bottom: 6px; }
 }

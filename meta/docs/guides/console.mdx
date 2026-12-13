@@ -2004,86 +2004,83 @@ a reader meets has no frame.
 
 ### WorkGraph panel - Outline and Graph views
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
-WorkGraph service) shows the shared work ledger in two views, switched by the
-Graph | Outline toggle in the panel head. Both views use the same filters.
-Panes at least 720 pixels wide open in Graph when there are three or more
-items. Narrower panes and smaller sets open in Outline. Resizing keeps
-the current view and page. Use **Filters** on a narrow screen or in a
-short pane to show the status, holder and label controls.
+Open **WorkGraph** in the sidebar to see the shared ledger. This entry
+appears when the runtime offers WorkGraph. **Graph** and **Outline** share
+filters. A pane at least 720 pixels wide opens in Graph when it has three
+or more items. Smaller sets and narrower panes open in Outline. Resizing
+keeps your view and page.
 
-**What is shown.** The panel opens on open work: items that are open, in
-progress or blocked. Completed, cancelled and failed items are hidden, and
-the panel does not read them: the gateway counts them. The line under the
-filters says how many items are shown, how many finished ones are hidden and
-how many of those failed ("7 finished items hidden (1 failed)"), and **Show
-finished** reads and shows them, then counted by status (**Hide finished**
-hides them again). The choice holds while the page is open; a reload starts
-from the default. "Show finished items" on a goal's card reads the finished
-items too and opens that goal's in place. The figures in the strip above the
-filters count the whole ledger, whatever is shown: in progress, blocked,
-ready, longest chain, and first "Finished N of M" while finished items are
-hidden (the gateway says how many finished, not how each one ended) or
-"Done N of M" with them shown. While finished items are hidden, a goal's card
-and frame say how many of its items are open ("3 open"); with them shown
-they say how many are done ("1 of 4 done"). An item is ready when the gateway
-calls it ready at the read, unless a link among the items read shows it as
-still blocked; the blocker count an item stores, which the runtime writes
-when it checks that item, is not read.
+#### Reading the totals
 
-While finished items are hidden the panel holds none of them, and three
-things read differently than with them shown. An open item that waits on a
-failed or cancelled item, which still holds it back, cannot name that item:
-its row, card and drawer say "Waits on an item that is not shown". The panel
-says so for an open item the gateway did not call ready when nothing it holds
-says why (no blocker among the items, every child done, its time window open
-at the time of the read); it does not say it for an item in
-progress or one whose own status is blocked. The item it waits on is most
-often a failed or cancelled one, and may also be one the signed-in person is
-not shown, or one beyond a read that was cut: the drawer names the likely
-cause as likely. An unfinished
-item under a finished goal is listed without that goal, among the other
-work. **Longest chain** counts linked steps in the loaded work, including
-a failed step if you show finished items. A single step means the graph
-found no longer dependency chain. **Show finished** brings all three back. The item
-a person has open is the exception: it stays in its drawer when it finishes,
-and a link from another panel to a finished item opens it, because the panel
-reads that one item by its ID.
+The panel starts with open, in-progress and blocked work. Use **Filters**
+in a narrow or short pane to see the status, holder and label controls.
+The line below them shows how many items match, how many finished items
+are hidden and how many of those failed. Filtering changes the list and
+graph. The figures above the filters still describe the work the panel
+has loaded. Check the notice above the results if only part of the ledger
+has loaded.
 
-**Filters.** Enter words from an item's title, description, labels, holder
-name or item ID in Search. A search such as “manifest Ada” can match the
-title and the holder together. Use the status chips to choose In progress,
-Blocked or Ready. **Ready** includes work the gateway says can be claimed
-again after its lease expires. These items also appear in **In progress**
-until their status changes. The Ready tile shows the breakdown.
-The In progress, Blocked and Ready figures toggle the same filters as the
-chips. Choose the failure count to show finished work and select Failed.
-Showing finished work adds Completed, Cancelled and Failed. **Holder** includes Unassigned and **Label** lists tags. Long menus
+- **Finished** counts completed, cancelled and failed work. The gateway
+  can provide this total and the number of failures without sending the
+  finished items. If the total is unavailable, the first figure says **Open**.
+  Once the panel has the individual items, **Done** counts completions.
+- **Ready** includes items the gateway says you can reclaim after a lease
+  expires. These also count as **In progress** until their status changes.
+  For example, seven ready open items and two reclaimable items make nine.
+  The panel checks the dependencies it has loaded before listing an item
+  as ready. It ignores the stored blocker count, which can be out of date.
+- **Longest chain** counts linked steps in the loaded work. One step
+  means there is no longer dependency chain. Showing finished work can
+  reveal a failed step on the path.
+
+Choose **Show finished** to load completed, cancelled and failed items.
+Goal headings switch from the open count to progress against the total.
+Use **Show finished items** on a goal to open its finished work in place.
+**Hide finished** returns to open work. Reloading the page resets the choice.
+
+If a goal is hidden, the panel lists its unfinished items under **Other work**.
+An item open in a drawer stays available when it finishes. You can also
+follow a link to a finished item from another panel.
+
+**Waits on an item that is not shown** means the gateway did not mark
+an open item ready, even though its visible dependencies, children and
+time window allow it to start. Try **Show finished** to look for a failed
+or cancelled prerequisite. If only part of the ledger has loaded, try
+**Load more**. You may also lack permission to see the prerequisite.
+
+#### Finding an item
+
+Search by title, description, label, holder name or item ID. A search such
+as “manifest Ada” can match the title and holder together.
+
+Select **In progress**, **Blocked** or **Ready** on a figure or a filter
+chip. Choose the failure count to show finished work and select **Failed**.
+Showing finished work adds Completed, Cancelled and Failed to the available
+filters.
+
+**Holder** includes Unassigned and **Label** lists tags. Long menus
 have a search box. Press Enter or tap an option to toggle it, then choose
 **Done** to return to the list. Filters combine and **Clear** removes them.
 
-When an item matches and
-its goal does not, the goal stays in view as a quiet context row. While
-finished items are shown, a goal whose every item is finished is listed by
-its card alone (the Graph draws its header) until it is opened; while a
-filter is set it is listed open, so that a match under it is on screen.
-Items under no goal are never folded, in either view. A filter
-only narrows what the gateway answered for the signed-in person: it cannot
-show an item that person was not given.
+If a matching item belongs to a goal that falls outside the filter, the
+panel keeps the goal heading for context. A finished goal with no open
+items stays folded until you open it or one of its items matches a filter.
+Search covers the items the gateway has returned for your account.
 
-**Outline.** Goals are cards, the ones in progress first, then blocked, open
-and (when shown) finished ones. Under a goal its items are listed by status
-and then age. A row reads the item's title, what it waits on, its priority,
-who holds it (or Unassigned), its status and its age. A row, or a goal's
-title, opens the item's drawer beside the list: its description, what blocks
-it and what it unblocks, its holder and timing, evidence, activity and
-actions. Claim and Done are on the rows too; the agents on a goal and the
-activity have their own sections. Use the arrows to page through the
-outline or select a range to jump to it. Pages hold up to 48 rows. A goal
-stays with its items when they fit on a page. Larger goals repeat the
-heading with the range of items on that page. **Other work** shows its
-own range and total across the outline. In a long outline, use **Goals**
-to jump to the beginning of a goal by title, holder or ID. Search covers
+#### Outline
+
+The outline lists goals in progress first, followed by blocked, open and
+finished goals. Within a goal, items appear by status and then age. Each
+row shows the title, dependencies, priority, holder, status and age.
+Select a row or a goal title to inspect its description, dependencies,
+holder, timing, evidence, activity and available actions. You can also
+use **Claim** and **Done** directly on a row.
+
+Use the arrows to turn pages or select a range to jump to it. Pages hold
+up to 48 rows. A goal stays with its items when they fit on a page. Larger
+goals repeat the heading with the range of items on that page.
+**Other work** shows its own range and total across the outline. Use
+**Goals** to jump to the beginning of a goal by title, holder or ID. Search covers
 all loaded pages. Choose **View path** under Longest chain to open Graph
 at the start of the critical path.
 
@@ -2102,7 +2099,9 @@ Choose **Assign** to send the change or **Cancel** to leave it alone.
 If the assignment changes while you’re choosing, reopen **Reassign**
 to review it before continuing.
 
-**Graph.** With more than 32 items, Graph opens on an overview. With
+#### Graph
+
+With more than 32 items, Graph opens on an overview. With
 9–32 items, it checks whether the cards fit legibly in the pane and
 opens the overview if they would be too small.
 **Linked work** shows both ends of a link, including links across goals.
@@ -2146,15 +2145,18 @@ When only some items have visible links, **Work outside these links**
 lets you browse the rest without losing your place in the trace. It
 lists blocked and failed items first and respects the current filters.
 
+#### Card view
+
 **Card view** shows individual items on a canvas. Small graphs open here
 directly, as do links to specific items. From an open group, **Card view**
 shows that group's work. Groups with more than 120 items open at the
 range containing the row you were reading. Use the arrows or select a
 range to move between cards. Goal headings stay with their tasks.
-**All cards** widens the view to the current filters. **Back to group** or **Escape** returns to the page you were
-reading. On a large graph, choose **Overview** or **Fit** to return to
-the groups. When only a few groups have work and there are no links,
-previews show up to five items per group.
+**All cards** widens the view to the current filters. **Back to group**
+or **Escape** returns to the page you were reading. On a large graph,
+choose **Overview** or **Fit** to return to the groups. When only a few
+groups have work and there are no links, previews show up to five items
+per group.
 
 Each goal in card view is a frame holding its items. On wide screens,
 neighboring goals with one item can share a row. Follow `blocks` links
@@ -2168,20 +2170,23 @@ of a link to draw it or choose **Draw every link between goals** in the
 panel menu. Links that continue offscreen are fainter so you can follow
 the critical path. Selecting a card opens its drawer. Follow a link in
 the drawer to bring the next card into view at the same zoom.
-**Show its dependencies** in the drawer (from either view) redraws the picture as that
-one item with everything that blocks it and everything it blocks, across
-goals. Above four items this opens in **Trace** so you can follow the
-full chain, including items beyond the 300-card canvas limit. **Card view**
-switches to the canvas. **Fit** brings you back to the trace.
-On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
-closes as the picture opens; on a wider pane the drawer stays beside the
-picture. An item that finishes while its picture is shown with the drawer
-closed is hidden with the finished items, and the picture ends at the next
-refresh; where its drawer is open the item stays, and the picture with it.
-**Back to all work** returns, with the item brought back into view.
-The keyboard focus follows each way: to the item's card, or to the drawer
-where one opens with the picture. A click on a card, or Enter on it, opens
-that item's drawer again. Drag the background to pan or use the scroll
+
+Choose **Show its dependencies** in either drawer to focus on one item
+and the work it blocks or waits on, even across goals. For more than four
+items, the panel opens **Trace** so you can follow the full chain beyond
+the 300-card canvas limit. **Card view** switches to the canvas. **Fit**
+returns to the trace.
+
+In panes narrower than 900 pixels, opening the dependency view closes
+the drawer and moves focus to the item's card. In wider panes, the drawer
+stays open beside the graph. If the item finishes while its drawer is
+closed and finished work is hidden, the dependency view ends on the next
+refresh. Keeping the drawer open also keeps the item in view.
+
+Use **Back to all work** to return to the item. Click a card or press
+**Enter** to reopen its drawer.
+
+Drag the background to pan or use the scroll
 controls at the edges to jump across the graph. Focus a scroll control
 and press **Page Up**, **Page Down**, **Home** or **End** to move by
 keyboard. On a card, **Home** and **End** reach the first and last cards.
@@ -2207,27 +2212,31 @@ it left out, both overall and under each affected goal. Choose the
 **Outline** button beside that count to browse the list, or narrow the
 graph with filters.
 
-**Activity.** The ledger's events are read on request, never with the items.
-**Show activity** (under the Graph, and in the Outline's Activity section)
-reads the newest 200 events. In Graph, the list opens in a drawer. Search
+#### WorkGraph activity
+
+The panel reads events separately from work items.
+Choose **Show activity** below Graph or in Outline's Activity section
+to see up to 200 recent events. Graph opens the list in a drawer. Search
 activity by title, agent or action in the event descriptions. The page
 selector jumps through 20 events at a time. Open a row with an arrow to
 inspect the item, then press Escape to return to the same event. When space
 permits, the graph footer charts created and closed items from this window
 over the past week and shows the latest two events.
 
-**Read again** refreshes the list. Once you have asked for activity, using
-the refresh button, making a change in the panel, or docking the panel
-also refreshes it. Opening an item
-reads them for its drawer, unless they were read in the last 30 seconds. When
-the gateway cuts a page of events, the panel follows it for up to four pages
-and otherwise says that newer activity may exist; a read that was cut is
-never shown as "No activity yet". A read that found no event says "No
-activity in the recent window." unless it began at the start of the ledger:
-the window is the newest 200 sequence numbers, and those also count events
-the panel does not list.
+Choose **Read again** to refresh the list. After you first request
+activity, refreshing the panel, making a change or docking the panel
+also updates it. Opening an item reads activity for the drawer unless
+the panel read it within the last 30 seconds.
 
-**What the panel reads, and when.** The panel requests open work first.
+The panel looks at the latest 200 sequence numbers. Some belong to events
+the panel does not display. **No activity in the recent window** means
+the list is empty for that period. Earlier events may still exist.
+The panel follows up to four pages of events. If it cannot reach the end,
+it warns you that newer activity may be missing.
+
+#### Loading more work
+
+The panel requests open work first.
 Each `meta/workgraph/snapshot` page holds up to 1,000 items. On gateways
 that support cursors, the panel follows a second page automatically,
 including links between pages. **Load more** extends the window by two
@@ -2242,33 +2251,37 @@ When a history has more pages, the panel uses the failure count to flag
 failures outside the loaded window. Select **Failed** to request those
 items directly. The same page limit applies to this request. Use **Load
 more** to include the rest of the history and its cross-page links.
-The panel repeats these counts when
-items join or leave the unfinished set, when you press refresh, make a
-change in the panel, or dock it. An item that is created and finished between two reads
-never joins the unfinished ones as the panel sees them: it is counted with the
-next count. While signals that the ledger changed keep coming, the finished
-items are counted again once the last count is a minute old; the refresh
-button counts at once. A change of the layout while the panel stays on screen
-reads the unfinished items once. With finished items shown, the same
-paging controls apply to all statuses, most recently updated first.
-If the result is still partial, the panel also requests open work
-separately so recent completions cannot crowd it out. Hiding finished items
-again, or closing the last WorkGraph pane, reads nothing: the rows that are
-held are hidden, and the next refresh reads the unfinished items. An item a person has
-open that the read does not hold is read by its ID (`meta/workgraph/get`) at
-each refresh while it is open. When the WorkGraph answers that read with its
-own error the drawer closes: the gateway answers an ID no item holds, an item
-the signed-in person is not shown and a fault of the WorkGraph's store alike.
-When the read fails without the WorkGraph's answer, the item stays as an
-earlier read by its ID gave it; where no such read was made yet (the item
-finished while it was open) the drawer closes until a read gives the item,
-and then opens again by itself. While the panel
-is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
-tool call) reads the items again a quarter of a second later, with at most
-one read under way and one owed, and at least 2 seconds, or four times as
-long as the last read took, between two. Other activity in the Console owes
-the panel a read at most every 15 seconds. The refresh button and a
-person's own change read at once.
+
+With finished work visible, the panel requests all statuses together,
+most recently updated first. If the result is partial, it also requests
+open work separately so recent completions cannot crowd it out. Hiding
+finished items or closing the last WorkGraph pane sends no extra request.
+The next refresh requests open work.
+
+#### When WorkGraph refreshes
+
+- **Refresh** and changes you make in the panel request an immediate update.
+  Changing the layout while WorkGraph stays on screen updates the open items
+  once.
+- A ledger event or completed WorkGraph tool call schedules an update after
+  250 milliseconds. The panel combines further signals into one pending
+  update. It waits at least two seconds after the last request, or four
+  times the duration of that request, whichever is longer. Other console
+  activity can trigger an update at most once every 15 seconds.
+- The panel updates the finished and failed counts when you refresh, make
+  a change or dock the panel. It also checks for changes to the set of
+  open items and updates the counts when items enter or leave that set.
+  When ledger events keep arriving, it also updates counts once the last
+  count is a minute old. This catches items created and finished between
+  reads.
+
+When the item open in a drawer falls outside the current results,
+the panel requests it by ID (`meta/workgraph/get`) on each refresh.
+A WorkGraph error closes the drawer. The same error can indicate a missing
+item, a permission change or a storage fault. If the request fails before
+WorkGraph responds, the panel keeps the last copy it retrieved by ID.
+Without a previous copy, the drawer closes until a later refresh succeeds,
+then reopens automatically.
 
 ## Agent grouping
 

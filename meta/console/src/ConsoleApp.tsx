@@ -4817,7 +4817,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       .map((panel) => panel.target)
       .filter(Boolean) as MetaDockTarget[];
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
-  const accessScope = JSON.stringify([baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject]);
+  // A visit has its own reads, even after switching back to a runtime.
+  // Never wait behind a previous caller's pending request or accept its
+  // late reply under a new grant.
+  const accessScope = React.useMemo(() => createConsoleId("panel-visit"),
+    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]);
   const accessScopeRef = React.useRef(accessScope);
   accessScopeRef.current = accessScope;
   const accessRefreshVersion = React.useRef(0);
@@ -4834,7 +4838,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     accessSettledScope.current = null;
     accessRevisionRef.current = undefined;
     setAccessData({ scope: accessScope, loading: false, status: null, config: null, error: null });
-  }, [accessScope, experience?.access?.can_administer]);
+  }, [accessScope]);
+  // Access is read on open, a scope change, Refresh, a save or a newer
+  // access revision. An activity event alone does not read it.
   // An explicit read (Refresh, the read after a save) disables edits from the
   // moment it is requested and drops any read already in flight, so nothing
   // older lands after it. The first read of a scope disables edits from its
@@ -4853,7 +4859,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         config: current.scope === accessScope ? current.config : null,
       }));
     }
-    return panelRefreshFlight("access", async () => {
+    return panelRefreshFlight(`access:${accessScope}`, async () => {
       if (accessScope !== accessScopeRef.current) return;
       const version = ++accessRefreshVersion.current;
       const isCurrent = () => version === accessRefreshVersion.current && accessScope === accessScopeRef.current;
@@ -5576,7 +5582,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // so "messages in the last hour" is not only what arrived since the page
   // loaded (and a message's two ends meet in one batch).
   const topologyBackfilledLedgerRef = React.useRef<object | null>(null);
-  const refreshTopologyData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("topology", async () => {
+  React.useLayoutEffect(() => {
+    setTopologyCapabilities(null);
+    setTopologyQueryResult(null);
+    setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
+    setTopologyConnectionSourceId(null);
+    setTopologyOperations(current => current.length ? [] : current);
+  }, [accessScope]);
+
+  const refreshTopologyData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`topology:${accessScope}`, async () => {
+    if (accessScope !== accessScopeRef.current) return;
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -5586,15 +5601,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         sinceMs: Date.now() - TOPOLOGY_BACKFILL_WINDOW_MS,
       }).catch(() => { topologyBackfilledLedgerRef.current = null; });
     }
+    // Optional relation reads can still finish after a failed query.
+    let reading = true;
+    const currentVisit = () => reading && accessScope === accessScopeRef.current;
     try {
       const capabilities = await consoleTransport.capabilities();
+      if (!currentVisit()) return;
       setTopologyCapabilities(capabilities.topologyControl || null);
       const relations = readTopologyRelations({
         methods: capabilities.methods,
         methodOf: consoleCommandMethod,
         execute: (command, kind, params) => executeHeadlessCommand(command, controlWorkbenchTarget(kind), params),
         memoryAvailable: topologyMemoryReadable,
-      }, (partial) => setTopologyRelations((current) => ({ ...current, ...partial })));
+      }, partial => {
+        if (currentVisit()) setTopologyRelations(current => ({ ...current, ...partial }));
+      });
       const queryMethod = consoleCommandMethod(CONSOLE_COMMAND_NAMES.topologyQuery);
       if (!capabilities.methods.includes(queryMethod)) {
         // Older and topology-unaware runtimes retain the passive graph/roles
@@ -5605,10 +5626,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           CONSOLE_COMMAND_NAMES.topologyQuery,
           controlWorkbenchTarget("topology"),
         );
+        if (!currentVisit()) return;
         setTopologyQueryResult(result);
       }
-      setTopologyRelations({ ...(await relations), updatedAtMs: Date.now(), error: null });
+      const complete = await relations;
+      if (currentVisit()) setTopologyRelations({ ...complete, updatedAtMs: Date.now(), error: null });
     } catch (error) {
+      if (!currentVisit()) return;
+      reading = false;
       // Capability loss, an authorization change, or a failed refresh must
       // revoke stale edit affordances immediately. The passive topology view
       // remains available from the experience snapshot.
@@ -5619,37 +5644,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // The timeline scope's ledger is a ref, read when the refresh runs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
   const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {}));
 
-  // Access is read when its panel opens or its scope changes, on Refresh and
-  // after a save, and when the owner signals a newer access revision
-  // (access_changed); a refresh caused by activity leaves it out.
-  // A read belongs to the current principal, runtime and grant. A delayed
-  // response from the previous visit must neither block nor populate this
-  // audit, even after switching back to the same runtime.
-  const auditScope = React.useMemo(() => createConsoleId("gating-audit"), [accessScope, experience?.access?.can_administer]);
-  const auditScopeRef = React.useRef(auditScope);
-  auditScopeRef.current = auditScope;
   const [auditRead, setAuditRead] = React.useState<GatingPanelData>();
-  const gatingData = auditRead?.scope === auditScope ? auditRead : EMPTY_GATING_DATA;
+  const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
   const placedGatingAudit = React.useMemo(
     () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent) as typeof gatingData.audit,
     [gatingData.audit, placeHostListAgent],
   );
-  const refreshGatingAudit = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(auditScope, async () => {
-    if (auditScope !== auditScopeRef.current) return;
+  const refreshGatingAudit = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`gating-audit:${accessScope}`, async () => {
+    if (accessScope !== accessScopeRef.current) return;
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT }) as { entries?: unknown[]; retention?: unknown };
-      if (auditScope !== auditScopeRef.current) return;
+      if (accessScope !== accessScopeRef.current) return;
       setAuditRead({
-        scope: auditScope,
+        scope: accessScope,
         audit: Array.isArray(audit?.entries) ? audit.entries : [],
         updatedAtMs: Date.now(),
         retention: typeof audit?.retention === "string" ? audit.retention : null,
       });
     } catch (error) {
-      if (auditScope !== auditScopeRef.current) return;
+      if (accessScope !== accessScopeRef.current) return;
       // A transient failure leaves the last successful read available. A
       // refusal removes the rows and all the counts and exports they feed.
       const failure = classifyConsoleSendFailure(error);
@@ -5658,13 +5674,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const unavailable = (error as { kind?: unknown } | null)?.kind === "console-capability-unavailable"
         || jsonRpcErrorCode(error) === -32601;
       setAuditRead(current => ({
-        ...(current?.scope === auditScope && !denied && !unavailable ? current : { scope: auditScope, audit: [] }),
+        ...(current?.scope === accessScope && !denied && !unavailable ? current : { scope: accessScope, audit: [] }),
         error: denied ? "You don’t have access to these approval records."
           : unavailable ? "Approval records are unavailable on this connection." : errorMessage(error),
       }));
       throw error;
     }
-  }, signal), [auditScope, baseUrl, panelRefreshFlight]);
+  }, signal), [accessScope, baseUrl, panelRefreshFlight]);
 
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
@@ -5692,8 +5708,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = React.useCallback((signal?: ExperienceSignal | "person") => panelRefreshFlight("decisions", async () => {
-    const scope = accessScopeRef.current;
+  const refreshDecisions = React.useCallback((signal?: ExperienceSignal | "person") => panelRefreshFlight(`decisions:${accessScope}`, async () => {
+    const scope = accessScope;
+    if (scope !== accessScopeRef.current) return;
     const before = decisionReadRef.current;
     // Keep an explicit Load more, including one started during the read.
     // A permission change always replaces the existing readers.
@@ -5718,7 +5735,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if ((error as { kind?: unknown } | null)?.kind === "console-capability-unavailable") return;
       throw error;
     }
-  }, signal === "person" ? undefined : signal), [baseUrl, panelRefreshFlight]);
+  }, signal === "person" ? undefined : signal), [baseUrl, panelRefreshFlight, accessScope]);
   const loadMoreDecisions = React.useCallback((after: string) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => (current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current));
@@ -5745,7 +5762,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Refresh every source on Pending, including the independent feeds that
   // otherwise poll every 15 or 30 seconds. A slow or unavailable source
   // must not prevent the rest of the inbox from updating.
-  const pendingInbox = useManualPanelRefresh(approvalScope, () => Promise.allSettled([
+  const pendingInbox = useManualPanelRefresh(accessScope, () => Promise.allSettled([
     hostAttentionPollingRef.current?.refresh(),
     consoleAttentionPollingRef.current?.refresh(),
     ...(hasMobControlSurface ? [
@@ -5755,13 +5772,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshDecisions("person"),
     ] : []),
   ]));
-  const auditInbox = useManualPanelRefresh(auditScope, () => refreshGatingAudit().catch(() => {}));
+  const auditInbox = useManualPanelRefresh(accessScope, () => refreshGatingAudit().catch(() => {}));
 
   // Routing reads need routing access (runtime.admin): a refusal shows the
   // no-access state, never "no routes". The data belongs to the principal
   // and runtime it was read under and is cleared when either changes.
-  const refreshRoutingData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("routing", async () => {
-    const scope = accessScopeRef.current;
+  const refreshRoutingData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`routing:${accessScope}`, async () => {
+    const scope = accessScope;
+    if (scope !== accessScopeRef.current) return;
     setRoutingRead((current) => (current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true }));
     const routingTarget = controlWorkbenchTarget("routing");
     try {
@@ -5788,7 +5806,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
       throw error;
     }
-  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing]);
+  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing, accessScope]);
   React.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
@@ -5897,20 +5915,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // items are counted again only when an item joined or left the working
   // set. A panel that is docked anew, another reader or another runtime
   // counts them anew.
-  const canAdministerAccess = experience?.access?.can_administer;
   const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
   const panelRefreshMadeForRef = React.useRef<{
-    accessScope: string; panelRuntimeKey: string; emptyPanelRegistry: boolean; canAdminister: unknown; workGraphOnScreen: boolean;
+    accessScope: string; panelRuntimeKey: string; emptyPanelRegistry: boolean; workGraphOnScreen: boolean;
   } | null>(null);
   React.useEffect(() => {
     const before = panelRefreshMadeForRef.current;
     const layoutOnly = before !== null
       && before.accessScope === accessScope
       && before.panelRuntimeKey === panelRuntimeKey
-      && before.emptyPanelRegistry === emptyPanelRegistry
-      && before.canAdminister === canAdministerAccess;
+      && before.emptyPanelRegistry === emptyPanelRegistry;
     panelRefreshMadeForRef.current = {
-      accessScope, panelRuntimeKey, emptyPanelRegistry, canAdminister: canAdministerAccess, workGraphOnScreen,
+      accessScope, panelRuntimeKey, emptyPanelRegistry, workGraphOnScreen,
     };
     const opening = openingInspects.current;
     openingInspects.current = new Set();
@@ -5919,7 +5935,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person",
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry]);
 
   const experienceRefresh = React.useMemo(() => createExperienceRefresh((signal) => {
     void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
@@ -7164,6 +7180,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     operation: ConsoleTopologyRpcOperation,
     params: Record<string, unknown>,
   ): Promise<unknown> {
+    if (accessScope !== accessScopeRef.current) return Promise.reject(new Error("The runtime changed."));
     const command = operation === "plan"
       ? CONSOLE_COMMAND_NAMES.topologyPlan
       : operation === "apply"
@@ -7186,12 +7203,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     upsertTopologyOperation(pending);
     setActionError("");
     const attempt = await executeConsoleTopologyMutation(request, executeTopologyRpc);
+    if (accessScope !== accessScopeRef.current) return;
     upsertTopologyOperation(attempt.receipt);
     setActionError(attempt.error || "");
     try {
       await refreshTopologySurfaces();
     } catch (refreshError) {
-      if (!attempt.error) setActionError(errorMessage(refreshError));
+      if (!attempt.error && accessScope === accessScopeRef.current) setActionError(errorMessage(refreshError));
     }
   }
 
@@ -7218,12 +7236,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return;
     }
     const attempt = await resolveAmbiguousConsoleTopologyMutation(receipt, executeTopologyRpc);
+    if (accessScope !== accessScopeRef.current) return;
     upsertTopologyOperation(attempt.receipt);
     setActionError(attempt.error || "");
     try {
       await refreshTopologySurfaces();
     } catch (refreshError) {
-      if (!attempt.error) setActionError(errorMessage(refreshError));
+      if (!attempt.error && accessScope === accessScopeRef.current) setActionError(errorMessage(refreshError));
     }
   }
 
@@ -8356,6 +8375,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const read = routingRead.scope === accessScope ? routingRead : null;
       return (
         <RoutingPanel
+          key={accessScope}
           data={read ? routingData : { routes: [], deliveries: [] }}
           loading={!read || read.loading || (read.updatedAtMs === null && !read.denied && !read.unavailable && !read.error)}
           denied={read?.denied}
@@ -8424,6 +8444,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           : teamKey ? teamName(teamKey) : undefined;
       return (
         <TopologyPanel
+          key={accessScope}
           nodes={shown.nodes}
           agents={shown.agents}
           activity={liveFrames}

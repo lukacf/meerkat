@@ -241,6 +241,37 @@ describe("event-driven panel refresh", () => {
     view.unmount();
   }, 30_000);
 
+  it("does not make the next runtime wait for the previous map or report its late failure", async () => {
+    seedDock(true);
+    const harness = transport();
+    let runtime = "first";
+    harness.loadExperience = async () => ({ ...experience(), runtime_id: runtime }) as never;
+    const run = harness.executeCommand;
+    harness.executeCommand = async input => {
+      const firstRead = input.command === "topologyQuery" && harness.topologyQueries === 0;
+      const answer = await run(input);
+      if (firstRead) throw new Error("Old map disconnected");
+      return answer;
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    await wait(300);
+    expect(harness.release).toHaveLength(1);
+    const previous = harness.release.shift()!;
+    runtime = "second";
+    await wait(15_000);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    expect(view.queryByTestId("topology-error")).toBeNull();
+    // Even when the runtime name is the same, this visit has a fresh map.
+    runtime = "first";
+    await wait(15_000);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    await act(async () => { previous(); });
+    expect(harness.inFlight).toBe(0);
+    expect(view.queryByTestId("topology-error")).toBeNull();
+  });
+
   it("keeps one topology query in flight and coalesces events into trailing queries", async () => {
     seedDock(true);
     const harness = transport();

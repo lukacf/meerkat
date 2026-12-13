@@ -117058,7 +117058,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f7875f73b06f".trim() : "";
+  const named = true ? "27f5aa624477".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -122074,7 +122074,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
     return dock.viewState.panels.filter((panel) => visible.has(panel.id)).map((panel) => panel.target).filter(Boolean);
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
-  const accessScope = JSON.stringify([baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject]);
+  const accessScope = import_react138.default.useMemo(
+    () => createConsoleId("panel-visit"),
+    [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]
+  );
   const accessScopeRef = import_react138.default.useRef(accessScope);
   accessScopeRef.current = accessScope;
   const accessRefreshVersion = import_react138.default.useRef(0);
@@ -122086,7 +122089,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     accessSettledScope.current = null;
     accessRevisionRef.current = void 0;
     setAccessData({ scope: accessScope, loading: false, status: null, config: null, error: null });
-  }, [accessScope, experience?.access?.can_administer]);
+  }, [accessScope]);
   const refreshAccessData = import_react138.default.useCallback((mode = "explicit") => {
     if (accessScope === accessScopeRef.current && (mode === "explicit" || accessSettledScope.current !== accessScope)) {
       if (mode === "explicit") accessRefreshVersion.current += 1;
@@ -122098,7 +122101,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         config: current.scope === accessScope ? current.config : null
       }));
     }
-    return panelRefreshFlight("access", async () => {
+    return panelRefreshFlight("access:".concat(accessScope), async () => {
       if (accessScope !== accessScopeRef.current) return;
       const version2 = ++accessRefreshVersion.current;
       const isCurrent = () => version2 === accessRefreshVersion.current && accessScope === accessScopeRef.current;
@@ -122675,7 +122678,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [topologyRelations, setTopologyRelations] = import_react138.default.useState(EMPTY_TOPOLOGY_RELATIONS);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   const topologyBackfilledLedgerRef = import_react138.default.useRef(null);
-  const refreshTopologyData = import_react138.default.useCallback((signal) => panelRefreshFlight("topology", async () => {
+  import_react138.default.useLayoutEffect(() => {
+    setTopologyCapabilities(null);
+    setTopologyQueryResult(null);
+    setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
+    setTopologyConnectionSourceId(null);
+    setTopologyOperations((current) => current.length ? [] : current);
+  }, [accessScope]);
+  const refreshTopologyData = import_react138.default.useCallback((signal) => panelRefreshFlight("topology:".concat(accessScope), async () => {
+    if (accessScope !== accessScopeRef.current) return;
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -122689,15 +122700,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         topologyBackfilledLedgerRef.current = null;
       });
     }
+    let reading = true;
+    const currentVisit = () => reading && accessScope === accessScopeRef.current;
     try {
       const capabilities = await consoleTransport.capabilities();
+      if (!currentVisit()) return;
       setTopologyCapabilities(capabilities.topologyControl || null);
       const relations = readTopologyRelations({
         methods: capabilities.methods,
         methodOf: consoleCommandMethod2,
         execute: (command, kind, params) => executeHeadlessCommand(command, controlWorkbenchTarget(kind), params),
         memoryAvailable: topologyMemoryReadable
-      }, (partial2) => setTopologyRelations((current) => ({ ...current, ...partial2 })));
+      }, (partial2) => {
+        if (currentVisit()) setTopologyRelations((current) => ({ ...current, ...partial2 }));
+      });
       const queryMethod = consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.topologyQuery);
       if (!capabilities.methods.includes(queryMethod)) {
         setTopologyQueryResult(null);
@@ -122706,50 +122722,51 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           CONSOLE_COMMAND_NAMES2.topologyQuery,
           controlWorkbenchTarget("topology")
         );
+        if (!currentVisit()) return;
         setTopologyQueryResult(result);
       }
-      setTopologyRelations({ ...await relations, updatedAtMs: Date.now(), error: null });
+      const complete2 = await relations;
+      if (currentVisit()) setTopologyRelations({ ...complete2, updatedAtMs: Date.now(), error: null });
     } catch (error49) {
+      if (!currentVisit()) return;
+      reading = false;
       setTopologyCapabilities(null);
       setTopologyQueryResult(null);
       setTopologyRelations((current) => ({ ...current, error: errorMessage(error49) }));
       throw error49;
     }
-  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
   const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {
   }));
-  const auditScope = import_react138.default.useMemo(() => createConsoleId("gating-audit"), [accessScope, experience?.access?.can_administer]);
-  const auditScopeRef = import_react138.default.useRef(auditScope);
-  auditScopeRef.current = auditScope;
   const [auditRead, setAuditRead] = import_react138.default.useState();
-  const gatingData = auditRead?.scope === auditScope ? auditRead : EMPTY_GATING_DATA;
+  const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
   const placedGatingAudit = import_react138.default.useMemo(
     () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
     [gatingData.audit, placeHostListAgent]
   );
-  const refreshGatingAudit = import_react138.default.useCallback((signal) => panelRefreshFlight(auditScope, async () => {
-    if (auditScope !== auditScopeRef.current) return;
+  const refreshGatingAudit = import_react138.default.useCallback((signal) => panelRefreshFlight("gating-audit:".concat(accessScope), async () => {
+    if (accessScope !== accessScopeRef.current) return;
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
-      if (auditScope !== auditScopeRef.current) return;
+      if (accessScope !== accessScopeRef.current) return;
       setAuditRead({
-        scope: auditScope,
+        scope: accessScope,
         audit: Array.isArray(audit?.entries) ? audit.entries : [],
         updatedAtMs: Date.now(),
         retention: typeof audit?.retention === "string" ? audit.retention : null
       });
     } catch (error49) {
-      if (auditScope !== auditScopeRef.current) return;
+      if (accessScope !== accessScopeRef.current) return;
       const failure2 = classifyConsoleSendFailure(error49);
       const denied = failure2.kind === "access_denied" || failure2.kind === "unauthenticated" || failure2.kind === "caller_changed" || failure2.kind === "caller_unknown";
       const unavailable = error49?.kind === "console-capability-unavailable" || jsonRpcErrorCode(error49) === -32601;
       setAuditRead((current) => ({
-        ...current?.scope === auditScope && !denied && !unavailable ? current : { scope: auditScope, audit: [] },
+        ...current?.scope === accessScope && !denied && !unavailable ? current : { scope: accessScope, audit: [] },
         error: denied ? "You don\u2019t have access to these approval records." : unavailable ? "Approval records are unavailable on this connection." : errorMessage(error49)
       }));
       throw error49;
     }
-  }, signal), [auditScope, baseUrl, panelRefreshFlight]);
+  }, signal), [accessScope, baseUrl, panelRefreshFlight]);
   const [decisionRead, setDecisionRead] = import_react138.default.useState({ scope: "", cards: [] });
   const decisionReadRef = import_react138.default.useRef(decisionRead);
   decisionReadRef.current = decisionRead;
@@ -122764,8 +122781,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = import_react138.default.useCallback((signal) => panelRefreshFlight("decisions", async () => {
-    const scope = accessScopeRef.current;
+  const refreshDecisions = import_react138.default.useCallback((signal) => panelRefreshFlight("decisions:".concat(accessScope), async () => {
+    const scope = accessScope;
+    if (scope !== accessScopeRef.current) return;
     const before = decisionReadRef.current;
     const retain = signal === "activity" || signal === "person";
     if (retain && before.scope === scope && before.loadingMore) return;
@@ -122784,7 +122802,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (error49?.kind === "console-capability-unavailable") return;
       throw error49;
     }
-  }, signal === "person" ? void 0 : signal), [baseUrl, panelRefreshFlight]);
+  }, signal === "person" ? void 0 : signal), [baseUrl, panelRefreshFlight, accessScope]);
   const loadMoreDecisions = import_react138.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current);
@@ -122803,7 +122821,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
   const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
-  const pendingInbox = useManualPanelRefresh(approvalScope, () => Promise.allSettled([
+  const pendingInbox = useManualPanelRefresh(accessScope, () => Promise.allSettled([
     hostAttentionPollingRef.current?.refresh(),
     consoleAttentionPollingRef.current?.refresh(),
     ...hasMobControlSurface ? [
@@ -122813,10 +122831,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshDecisions("person")
     ] : []
   ]));
-  const auditInbox = useManualPanelRefresh(auditScope, () => refreshGatingAudit().catch(() => {
+  const auditInbox = useManualPanelRefresh(accessScope, () => refreshGatingAudit().catch(() => {
   }));
-  const refreshRoutingData = import_react138.default.useCallback((signal) => panelRefreshFlight("routing", async () => {
-    const scope = accessScopeRef.current;
+  const refreshRoutingData = import_react138.default.useCallback((signal) => panelRefreshFlight("routing:".concat(accessScope), async () => {
+    const scope = accessScope;
+    if (scope !== accessScopeRef.current) return;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
     const routingTarget = controlWorkbenchTarget("routing");
     try {
@@ -122845,7 +122864,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
       throw error49;
     }
-  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing]);
+  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing, accessScope]);
   import_react138.default.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
@@ -122918,17 +122937,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const refreshPanelDataRef = import_react138.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
-  const canAdministerAccess = experience?.access?.can_administer;
   const workGraphOnScreen = visiblePanelTargets.some((target) => target.kind === "workgraph");
   const panelRefreshMadeForRef = import_react138.default.useRef(null);
   import_react138.default.useEffect(() => {
     const before = panelRefreshMadeForRef.current;
-    const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry && before.canAdminister === canAdministerAccess;
+    const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry;
     panelRefreshMadeForRef.current = {
       accessScope,
       panelRuntimeKey,
       emptyPanelRegistry,
-      canAdminister: canAdministerAccess,
       workGraphOnScreen
     };
     const opening = openingInspects.current;
@@ -122938,7 +122955,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person"
     }).catch(() => {
     });
-  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry, canAdministerAccess]);
+  }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry]);
   const experienceRefresh = import_react138.default.useMemo(() => createExperienceRefresh((signal) => {
     void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
     }, () => {
@@ -123852,6 +123869,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setTopologyOperations((current) => mergeTopologyOperationReceipt(current, receipt));
   }
   function executeTopologyRpc(operation2, params) {
+    if (accessScope !== accessScopeRef.current) return Promise.reject(new Error("The runtime changed."));
     const command = operation2 === "plan" ? CONSOLE_COMMAND_NAMES2.topologyPlan : operation2 === "apply" ? CONSOLE_COMMAND_NAMES2.topologyApply : CONSOLE_COMMAND_NAMES2.topologyOperationGet;
     return executeHeadlessCommand(command, controlWorkbenchTarget("topology"), params);
   }
@@ -123868,12 +123886,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     upsertTopologyOperation(pending);
     setActionError("");
     const attempt = await executeConsoleTopologyMutation(request, executeTopologyRpc);
+    if (accessScope !== accessScopeRef.current) return;
     upsertTopologyOperation(attempt.receipt);
     setActionError(attempt.error || "");
     try {
       await refreshTopologySurfaces();
     } catch (refreshError) {
-      if (!attempt.error) setActionError(errorMessage(refreshError));
+      if (!attempt.error && accessScope === accessScopeRef.current) setActionError(errorMessage(refreshError));
     }
   }
   async function onRetryTopologyOperation(receipt) {
@@ -123899,12 +123918,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return;
     }
     const attempt = await resolveAmbiguousConsoleTopologyMutation(receipt, executeTopologyRpc);
+    if (accessScope !== accessScopeRef.current) return;
     upsertTopologyOperation(attempt.receipt);
     setActionError(attempt.error || "");
     try {
       await refreshTopologySurfaces();
     } catch (refreshError) {
-      if (!attempt.error) setActionError(errorMessage(refreshError));
+      if (!attempt.error && accessScope === accessScopeRef.current) setActionError(errorMessage(refreshError));
     }
   }
   const panelState = useConsolePanels(suppliedPanels, experience?.console_config?.panel_modules, baseUrl);
@@ -124762,7 +124782,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           deliverySummaries: read?.summaries,
           onRefresh: () => void refreshRoutingData().catch(() => {
           })
-        }
+        },
+        accessScope
       );
     }
     if (target.kind === "gating")
@@ -124857,7 +124878,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             selected: chosenMobId,
             onSelect: chooseMob
           } : void 0
-        }
+        },
+        accessScope
       );
     }
     if (target.kind === "health")

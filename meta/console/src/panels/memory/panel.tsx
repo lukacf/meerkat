@@ -110,6 +110,7 @@ export interface MemoryPanelProps {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading?: boolean;
+  refreshing?: boolean;
   canReviewQuarantine?: boolean;
   /// Memory is not set up on this runtime (no memory store): the panel
   /// shows the not-set-up state instead of empty sections.
@@ -225,6 +226,7 @@ export function MemoryPanel({
   dreams,
   detail,
   detailLoading = false,
+  refreshing: refreshingOverview = false,
   canReviewQuarantine = false,
   unavailable = false,
   error,
@@ -602,13 +604,18 @@ export function MemoryPanel({
     tiles,
     now,
   };
+  const readingRecords = tab === "records";
+  const refreshing = readingRecords && (detail || detailLoading)
+    ? detailLoading
+    : refreshingOverview || (readingRecords && pageRequest !== null);
   const refresh = () => {
+    if (refreshing) return;
     // Refreshing only the unfiltered first page leaves a paged or filtered
     // listing in front of it with the old rows and cursor.
-    if (tab === "records" && !detail && onQueryRecords && !recordsDenied) {
+    if (readingRecords && !detail && onQueryRecords && !recordsDenied) {
       void pager.applyFilter(pager.appliedFilter());
     }
-    onRefresh(tab === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
+    onRefresh(readingRecords && detail ? { realm: detail.realm, memoryId: detail.record.id } : undefined);
   };
 
   function renderHoldings(): React.JSX.Element {
@@ -820,9 +827,10 @@ export function MemoryPanel({
         title="Memory"
         scope={runtimeControl || undefined}
         summary={memorySummaryFacts(glanceInputs)}
-        freshness={loaded && updatedAt ? { at: updatedAt } : undefined}
+        refreshing={refreshing}
+        freshness={loaded && updatedAt ? { at: updatedAt, updating: refreshing } : undefined}
         divider={false}
-        tools={<IconButton label="Refresh memory" glyph="refresh" data-testid="memory-refresh" onClick={refresh} />}
+        tools={<IconButton label="Refresh memory" glyph="refresh" busy={refreshing} data-testid="memory-refresh" onClick={refresh} />}
         menu={{
           label: "More actions for Memory",
           triggerTestId: "memory-menu",

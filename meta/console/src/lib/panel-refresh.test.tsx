@@ -476,9 +476,18 @@ describe("manual memory detail refresh", () => {
 
       count = 3;
       delayDetail = true;
-      fireEvent.click(view.getByTestId("memory-refresh"));
+      const beforeDetail = detailParams.length;
+      const refresh = view.getByTestId("memory-refresh");
+      refresh.focus();
+      fireEvent.click(refresh);
       await waitFor(() => expect(releaseDetail).toBeDefined());
+      await act(async () => { fireEvent.click(refresh); });
+      expect(detailParams).toHaveLength(beforeDetail + 1);
+      expect(refresh).toHaveAttribute("aria-busy", "true");
+      expect(refresh).toHaveFocus();
+      expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 2.*recalled 2/);
       fireEvent.click(view.getByTestId("memory-tab:holdings"));
+      expect(refresh).not.toHaveAttribute("aria-busy");
       await act(async () => releaseDetail?.());
       expect(view.getByTestId("memory-tab:holdings")).toHaveClass("is-active");
       fireEvent.click(view.getByTestId("memory-tab:records"));

@@ -10518,6 +10518,10 @@ textarea.cc-input {
   opacity: 0.45;
   cursor: default;
 }
+.cc-btn--icon[aria-busy=true] {
+  cursor: progress;
+  opacity: 0.65;
+}
 .cc-btn__icon {
   display: inline-flex;
   flex: none;

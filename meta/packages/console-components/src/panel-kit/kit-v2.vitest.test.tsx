@@ -103,6 +103,25 @@ describe("icon buttons", () => {
     expect(onClick).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a busy action focused and ignores activation until it settles", () => {
+    const onClick = vi.fn();
+    const action = (busy: boolean) => <IconButton busy={busy} label="Refresh" glyph="refresh" onClick={onClick} />;
+    const view = render(action(false));
+    const button = view.getByRole("button", { name: "Refresh" });
+    button.focus();
+    view.rerender(action(true));
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(button);
+    expect(onClick).not.toHaveBeenCalled();
+    view.rerender(action(false));
+    expect(button).not.toHaveAttribute("aria-disabled");
+    expect(button).not.toHaveAttribute("aria-busy");
+    fireEvent.click(button);
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
   it("carries the reveal, quiet and badge states as classes", () => {
     const view = render(<IconButton label="Roster view options" glyph="ellipsis" size="sm" quiet reveal badge />);
     const button = view.getByRole("button", { name: "Roster view options" });

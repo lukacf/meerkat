@@ -147,6 +147,8 @@ describe("Memory in the console", () => {
 
   it("uses visible store totals throughout the review path and opens the complete filtered listing", async () => {
     const queries: Array<Record<string, unknown> | undefined> = [];
+    let releasePage: (() => void) | undefined;
+    let delayPage = false;
     const quarantine = Array.from({ length: 50 }, (_, i) => ({
       ...record(`mem-${i}`, `Delivery ${i}`), status: { status: "quarantined" },
     }));
@@ -154,7 +156,11 @@ describe("Memory in the console", () => {
       if (command === "listMemoryRecords") {
         if (params?.scope === "operator") throw refused();
         queries.push(params);
-        return { records: quarantine, realms: ["ops"] };
+        const page = { records: quarantine, realms: ["ops"] };
+        if (delayPage && params?.status === "quarantined") {
+          return new Promise(resolve => { releasePage = () => resolve(page); });
+        }
+        return page;
       }
       if (command === "listMemoryQuarantine") return { records: quarantine };
       if (command === "getMemoryOverview") return { scopes: [
@@ -177,8 +183,17 @@ describe("Memory in the console", () => {
       await act(async () => { fireEvent.click(view.getByTestId("memory-browse-quarantine")); });
       expect(queries.at(-1)?.status).toBe("quarantined");
       expect(view.getByTestId("memory-tab:records").getAttribute("aria-selected")).toBe("true");
-      await act(async () => { fireEvent.click(view.getByTestId("memory-refresh")); });
+      delayPage = true;
+      const refresh = view.getByTestId("memory-refresh");
+      await act(async () => { fireEvent.click(refresh); });
+      await waitFor(() => expect(releasePage).toBeDefined());
+      const queryCount = queries.length;
+      await act(async () => { fireEvent.click(refresh); });
       expect(queries.filter(query => query?.status === "quarantined").length).toBe(2);
+      expect(queries).toHaveLength(queryCount);
+      expect(refresh).toHaveAttribute("aria-busy", "true");
+      await act(async () => releasePage?.());
+      expect(refresh).not.toHaveAttribute("aria-busy");
     } finally {
       view.unmount();
     }

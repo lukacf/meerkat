@@ -31003,6 +31003,7 @@ function IconButton({
   size = "md",
   quiet,
   reveal,
+  busy,
   badge,
   title,
   className,
@@ -31026,6 +31027,14 @@ function IconButton({
         className
       ),
       ...rest,
+      ...busy && {
+        "aria-busy": true,
+        "aria-disabled": true,
+        onClick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "cc-btn__icon", "aria-hidden": "true", children: glyph ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(KitGlyph, { name: glyph }) : icon }),
         badge ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "cc-btn__badge", "aria-hidden": "true" }) : null
@@ -88563,6 +88572,7 @@ function MemoryPanel({
   dreams,
   detail,
   detailLoading = false,
+  refreshing: refreshingOverview = false,
   canReviewQuarantine = false,
   unavailable = false,
   error: error48,
@@ -88860,11 +88870,14 @@ function MemoryPanel({
     tiles,
     now: now3
   };
+  const readingRecords = tab2 === "records";
+  const refreshing = readingRecords && (detail || detailLoading) ? detailLoading : refreshingOverview || readingRecords && pageRequest !== null;
   const refresh = () => {
-    if (tab2 === "records" && !detail && onQueryRecords && !recordsDenied) {
+    if (refreshing) return;
+    if (readingRecords && !detail && onQueryRecords && !recordsDenied) {
       void pager.applyFilter(pager.appliedFilter());
     }
-    onRefresh(tab2 === "records" && detail ? { realm: detail.realm, memoryId: detail.record.id } : void 0);
+    onRefresh(readingRecords && detail ? { realm: detail.realm, memoryId: detail.record.id } : void 0);
   };
   function renderHoldings() {
     return /* @__PURE__ */ (0, import_jsx_runtime123.jsxs)("div", { className: "memory-tab memory-holdings", "data-testid": "memory-holdings", children: [
@@ -89059,9 +89072,10 @@ function MemoryPanel({
         title: "Memory",
         scope: runtimeControl || void 0,
         summary: memorySummaryFacts(glanceInputs),
-        freshness: loaded2 && updatedAt ? { at: updatedAt } : void 0,
+        refreshing,
+        freshness: loaded2 && updatedAt ? { at: updatedAt, updating: refreshing } : void 0,
         divider: false,
-        tools: /* @__PURE__ */ (0, import_jsx_runtime123.jsx)(IconButton, { label: "Refresh memory", glyph: "refresh", "data-testid": "memory-refresh", onClick: refresh }),
+        tools: /* @__PURE__ */ (0, import_jsx_runtime123.jsx)(IconButton, { label: "Refresh memory", glyph: "refresh", busy: refreshing, "data-testid": "memory-refresh", onClick: refresh }),
         menu: {
           label: "More actions for Memory",
           triggerTestId: "memory-menu",
@@ -104525,10 +104539,9 @@ function WorkGraphPanel({
             label: "Refresh work items",
             glyph: "refresh",
             "data-testid": "workgraph-panel-refresh",
-            "aria-disabled": data.refreshing || void 0,
-            "aria-busy": data.refreshing || void 0,
+            busy: data.refreshing,
             title: data.refreshing ? "Refreshing work items\u2026" : void 0,
-            onClick: data.refreshing ? void 0 : onRefresh
+            onClick: onRefresh
           }
         ),
         menu: {
@@ -116917,7 +116930,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "fba7c8f2b040".trim() : "";
+  const named = true ? "25cdf75048d2".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119213,6 +119226,7 @@ function emptyMemoryPanelData() {
     dreams: [],
     detail: null,
     detailLoading: false,
+    refreshing: false,
     unavailable: false,
     error: null,
     loaded: false,
@@ -124824,6 +124838,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dreams: memoryData.dreams,
             detail: memoryData.detail,
             detailLoading: memoryData.detailLoading,
+            refreshing: memoryData.refreshing,
             canReviewQuarantine: canReviewMemory,
             unavailable: memoryData.unavailable,
             error: memoryData.error,
@@ -124850,9 +124865,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             liveFrames: framesForPanelRuntime(timelineScope.activity.recent(), experience?.panel_runtimes ? panelRuntimeKey : void 0),
             onRefresh: (record15) => {
               if (record15) {
-                void loadMemoryRecordDetail(record15.realm, record15.memoryId, true);
-              } else {
-                void refreshMemoryData();
+                if (!memoryData.detailLoading) void loadMemoryRecordDetail(record15.realm, record15.memoryId, true);
+              } else if (!memoryData.refreshing) {
+                setMemoryData((current) => ({ ...current, refreshing: true }));
+                void refreshMemoryData().finally(() => {
+                  if (panelRuntimeKeyRef.current === panelRuntimeKey) {
+                    setMemoryData((current) => ({ ...current, refreshing: false }));
+                  }
+                });
               }
             },
             onSelectRecord: (realm, memoryId) => void loadMemoryRecordDetail(realm, memoryId),

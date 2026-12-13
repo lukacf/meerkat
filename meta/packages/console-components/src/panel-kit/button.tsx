@@ -86,6 +86,8 @@ export type IconButtonProps = Omit<ComponentPropsWithRef<"button">, "children"> 
   /** Hover-revealed (A4.1): transparent until its container is hovered or
    * focused, always in the tab order. Needs a `cc-reveal-host` container. */
   reveal?: boolean;
+  /** Keep focus and ignore activation until an ongoing action settles. */
+  busy?: boolean;
   /** A 5 px accent dot at the top right: a non-default state behind it. */
   badge?: boolean;
   /** Overrides the tooltip (defaults to `label`). */
@@ -104,6 +106,7 @@ export function IconButton({
   size = "md",
   quiet,
   reveal,
+  busy,
   badge,
   title,
   className,
@@ -126,6 +129,14 @@ export function IconButton({
         className,
       )}
       {...rest}
+      {...(busy && {
+        "aria-busy": true,
+        "aria-disabled": true,
+        onClick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+        },
+      })}
     >
       <span className="cc-btn__icon" aria-hidden="true">
         {glyph ? <KitGlyph name={glyph} /> : icon}

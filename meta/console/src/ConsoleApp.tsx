@@ -420,6 +420,7 @@ type MemoryPanelData = {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading: boolean;
+  refreshing: boolean;
   unavailable: boolean;
   error: string | null;
   /// A records listing has landed. Until then the records and realms are an
@@ -1000,6 +1001,7 @@ function emptyMemoryPanelData(): MemoryPanelData {
     dreams: [],
     detail: null,
     detailLoading: false,
+    refreshing: false,
     unavailable: false,
     error: null,
     loaded: false,
@@ -8576,6 +8578,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           dreams={memoryData.dreams}
           detail={memoryData.detail}
           detailLoading={memoryData.detailLoading}
+          refreshing={memoryData.refreshing}
           canReviewQuarantine={canReviewMemory}
           unavailable={memoryData.unavailable}
           error={memoryData.error}
@@ -8602,9 +8605,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           liveFrames={framesForPanelRuntime(timelineScope.activity.recent(), experience?.panel_runtimes ? panelRuntimeKey : undefined)}
           onRefresh={(record) => {
             if (record) {
-              void loadMemoryRecordDetail(record.realm, record.memoryId, true);
-            } else {
-              void refreshMemoryData();
+              if (!memoryData.detailLoading) void loadMemoryRecordDetail(record.realm, record.memoryId, true);
+            } else if (!memoryData.refreshing) {
+              setMemoryData(current => ({ ...current, refreshing: true }));
+              void refreshMemoryData().finally(() => {
+                if (panelRuntimeKeyRef.current === panelRuntimeKey) {
+                  setMemoryData(current => ({ ...current, refreshing: false }));
+                }
+              });
             }
           }}
           onSelectRecord={(realm, memoryId) => void loadMemoryRecordDetail(realm, memoryId)}

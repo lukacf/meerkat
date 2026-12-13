@@ -1939,10 +1939,9 @@ export function WorkGraphPanel({
             label="Refresh work items"
             glyph="refresh"
             data-testid="workgraph-panel-refresh"
-            aria-disabled={data.refreshing || undefined}
-            aria-busy={data.refreshing || undefined}
+            busy={data.refreshing}
             title={data.refreshing ? "Refreshing work items…" : undefined}
-            onClick={data.refreshing ? undefined : onRefresh}
+            onClick={onRefresh}
           />
         )}
         menu={{

@@ -163,6 +163,26 @@ describe("Today v2", () => {
     expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
   });
 
+  it("fits just the chart to a burst, preserves totals and resets when changing the time window", () => {
+    const view = renderToday();
+    const fit = view.getByTestId("timeline-fit-time");
+    const counts = view.getByTestId("timeline-glance:turns").textContent;
+    const row = view.container.querySelector(".today__row");
+    const position = () => view.getByTestId("timeline-span:run:identity:billing:run-a").querySelector("rect")!.getAttribute("x");
+    const original = position();
+    fireEvent.click(fit);
+    expect(fit.getAttribute("aria-pressed")).toBe("true");
+    expect(position()).not.toBe(original);
+    expect(view.getByTestId("timeline-glance:turns").textContent).toBe(counts);
+    expect(view.container.querySelector(".today__row")).toBe(row);
+    expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
+    fireEvent.click(fit);
+    expect(position()).toBe(original);
+    fireEvent.click(fit);
+    fireEvent.click(view.getByTestId("timeline-view:1h"));
+    expect(view.getByTestId("timeline-fit-time").getAttribute("aria-pressed")).toBe("false");
+  });
+
   it("folds a single page of lanes without losing an open turn or the story", () => {
     const view = renderToday();
     const toggle = view.getByRole("button", { name: "Agent activity" });

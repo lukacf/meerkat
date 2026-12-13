@@ -14,6 +14,7 @@ import {
   createStoryProjection,
   entryPassesFilter,
   filterCounts,
+  fitLaneTime,
   foldFacts,
   storyRows,
   todayBins,
@@ -324,6 +325,39 @@ describe("Today's live story", () => {
       }
     }
     expect(first).toEqual(original);
+  });
+});
+
+describe("fitting the chart to activity", () => {
+  const window = todayWindow("3h", NOW);
+  const empty = buildLaneModel({ entries: [], runs: [], tools: [], window, nameOf });
+  const start = NOW - 60 * 60_000;
+  const span = { id: "s", label: "Check", agent: "intake", lane: "intake", ticks: [], start, state: "live" } as const;
+
+  it("uses the full duration of open and completed turns, even at the edge of the window", () => {
+    const open = fitLaneTime({ ...empty, spans: [{ ...span, ticks: [] }] }, window)!;
+    expect(open.start).toBeLessThan(start);
+    expect(open.end).toBe(NOW);
+    const beginning = fitLaneTime({
+      ...empty, spans: [{ ...span, start: window.start, end: window.start + 1, ticks: [], state: "done" }],
+    }, window)!;
+    expect(beginning).toEqual({ start: window.start, end: window.start + 120_000 });
+    expect(fitLaneTime({ ...empty, spans: [{ ...span, ticks: [], start: window.start }] }, window)).toBeNull();
+  });
+
+  it("keeps off-page handoffs, lifecycle events and problems inside the axis", () => {
+    const frames = [
+      frame("intake", "tool_call_requested", 31, { name: "send_message", id: "c", args: { to: "quiet" } }),
+      frame("billing", "member_ready", 25),
+      frame("intake", "interaction_failed", 17),
+    ];
+    const model = buildLaneModel({ entries: buildActivityEntries(frames), runs: [], tools: [], window, nameOf, maxLanes: 1, page: 0 });
+    const fit = fitLaneTime(model, window)!;
+    expect(fit.start).toBeLessThan(NOW - 31 * 60_000);
+    expect(fit.end).toBeGreaterThan(NOW - 17 * 60_000);
+    expect(fit.end - fit.start).toBeLessThan(17 * 60_000);
+    expect(fitLaneTime(empty, window)).toBeNull();
+    expect(fitLaneTime({ ...empty, links: model.links }, window)).toBeNull();
   });
 });
 

@@ -645,6 +645,30 @@ export interface LaneModel {
   quieter: string[];
 }
 
+/** Bound a chart zoom to all its marks, including off-page handoffs.
+ * The header, filter counts and story still use the original window. */
+export function fitLaneTime(model: LaneModel, window: TimeWindow): TimeWindow | null {
+  let first = Infinity;
+  let last = -Infinity;
+  for (const span of model.spans) {
+    first = Math.min(first, span.start);
+    last = Math.max(last, span.end ?? window.end);
+  }
+  for (const series of [model.links, model.marks, model.problems]) {
+    for (const item of series) {
+      first = Math.min(first, item.at);
+      last = Math.max(last, item.at);
+    }
+  }
+  // With only one instant there is nothing to separate. Keep enough
+  // room for the minute ticks, even on a burst of very short turns.
+  if (!(last > first)) return null;
+  const duration = Math.max(2 * MINUTE, Math.ceil((last - first) * 1.15));
+  if (duration >= window.end - window.start) return null;
+  const start = Math.max(window.start, Math.min(window.end - duration, Math.floor((first + last - duration) / 2)));
+  return { start, end: start + duration };
+}
+
 export interface LaneModelInput {
   entries: readonly ActivityEntry[];
   runs: readonly LedgerRunSpan[];

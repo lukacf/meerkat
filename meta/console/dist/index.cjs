@@ -78205,6 +78205,25 @@ function foldFacts(fold, nameOf) {
 }
 var QUIETER_LANE = "__quieter";
 var PROBLEMS_LANE = "__problems";
+function fitLaneTime(model, window2) {
+  let first = Infinity;
+  let last = -Infinity;
+  for (const span2 of model.spans) {
+    first = Math.min(first, span2.start);
+    last = Math.max(last, span2.end ?? window2.end);
+  }
+  for (const series of [model.links, model.marks, model.problems]) {
+    for (const item of series) {
+      first = Math.min(first, item.at);
+      last = Math.max(last, item.at);
+    }
+  }
+  if (!(last > first)) return null;
+  const duration3 = Math.max(2 * MINUTE6, Math.ceil((last - first) * 1.15));
+  if (duration3 >= window2.end - window2.start) return null;
+  const start2 = Math.max(window2.start, Math.min(window2.end - duration3, Math.floor((first + last - duration3) / 2)));
+  return { start: start2, end: start2 + duration3 };
+}
 function spanState(run) {
   if (run.endMs === void 0) return "live";
   if (run.outcome === "failed") return "failed";
@@ -78978,6 +78997,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
   const runs = import_react75.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const [chartOpen, setChartOpen] = import_react75.default.useState(true);
+  const [fitTime, setFitTime] = import_react75.default.useState(false);
   const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
   const tools = import_react75.default.useMemo(
     () => summaryOnly ? [] : ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }),
@@ -79042,6 +79062,10 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
     }),
     [projectLanes, entries, runs, tools, summaryOnly, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage2]
   );
+  const extent = import_react75.default.useMemo(() => chartOpen ? fitLaneTime(lanes, range) : null, [chartOpen, lanes, range]);
+  const offerFit = chartOpen && (fitTime || extent && extent.end - extent.start <= (range.end - range.start) / 2);
+  const axis = fitTime && extent ? extent : range;
+  const axisLabel = fitTime ? "".concat(formatClockTime(axis.start), "\u2013").concat(formatClockTime(axis.end)) : "";
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
   const showPager = lanes.pages > 1;
@@ -79331,7 +79355,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   ) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: "today__main", children: [
     hasChart || showPicker ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("section", { className: "today__lanes", "aria-label": "Day lanes", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: cx("today__lane-controls", !showPicker && chartOpen && lanes.lanes.length > 0 && "is-inline"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline"), children: [
         hasChart ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)(
           "button",
           {
@@ -79350,6 +79374,23 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
             ]
           }
         ) : /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { children: "Agent activity" }),
+        offerFit && /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "today__fit-time",
+            "data-testid": "timeline-fit-time",
+            "aria-controls": chartId,
+            "aria-pressed": fitTime,
+            "aria-label": fitTime ? "Reset chart time, showing ".concat(axisLabel) : "Fit time to activity",
+            title: fitTime ? "".concat(axisLabel, " \xB7 Show full time range") : "Zoom the chart to fit activity",
+            onClick: () => setFitTime((current) => !current),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(KitGlyph, { name: fitTime ? "zoom-out" : "zoom-in" }),
+              /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { children: fitTime ? "Reset" : "Fit time" })
+            ]
+          }
+        ),
         showPicker && /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
           ActivityAgentPicker,
           {
@@ -79373,26 +79414,29 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
           lanes.ranked.length
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("div", { id: chartId, hidden: !chartOpen || !hasChart, children: chartOpen && lanes.lanes.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
-        ActivityChart,
-        {
-          lanes: laneRows,
-          spans: lanes.spans,
-          links: lanes.links,
-          marks: lanes.marks,
-          problems: lanes.problems,
-          start: range.start,
-          end: range.end,
-          now: nowMs,
-          laneHeight,
-          labelWidth: "auto",
-          label: "".concat(plural(lanes.lanes.length, "lane"), ", ").concat(plural(lanes.spans.length, "turn"), ", ").concat(plural(lanes.links.length, "message"), " and ").concat(plural(lanes.problems.length, "problem"), " ").concat(windowWords),
-          onSelect: onLaneSelect,
-          onSelectGroup: onLaneSelect,
-          selectedId: selectedLaneId,
-          testIdPrefix: "timeline"
-        }
-      ) : chartOpen && firstLoad ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(LoadingState, { variant: "timeline", label: "Loading today's activity" }) : null })
+      /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { id: chartId, className: "today__lane-chart", hidden: !chartOpen || !hasChart, children: [
+        fitTime && chartOpen && /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { className: "today__fit-range", "aria-hidden": "true", children: axisLabel }),
+        chartOpen && lanes.lanes.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
+          ActivityChart,
+          {
+            lanes: laneRows,
+            spans: lanes.spans,
+            links: lanes.links,
+            marks: lanes.marks,
+            problems: lanes.problems,
+            start: axis.start,
+            end: axis.end,
+            now: nowMs,
+            laneHeight,
+            labelWidth: "auto",
+            label: "".concat(plural(lanes.lanes.length, "lane"), ", ").concat(plural(lanes.spans.length, "turn"), ", ").concat(plural(lanes.links.length, "message"), " and ").concat(plural(lanes.problems.length, "problem"), " ").concat(windowWords).concat(fitTime ? ", chart ".concat(axisLabel) : ""),
+            onSelect: onLaneSelect,
+            onSelectGroup: onLaneSelect,
+            selectedId: selectedLaneId,
+            testIdPrefix: "timeline"
+          }
+        ) : chartOpen && firstLoad ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(LoadingState, { variant: "timeline", label: "Loading today's activity" }) : null
+      ] })
     ] }) : null,
     partial2 ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Notice, { tone: "info", flush: true, testId: "timeline-partial", children: "Showing activity since ".concat(formatClockTime(oldestLoaded), ", when this console connected. Earlier events load per agent.") }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
@@ -79443,7 +79487,10 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
         illustration: "timeline",
         title: history.coverage && history.coverage.read < history.coverage.total ? "No events loaded ".concat(windowWords) : view === "day" ? "Nothing has happened yet today" : "Nothing has happened ".concat(windowWords),
         body: locatedHint ? "".concat(nameOf(located), " \xB7 ").concat(locatedHint) : "Turns, approvals, messages and changes to the team appear here as they happen.",
-        action: view !== "day" ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Button, { size: "sm", onClick: () => setView("day"), children: "Show full day" }) : onBrowseAgents && agents?.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Button, { size: "sm", onClick: onBrowseAgents, children: "Browse agents" }) : void 0,
+        action: view !== "day" ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Button, { size: "sm", onClick: () => {
+          setView("day");
+          setFitTime(false);
+        }, children: "Show full day" }) : onBrowseAgents && agents?.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Button, { size: "sm", onClick: onBrowseAgents, children: "Browse agents" }) : void 0,
         testId: "timeline-empty"
       }
     ) })
@@ -79459,6 +79506,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
         refreshing: loading,
         view: { ariaLabel: "Time span", options: VIEW_OPTIONS2, value: view, onChange: (next) => {
           setView(next);
+          setFitTime(false);
           setLanePage(0);
         }, testId: "timeline-view" },
         tools: loadHistory ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(IconButton, { label: "Refresh today", glyph: "refresh", onClick: history.refresh, "data-testid": "timeline-refresh" }) : void 0,
@@ -116072,7 +116120,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "794992d6e6d7".trim() : "";
+  const named = true ? "a010476dce50".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

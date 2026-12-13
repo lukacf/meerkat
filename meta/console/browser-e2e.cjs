@@ -2683,6 +2683,19 @@ async function runLargeColonyProof() {
     assert.ok(await finder.evaluate(node => node === document.activeElement));
     await page.keyboard.press("Escape");
     await id("timeline-drawer").waitFor({ state: "hidden" });
+
+    const fitTime = id("timeline-fit-time");
+    const spread = () => page.locator(".cc-lanes__volume").evaluateAll(bars => {
+      const xs = bars.map(bar => bar.getBoundingClientRect().left);
+      return Math.max(...xs) - Math.min(...xs);
+    });
+    const fullWindow = await spread();
+    await fitTime.press("Space");
+    assert.ok(await spread() > 2 * fullWindow);
+    assert.ok(await page.locator(".today__fit-range").isVisible());
+    assert.match(await summary.textContent(), /520 agents active/);
+    await fitTime.press("Enter");
+    assert.equal(await page.locator(".today__fit-range").count(), 0);
     await page.setViewportSize({ width: 1400, height: 900 });
     await id("nav:logs").click();
     await history.filter({ hasText: "49/520" }).waitFor();

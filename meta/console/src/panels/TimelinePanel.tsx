@@ -53,6 +53,7 @@ import {
   createActivityWindow,
   createStoryProjection,
   filterCounts,
+  fitLaneTime,
   foldFacts,
   rowEntries,
   startOfLocalDay,
@@ -296,6 +297,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 
   const runs = React.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const [chartOpen, setChartOpen] = React.useState(true);
+  const [fitTime, setFitTime] = React.useState(false);
   // A mark's drawer can remain open when the chart is folded. Keep its
   // neighbours available until that drawer closes.
   const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
@@ -352,6 +354,12 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       pinned: located ? [located] : undefined, maxLanes: laneLimit, page: lanePage }),
     [projectLanes, entries, runs, tools, summaryOnly, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
   );
+  const extent = React.useMemo(() => chartOpen ? fitLaneTime(lanes, range) : null, [chartOpen, lanes, range]);
+  // Only offer the zoom when at least half the chart would be empty.
+  // Keep the reset available as new events arrive and extend the axis.
+  const offerFit = chartOpen && (fitTime || (extent && extent.end - extent.start <= (range.end - range.start) / 2));
+  const axis = fitTime && extent ? extent : range;
+  const axisLabel = fitTime ? `${formatClockTime(axis.start)}–${formatClockTime(axis.end)}` : "";
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
   const showPager = lanes.pages > 1;
@@ -679,13 +687,22 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     <div className="today__main">
       {hasChart || showPicker ? (
       <section className="today__lanes" aria-label="Day lanes">
-        <div className={cx("today__lane-controls", !showPicker && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
+        <div className={cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
           {hasChart ? (
             <button type="button" aria-label="Agent activity" aria-expanded={chartOpen} aria-controls={chartId}
               onClick={() => setChartOpen(open => !open)}>
               <KitGlyph name="chevron" /> <span><span className="today__lane-prefix">Agent </span>activity</span>
             </button>
           ) : <span>Agent activity</span>}
+          {offerFit && (
+            <button type="button" className="today__fit-time" data-testid="timeline-fit-time"
+              aria-controls={chartId} aria-pressed={fitTime} aria-label={fitTime ? `Reset chart time, showing ${axisLabel}` : "Fit time to activity"}
+              title={fitTime ? `${axisLabel} · Show full time range` : "Zoom the chart to fit activity"}
+              onClick={() => setFitTime(current => !current)}>
+              <KitGlyph name={fitTime ? "zoom-out" : "zoom-in"} />
+              <span>{fitTime ? "Reset" : "Fit time"}</span>
+            </button>
+          )}
           {showPicker && (
             <ActivityAgentPicker
               agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
@@ -699,7 +716,8 @@ export const TimelinePanel = React.memo(function TimelinePanel({
             </PageControls>
           )}
         </div>
-        <div id={chartId} hidden={!chartOpen || !hasChart}>
+        <div id={chartId} className="today__lane-chart" hidden={!chartOpen || !hasChart}>
+          {fitTime && chartOpen && <span className="today__fit-range" aria-hidden="true">{axisLabel}</span>}
           {chartOpen && lanes.lanes.length ? (
             <ActivityChart
               lanes={laneRows}
@@ -707,12 +725,12 @@ export const TimelinePanel = React.memo(function TimelinePanel({
               links={lanes.links}
               marks={lanes.marks}
               problems={lanes.problems}
-              start={range.start}
-              end={range.end}
+              start={axis.start}
+              end={axis.end}
               now={nowMs}
               laneHeight={laneHeight}
               labelWidth="auto"
-              label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}`}
+              label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}${fitTime ? `, chart ${axisLabel}` : ""}`}
               onSelect={onLaneSelect}
               onSelectGroup={onLaneSelect}
               selectedId={selectedLaneId}
@@ -783,7 +801,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
               : view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
             body={locatedHint ? `${nameOf(located)} · ${locatedHint}` : "Turns, approvals, messages and changes to the team appear here as they happen."}
             action={view !== "day" ? (
-              <Button size="sm" onClick={() => setView("day")}>Show full day</Button>
+              <Button size="sm" onClick={() => { setView("day"); setFitTime(false); }}>Show full day</Button>
             ) : onBrowseAgents && agents?.length ? (
               <Button size="sm" onClick={onBrowseAgents}>Browse agents</Button>
             ) : undefined}
@@ -802,7 +820,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         summaryTestId="timeline-summary"
         freshness={{ at: updatedAt.current.at, updating: loading }}
         refreshing={loading}
-        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: next => { setView(next); setLanePage(0); }, testId: "timeline-view" }}
+        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: next => { setView(next); setFitTime(false); setLanePage(0); }, testId: "timeline-view" }}
         tools={loadHistory ? (
           <IconButton label="Refresh today" glyph="refresh" onClick={history.refresh} data-testid="timeline-refresh" />
         ) : undefined}

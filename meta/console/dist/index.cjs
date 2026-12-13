@@ -109266,6 +109266,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
     setPlan(indexed);
   }, [bodyRef, enabled]);
+  const observeMounted = React80.useRef(null);
   React80.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
@@ -109292,21 +109293,19 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     observer.observe(body);
     const observeTurns = () => {
       for (const element2 of [...indexOf.keys()]) {
-        if (element2.parentNode === body) continue;
+        if (element2.parentNode === body && !element2.hasAttribute("hidden")) continue;
         observer.unobserve(element2);
         indexOf.delete(element2);
       }
       for (const element2 of body.children) {
-        if (indexOf.has(element2)) continue;
+        if (indexOf.has(element2) || element2.hasAttribute("hidden")) continue;
         const id = element2.getAttribute("data-conversation-turn-id");
         if (!id) continue;
         indexOf.set(element2, id);
         observer.observe(element2);
       }
     };
-    observeTurns();
-    const mutation = new MutationObserver(observeTurns);
-    mutation.observe(body, { childList: true });
+    observeMounted.current = observeTurns;
     let frame2 = 0;
     const onScroll = () => {
       if (frame2) return;
@@ -109361,7 +109360,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     body.addEventListener("focusout", onFocus);
     return () => {
       observer.disconnect();
-      mutation.disconnect();
+      observeMounted.current = null;
       if (frame2) window.cancelAnimationFrame(frame2);
       body.removeEventListener("scroll", onScroll);
       body.removeEventListener("wheel", releaseJump);
@@ -109434,6 +109433,9 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
+  React80.useLayoutEffect(() => {
+    observeMounted.current?.();
+  }, [slots]);
   React80.useLayoutEffect(() => {
     committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length ? { plan, positions: indexById, keys: keys2, width: geometry.current.width, gap: geometry.current.gap, slots } : null;
   }, [enabled, plan, slots, indexById, keys2]);
@@ -109881,13 +109883,35 @@ function TranscriptFindBar({
     let handle2 = 0;
     let clear = null;
     const tryHighlight = () => {
-      const body = bodyRef.current;
-      if (!body) return;
-      clear = highlightRow(body, target, deferredQuery, onJump);
+      const body2 = bodyRef.current;
+      if (!body2) return;
+      clear = highlightRow(body2, target, deferredQuery, onJump);
       if (!clear && ++frames < 30) handle2 = window.requestAnimationFrame(tryHighlight);
     };
     handle2 = window.requestAnimationFrame(tryHighlight);
+    const body = bodyRef.current;
+    let size = "";
+    const resize2 = body && typeof ResizeObserver !== "undefined" ? new ResizeObserver(([entry]) => {
+      if (!entry || !entry.contentRect.width || !entry.contentRect.height) return;
+      const next = entry.contentRect.width + "/" + entry.contentRect.height;
+      const changed = size && next !== size;
+      size = next;
+      if (!changed || !clear) return;
+      window.cancelAnimationFrame(handle2);
+      clear();
+      clear = null;
+      frames = 0;
+      handle2 = window.requestAnimationFrame(tryHighlight);
+    }) : null;
+    const release = () => resize2?.disconnect();
+    const gestures = ["pointerdown", "wheel", "keydown", "touchstart"];
+    if (resize2 && body) {
+      resize2.observe(body);
+      for (const gesture of gestures) body.addEventListener(gesture, release, { passive: true });
+    }
     return () => {
+      release();
+      for (const gesture of gestures) body?.removeEventListener(gesture, release);
       window.cancelAnimationFrame(handle2);
       clear?.();
     };
@@ -109931,10 +109955,10 @@ function TranscriptFindBar({
       /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("span", { "aria-live": "polite", className: "conv__find-count", "data-testid": identity ? "chat-find-count:".concat(identity) : void 0, children: query.trim() && !pending ? count3 : "" })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "conv__find-actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Previous match", disabled: !matches.length || pending, onClick: () => step(-1), type: "button", children: "\u2191" }),
-      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Next match", disabled: !matches.length || pending, onClick: () => step(1), type: "button", children: "\u2193" }),
+      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Previous match", title: "Previous match (Shift + Enter)", disabled: !matches.length || pending, onClick: () => step(-1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-up" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Next match", title: "Next match (Enter)", disabled: !matches.length || pending, onClick: () => step(1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-down" }) }),
       action,
-      onClose && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Close find", onClick: onClose, type: "button", children: "\xD7" })
+      onClose && /* @__PURE__ */ (0, import_jsx_runtime146.jsx)("button", { "aria-label": "Close find", title: "Close find (Esc)", onClick: onClose, type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime146.jsx)(Icon, { name: "i-close" }) })
     ] })
   ] });
 }
@@ -112028,6 +112052,7 @@ function ChatPane({
       "div",
       {
         className: "conv",
+        "data-finding": findOpen || void 0,
         "data-testid": "chat-pane:".concat(identity),
         onKeyDown: (event) => {
           if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -113895,7 +113920,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "75c329a54b6b".trim() : "";
+  const named = true ? "90e996afffb4".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

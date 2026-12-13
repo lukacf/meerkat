@@ -1,4 +1,5 @@
 import React from "react";
+import { Icon } from "../icon";
 import { transcriptMatchRanges } from "../lib/transcript-find";
 
 const FIND_HIGHLIGHT = "transcript-find";
@@ -93,7 +94,32 @@ export function TranscriptFindBar({
       if (!clear && ++frames < 30) handle = window.requestAnimationFrame(tryHighlight);
     };
     handle = window.requestAnimationFrame(tryHighlight);
+    // Reflow can move the matched words within a long message, even if
+    // the row itself stayed anchored. Follow that occurrence on resize
+    // only until the reader takes over navigation.
+    const body = bodyRef.current;
+    let size = "";
+    const resize = body && typeof ResizeObserver !== "undefined" ? new ResizeObserver(([entry]) => {
+      if (!entry || !entry.contentRect.width || !entry.contentRect.height) return;
+      const next = entry.contentRect.width + "/" + entry.contentRect.height;
+      const changed = size && next !== size;
+      size = next;
+      if (!changed || !clear) return;
+      window.cancelAnimationFrame(handle);
+      clear();
+      clear = null;
+      frames = 0;
+      handle = window.requestAnimationFrame(tryHighlight);
+    }) : null;
+    const release = () => resize?.disconnect();
+    const gestures = ["pointerdown", "wheel", "keydown", "touchstart"];
+    if (resize && body) {
+      resize.observe(body);
+      for (const gesture of gestures) body.addEventListener(gesture, release, { passive: true });
+    }
     return () => {
+      release();
+      for (const gesture of gestures) body?.removeEventListener(gesture, release);
       window.cancelAnimationFrame(handle);
       clear?.();
     };
@@ -129,10 +155,14 @@ export function TranscriptFindBar({
         </span>
       </div>
       <div className="conv__find-actions">
-        <button aria-label="Previous match" disabled={!matches.length || pending} onClick={() => step(-1)} type="button">↑</button>
-        <button aria-label="Next match" disabled={!matches.length || pending} onClick={() => step(1)} type="button">↓</button>
+        <button aria-label="Previous match" title="Previous match (Shift + Enter)" disabled={!matches.length || pending} onClick={() => step(-1)} type="button">
+          <Icon name="i-arrow-right" className="conv__find-up" />
+        </button>
+        <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length || pending} onClick={() => step(1)} type="button">
+          <Icon name="i-arrow-right" className="conv__find-down" />
+        </button>
         {action}
-        {onClose && <button aria-label="Close find" onClick={onClose} type="button">×</button>}
+        {onClose && <button aria-label="Close find" title="Close find (Esc)" onClick={onClose} type="button"><Icon name="i-close" /></button>}
       </div>
     </div>
   );

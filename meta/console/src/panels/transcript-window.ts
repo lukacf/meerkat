@@ -259,6 +259,7 @@ export function useTurnWindow<T extends { id: string }>(
     setPlan(indexed);
   }, [bodyRef, enabled]);
 
+  const observeMounted = React.useRef<(() => void) | null>(null);
   // Measure after layout: a ResizeObserver callback reads geometry the frame
   // already computed. Turns are observed as they mount.
   React.useLayoutEffect(() => {
@@ -289,24 +290,23 @@ export function useTurnWindow<T extends { id: string }>(
     });
     observer.observe(body);
     const observeTurns = () => {
-      // Unmounted turns are unobserved: the observer checks every target on
-      // every frame, and a detached turn must not be retained.
+      // A parked turn has the size of its placeholder. Unobserve it so
+      // unparking always delivers a fresh measurement, even when reflow at
+      // another width produces the same height as the old placeholder.
       for (const element of [...indexOf.keys()]) {
-        if (element.parentNode === body) continue;
+        if (element.parentNode === body && !element.hasAttribute("hidden")) continue;
         observer.unobserve(element);
         indexOf.delete(element);
       }
       for (const element of body.children) {
-        if (indexOf.has(element)) continue;
+        if (indexOf.has(element) || element.hasAttribute("hidden")) continue;
         const id = element.getAttribute("data-conversation-turn-id");
         if (!id) continue;
         indexOf.set(element, id);
         observer.observe(element);
       }
     };
-    observeTurns();
-    const mutation = new MutationObserver(observeTurns);
-    mutation.observe(body, { childList: true });
+    observeMounted.current = observeTurns;
     let frame = 0;
     const onScroll = () => {
       if (frame) return;
@@ -370,7 +370,7 @@ export function useTurnWindow<T extends { id: string }>(
     body.addEventListener("focusout", onFocus);
     return () => {
       observer.disconnect();
-      mutation.disconnect();
+      observeMounted.current = null;
       if (frame) window.cancelAnimationFrame(frame);
       body.removeEventListener("scroll", onScroll);
       body.removeEventListener("wheel", releaseJump);
@@ -470,6 +470,12 @@ export function useTurnWindow<T extends { id: string }>(
     const parked = remap(plan.parked).filter((index) => !mounted.has(index));
     return turnSlots(turns, [...mounted].sort((a, b) => a - b), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys, indexById]);
+
+  React.useLayoutEffect(() => {
+    // The slot list owns both the direct children and their parked state.
+    // Updating streamed text inside a slot does not alter observations.
+    observeMounted.current?.();
+  }, [slots]);
 
   React.useLayoutEffect(() => {
     // A changed, previously unmounted turn can be temporarily mounted to

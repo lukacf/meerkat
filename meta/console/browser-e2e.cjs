@@ -2671,7 +2671,7 @@ async function runComposerInteractionProof() {
     await count.filter({ hasText: /1 of 1/ }).waitFor();
     // The first line of the matching message is well above the hit.
     // The last table column also needs a horizontal scroll on this phone.
-    await page.waitForFunction(() => {
+    const receiptVisible = () => page.waitForFunction(() => {
       const match = CSS.highlights.get("transcript-find")?.values().next().value;
       const body = document.querySelector(".conv__body");
       const table = match?.startContainer.parentElement?.closest(".cc-rich-table-wrap");
@@ -2682,15 +2682,16 @@ async function runComposerInteractionProof() {
       return rect.width && rect.top >= bounds.top && rect.bottom <= bounds.bottom
         && rect.left >= frame.left && rect.right <= frame.right;
     }, null, { timeout: 5000 });
+    await receiptVisible();
+    for (const viewport of [{ width: 700, height: 394 }, { width: 320, height: 368 }, { width: 390, height: 730 }]) {
+      await page.setViewportSize(viewport);
+      await receiptVisible();
+    }
     await page.getByRole("button", { name: "Copy code" }).waitFor();
     // Returning to a single match works even after manually scrolling away.
     await page.locator(".conv__body").evaluate(node => { node.scrollTop = 0; });
     await find.press("Enter");
-    await page.waitForFunction(() => {
-      const match = CSS.highlights.get("transcript-find")?.values().next().value;
-      const body = document.querySelector(".conv__body");
-      return match && match.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom;
-    });
+    await receiptVisible();
     // A later matching reply must not take over the reader's place.
     assert.ok(server.emitTimelineStreamFrames([{
       id: "step-3", cursor: "console:3", kind: "interaction_complete",

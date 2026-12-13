@@ -18649,10 +18649,28 @@ button.signal__event:hover .signal__event-label {
   font-variant-numeric: tabular-nums;
 }
 .conv__find button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border-radius: var(--r-sm);
   color: var(--ink-muted);
   width: 28px;
   height: 28px;
+}
+.conv__find button svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.conv__find-up {
+  transform: rotate(-90deg);
+}
+.conv__find-down {
+  transform: rotate(90deg);
 }
 .conv__find .conv__find-earlier {
   width: auto;
@@ -19348,6 +19366,76 @@ button.signal__event:hover .signal__event-label {
   }
   .conv__actions {
     gap: 0;
+  }
+}
+@container cc-pane (max-width: 470px) or (max-height: 720px) {
+  .conv[data-finding] .composer__input:not(:focus-within) {
+    max-height: calc(4.5em + 4px);
+  }
+}
+@container cc-pane (max-height: 565px) {
+  .conv[data-finding] .conv__head {
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding-block: 4px;
+  }
+  .conv[data-finding] .conv__target {
+    flex: 1;
+  }
+  .conv[data-finding] .conv__actions {
+    gap: 0;
+  }
+  .conv[data-finding] .conv__live:not([data-live]) {
+    display: none;
+  }
+  .conv[data-finding] .composer {
+    padding-block: 4px;
+  }
+  .conv[data-finding] .composer__shell {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 6px;
+  }
+  .conv[data-finding] .composer__attachments {
+    grid-column: 1 / -1;
+  }
+  .conv[data-finding] .composer__shell > * + * {
+    margin-top: 0;
+  }
+  .conv[data-finding] :is(.composer__chip, .composer__spacer) {
+    display: none;
+  }
+  .conv[data-finding] .composer__input:not(:focus-within) {
+    max-height: calc(3em + 4px);
+  }
+  .conv[data-finding] .composer:not(:focus-within) .composer__footer:not(:has([role=alert])) {
+    display: none;
+  }
+}
+@container cc-pane (max-height: 330px) {
+  .conv[data-finding] .composer__input:not(:focus-within) {
+    max-height: calc(1.5em + 4px);
+  }
+  .conv[data-finding] .conv__find {
+    padding-block: 3px;
+  }
+}
+@container cc-pane (max-height: 230px) {
+  .conv[data-finding] .conv__head {
+    padding-block: 1px;
+  }
+  .conv[data-finding] .conv__find {
+    padding-block: 1px;
+    gap: 2px;
+  }
+  .conv[data-finding] .conv__find :is(input, button) {
+    height: 32px;
+  }
+  .conv[data-finding] .composer,
+  .conv[data-finding] .composer__shell {
+    padding-block: 2px;
   }
 }
 .conv > .queue-storage-note {

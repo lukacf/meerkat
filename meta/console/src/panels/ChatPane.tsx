@@ -2784,6 +2784,7 @@ export function ChatPane({
     <ChatAppsUnavailableContext.Provider value={appsUnavailableReason}>
     <div
       className="conv"
+      data-finding={findOpen || undefined}
       data-testid={`chat-pane:${identity}`}
       onKeyDown={(event) => {
         if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;

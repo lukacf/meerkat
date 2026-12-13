@@ -108,6 +108,37 @@ function MeasuredTurns({ turns }: { turns: { id: string }[] }) {
 describe("a shifted turn window", () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it("observes unparked turns afresh when their height at a new width is unchanged", () => {
+    const mounted = new Set<Element>();
+    let measure!: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(deliver: (entries: { target: Element; borderBoxSize: { blockSize: number }[] }[]) => void) {
+        measure = () => deliver(Array.from(mounted, target => ({ target, borderBoxSize: [{ blockSize: 100 }] })));
+      }
+      observe(element: Element) { mounted.add(element); }
+      unobserve(element: Element) { mounted.delete(element); }
+      disconnect() { mounted.clear(); }
+    });
+    render(<MeasuredTurns turns={Array.from({ length: 16 }, (_, i) => ({ id: "turn-" + i }))} />);
+    const body = screen.getByTestId("body");
+    let width = 300;
+    Object.defineProperties(body, { clientWidth: { get: () => width }, clientHeight: { value: 100 } });
+    body.scrollTop = 850;
+    act(measure);
+    const before = screen.getByText("turn-2");
+    expect(before).not.toBeVisible();
+    // An observer left attached here would see the placeholder and the
+    // unparked row as the same size, delivering no fresh measurement.
+    expect(mounted.has(before)).toBe(false);
+    width = 480;
+    act(measure);
+    expect(mounted.has(before)).toBe(true);
+    act(measure);
+    expect(screen.getByText("turn-8")).toBeVisible();
+    expect(before).not.toBeVisible();
+    expect(mounted.has(before)).toBe(false);
+  });
+
   it("keeps the visible window and focused turn on the same IDs while history trims", () => {
     let measure!: () => void;
     vi.stubGlobal("ResizeObserver", class extends QuietResizeObserver {

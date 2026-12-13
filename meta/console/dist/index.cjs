@@ -116622,7 +116622,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ad0e341f4589".trim() : "";
+  const named = true ? "117c8fc2ecd5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119452,7 +119452,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [pinnedAgentIds, setPinnedAgentIds] = import_react136.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const [inspectByIdentity, setInspectByIdentity] = import_react136.default.useState({});
+  const [inspections, setInspections] = import_react136.default.useState(() => ({ scope: "", rows: /* @__PURE__ */ new Map() }));
   const [routingData, setRoutingData] = import_react136.default.useState({
     routes: [],
     deliveries: []
@@ -122372,16 +122372,35 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
-  const refreshPanelData = import_react136.default.useCallback(async ({ access = true, afterEvents, workGraph = "person" } = {}) => {
+  const inspectScope = JSON.stringify([accessScope, panelRuntimeKey]);
+  const inspectScopeRef = import_react136.default.useRef(inspectScope);
+  inspectScopeRef.current = inspectScope;
+  const openingInspects = import_react136.default.useRef(/* @__PURE__ */ new Set());
+  const refreshInspectIdentity = import_react136.default.useCallback((identity, by, signal) => panelRefreshFlight("inspect:".concat(inspectScope, ":").concat(identity), async () => {
+    if (inspectScopeRef.current !== inspectScope) return;
+    let view = null;
+    try {
+      view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
+    } finally {
+      if (inspectScopeRef.current === inspectScope) {
+        setInspections((current) => {
+          const rows2 = new Map(current.scope === inspectScope ? current.rows : []);
+          rows2.set(identity, view);
+          return { scope: inspectScope, rows: rows2 };
+        });
+      }
+    }
+  }, signal), [consoleController, consoleTransport, inspectScope, panelRefreshFlight]);
+  const refreshPanelData = import_react136.default.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
     );
-    const refreshes = inspects.filter((t) => !identityHeldBack(t.identity)).map((t) => panelRefreshFlight("inspect:".concat(t.identity), async () => {
-      const r3 = await inspectIdentityViaHeadless(t.identity, AUTOMATIC);
-      const result = normalizeConsoleInspectResult(r3);
-      setInspectByIdentity((c2) => ({ ...c2, [t.identity]: result }));
-    }, afterEvents));
+    const refreshes = [];
+    for (const identity of new Set(inspects.map((t) => t.identity))) {
+      if (opening?.has(identity) || identityHeldBack(identity)) continue;
+      refreshes.push(refreshInspectIdentity(identity, AUTOMATIC, afterEvents));
+    }
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "routing")) {
       refreshes.push(refreshRoutingData(afterEvents));
     }
@@ -122397,7 +122416,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
-  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
+  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, refreshInspectIdentity, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
   const refreshPanelDataRef = import_react136.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
@@ -122414,7 +122433,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       canAdminister: canAdministerAccess,
       workGraphOnScreen
     };
+    const opening = openingInspects.current;
+    openingInspects.current = /* @__PURE__ */ new Set();
     void refreshPanelDataRef.current({
+      opening: layoutOnly ? opening : void 0,
       workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person"
     }).catch(() => {
     });
@@ -123691,8 +123713,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     viewTarget: (kind) => buildControlTarget2(kind),
     onAgentDetails: (agent) => {
       setSelectedRosterMemberId(agent.member_id);
-      void refreshInspectIdentity(buildInspectTarget2(agent).identity).catch(() => {
-      });
+      readDetailsOnOpen(buildInspectTarget2(agent).identity);
     },
     onAgentChat: (agent) => {
       const target = buildDockTarget2(agent);
@@ -124065,7 +124086,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
   }
   function renderInspectPanel(target) {
-    const inspect = inspectByIdentity[target.identity];
+    const inspect = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : void 0;
     const agent = agents.find(
       (candidate) => candidate.identity === target.identity || candidate.member_id === target.identity
     );
@@ -124086,6 +124107,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         openChatLabel: configuredActionLabels.chat,
         onRefresh: () => {
           const woke = identityHeldBack(target.identity);
+          if (!woke) void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
+          })).catch(() => {
+          });
           void refreshInspectIdentity(target.identity).then(() => {
             if (woke) scheduleExperienceRefresh();
           }).catch(() => {
@@ -124162,19 +124186,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     );
   }
-  async function refreshInspectIdentity(identity) {
-    const r3 = await inspectIdentityViaHeadless(identity);
-    setInspectByIdentity((current) => ({
-      ...current,
-      [identity]: normalizeConsoleInspectResult(r3)
-    }));
+  function readDetailsOnOpen(identity) {
+    if (!visiblePanelTargets.some((target) => target.kind === "identity-inspect" && target.identity === identity)) {
+      openingInspects.current.add(identity);
+    }
+    void refreshInspectIdentity(identity).catch(() => {
+    });
   }
   function handleShowRosterDetails(agent) {
     setSelectedRosterMemberId(agent.member_id);
     const target = buildInspectTarget2(agent);
+    readDetailsOnOpen(target.identity);
     dock.openTarget(target, "replace_focused");
-    void refreshInspectIdentity(target.identity).catch(() => {
-    });
   }
   const mobName = experience?.console_config?.title || experience?.agent_sidebar?.title || "mob";
   const brand = experience?.console_config?.brand;
@@ -124317,9 +124340,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             const agent = topologyNodeAgent(agents, id);
             if (!agent) return;
             const inspect = buildInspectTarget2(agent);
+            readDetailsOnOpen(inspect.identity);
             dock.openTarget(inspect, "split_right");
-            void refreshInspectIdentity(inspect.identity).catch(() => {
-            });
           },
           onOpenMemory: visibleControls.includes("memory") ? () => dock.openTarget(buildControlTarget2("memory"), "split_right") : void 0,
           updatedAtMs: topologyRelations.updatedAtMs,

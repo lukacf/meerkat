@@ -1736,9 +1736,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [pinnedAgentIds, setPinnedAgentIds] = React.useState<Set<string>>(
     new Set(),
   );
-  const [inspectByIdentity, setInspectByIdentity] = React.useState<
-    Record<string, IdentityInspectViewState | null>
-  >({});
+  const [inspections, setInspections] = React.useState<{
+    scope: string;
+    rows: Map<string, IdentityInspectViewState | null>;
+  }>(() => ({ scope: "", rows: new Map() }));
   const [routingData, setRoutingData] = React.useState<RoutingPanelData>({
     routes: [],
     deliveries: [],
@@ -5738,7 +5739,35 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents, workGraph = "person" }: { access?: boolean; afterEvents?: ExperienceSignal; workGraph?: "person" | "owed" } = {}) => {
+  const inspectScope = JSON.stringify([accessScope, panelRuntimeKey]);
+  const inspectScopeRef = React.useRef(inspectScope);
+  inspectScopeRef.current = inspectScope;
+  const openingInspects = React.useRef(new Set<string>());
+  const refreshInspectIdentity = React.useCallback((identity: string, by?: ConsoleRequestBy, signal?: ExperienceSignal) =>
+    panelRefreshFlight(`inspect:${inspectScope}:${identity}`, async () => {
+      if (inspectScopeRef.current !== inspectScope) return;
+      let view: IdentityInspectViewState | null = null;
+      try {
+        view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
+      } finally {
+        // A refused read must also leave the loading state. Clear previous
+        // details and commands when the gateway no longer supplies them.
+        if (inspectScopeRef.current === inspectScope) {
+          setInspections(current => {
+            const rows = new Map(current.scope === inspectScope ? current.rows : []);
+            rows.set(identity, view);
+            return { scope: inspectScope, rows };
+          });
+        }
+      }
+    }, signal), [consoleController, consoleTransport, inspectScope, panelRefreshFlight]);
+
+  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening }: {
+    access?: boolean;
+    afterEvents?: ExperienceSignal;
+    workGraph?: "person" | "owed";
+    opening?: ReadonlySet<string>;
+  } = {}) => {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5748,11 +5777,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // loaded server) neither delays the others nor stacks up behind itself.
     // The console's own refresh of an open Details pane: not made for an
     // agent whose mob is listed as not loaded (the pane says so instead).
-    const refreshes: Promise<void>[] = inspects.filter((t) => !identityHeldBack(t.identity)).map((t) => panelRefreshFlight(`inspect:${t.identity}`, async () => {
-      const r = await inspectIdentityViaHeadless(t.identity, AUTOMATIC);
-      const result = normalizeConsoleInspectResult(r);
-      setInspectByIdentity((c) => ({ ...c, [t.identity]: result }));
-    }, afterEvents));
+    const refreshes: Promise<void>[] = [];
+    for (const identity of new Set(inspects.map(t => t.identity))) {
+      if (opening?.has(identity) || identityHeldBack(identity)) continue;
+      refreshes.push(refreshInspectIdentity(identity, AUTOMATIC, afterEvents));
+    }
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "routing")) {
       refreshes.push(refreshRoutingData(afterEvents));
     }
@@ -5775,7 +5804,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
-  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, panelRefreshFlight, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
+  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, refreshInspectIdentity, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
 
   const refreshPanelDataRef = React.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
@@ -5802,7 +5831,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     panelRefreshMadeForRef.current = {
       accessScope, panelRuntimeKey, emptyPanelRegistry, canAdminister: canAdministerAccess, workGraphOnScreen,
     };
+    const opening = openingInspects.current;
+    openingInspects.current = new Set();
     void refreshPanelDataRef.current({
+      opening: layoutOnly ? opening : undefined,
       workGraph: layoutOnly && before.workGraphOnScreen && workGraphOnScreen ? "owed" : "person",
     }).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -7525,7 +7557,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     viewTarget: (kind) => buildControlTarget(kind),
     onAgentDetails: (agent) => {
       setSelectedRosterMemberId(agent.member_id);
-      void refreshInspectIdentity(buildInspectTarget(agent).identity).catch(() => {});
+      readDetailsOnOpen(buildInspectTarget(agent).identity);
     },
     onAgentChat: (agent) => {
       const target = buildDockTarget(agent);
@@ -8028,7 +8060,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function renderInspectPanel(
     target: Extract<MetaDockTarget, { kind: "identity-inspect" }>,
   ) {
-    const inspect = inspectByIdentity[target.identity];
+    const inspect = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : undefined;
     const agent = agents.find(
       (candidate) =>
         candidate.identity === target.identity ||
@@ -8069,10 +8101,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
         openChatLabel={configuredActionLabels.chat}
         onRefresh={() => {
-          // Reading the details of an agent whose team was asleep wakes the
-          // team: the lists are read again after it, so the roster and this
-          // pane show the team as it now is.
+          // Details gets progress from the roster. Refresh both sources,
+          // waiting for an explicit wake before asking for a sleeping team.
           const woke = identityHeldBack(target.identity);
+          if (!woke) void panelRefreshFlight("experience-events", () => loadExperience().then(() => {})).catch(() => {});
           void refreshInspectIdentity(target.identity).then(() => { if (woke) scheduleExperienceRefresh(); }).catch(() => {});
         }}
         actions={{
@@ -8150,19 +8182,20 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
   }
 
-  async function refreshInspectIdentity(identity: string): Promise<void> {
-    const r = await inspectIdentityViaHeadless(identity);
-    setInspectByIdentity((current) => ({
-      ...current,
-      [identity]: normalizeConsoleInspectResult(r),
-    }));
+  function readDetailsOnOpen(identity: string) {
+    // The person's request can wake a sleeping team. Let it cover the
+    // automatic layout read only, never a later activity or access change.
+    if (!visiblePanelTargets.some(target => target.kind === "identity-inspect" && target.identity === identity)) {
+      openingInspects.current.add(identity);
+    }
+    void refreshInspectIdentity(identity).catch(() => {});
   }
 
   function handleShowRosterDetails(agent: ConsoleAgent) {
     setSelectedRosterMemberId(agent.member_id);
     const target = buildInspectTarget(agent);
+    readDetailsOnOpen(target.identity);
     dock.openTarget(target, "replace_focused");
-    void refreshInspectIdentity(target.identity).catch(() => {});
   }
 
   // =========================================================================
@@ -8331,8 +8364,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             const agent = topologyNodeAgent(agents, id);
             if (!agent) return;
             const inspect = buildInspectTarget(agent);
+            readDetailsOnOpen(inspect.identity);
             dock.openTarget(inspect, "split_right");
-            void refreshInspectIdentity(inspect.identity).catch(() => {});
           }}
           onOpenMemory={visibleControls.includes("memory")
             ? () => dock.openTarget(buildControlTarget("memory"), "split_right")

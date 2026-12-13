@@ -2011,6 +2011,49 @@ describe("long-term agents in the console", () => {
     view.unmount();
   }, 60_000);
 
+  it("reads Details once when opened from chat and retries a refused first read", async () => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let reads = 0;
+    let failed = true;
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => {
+        reads++;
+        if (failed) throw new Error("temporarily unavailable");
+        return { identity: { identity: "warden", health: "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await find(view, "conv-action:details"));
+    await find(view, "inspect-panel:warden");
+    await settle(100);
+    expect(reads).toBe(1);
+    const retry = await view.findByRole("button", { name: "Retry" });
+    failed = false;
+    fireEvent.click(retry);
+    await find(view, "inspect-state:warden");
+    expect(reads).toBe(2);
+  });
+
+  it("refreshes the roster behind a member's health together with Details", async () => {
+    seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+    let state = "broken";
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => ({ identity: { identity: "warden", health: "ready", addressable: true } }),
+    });
+    const load = harness.loadExperience;
+    harness.loadExperience = async () => ({
+      ...await load(), identity_status: { rows: [
+        { identity: "warden", state, display_name: "The warden", addressability: "addressable", labels: {} },
+      ] },
+    } as never);
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    expect((await find(view, "inspect-state:warden")).textContent).toBe("Broken");
+    state = "active";
+    fireEvent.click(view.getByTestId("inspect-menu:warden"));
+    fireEvent.click(await find(view, "inspect-menu:refresh"));
+    await waitFor(() => expect(view.getByTestId("inspect-state:warden").textContent).toBe("Active"));
+  });
+
   it("reads a nested inspection record’s member state and offers only supplied repair instructions", async () => {
     const family = createScriptedIdentityFamily();
     const hold = { session_id: "s1", hold: "repair", diagnose_command: "diagnose s1", apply_command: "repair s1" };

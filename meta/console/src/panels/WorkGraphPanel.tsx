@@ -1083,9 +1083,13 @@ export function WorkGraphPanel({
     }
     return undefined;
   }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
+  // Keep the input current while a large ledger is filtered. Clearing
+  // remains immediate, including Escape and the Clear filters action.
+  const deferred = React.useDeferredValue(filter);
+  const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
   const shownView = React.useMemo(
-    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
-    [model, filter, directory, keptId, unheld],
+    () => applyWorkGraphFilter(model, applied, { directory, keep: keptId ? [keptId] : [], unheld }),
+    [model, applied, directory, keptId, unheld],
   );
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const blockers = React.useMemo(
@@ -1562,7 +1566,7 @@ export function WorkGraphPanel({
           setViewMode("tree");
           measureRef.current?.closest(".workgraph")?.querySelector<HTMLElement>('[data-testid="workgraph-view-toggle:tree"]')?.focus();
         }}
-        filterKey={JSON.stringify([filter.text, filter.statuses, filter.holders, filter.labels, filter.showFinished])}
+        filterKey={JSON.stringify([applied.text, applied.statuses, applied.holders, applied.labels, applied.showFinished])}
         visible={visibleSet}
         context={contextSet}
         openedGoals={unfoldedGoals}
@@ -2138,12 +2142,12 @@ export function WorkGraphPanel({
                 ) : null}
               </div>
             ) : null}
-            <span className="workgraph__scope-text" data-testid="workgraph-scope" aria-live="polite">
+            <span className="workgraph__scope-text" data-testid="workgraph-scope" aria-live="polite" aria-busy={applied !== filter || undefined}>
               {/* Finished items asked for, their rows not here yet: no
                   count of them stands until the read answers. */}
               {finishedPending && filter.showFinished
                 ? `${plural(shownView.inScope, "open item")} · reading finished items…`
-                : workGraphScopeText(shownView, filter, Boolean(data.truncated))}
+                : workGraphScopeText(shownView, applied, Boolean(data.truncated))}
             </span>
             {viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length &&
               shownView.hidden.total > 0 && !shownView.hidden.unknown ? (

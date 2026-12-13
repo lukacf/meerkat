@@ -1443,7 +1443,7 @@ export function WorkGraphGraphView({
       ) : null}
       {keepOverview ? (
         <WorkGraphOverview
-          key={filterKey}
+          filterKey={filterKey}
           model={model}
           visible={visible}
           context={context}

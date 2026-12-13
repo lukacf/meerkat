@@ -13,6 +13,7 @@ import {
 import type { WorkGroup, WorkGroupBy } from "../lib/workgraph-overview";
 
 type WorkGraphOverviewProps = {
+  filterKey?: string;
   model: WorkGraphModel;
   visible: ReadonlySet<string>;
   context?: ReadonlySet<string>;
@@ -118,7 +119,7 @@ const GROUP_OPTIONS = [
 ] as const;
 
 export function WorkGraphOverview({
-  model, visible, context, hiddenRelations, highlightCriticalPath, hidden, onCards, footer, selectedId, onSelect, returnTarget,
+  model, visible, context, filterKey, hiddenRelations, highlightCriticalPath, hidden, onCards, footer, selectedId, onSelect, returnTarget,
 }: WorkGraphOverviewProps) {
   const directory = useAgentDirectory();
   const map = React.useMemo(() => buildWorkGraphOverview(model, visible, context, hiddenRelations, directory),
@@ -130,6 +131,7 @@ export function WorkGraphOverview({
   const back = React.useRef<HTMLButtonElement>(null);
   const position = React.useRef(0);
   const previous = React.useRef<string | null>(null);
+  const scope = React.useRef(filterKey);
   const group = map.goals.find(g => g.key === open) ?? map[by].find(g => g.key === open);
   const items = React.useMemo(() => group ? orderedGroupItems(group) : [], [group]);
 
@@ -137,6 +139,17 @@ export function WorkGraphOverview({
   // position and restore the button that opened it, if it still exists.
   React.useLayoutEffect(() => {
     const root = scroll.current;
+    // A search starts at the first matching group. Keep the grouping
+    // choice and never move focus out of the field as its results change.
+    if (scope.current !== filterKey) {
+      scope.current = filterKey;
+      previous.current = null;
+      position.current = 0;
+      if (root) root.scrollTop = 0;
+      setOpen(null);
+      setPages(current => Object.keys(current).length ? {} : current);
+      return;
+    }
     const wasOpen = previous.current;
     if (!root || wasOpen === (group?.key ?? null)) return;
     previous.current = group?.key ?? null;
@@ -153,7 +166,7 @@ export function WorkGraphOverview({
       (button ?? root).focus({ preventScroll: true });
       button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
-  }, [group?.key]);
+  }, [group?.key, filterKey]);
 
   const page = (key: string, count: number, size: number, label: string) => {
     const range = pageRange(count, size, pages[key] ?? 0);
@@ -218,10 +231,8 @@ export function WorkGraphOverview({
         }}>
         {/* Keep the trace and page state when browsing a group, but drop
             the link rows and their keyboard targets while it is open. */}
-        {map.links.length ? (
-          <WorkGraphLinks model={model} links={map.links} critical={map.critical}
-            hidden={Boolean(group)} highlightCriticalPath={highlightCriticalPath} card={card} />
-        ) : null}
+        <WorkGraphLinks model={model} links={map.links} critical={map.critical} filterKey={filterKey}
+          hidden={Boolean(group)} highlightCriticalPath={highlightCriticalPath} card={card} />
         {group ? (
           <section data-section="items">
             <div className="work-map__head">

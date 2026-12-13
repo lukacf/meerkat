@@ -99182,7 +99182,7 @@ function useTraceShape() {
 }
 function Branches({ model, links, card, critical, highlightCriticalPath, side, onTrace, size, offsets, anchor }) {
   const key = side + ":" + anchor;
-  const [offset, setOffset] = import_react111.default.useState(() => offsets.current.get(key) ?? 0);
+  const [offset, setOffset] = import_react111.default.useState(() => offsets.get(key) ?? 0);
   const range = pageRange(links.length, size, Math.floor(offset / size));
   const visible = links.slice(range.start, range.end);
   const before = side === "before";
@@ -99239,7 +99239,7 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
     size === 1 || range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "work-links__pages", children: [
       /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { children: before ? "Incoming" : "Outgoing" }),
       /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(LinkPages, { range, label: label2, onChange: (index3) => {
-        offsets.current.set(key, index3 * size);
+        offsets.set(key, index3 * size);
         setOffset(index3 * size);
       } })
     ] }) : null
@@ -99346,12 +99346,24 @@ function WorkGraphLinks(props) {
   const restoreImpact = import_react111.default.useRef(null);
   const [trail2, setTrail] = import_react111.default.useState([]);
   const [cursor, setCursor] = import_react111.default.useState(null);
-  const offsets = import_react111.default.useRef(/* @__PURE__ */ new Map());
+  const offsets = import_react111.default.useMemo(() => /* @__PURE__ */ new Map(), [props.filterKey]);
+  const scope = import_react111.default.useRef(props.filterKey);
   const [measure, shape, shortHeight] = useTraceShape();
   const branchSize = shape === "wide" ? BRANCH_SIZE : 1;
   const primary = import_react111.default.useRef(null);
   const controls = import_react111.default.useRef(null);
   const moveFocus = import_react111.default.useRef(false);
+  import_react111.default.useLayoutEffect(() => {
+    if (scope.current === props.filterKey) return;
+    scope.current = props.filterKey;
+    moveFocus.current = false;
+    restoreImpact.current = null;
+    setListPage(0);
+    setImpact((prev) => prev.page ? { ...prev, page: 0 } : prev);
+    setGroup((prev) => prev && (prev.page || prev.pair || prev.filter) ? { by: prev.by, page: 0 } : prev);
+    setTrail((prev) => prev.length ? [] : prev);
+    setCursor(null);
+  }, [props.filterKey]);
   const current = index3.neighbors.get(cursor ?? initialId ?? "") ?? index3.start;
   const trace = Boolean(initialId) || links.length > 3;
   const showImpact = trace && mode === "impact" && index3.hasImpact;
@@ -99390,7 +99402,7 @@ function WorkGraphLinks(props) {
     Branches,
     {
       ...props,
-      key: "before:" + current.id,
+      key: "before:" + current.id + ":" + (props.filterKey ?? ""),
       side: "before",
       links: current.before,
       anchor: current.id,
@@ -99489,7 +99501,7 @@ function WorkGraphLinks(props) {
           Branches,
           {
             ...props,
-            key: "after:" + current.id,
+            key: "after:" + current.id + ":" + (props.filterKey ?? ""),
             side: "after",
             links: current.after,
             anchor: current.id,
@@ -99610,6 +99622,7 @@ function WorkGraphOverview({
   model,
   visible,
   context,
+  filterKey,
   hiddenRelations,
   highlightCriticalPath,
   hidden,
@@ -99631,10 +99644,20 @@ function WorkGraphOverview({
   const back = import_react113.default.useRef(null);
   const position3 = import_react113.default.useRef(0);
   const previous3 = import_react113.default.useRef(null);
+  const scope = import_react113.default.useRef(filterKey);
   const group = map4.goals.find((g2) => g2.key === open) ?? map4[by].find((g2) => g2.key === open);
   const items = import_react113.default.useMemo(() => group ? orderedGroupItems(group) : [], [group]);
   import_react113.default.useLayoutEffect(() => {
     const root4 = scroll.current;
+    if (scope.current !== filterKey) {
+      scope.current = filterKey;
+      previous3.current = null;
+      position3.current = 0;
+      if (root4) root4.scrollTop = 0;
+      setOpen(null);
+      setPages((current) => Object.keys(current).length ? {} : current);
+      return;
+    }
     const wasOpen = previous3.current;
     if (!root4 || wasOpen === (group?.key ?? null)) return;
     previous3.current = group?.key ?? null;
@@ -99650,7 +99673,7 @@ function WorkGraphOverview({
       (button ?? root4).focus({ preventScroll: true });
       button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
-  }, [group?.key]);
+  }, [group?.key, filterKey]);
   const page = (key, count3, size, label2) => {
     const range = pageRange(count3, size, pages[key] ?? 0);
     const controls = /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
@@ -99711,17 +99734,18 @@ function WorkGraphOverview({
           }
         },
         children: [
-          map4.links.length ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
             WorkGraphLinks,
             {
               model,
               links: map4.links,
               critical: map4.critical,
+              filterKey,
               hidden: Boolean(group),
               highlightCriticalPath,
               card
             }
-          ) : null,
+          ),
           group ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("section", { "data-section": "items", children: [
             /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "work-map__head", children: [
               /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
@@ -100771,6 +100795,7 @@ function WorkGraphGraphView({
     keepOverview ? /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
       WorkGraphOverview,
       {
+        filterKey,
         model,
         visible,
         context,
@@ -100782,8 +100807,7 @@ function WorkGraphGraphView({
         returnTarget,
         hidden: !overview,
         footer: footer2
-      },
-      filterKey
+      }
     ) : null,
     !overview && !trace ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(import_jsx_runtime136.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("div", { className: "workgraph-graph__canvas", ref: canvasRef, children: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
@@ -101436,9 +101460,11 @@ function WorkGraphPanel({
     }
     return void 0;
   }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
+  const deferred = import_react115.default.useDeferredValue(filter);
+  const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
   const shownView = import_react115.default.useMemo(
-    () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
-    [model, filter, directory, keptId, unheld]
+    () => applyWorkGraphFilter(model, applied, { directory, keep: keptId ? [keptId] : [], unheld }),
+    [model, applied, directory, keptId, unheld]
   );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const blockers = import_react115.default.useMemo(
@@ -101820,7 +101846,7 @@ function WorkGraphPanel({
           setViewMode("tree");
           measureRef.current?.closest(".workgraph")?.querySelector('[data-testid="workgraph-view-toggle:tree"]')?.focus();
         },
-        filterKey: JSON.stringify([filter.text, filter.statuses, filter.holders, filter.labels, filter.showFinished]),
+        filterKey: JSON.stringify([applied.text, applied.statuses, applied.holders, applied.labels, applied.showFinished]),
         visible: visibleSet,
         context: contextSet,
         openedGoals: unfoldedGoals,
@@ -102421,7 +102447,7 @@ function WorkGraphPanel({
             }
           ) : null
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, filter, Boolean(data.truncated)) }),
+        /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", "aria-busy": applied !== filter || void 0, children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, applied, Boolean(data.truncated)) }),
         viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
           shownView.inScope.toLocaleString(),
           " open \xB7 ",
@@ -114336,7 +114362,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1de07f88f91e".trim() : "";
+  const named = true ? "c923f493c88a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

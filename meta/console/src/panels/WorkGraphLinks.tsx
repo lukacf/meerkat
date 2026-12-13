@@ -11,6 +11,7 @@ import type { ImpactGroup } from "../lib/workgraph-overview";
 import { groupImpactLinks, impactEndpoints, indexWorkGraphLinks, workGraphImpact, workState, workStateLabel } from "../lib/workgraph-overview";
 
 type LinksProps = {
+  filterKey?: string;
   model: WorkGraphModel;
   links: readonly WorkGraphModelLink[];
   critical: ReadonlySet<string>;
@@ -354,11 +355,11 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
   side: "before" | "after";
   onTrace: (id: string) => void;
   size: number;
-  offsets: React.MutableRefObject<Map<string, number>>;
+  offsets: Map<string, number>;
   anchor: string;
 }) {
   const key = side + ":" + anchor;
-  const [offset, setOffset] = React.useState(() => offsets.current.get(key) ?? 0);
+  const [offset, setOffset] = React.useState(() => offsets.get(key) ?? 0);
   const range = pageRange(links.length, size, Math.floor(offset / size));
   const visible = links.slice(range.start, range.end);
   const before = side === "before";
@@ -397,7 +398,7 @@ function Branches({ model, links, card, critical, highlightCriticalPath, side, o
         <div className="work-links__pages">
           <span>{before ? "Incoming" : "Outgoing"}</span>
           <LinkPages range={range} label={label} onChange={index => {
-            offsets.current.set(key, index * size);
+            offsets.set(key, index * size);
             setOffset(index * size);
           }} />
         </div>
@@ -499,12 +500,26 @@ export function WorkGraphLinks(props: LinksProps) {
   const [cursor, setCursor] = React.useState<string | null>(null);
   // Remember the first neighbor, not just its page. A drawer can change
   // the number of cards that fit on each side while traversing the graph.
-  const offsets = React.useRef(new Map<string, number>());
+  const offsets = React.useMemo(() => new Map<string, number>(), [props.filterKey]);
+  const scope = React.useRef(props.filterKey);
   const [measure, shape, shortHeight] = useTraceShape();
   const branchSize = shape === "wide" ? BRANCH_SIZE : 1;
   const primary = React.useRef<HTMLDivElement>(null);
   const controls = React.useRef<HTMLDivElement>(null);
   const moveFocus = React.useRef(false);
+  // Keep the chosen link view, grouping and ranking across searches.
+  // Positions and trace history belong to the previous set of results.
+  React.useLayoutEffect(() => {
+    if (scope.current === props.filterKey) return;
+    scope.current = props.filterKey;
+    moveFocus.current = false;
+    restoreImpact.current = null;
+    setListPage(0);
+    setImpact(prev => prev.page ? { ...prev, page: 0 } : prev);
+    setGroup(prev => prev && (prev.page || prev.pair || prev.filter) ? { by: prev.by, page: 0 } : prev);
+    setTrail(prev => prev.length ? [] : prev);
+    setCursor(null);
+  }, [props.filterKey]);
   const current = index.neighbors.get(cursor ?? initialId ?? "") ?? index.start;
   const trace = Boolean(initialId) || links.length > 3;
   const showImpact = trace && mode === "impact" && index.hasImpact;
@@ -540,7 +555,7 @@ export function WorkGraphLinks(props: LinksProps) {
   const hasAfter = current.after.length > 0;
   const active = model.items.get(current.id)!;
   const incoming = showTrace && hasBefore ? (
-    <Branches {...props} key={"before:" + current.id} side="before"
+    <Branches {...props} key={"before:" + current.id + ":" + (props.filterKey ?? "")} side="before"
       links={current.before} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} />
   ) : null;
   return (
@@ -605,7 +620,7 @@ export function WorkGraphLinks(props: LinksProps) {
               {card(active)}
             </div>
             {shape === "stacked" && incoming}
-            {hasAfter ? <Branches {...props} key={"after:" + current.id} side="after"
+            {hasAfter ? <Branches {...props} key={"after:" + current.id + ":" + (props.filterKey ?? "")} side="after"
               links={current.after} anchor={current.id} offsets={offsets} size={branchSize} onTrace={id => choose(id, true)} /> : null}
           </div>
         </>

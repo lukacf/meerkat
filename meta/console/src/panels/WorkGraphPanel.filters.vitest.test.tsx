@@ -871,6 +871,52 @@ describe("WorkGraph panel at colony scale", () => {
     edges: [], readyItemIds: [],
   });
 
+  it("keeps the Impact ranking and starts on the first page of new search results", () => {
+    const ledger = snapshot();
+    ledger.items.slice(0, 400).forEach(row => { row.labels = ["Sprint"]; });
+    ledger.edges = ledger.items.slice(1).map((row, i) => ({
+      kind: "blocks", from_id: ledger.items[i]!.id, to_id: row.id,
+    }));
+    const view = panel(ledger);
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    const overview = view.getByTestId("workgraph-overview");
+    fireEvent.click(within(overview).getByRole("button", { name: "Impact" }));
+    const order = () => view.getByLabelText("Rank blockers by") as HTMLSelectElement;
+    const page = () => view.getByLabelText("Page of blockers") as HTMLInputElement;
+    fireEvent.change(order(), { target: { value: "sole" } });
+    fireEvent.click(view.getByLabelText("Next blockers"));
+    expect(page().value).toBe("2");
+    const search = view.getByTestId("workgraph-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Sprint" } });
+    expect(scope(view)).toContain("400 of 520");
+    expect(view.getByTestId("workgraph-overview")).toBe(overview);
+    expect(page().value).toBe("1");
+    expect(order().value).toBe("sole");
+    expect(document.activeElement).toBe(search);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(order().value).toBe("sole");
+    rest(view);
+  });
+
+  it("searches outside the open group without losing the selected grouping or stealing focus", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    const overview = view.getByTestId("workgraph-overview");
+    fireEvent.click(within(overview).getByRole("button", { name: "Holder" }));
+    fireEvent.click(overview.querySelector<HTMLButtonElement>("button[data-group]")!);
+    expect(overview.querySelector('[data-section="items"]')).not.toBeNull();
+    const search = view.getByTestId("workgraph-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Manifest 4" } });
+    expect(overview.querySelector('[data-section="items"]')).toBeNull();
+    expect(overview.querySelector('[data-section="holder"]')).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+    rest(view);
+  });
+
   it("offers a direct jump to the last page, searches the full snapshot and keeps the selected item in the outline", () => {
     const view = panel(snapshot());
     rest(view);

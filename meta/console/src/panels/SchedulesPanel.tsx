@@ -39,7 +39,7 @@ import {
   formatRunTime,
   nextPlannedRun,
   planScheduleRuns,
-  runsPerHour,
+  createScheduleWeek,
   scheduleKindWords,
   shortIntervalWords,
   type ScheduleKind,
@@ -507,8 +507,8 @@ export function SchedulesPanel({
     if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS);
     return sum + plan.runs.filter(run => run <= nowMinute + DAY_MS).length;
   }, 0), [plans, nowMinute]);
-  const weekRows = React.useMemo(() => view === "week" ? runsPerHour(filtered, nowMinute) : [],
-    [view, filtered, nowMinute]);
+  const weekFor = React.useMemo(() => view === "week" ? createScheduleWeek(nowMinute) : null, [view, nowMinute]);
+  const weekRows = React.useMemo(() => weekFor?.(filtered).rows ?? [], [weekFor, filtered]);
   const refused = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
   const updatedAt = shown.reduce<number | null>((latest, identity) => {

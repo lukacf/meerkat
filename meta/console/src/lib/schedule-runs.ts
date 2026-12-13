@@ -312,6 +312,21 @@ function calendarRuns(
   return { runs, truncated: false, invalidZone: false };
 }
 
+/** Prepare an interval once when counting adjacent windows. */
+function intervalCounter(trigger: Extract<ConsoleScheduleTrigger, { type: "interval" }>) {
+  const start = epoch(trigger.start_at_utc);
+  const step = trigger.every_seconds * 1000;
+  const end = epoch(trigger.end_at_utc ?? null);
+  return (from: number, until: number) => {
+    if (start === null || !(step > 0) || !(until > from)) return 0;
+    const top = end === null ? until : Math.min(until, end);
+    if (top < start) return 0;
+    const first = from < start ? 0 : Math.floor((from - start) / step) + 1;
+    const last = Math.floor((top - start) / step);
+    return Math.max(0, last - first + 1);
+  };
+}
+
 /**
  * How many runs `trigger` plans in (from, until], with no cap: a repeat's
  * runs by arithmetic, a calendar's by a full scan (it fires at most once a
@@ -323,17 +338,7 @@ export function countRuns(trigger: ConsoleScheduleTrigger | null | undefined, fr
     const due = epoch(trigger.due_at_utc);
     return due !== null && due > from && due <= until ? 1 : 0;
   }
-  if (trigger.type === "interval") {
-    const start = epoch(trigger.start_at_utc);
-    const step = trigger.every_seconds * 1000;
-    if (start === null || !(step > 0)) return 0;
-    const end = epoch(trigger.end_at_utc ?? null);
-    const top = end === null ? until : Math.min(until, end);
-    if (top < start) return 0;
-    const first = from < start ? 0 : Math.floor((from - start) / step) + 1;
-    const last = Math.floor((top - start) / step);
-    return Math.max(0, last - first + 1);
-  }
+  if (trigger.type === "interval") return intervalCounter(trigger)(from, until);
   return calendarRuns(trigger, from, until, Math.ceil((until - from) / MINUTE) + 1).runs.length;
 }
 
@@ -348,6 +353,9 @@ function allRuns(trigger: ConsoleScheduleTrigger, from: number, until: number): 
 export interface ScheduleRunPlan {
   schedule: ConsoleSchedule;
   kind: ScheduleKind;
+  /** Time window covered by the plan, exclusive start and inclusive end. */
+  from: number;
+  until: number;
   /** Planned runs in the window, earliest first (a paused schedule's would-be runs). */
   runs: number[];
   truncated: boolean;
@@ -381,6 +389,8 @@ export function planScheduleRuns(
   return {
     schedule,
     kind: scheduleKind(schedule.trigger),
+    from: now,
+    until: now + windowMs,
     runs: planned.runs,
     truncated: planned.truncated,
     invalidZone: planned.invalidZone,
@@ -453,43 +463,77 @@ export interface WeekRow {
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /**
- * The Week grid (spec B10): the next `days` local days from today, each with
- * the count of active schedules' planned runs (after `now`) per local hour,
- * counted exactly: a dense repeat is not cut at the drawing cap.
+ * The Week grid and the schedules behind each cell share the same counts.
+ * Prepare the local hour boundaries once per minute. A missing spring hour
+ * has zero width and both occurrences of a repeated hour share one cell.
+ * Filtering or receiving another agent's schedules reuses unchanged plans.
  */
-export function runsPerHour(plans: readonly ScheduleRunPlan[], now: number, days = 7): WeekRow[] {
-  const rows: WeekRow[] = [];
+export function createScheduleWeek(now: number, days = 7) {
   const first = new Date(localDayStart(now));
-  const hourStart = (day: Date, hour: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime();
-  for (let index = 0; index < days; index += 1) {
-    const day = new Date(first.getFullYear(), first.getMonth(), first.getDate() + index);
-    rows.push({ start: day.getTime(), label: `${WEEKDAYS[day.getDay()]} ${day.getDate()}`, hours: new Array<number>(24).fill(0) });
-  }
-  const end = new Date(first.getFullYear(), first.getMonth(), first.getDate() + days).getTime();
-  for (const plan of plans) {
-    if (plan.schedule.phase !== "active") continue;
+  const dayStart = (i: number) => new Date(first.getFullYear(), first.getMonth(), first.getDate() + i);
+  const dates = Array.from({ length: days }, (_, i) => {
+    const day = dayStart(i);
+    return { start: day.getTime(), label: `${WEEKDAYS[day.getDay()]} ${day.getDate()}` };
+  });
+  const starts = dates.flatMap(({ start }) => {
+    const day = new Date(start);
+    return Array.from({ length: 24 }, (_, hour) =>
+      new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime());
+  });
+  const end = dayStart(days).getTime();
+  const cache = new WeakMap<ScheduleRunPlan, Float64Array>();
+  function countsFor(plan: ScheduleRunPlan) {
+    const known = cache.get(plan);
+    if (known) return known;
+    const counts = new Float64Array(starts.length);
     const trigger = plan.schedule.trigger;
-    if (!trigger) continue;
-    if (trigger.type === "interval") {
-      // Per local hour by arithmetic: a repeat every few seconds stays cheap.
-      for (const row of rows) {
-        const day = new Date(row.start);
-        for (let hour = 0; hour < 24; hour += 1) {
-          const lo = Math.max(now, hourStart(day, hour) - 1);
-          const hi = Math.min(end - 1, hourStart(day, hour + 1) - 1);
-          if (hi > lo) row.hours[hour] += countRuns(trigger, lo, hi);
-        }
+    if (trigger?.type === "interval") {
+      // The timeline can draw only a sample of a frequent repeat.
+      const count = intervalCounter(trigger);
+      for (let i = 0; i < starts.length; ++i) {
+        counts[i] = count(Math.max(now, starts[i] - 1), (starts[i + 1] ?? end) - 1);
       }
-      continue;
+    } else if (trigger) {
+      // A local week can outlast the agenda's 168 hours at a clock change.
+      const complete = !plan.truncated && plan.from === now && plan.until >= end - 1;
+      const runs = complete ? plan.runs : allRuns(trigger, now, end - 1);
+      for (const run of runs) {
+        if (run >= end) break;
+        const start = localDayStart(run);
+        const day = dates.findIndex(row => row.start === start);
+        if (day >= 0) counts[day * 24 + new Date(run).getHours()] += 1;
+      }
     }
-    for (const run of allRuns(trigger, now, end - 1)) {
-      const date = new Date(run);
-      const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
-      const row = rows.find((entry) => entry.start === dayStart);
-      if (row) row.hours[date.getHours()] += 1;
-    }
+    cache.set(plan, counts);
+    return counts;
   }
-  return rows;
+
+  return (plans: readonly ScheduleRunPlan[]) => {
+    const rows: WeekRow[] = dates.map(date => ({ ...date, hours: new Array<number>(24).fill(0) }));
+    const active = plans.filter(plan => plan.schedule.phase === "active");
+    for (const plan of active) {
+      const counts = countsFor(plan);
+      for (let day = 0; day < rows.length; ++day) {
+        const { hours } = rows[day];
+        for (let hour = 0; hour < 24; ++hour) hours[hour] += counts[day * 24 + hour];
+      }
+    }
+    function at(start: number, hour: number) {
+      const day = dates.findIndex(row => row.start === start);
+      if (day < 0 || !Number.isInteger(hour) || hour < 0 || hour > 23) return [];
+      const matches: { plan: ScheduleRunPlan; count: number }[] = [];
+      for (const plan of active) {
+        const count = countsFor(plan)[day * 24 + hour];
+        if (count > 0) matches.push({ plan, count });
+      }
+      return matches.sort((a, b) => b.count - a.count);
+    }
+    return { rows, at };
+  };
+}
+
+export function runsPerHour(plans: readonly ScheduleRunPlan[], now: number, days = 7): WeekRow[] {
+  return createScheduleWeek(now, days)(plans).rows;
 }
 
 function pad(value: number): string {

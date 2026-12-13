@@ -96011,23 +96011,26 @@ function calendarRuns(trigger, from, until, max) {
   }
   return { runs, truncated: false, invalidZone: false };
 }
+function intervalCounter(trigger) {
+  const start2 = epoch(trigger.start_at_utc);
+  const step = trigger.every_seconds * 1e3;
+  const end = epoch(trigger.end_at_utc ?? null);
+  return (from, until) => {
+    if (start2 === null || !(step > 0) || !(until > from)) return 0;
+    const top = end === null ? until : Math.min(until, end);
+    if (top < start2) return 0;
+    const first = from < start2 ? 0 : Math.floor((from - start2) / step) + 1;
+    const last = Math.floor((top - start2) / step);
+    return Math.max(0, last - first + 1);
+  };
+}
 function countRuns(trigger, from, until) {
   if (!trigger || !(until > from)) return 0;
   if (trigger.type === "once") {
     const due = epoch(trigger.due_at_utc);
     return due !== null && due > from && due <= until ? 1 : 0;
   }
-  if (trigger.type === "interval") {
-    const start2 = epoch(trigger.start_at_utc);
-    const step = trigger.every_seconds * 1e3;
-    if (start2 === null || !(step > 0)) return 0;
-    const end = epoch(trigger.end_at_utc ?? null);
-    const top = end === null ? until : Math.min(until, end);
-    if (top < start2) return 0;
-    const first = from < start2 ? 0 : Math.floor((from - start2) / step) + 1;
-    const last = Math.floor((top - start2) / step);
-    return Math.max(0, last - first + 1);
-  }
+  if (trigger.type === "interval") return intervalCounter(trigger)(from, until);
   return calendarRuns(trigger, from, until, Math.ceil((until - from) / MINUTE7) + 1).runs.length;
 }
 function allRuns(trigger, from, until) {
@@ -96046,6 +96049,8 @@ function planScheduleRuns(schedule, now3, windowMs = SCHEDULE_RUN_WINDOW_MS, max
   return {
     schedule,
     kind: scheduleKind(schedule.trigger),
+    from: now3,
+    until: now3 + windowMs,
     runs: planned.runs,
     truncated: planned.truncated,
     invalidZone: planned.invalidZone,
@@ -96092,38 +96097,64 @@ function localDayStart2(at) {
   return new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
 }
 var WEEKDAYS2 = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function runsPerHour(plans, now3, days = 7) {
-  const rows2 = [];
+function createScheduleWeek(now3, days = 7) {
   const first = new Date(localDayStart2(now3));
-  const hourStart = (day, hour) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime();
-  for (let index3 = 0; index3 < days; index3 += 1) {
-    const day = new Date(first.getFullYear(), first.getMonth(), first.getDate() + index3);
-    rows2.push({ start: day.getTime(), label: "".concat(WEEKDAYS2[day.getDay()], " ").concat(day.getDate()), hours: new Array(24).fill(0) });
-  }
-  const end = new Date(first.getFullYear(), first.getMonth(), first.getDate() + days).getTime();
-  for (const plan of plans) {
-    if (plan.schedule.phase !== "active") continue;
+  const dayStart = (i2) => new Date(first.getFullYear(), first.getMonth(), first.getDate() + i2);
+  const dates = Array.from({ length: days }, (_2, i2) => {
+    const day = dayStart(i2);
+    return { start: day.getTime(), label: "".concat(WEEKDAYS2[day.getDay()], " ").concat(day.getDate()) };
+  });
+  const starts = dates.flatMap(({ start: start2 }) => {
+    const day = new Date(start2);
+    return Array.from({ length: 24 }, (_2, hour) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour).getTime());
+  });
+  const end = dayStart(days).getTime();
+  const cache2 = /* @__PURE__ */ new WeakMap();
+  function countsFor(plan) {
+    const known = cache2.get(plan);
+    if (known) return known;
+    const counts = new Float64Array(starts.length);
     const trigger = plan.schedule.trigger;
-    if (!trigger) continue;
-    if (trigger.type === "interval") {
-      for (const row of rows2) {
-        const day = new Date(row.start);
-        for (let hour = 0; hour < 24; hour += 1) {
-          const lo = Math.max(now3, hourStart(day, hour) - 1);
-          const hi = Math.min(end - 1, hourStart(day, hour + 1) - 1);
-          if (hi > lo) row.hours[hour] += countRuns(trigger, lo, hi);
-        }
+    if (trigger?.type === "interval") {
+      const count3 = intervalCounter(trigger);
+      for (let i2 = 0; i2 < starts.length; ++i2) {
+        counts[i2] = count3(Math.max(now3, starts[i2] - 1), (starts[i2 + 1] ?? end) - 1);
       }
-      continue;
+    } else if (trigger) {
+      const complete2 = !plan.truncated && plan.from === now3 && plan.until >= end - 1;
+      const runs = complete2 ? plan.runs : allRuns(trigger, now3, end - 1);
+      for (const run of runs) {
+        if (run >= end) break;
+        const start2 = localDayStart2(run);
+        const day = dates.findIndex((row) => row.start === start2);
+        if (day >= 0) counts[day * 24 + new Date(run).getHours()] += 1;
+      }
     }
-    for (const run of allRuns(trigger, now3, end - 1)) {
-      const date6 = new Date(run);
-      const dayStart = new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
-      const row = rows2.find((entry) => entry.start === dayStart);
-      if (row) row.hours[date6.getHours()] += 1;
-    }
+    cache2.set(plan, counts);
+    return counts;
   }
-  return rows2;
+  return (plans) => {
+    const rows2 = dates.map((date6) => ({ ...date6, hours: new Array(24).fill(0) }));
+    const active = plans.filter((plan) => plan.schedule.phase === "active");
+    for (const plan of active) {
+      const counts = countsFor(plan);
+      for (let day = 0; day < rows2.length; ++day) {
+        const { hours } = rows2[day];
+        for (let hour = 0; hour < 24; ++hour) hours[hour] += counts[day * 24 + hour];
+      }
+    }
+    function at(start2, hour) {
+      const day = dates.findIndex((row) => row.start === start2);
+      if (day < 0 || !Number.isInteger(hour) || hour < 0 || hour > 23) return [];
+      const matches = [];
+      for (const plan of active) {
+        const count3 = countsFor(plan)[day * 24 + hour];
+        if (count3 > 0) matches.push({ plan, count: count3 });
+      }
+      return matches.sort((a2, b2) => b2.count - a2.count);
+    }
+    return { rows: rows2, at };
+  };
 }
 function pad3(value) {
   return String(value).padStart(2, "0");
@@ -97590,10 +97621,8 @@ function SchedulesPanel({
     if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS6);
     return sum + plan.runs.filter((run2) => run2 <= nowMinute + DAY_MS6).length;
   }, 0), [plans, nowMinute]);
-  const weekRows = import_react109.default.useMemo(
-    () => view === "week" ? runsPerHour(filtered, nowMinute) : [],
-    [view, filtered, nowMinute]
-  );
+  const weekFor = import_react109.default.useMemo(() => view === "week" ? createScheduleWeek(nowMinute) : null, [view, nowMinute]);
+  const weekRows = import_react109.default.useMemo(() => weekFor?.(filtered).rows ?? [], [weekFor, filtered]);
   const refused2 = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
   const updatedAt = shown.reduce((latest2, identity) => {
@@ -116712,7 +116741,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "33ac7d0e73c8".trim() : "";
+  const named = true ? "6a765be626fb".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

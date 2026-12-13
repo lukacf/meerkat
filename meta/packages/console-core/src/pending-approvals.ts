@@ -349,7 +349,9 @@ export function createPendingApprovalResource(input: {
         }
       } finally {
         activeRead = undefined;
-        if (invalidated && !disposed && !denied) { invalidated = false; void refresh(false); }
+        // A refresh that joined this poll also requested the next read.
+        // Its caller should stay busy until that read has settled.
+        if (invalidated && !disposed && !denied) { invalidated = false; await refresh(false); }
       }
     })();
     return activeRead;

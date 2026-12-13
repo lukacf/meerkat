@@ -312,7 +312,7 @@ export function mergeDecisionCards(
   return [...byId.values()].sort(byDeadline);
 }
 
-/** A routine activity read with the same principal and runtime has
+/** A new inbox listing with the same principal and runtime has
  * confirmed the caller still sees this decision whole. Only its text can
  * be reused, and only when the server confirms the same rendering digest.
  * Take every other field, including presentations, from the new list. */
@@ -330,7 +330,7 @@ export function keepDecisionRenderings(previous: readonly DecisionCardView[], fr
 
 type DecisionPage = { cards: DecisionCardView[]; nextAfter?: string };
 
-/** A background refresh must re-authorize the cards a person has already
+/** Each inbox refresh must re-authorize the cards a person has already
  * loaded. Keep the same depth, even past the gateway's 500-row cap, and
  * never append unseen pages or retain rows a new answer left out. Limit
  * the number of reads too, in case the gateway repeats a cursor or serves

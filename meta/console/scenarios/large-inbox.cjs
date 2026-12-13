@@ -79,6 +79,41 @@ async function runLargeInboxProof({ withWorkbench, rpcMethodsFromRequests }) {
     const last = id("question-set:" + sets.at(-1).pending_id);
     await last.getByRole("radio", { name: "Write my own reply" }).click();
     await last.getByRole("textbox").fill("Check with Operations");
+    // The Pending view mixes five independent feeds. Keep an answer open
+    // and one read pending through several keyboard activations.
+    const reads = [];
+    let release, holding = false;
+    const slow = new Promise(resolve => { release = resolve; });
+    const observe = async route => {
+      const { method } = route.request().postDataJSON();
+      reads.push(method);
+      if (method === "meta/gating/questions") {
+        holding = true;
+        await slow;
+      }
+      await route.continue();
+    };
+    const refresh = id("gating-refresh");
+    await page.route("**/console/rpc", observe);
+    try {
+      const requested = page.waitForRequest(request => request.url().endsWith("/console/rpc") && request.postDataJSON()?.method === "meta/gating/questions", { timeout: 5000 });
+      await refresh.press("Enter");
+      await requested;
+      await refresh.press("Space");
+      await refresh.press("Enter");
+      assert.ok(holding, "Pending refresh includes the open questions");
+      assert.equal(await refresh.getAttribute("aria-busy"), "true");
+      assert.ok(await refresh.evaluate(el => el === document.activeElement));
+    } finally {
+      release();
+    }
+    await page.waitForFunction(() => !document.querySelector('[data-testid="gating-refresh"]')?.hasAttribute("aria-busy"));
+    await page.unroute("**/console/rpc", observe);
+    for (const method of ["meta/gating/pending", "meta/gating/questions", "meta/gating/alerts", "meta/console/attention", "meta/decisions/list"]) {
+      assert.ok(reads.includes(method), method);
+    }
+    assert.equal(reads.filter(method => method === "meta/decisions/list").length, 1);
+    assert.equal(await last.getByRole("textbox").inputValue(), "Check with Operations");
     await id("question-set-search").fill("");
     await page.setViewportSize({ width: 320, height: 550 });
     for (const [section, search] of [["alerts", "alert-search"], ["requests", "gating-search"], ["questions", "question-set-search"]]) {
@@ -120,6 +155,14 @@ async function runLargeInboxProof({ withWorkbench, rpcMethodsFromRequests }) {
     await decision.getByText(/Release desk/).waitFor();
     assert.ok(await decision.getByText("Dispatch manifest-520").isVisible());
     assert.ok(await id("decision-search").evaluate(input => input === document.activeElement));
+    assert.equal(detailReads(), 5);
+    // Refresh the loaded search window, even beyond the server's 500
+    // row limit, and check that metadata came from the new list.
+    heldDecisions.at(-1).presentations = [{ channel_ref: "Dispatch office", message_ref: "ticket", at_ms: now }];
+    await refresh.press("Enter");
+    await decision.getByText(/Dispatch office/).waitFor();
+    assert.equal(await id("decision-search").inputValue(), "operator-520");
+    assert.ok(await decision.getByText("Dispatch manifest-520").isVisible());
     assert.equal(detailReads(), 5);
     await jump("replies");
     await page.getByLabel("Select range of private replies").selectOption("19");

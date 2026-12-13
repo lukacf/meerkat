@@ -352,6 +352,7 @@ import { QuoteContextChips } from "../../packages/console-components/src/convers
 import { ApprovalViewerProvider, HostDecideSourcesProvider } from "../../packages/console-components/src/conversation/approval-card";
 import { QuestionSetsProvider } from "../../packages/console-components/src/conversation/question-set-card";
 import { AlertsProvider } from "../../packages/console-components/src/conversation/alert-card";
+import { useManualPanelRefresh } from "./lib/use-manual-panel-refresh";
 import { useQuestionSets } from "./lib/use-question-sets";
 import { useAlerts } from "./lib/use-alerts";
 import { countedAlerts } from "../../packages/console-core/src/pending-alerts";
@@ -4581,6 +4582,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => JSON.parse(hostAttentionKey) as HostAttentionSourceConfig[],
     [hostAttentionKey],
   );
+  const hostAttentionPollingRef = React.useRef<ReturnType<typeof startHostAttentionPolling> | null>(null);
   const [hostAttentionState, setHostAttentionState] = React.useState<{ scope: string; snapshot: HostAttentionSnapshot }>();
   const hostAttention = hostAttentionState?.scope === approvalScope ? hostAttentionState.snapshot : undefined;
   React.useEffect(() => {
@@ -4588,7 +4590,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const sources = hostAttentionSources;
     if (!sources.length) return;
     const scope = approvalScope;
-    return startHostAttentionPolling(sources, (snapshot) => setHostAttentionState({ scope, snapshot }), {
+    const polling = startHostAttentionPolling(sources, (snapshot) => setHostAttentionState({ scope, snapshot }), {
       fetch: window.fetch.bind(window),
       visible: () => document.visibilityState !== "hidden",
       onVisible: (callback) => {
@@ -4599,6 +4601,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setInterval: (callback, ms) => window.setInterval(callback, ms),
       clearInterval: (handle) => window.clearInterval(handle as number),
     });
+    hostAttentionPollingRef.current = polling;
+    return () => {
+      polling();
+      if (hostAttentionPollingRef.current === polling) hostAttentionPollingRef.current = null;
+    };
   }, [hostAttentionSources, approvalScope]);
   // The signed-in person's own attention items (replies meant for them
   // alone, `meta/console/attention`), read like the host's items: every 30 s
@@ -5651,8 +5658,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
   // rendering read as a whole card becomes visible. "Load more" follows the
-  // list's cursor. Background reads refresh the loaded range. An explicit
-  // refresh starts over. They belong to the scope (principal and runtime)
+  // list's cursor. Manual and background inbox refreshes recheck the loaded
+  // range. They belong to the scope (principal and runtime)
   // that read them. A gateway that lists no decision methods shows none.
   const [decisionRead, setDecisionRead] = React.useState<{
     scope: string;
@@ -5674,12 +5681,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("decisions", async () => {
+  const refreshDecisions = React.useCallback((signal?: ExperienceSignal | "person") => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
     const before = decisionReadRef.current;
-    // A routine refresh must not cancel an explicit Load more, including
-    // one started between the request and its response.
-    if (signal === "activity" && before.scope === scope && before.loadingMore) return;
+    // Keep an explicit Load more, including one started during the read.
+    // A permission change always replaces the existing readers.
+    const retain = signal === "activity" || signal === "person";
+    if (retain && before.scope === scope && before.loadingMore) return;
     try {
       const loaded = signal && before.scope === scope ? before.cards.length : 0;
       const fresh = await refreshDecisionWindow(loaded, DECISION_PAGE_LIMIT, async (after, limit) => {
@@ -5687,9 +5695,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return readDecisionPage(after, limit);
       });
       if (scope !== accessScopeRef.current) return;
-      const cards = signal === "activity" && before.scope === scope
+      const cards = retain && before.scope === scope
         ? keepDecisionRenderings(before.cards, fresh.cards) : fresh.cards;
-      setDecisionRead(current => signal === "activity" && current.scope === scope && current !== before
+      setDecisionRead(current => retain && current.scope === scope && current !== before
         ? current : { scope, cards, nextAfter: fresh.nextAfter });
     } catch (error) {
       if (scope !== accessScopeRef.current) return;
@@ -5699,7 +5707,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if ((error as { kind?: unknown } | null)?.kind === "console-capability-unavailable") return;
       throw error;
     }
-  }, signal), [baseUrl, panelRefreshFlight]);
+  }, signal === "person" ? undefined : signal), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = React.useCallback((after: string) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => (current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current));
@@ -5722,6 +5730,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : undefined;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
   const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
+
+  // Refresh every source on Pending, including the independent feeds that
+  // otherwise poll every 15 or 30 seconds. A slow or unavailable source
+  // must not prevent the rest of the inbox from updating.
+  const pendingInbox = useManualPanelRefresh(approvalScope, () => Promise.allSettled([
+    hostAttentionPollingRef.current?.refresh(),
+    consoleAttentionPollingRef.current?.refresh(),
+    ...(hasMobControlSurface ? [
+      approvalResourceRef.current?.refresh(),
+      questionSets?.onRefresh?.(),
+      alerts?.onRefresh?.(),
+      refreshDecisions("person"),
+    ] : []),
+  ]));
+  const auditInbox = useManualPanelRefresh(approvalScope, () => refreshGatingAudit().catch(() => {}));
 
   // Routing reads need routing access (runtime.admin): a refusal shows the
   // no-access state, never "no routes". The data belongs to the principal
@@ -8293,6 +8316,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           audit={[]}
           onDecide={() => {}}
           readOnly
+          onRefresh={pendingInbox.refresh}
+          refreshing={pendingInbox.refreshing}
           hostAttention={hostAttention || { status: "loading", items: [], failedSources: [] }}
           consoleAttention={consoleAttention}
           onDismissAttention={consoleReadOnly ? undefined : dismissConsoleAttention}
@@ -8339,11 +8364,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           questions={questionSets}
           alerts={alerts}
           selectedPendingId={selectedApprovalId}
-          onRefresh={() => {
-            void approvalResourceRef.current?.refresh();
-            void refreshDecisions().catch(() => {});
-          }}
-          onRefreshAudit={() => void refreshGatingAudit().catch(() => {})}
+          onRefresh={pendingInbox.refresh}
+          refreshing={pendingInbox.refreshing}
+          onRefreshAudit={auditInbox.refresh}
+          refreshingAudit={auditInbox.refreshing}
           auditUpdatedAtMs={gatingData.updatedAtMs}
           auditError={gatingAuditError}
           auditLimit={GATING_AUDIT_LIMIT}
@@ -8487,11 +8511,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           questions={questionSets}
           alerts={alerts}
           selectedPendingId={selectedApprovalId}
-          onRefresh={() => {
-            void approvalResourceRef.current?.refresh();
-            void refreshDecisions().catch(() => {});
-          }}
-          onRefreshAudit={() => void refreshGatingAudit().catch(() => {})}
+          onRefresh={pendingInbox.refresh}
+          refreshing={pendingInbox.refreshing}
+          onRefreshAudit={auditInbox.refresh}
+          refreshingAudit={auditInbox.refreshing}
           auditUpdatedAtMs={gatingData.updatedAtMs}
           auditError={gatingAuditError}
           auditLimit={GATING_AUDIT_LIMIT}

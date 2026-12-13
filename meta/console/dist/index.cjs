@@ -25558,7 +25558,7 @@ function startConsoleAttentionPolling(read, publish, environment, intervalMs = C
   stopVisible = environment.onVisible(() => void load());
   void load();
   return {
-    refresh: () => void load(true),
+    refresh: () => load(true),
     stop
   };
 }
@@ -28468,7 +28468,7 @@ function createPendingApprovalResource(input) {
         activeRead = void 0;
         if (invalidated && !disposed && !denied) {
           invalidated = false;
-          void refresh(false);
+          await refresh(false);
         }
       }
     })();
@@ -29643,12 +29643,13 @@ function startHostAttentionPolling(sources, publish, environment, intervalMs = 3
   void load();
   const timer3 = environment.setInterval(() => void load(), intervalMs);
   const stopVisible = environment.onVisible(() => void load());
-  return () => {
+  const stop = () => {
     stopped = true;
     current?.abort();
     environment.clearInterval(timer3);
     stopVisible();
   };
+  return Object.assign(stop, { refresh: load });
 }
 
 // ../packages/console-core/src/send-attempt.ts
@@ -32552,6 +32553,7 @@ function standardPanelMenu({
   onOpenInSplit,
   getCopyData,
   onRefresh,
+  refreshing,
   testIdPrefix
 }) {
   const id = (part2) => testIdPrefix ? "".concat(testIdPrefix, "-menu:").concat(part2) : void 0;
@@ -32599,7 +32601,7 @@ function standardPanelMenu({
       testId: id("copy-json")
     });
   }
-  if (onRefresh) commands.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, testId: id("refresh") });
+  if (onRefresh) commands.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, disabled: refreshing, testId: id("refresh") });
   if (commands.length && entries.length) entries.push({ kind: "separator", id: "commands" });
   return [...entries, ...commands];
 }
@@ -81205,7 +81207,9 @@ function GatingInboxPanel({
   questions,
   alerts,
   onRefresh,
+  refreshing = false,
   onRefreshAudit,
+  refreshingAudit = false,
   auditUpdatedAtMs,
   auditError,
   auditLimit,
@@ -81459,6 +81463,7 @@ function GatingInboxPanel({
     ] });
   }
   const refreshShown = tab2 === "pending" ? onRefresh : tab2 === "policies" ? void 0 : onRefreshAudit;
+  const refreshingShown = tab2 === "pending" ? refreshing : tab2 !== "policies" && refreshingAudit;
   const updatedShown = tab2 === "pending" ? resource?.updatedAtMs : tab2 === "policies" ? void 0 : auditUpdatedAtMs ?? void 0;
   const errorShown = (tab2 === "auto" || tab2 === "audit") && auditError ? "Couldn't refresh the approval records (".concat(auditError, "). Showing the ones loaded before.") : null;
   const automaticWords = "".concat(automaticCount.toLocaleString(), " allowed automatically").concat(auditCapped ? " in the last ".concat(audit.length.toLocaleString(), " records") : "");
@@ -81534,9 +81539,10 @@ function GatingInboxPanel({
         title: "Approvals",
         summary,
         summaryTestId: "gating-summary",
-        freshness: updatedShown !== void 0 && updatedShown !== null ? { at: updatedShown } : void 0,
+        refreshing: refreshingShown,
+        freshness: { at: updatedShown ?? void 0, updating: refreshingShown },
         divider: false,
-        tools: refreshShown ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(IconButton, { label: "Refresh approvals", glyph: "refresh", "data-testid": "gating-refresh", onClick: refreshShown }) : void 0,
+        tools: refreshShown ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(IconButton, { label: "Refresh approvals", glyph: "refresh", busy: refreshingShown, "data-testid": "gating-refresh", onClick: refreshShown }) : void 0,
         menu: {
           label: "More actions for Approvals",
           triggerTestId: "gating-menu",
@@ -81547,6 +81553,7 @@ function GatingInboxPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ pending: resource ? resource.requests.map((request) => request.raw) : pending, audit }),
             onRefresh: refreshShown,
+            refreshing: refreshingShown,
             testIdPrefix: "gating"
           })
         }
@@ -116926,6 +116933,28 @@ function buildConsoleNavigation(host, offered) {
   return navigation;
 }
 
+// src/lib/use-manual-panel-refresh.ts
+var React92 = __toESM(require("react"));
+function useManualPanelRefresh(scope, read) {
+  const active = React92.useRef(null);
+  const [pending, setPending] = React92.useState(null);
+  const refresh = async () => {
+    if (active.current?.scope === scope) return;
+    const request = { scope };
+    active.current = request;
+    setPending(scope);
+    try {
+      await read();
+    } finally {
+      if (active.current === request) {
+        active.current = null;
+        setPending(null);
+      }
+    }
+  };
+  return { refreshing: pending === scope, refresh };
+}
+
 // src/lib/use-question-sets.ts
 var import_react134 = __toESM(require("react"));
 function useQuestionSets(input) {
@@ -117002,7 +117031,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8f045b013c6b".trim() : "";
+  const named = true ? "240cabe1005b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121826,6 +121855,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => JSON.parse(hostAttentionKey),
     [hostAttentionKey]
   );
+  const hostAttentionPollingRef = import_react138.default.useRef(null);
   const [hostAttentionState, setHostAttentionState] = import_react138.default.useState();
   const hostAttention = hostAttentionState?.scope === approvalScope ? hostAttentionState.snapshot : void 0;
   import_react138.default.useEffect(() => {
@@ -121833,7 +121863,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const sources = hostAttentionSources;
     if (!sources.length) return;
     const scope = approvalScope;
-    return startHostAttentionPolling(sources, (snapshot) => setHostAttentionState({ scope, snapshot }), {
+    const polling = startHostAttentionPolling(sources, (snapshot) => setHostAttentionState({ scope, snapshot }), {
       fetch: window.fetch.bind(window),
       visible: () => document.visibilityState !== "hidden",
       onVisible: (callback) => {
@@ -121846,6 +121876,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setInterval: (callback, ms) => window.setInterval(callback, ms),
       clearInterval: (handle2) => window.clearInterval(handle2)
     });
+    hostAttentionPollingRef.current = polling;
+    return () => {
+      polling();
+      if (hostAttentionPollingRef.current === polling) hostAttentionPollingRef.current = null;
+    };
   }, [hostAttentionSources, approvalScope]);
   const [consoleAttentionState, setConsoleAttentionState] = import_react138.default.useState();
   const listedAttention = consoleAttentionState?.scope === approvalScope ? consoleAttentionState.snapshot : void 0;
@@ -122695,7 +122730,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const refreshDecisions = import_react138.default.useCallback((signal) => panelRefreshFlight("decisions", async () => {
     const scope = accessScopeRef.current;
     const before = decisionReadRef.current;
-    if (signal === "activity" && before.scope === scope && before.loadingMore) return;
+    const retain = signal === "activity" || signal === "person";
+    if (retain && before.scope === scope && before.loadingMore) return;
     try {
       const loaded2 = signal && before.scope === scope ? before.cards.length : 0;
       const fresh = await refreshDecisionWindow(loaded2, DECISION_PAGE_LIMIT, async (after, limit) => {
@@ -122703,15 +122739,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return readDecisionPage(after, limit);
       });
       if (scope !== accessScopeRef.current) return;
-      const cards = signal === "activity" && before.scope === scope ? keepDecisionRenderings(before.cards, fresh.cards) : fresh.cards;
-      setDecisionRead((current) => signal === "activity" && current.scope === scope && current !== before ? current : { scope, cards, nextAfter: fresh.nextAfter });
+      const cards = retain && before.scope === scope ? keepDecisionRenderings(before.cards, fresh.cards) : fresh.cards;
+      setDecisionRead((current) => retain && current.scope === scope && current !== before ? current : { scope, cards, nextAfter: fresh.nextAfter });
     } catch (error49) {
       if (scope !== accessScopeRef.current) return;
       setDecisionRead({ scope, cards: [] });
       if (error49?.kind === "console-capability-unavailable") return;
       throw error49;
     }
-  }, signal), [baseUrl, panelRefreshFlight]);
+  }, signal === "person" ? void 0 : signal), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = import_react138.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current);
@@ -122730,6 +122766,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
   const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
+  const pendingInbox = useManualPanelRefresh(approvalScope, () => Promise.allSettled([
+    hostAttentionPollingRef.current?.refresh(),
+    consoleAttentionPollingRef.current?.refresh(),
+    ...hasMobControlSurface ? [
+      approvalResourceRef.current?.refresh(),
+      questionSets?.onRefresh?.(),
+      alerts?.onRefresh?.(),
+      refreshDecisions("person")
+    ] : []
+  ]));
+  const auditInbox = useManualPanelRefresh(approvalScope, () => refreshGatingAudit().catch(() => {
+  }));
   const refreshRoutingData = import_react138.default.useCallback((signal) => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
@@ -124644,6 +124692,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onDecide: () => {
           },
           readOnly: true,
+          onRefresh: pendingInbox.refresh,
+          refreshing: pendingInbox.refreshing,
           hostAttention: hostAttention || { status: "loading", items: [], failedSources: [] },
           consoleAttention,
           onDismissAttention: consoleReadOnly ? void 0 : dismissConsoleAttention,
@@ -124687,13 +124737,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           questions: questionSets,
           alerts,
           selectedPendingId: selectedApprovalId,
-          onRefresh: () => {
-            void approvalResourceRef.current?.refresh();
-            void refreshDecisions().catch(() => {
-            });
-          },
-          onRefreshAudit: () => void refreshGatingAudit().catch(() => {
-          }),
+          onRefresh: pendingInbox.refresh,
+          refreshing: pendingInbox.refreshing,
+          onRefreshAudit: auditInbox.refresh,
+          refreshingAudit: auditInbox.refreshing,
           auditUpdatedAtMs: gatingData.updatedAtMs,
           auditError: gatingAuditError,
           auditLimit: GATING_AUDIT_LIMIT,
@@ -124826,13 +124873,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           questions: questionSets,
           alerts,
           selectedPendingId: selectedApprovalId,
-          onRefresh: () => {
-            void approvalResourceRef.current?.refresh();
-            void refreshDecisions().catch(() => {
-            });
-          },
-          onRefreshAudit: () => void refreshGatingAudit().catch(() => {
-          }),
+          onRefresh: pendingInbox.refresh,
+          refreshing: pendingInbox.refreshing,
+          onRefreshAudit: auditInbox.refresh,
+          refreshingAudit: auditInbox.refreshing,
           auditUpdatedAtMs: gatingData.updatedAtMs,
           auditError: gatingAuditError,
           auditLimit: GATING_AUDIT_LIMIT,

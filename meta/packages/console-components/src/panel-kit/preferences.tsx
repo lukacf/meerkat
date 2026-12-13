@@ -184,6 +184,7 @@ export function standardPanelMenu({
   onOpenInSplit,
   getCopyData,
   onRefresh,
+  refreshing,
   testIdPrefix,
 }: {
   viewOptions?: ReadonlyArray<MenuEntry | null | false | undefined>;
@@ -195,6 +196,7 @@ export function standardPanelMenu({
   /** The panel's current model; "Copy data as JSON" copies it (support). */
   getCopyData?: () => unknown;
   onRefresh?: () => void;
+  refreshing?: boolean;
   testIdPrefix?: string;
 }): MenuEntry[] {
   const id = (part: string) => (testIdPrefix ? `${testIdPrefix}-menu:${part}` : undefined);
@@ -242,7 +244,7 @@ export function standardPanelMenu({
       testId: id("copy-json"),
     });
   }
-  if (onRefresh) commands.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, testId: id("refresh") });
+  if (onRefresh) commands.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, disabled: refreshing, testId: id("refresh") });
   if (commands.length && entries.length) entries.push({ kind: "separator", id: "commands" });
   return [...entries, ...commands];
 }

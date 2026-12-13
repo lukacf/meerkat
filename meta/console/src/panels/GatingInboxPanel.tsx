@@ -88,8 +88,10 @@ interface GatingInboxPanelProps {
   alerts?: AlertsView;
   /** Refreshes the pending queue (the Pending tab). */
   onRefresh?: () => void;
+  refreshing?: boolean;
   /** Refreshes the recorded approvals (the Audit and Auto tabs). */
   onRefreshAudit?: () => void;
+  refreshingAudit?: boolean;
   /** When the recorded approvals last loaded. */
   auditUpdatedAtMs?: number | null;
   /** Why the last refresh of the recorded approvals failed, if it did. */
@@ -689,7 +691,9 @@ export function GatingInboxPanel({
   questions,
   alerts,
   onRefresh,
+  refreshing = false,
   onRefreshAudit,
+  refreshingAudit = false,
   auditUpdatedAtMs,
   auditError,
   auditLimit,
@@ -1010,6 +1014,7 @@ export function GatingInboxPanel({
   // Refresh and freshness belong to the list on screen: the pending queue on
   // Pending, the recorded approvals on Audit and Auto, nothing on Policies.
   const refreshShown = tab === "pending" ? onRefresh : tab === "policies" ? undefined : onRefreshAudit;
+  const refreshingShown = tab === "pending" ? refreshing : tab !== "policies" && refreshingAudit;
   const updatedShown = tab === "pending" ? resource?.updatedAtMs : tab === "policies" ? undefined : auditUpdatedAtMs ?? undefined;
   // A failed refresh keeps the records already loaded and says so.
   const errorShown = (tab === "auto" || tab === "audit") && auditError
@@ -1083,10 +1088,11 @@ export function GatingInboxPanel({
         title="Approvals"
         summary={summary}
         summaryTestId="gating-summary"
-        freshness={updatedShown !== undefined && updatedShown !== null ? { at: updatedShown } : undefined}
+        refreshing={refreshingShown}
+        freshness={{ at: updatedShown ?? undefined, updating: refreshingShown }}
         divider={false}
         tools={refreshShown ? (
-          <IconButton label="Refresh approvals" glyph="refresh" data-testid="gating-refresh" onClick={refreshShown} />
+          <IconButton label="Refresh approvals" glyph="refresh" busy={refreshingShown} data-testid="gating-refresh" onClick={refreshShown} />
         ) : undefined}
         menu={{
           label: "More actions for Approvals",
@@ -1098,6 +1104,7 @@ export function GatingInboxPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ pending: resource ? resource.requests.map((request) => request.raw) : pending, audit }),
             onRefresh: refreshShown,
+            refreshing: refreshingShown,
             testIdPrefix: "gating",
           }),
         }}

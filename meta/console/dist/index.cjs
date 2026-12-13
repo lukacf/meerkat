@@ -104721,7 +104721,7 @@ function WorkGraphPanel({
       }
     );
   };
-  const doneToday = (() => {
+  const doneTodayLabel = (() => {
     const start2 = startOfToday(now3);
     let count3 = 0;
     for (const entry of model.items.values()) {
@@ -104729,7 +104729,7 @@ function WorkGraphPanel({
       const at = Date.parse(entry.item.terminal_at);
       if (Number.isFinite(at) && at >= start2) count3 += 1;
     }
-    return count3;
+    return count3 ? "+".concat(count3.toLocaleString(), " today") : null;
   })();
   const statusControl = (status) => {
     const pressed = filter.statuses.includes(status);
@@ -104840,12 +104840,8 @@ function WorkGraphPanel({
           ),
           foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph__ended", children: [
             failures,
-            doneToday ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { children: [
-              "+$",
-              doneToday.toLocaleString(),
-              " today"
-            ] }) : null
-          ] }) : doneToday ? "+".concat(doneToday.toLocaleString(), " today") : "none today",
+            doneTodayLabel && /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { children: doneTodayLabel })
+          ] }) : doneTodayLabel ?? "none today",
           testId: "workgraph-glance:done"
         }
       ) : finishedFigures.known ? (
@@ -117221,7 +117217,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3fff48b3064f".trim() : "";
+  const named = true ? "dad8beafcb6f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

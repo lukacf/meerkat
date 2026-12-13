@@ -1882,7 +1882,7 @@ export function WorkGraphPanel({
       />
     );
   };
-  const doneToday = (() => {
+  const doneTodayLabel = (() => {
     const start = startOfToday(now);
     let count = 0;
     for (const entry of model.items.values()) {
@@ -1890,7 +1890,7 @@ export function WorkGraphPanel({
       const at = Date.parse(entry.item.terminal_at);
       if (Number.isFinite(at) && at >= start) count += 1;
     }
-    return count;
+    return count ? `+${count.toLocaleString()} today` : null;
   })();
 
   const statusControl = (status: WorkGraphStatusChip) => {
@@ -1985,8 +1985,11 @@ export function WorkGraphPanel({
                 />
               )}
               foot={failures ? (
-                <span className="workgraph__ended">{failures}{doneToday ? <span>+${doneToday.toLocaleString()} today</span> : null}</span>
-              ) : doneToday ? `+${doneToday.toLocaleString()} today` : "none today"}
+                <span className="workgraph__ended">
+                  {failures}
+                  {doneTodayLabel && <span>{doneTodayLabel}</span>}
+                </span>
+              ) : doneTodayLabel ?? "none today"}
               testId="workgraph-glance:done"
             />
           ) : finishedFigures.known ? (

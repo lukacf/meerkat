@@ -131,7 +131,8 @@ describe("WorkGraphGraphView movement", () => {
     expect(view.container.querySelectorAll(".cc-viz-glyph--card").length).toBeLessThan(80);
     const last = node(view.container, "task-170");
     expect(last.getAttribute("aria-label")).toContain("task-170");
-    expect(last.querySelector(".cc-viz-card")).toBeNull();
+    expect(last.getAttribute("role")).toBe("button");
+    expect(last.childElementCount).toBe(0);
     fireEvent.focus(last);
     expect(last.querySelector(".cc-viz-card")).not.toBeNull();
     fireEvent.wheel(frame, { deltaY: 200000, clientX: 300, clientY: 200 });

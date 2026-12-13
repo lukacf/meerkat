@@ -1563,8 +1563,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   }, [model.edges, accentEdges, cards]);
   const renderNode = (node: VizNode, box: VizNodeBox, exitingNode: boolean) => {
     const card = isCardKind(node.kind);
-    // Keep an accessible, focusable SVG hit area for every card. Text,
-    // status and decorations only need layout close to the visible area.
+    // Keep each labelled button in the focus order and accessibility tree.
+    // Outside the overscan it needs no paint or pointer target. Focusing it
+    // restores the full card and pans to its position in the layout.
     const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD
       && size.width > 0 && size.height > 0 && node.id !== focusedId && !selectedSet.has(node.id)
       && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN

@@ -226,9 +226,7 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
       aria-hidden={interactive ? undefined : true}
       {...attributesOf(node.attributes)}
     >
-      {props.offscreen ? (
-        <rect className="cc-viz-hit" x={-box.w / 2} y={-box.h / 2} width={box.w} height={box.h} />
-      ) : card ? (
+      {props.offscreen ? null : card ? (
         <g className="cc-viz-glyph cc-viz-glyph--card" transform={props.glyphScale && props.glyphScale !== 1 ? `scale(${props.glyphScale})` : undefined}>
           {node.kind === "item" ? <ItemCardBody props={props} /> : <GoalHeaderBody props={props} />}
           {props.decor}

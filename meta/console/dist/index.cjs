@@ -57840,7 +57840,7 @@ var NodeView = import_react55.default.memo(function NodeView2(props) {
       "aria-pressed": interactive ? props.selected : void 0,
       "aria-hidden": interactive ? void 0 : true,
       ...attributesOf(node2.attributes),
-      children: props.offscreen ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("rect", { className: "cc-viz-hit", x: -box.w / 2, y: -box.h / 2, width: box.w, height: box.h }) : card ? /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", transform: props.glyphScale && props.glyphScale !== 1 ? "scale(".concat(props.glyphScale, ")") : void 0, children: [
+      children: props.offscreen ? null : card ? /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("g", { className: "cc-viz-glyph cc-viz-glyph--card", transform: props.glyphScale && props.glyphScale !== 1 ? "scale(".concat(props.glyphScale, ")") : void 0, children: [
         node2.kind === "item" ? /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(ItemCardBody, { props }) : /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(GoalHeaderBody, { props }),
         props.decor
       ] }) : /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)("g", { className: props.dot > 0 ? "cc-viz-glyph" : "cc-viz-glyph cc-viz-k", children: [
@@ -116289,7 +116289,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ae0bdb4c0227".trim() : "";
+  const named = true ? "1e4a4bc14a73".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -2198,6 +2198,20 @@ async function runLargeWorkGraphProof() {
     const frame = id("workgraph-graph-frame");
     await frame.locator(".cc-viz-glyph--card").first().waitFor();
     assert.ok(await frame.locator(".cc-viz-glyph--card").count() < 80);
+    // An offscreen button has no painted children. Focusing it directly
+    // (as assistive technology can) must reveal the corresponding card.
+    const distant = frame.locator('[data-node-id][role="button"]:empty').last();
+    assert.ok(await distant.getAttribute("aria-label"));
+    const distantId = await distant.getAttribute("data-node-id");
+    await distant.focus();
+    await page.waitForFunction(target => {
+      const active = document.activeElement;
+      if (active?.getAttribute("data-node-id") !== target || !active.querySelector(".cc-viz-glyph--card")) return false;
+      const rect = active.getBoundingClientRect();
+      const bounds = active.closest("svg").getBoundingClientRect();
+      return rect.width > 0 && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    }, distantId);
+    await page.keyboard.press("Home");
     // Searching after a long scroll has to reveal the results, even if the
     // old viewport was thousands of pixels below this much smaller graph.
     await frame.dispatchEvent("wheel", { deltaY: 14000, bubbles: true, cancelable: true });

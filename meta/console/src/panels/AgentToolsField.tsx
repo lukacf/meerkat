@@ -39,6 +39,7 @@ import {
   withToolHandedBack,
   withoutToolChoices,
   type ToolOverrides,
+  type ToolUnit,
   type ToolsSection,
 } from "../lib/agent-tools";
 import { readRefusalSentence, refusalDetail, type AgentRecord, type IdentityRefusal } from "../lib/identity-changes";
@@ -51,8 +52,11 @@ import {
   TechnicalDetails,
   TechnicalId,
   formatAbsoluteTime,
+  plural,
   type Tone,
 } from "../../../packages/console-components/src/panel-kit";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
+import { pageRange, RangePager } from "../../../packages/console-components/src/panel-kit/page-controls";
 
 const TONE: Record<string, Tone> = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 
@@ -243,10 +247,12 @@ export function AgentToolsField({
   // begun on: a section carries the digest of the record it was made on,
   // or the profile it was read for, and the form judges only in a section
   // of the record, or the profile, it holds.
+  const [jump, setJump] = React.useState<ToolJump>();
   const turn = React.useRef(0);
   const ask = React.useCallback(() => {
     if (!asked) return;
     const mine = (turn.current += 1);
+    setJump(undefined);
     setKept({ key, read: { kind: "reading" } });
     tell.current(null);
     const answer = (result: AgentToolsResult) => {
@@ -280,7 +286,7 @@ export function AgentToolsField({
       ? section.tools.units.some((unit) => unit.id === error.family)
       : error.tool ? section.tools.units.some((unit) => unit.entries.some((entry) => entry.name === error.tool)) : false
   ));
-  const held = section ? (draft ?? toolDraftOf(section)) : null;
+  const held = React.useMemo(() => section ? (draft ?? toolDraftOf(section)) : null, [section, draft]);
   const resetEffects = section && held ? toolsResetEffects(section, held) : [];
   // The reset that goes with a move is the one thing a read-only section offers: it is shown above the rows, with
   // what it is for. The reset of a section that may be changed stands below them, as it did.
@@ -305,7 +311,7 @@ export function AgentToolsField({
       {dropped ? (
         <span className="identity-tools__unsaved" role="status" data-testid="identity-tools-dropped">{TOOL_CHOICES_DROPPED_WITH_PROFILE}</span>
       ) : null}
-      {error && ((!error.family && !error.tool) || !rowsShown || (error.tool && !errorAtRow)) ? (
+      {error && !errorAtRow ? (
         <>
           <span className="identity-form__error" role="alert" data-testid="identity-tools-error">
             {error.family ? `${toolUnitTitle({ kind: "family", id: error.family })}: ${error.sentence}` : error.tool ? `${toolTitlesOf(section)(error.tool)}: ${error.sentence}` : error.sentence}
@@ -362,6 +368,7 @@ export function AgentToolsField({
                   <Button size="sm" onClick={() => onDraft(toolDraftOf(section))} data-testid="identity-tools-drop">Drop the choices made in this form</Button>
                 </div>
               ) : null}
+              <ToolFinder section={section} held={held} onJump={setJump} />
               <ul className="identity-tools__rows" data-testid="identity-tools-rows" aria-label={words.rows}>
                 {section.tools.units.map((unit) => {
                   const shown = toolUnitShown(section, unit, formatAbsoluteTime);
@@ -416,83 +423,10 @@ export function AgentToolsField({
                         <span className="identity-tools__stored" data-testid={`identity-tool-entries-unread:${unit.id}`}>{TOOL_ENTRIES_UNREADABLE}</span>
                       ) : null}
                       {unit.entries.length ? (
-                        <details
-                          className="identity-tools__entries"
-                          data-testid={`identity-tool-entries:${unit.id}`}
-                          // Open where there is something to do or to see: a tool that may be added, or one the
-                          // form or the record holds as added. Whether a hand-back is allowed opens nothing: the
-                          // gateway answers it for every tool of a caller it does not refuse, added or not.
-                          open={unit.entries.some((entry) => entry.add.allowed || entry.stored === "add" || toolAddedIn(held, entry))}
-                        >
-                          <summary className="identity-tools__entries-summary">{toolEntriesSummary(held, unit)}</summary>
-                          <ul className="identity-tools__entry-rows" aria-label={`${title}: its tools one by one`}>
-                            {unit.entries.map((entry) => {
-                              const row = toolEntryShown(section, held, entry);
-                              const control = row.control;
-                              const entryError = error?.tool === entry.name ? error : null;
-                              return (
-                                <li
-                                  className="identity-tools__entry"
-                                  key={entry.name}
-                                  data-testid={`identity-tool-entry:${entry.name}`}
-                                  data-mark={row.mark}
-                                  data-invalid={entryError ? "true" : undefined}
-                                >
-                                  <span className="identity-tools__head">
-                                    <span className="identity-tools__entry-title">{row.title}</span>
-                                    <StatusPill tone={TONE[row.tone] ?? "neutral"} variant="quiet" testId="identity-tool-entry-state">{row.label}</StatusPill>
-                                  </span>
-                                  {row.description ? <span className="identity-tools__hint">{row.description}</span> : null}
-                                  {row.lines.map((line, index) => (
-                                    <span className="identity-tools__line" key={index}>{line}</span>
-                                  ))}
-                                  {row.verdicts.map((verdict) => (
-                                    <span
-                                      className="identity-tools__line"
-                                      key={verdict.action}
-                                      data-testid={`identity-tool-entry-${verdict.action}:${entry.name}`}
-                                      data-allowed={verdict.allowed ? "true" : "false"}
-                                      data-reason={verdict.reason}
-                                      title={verdict.reason}
-                                    >
-                                      {verdict.sentence}
-                                    </span>
-                                  ))}
-                                  {control ? (
-                                    <div className="cc-btn-row">
-                                      <Button
-                                        size="sm"
-                                        onClick={() => onDraft(control.action === "add" ? withToolAdded(section, held, entry) : withToolHandedBack(section, held, entry))}
-                                        data-testid={`identity-tool-entry-control:${entry.name}`}
-                                        data-action={control.action}
-                                        data-undo={control.undo ? "true" : undefined}
-                                      >
-                                        {control.label}
-                                      </Button>
-                                    </div>
-                                  ) : null}
-                                  {row.unsaved ? (
-                                    <span className="identity-tools__unsaved" data-testid={`identity-tool-entry-unsaved:${entry.name}`}>{row.unsaved}</span>
-                                  ) : null}
-                                  {entryError ? (
-                                    <>
-                                      <span className="identity-form__error" role="alert" data-testid={`identity-tool-entry-error:${entry.name}`}>{entryError.sentence}</span>
-                                      {entryError.detail ? (
-                                        <TechnicalDetails summary="Details" inline={false} copyAll={false} showCount={false} className="identity-refusal__details">
-                                          <span className="identity-refusal__gateway">{entryError.detail}</span>
-                                        </TechnicalDetails>
-                                      ) : null}
-                                    </>
-                                  ) : null}
-                                  {/* The name under the title, as a detail: not where the title is the name itself. */}
-                                  {row.nameDetail ? (
-                                    <TechnicalId value={row.nameDetail} label="Tool name" copy={false} className="identity-tools__entry-name" />
-                                  ) : null}
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        </details>
+                        <ToolEntries
+                          section={section} held={held} unit={unit} onDraft={onDraft} error={error}
+                          jump={jump?.unit === unit ? jump : undefined} onJump={setJump}
+                        />
                       ) : null}
                       {rowError ? (
                         <>
@@ -559,5 +493,205 @@ export function AgentToolsField({
         </>
       )}
     </div>
+  );
+}
+
+const ENTRIES_PER_PAGE = 12;
+type ToolJump = { unit: ToolUnit; name: string };
+
+// Only build the search index while the picker is open. Pending changes
+// and tools with an available action come first within each search rank.
+function ToolFinder({ section, held, onJump }: {
+  section: ToolsSection;
+  held: ToolOverrides;
+  onJump: (jump: ToolJump) => void;
+}) {
+  const { units } = section.tools;
+  const total = units.reduce((sum, unit) => sum + unit.entries.length, 0);
+  const choices = React.useCallback(() => units.flatMap(unit => {
+    const family = toolUnitTitle(unit);
+    return unit.entries.map(entry => {
+      const { title, nameDetail, label, control, unsaved } = toolEntryShown(section, held, entry);
+      const state = control?.action === "add" && !control.undo ? "Can add" : label;
+      const detail = [family, state, nameDetail].filter(Boolean).join(" · ");
+      return {
+        key: entry.name, label: title, detail, rank: unsaved ? 0 : control ? 1 : 2,
+        search: [title, detail, unit.id, entry.description].join(" ").toLowerCase(),
+      };
+    });
+  }).sort((a, b) => a.rank - b.rank), [section, units, held]);
+  if (total <= ENTRIES_PER_PAGE) return null;
+  return (
+    <div className="identity-tools__find">
+      <span>{plural(total, "tool")} · {plural(units.length, "family", "families")}</span>
+      <SearchPicker
+        label="Find a tool" noun="tool" caption="Find tool" searchIcon
+        className="identity-tools__finder" testId="identity-tools-find"
+        searchPlaceholder="Search by tool, family or status"
+        value="" choices={choices}
+        onChange={name => {
+          const unit = units.find(family => family.entries.some(entry => entry.name === name));
+          if (unit) onJump({ unit, name });
+        }}
+      />
+    </div>
+  );
+}
+
+function ToolEntries({ section, unit, held, error, onDraft, jump, onJump }: {
+  section: ToolsSection;
+  unit: ToolUnit;
+  held: ToolOverrides;
+  error?: ToolsFieldError;
+  onDraft: (draft: ToolOverrides) => void;
+  jump?: ToolJump;
+  onJump: (jump: ToolJump) => void;
+}) {
+  const title = toolUnitTitle(unit);
+  const { entries } = unit;
+  const target = React.useRef<HTMLLIElement>(null);
+  const problem = error?.tool ? entries.findIndex(entry => entry.name === error.tool) : -1;
+  const [position, setPosition] = React.useState(() => {
+    // Open at the first actionable or stored tool. Permission to hand a
+    // tool back alone says nothing about whether an agent has it.
+    const first = entries.findIndex(entry => entry.add.allowed || entry.stored === "add" || toolAddedIn(held, entry));
+    return {
+      open: first >= 0, page: Math.floor(Math.max(0, first) / ENTRIES_PER_PAGE),
+      problem: -1, jump: undefined as ToolJump | undefined,
+    };
+  });
+  // The form focuses a refused choice in its layout effect. Put that
+  // exact row in the DOM in the same render, even on a different page.
+  if (position.problem !== problem || position.jump !== jump) {
+    const next = problem !== position.problem && problem >= 0 ? problem
+      : jump && jump !== position.jump ? entries.findIndex(entry => entry.name === jump.name) : -1;
+    setPosition({
+      open: next >= 0 || position.open,
+      page: next >= 0 ? Math.floor(next / ENTRIES_PER_PAGE) : position.page,
+      jump, problem,
+    });
+  }
+  React.useLayoutEffect(() => {
+    const row = target.current;
+    if (!jump || !row) return;
+    row.focus({ preventScroll: true });
+    const drawer = row.closest<HTMLElement>(".cc-drawer");
+    if (!drawer) {
+      row.scrollIntoView?.({ block: "center", inline: "nearest" });
+      return;
+    }
+    // A tall row may not fit in a landscape drawer. Show its title
+    // first, without scrolling the whole panel or covering its toolbar.
+    const bounds = row.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(drawer).scrollPaddingTop) || 0;
+    const finder = drawer.hasAttribute("data-pinned-heading")
+      ? drawer.querySelector(".identity-tools__find")?.getBoundingClientRect().height ?? 0 : 0;
+    const top = inset + finder;
+    const gap = Math.max(0, (drawer.clientHeight - top - bounds.height) / 2);
+    drawer.scrollTop += bounds.top - drawer.getBoundingClientRect().top - top - gap;
+  }, [jump]);
+  const range = pageRange(entries.length, ENTRIES_PER_PAGE, position.page);
+  // Keep short lists available to browser Find while collapsed. Only
+  // mount a page of a longer family when it is actually expanded.
+  const visible = position.open || range.total === 1 ? entries.slice(range.start, range.end) : [];
+  const hiddenProblem = problem >= 0 && (!position.open || problem < range.start || problem >= range.end);
+  return (
+    <>
+      <details
+        className="identity-tools__entries"
+        data-testid={`identity-tool-entries:${unit.id}`}
+        open={position.open}
+        onToggle={event => {
+          const open = event.currentTarget.open;
+          setPosition(previous => previous.open === open ? previous : { ...previous, open });
+        }}
+      >
+        <summary
+          className="identity-tools__entries-summary"
+          onClick={event => {
+            // Native toggle events arrive later than a following submit.
+            event.preventDefault();
+            setPosition(previous => ({ ...previous, open: !previous.open }));
+          }}
+        >
+          {toolEntriesSummary(held, unit)}
+        </summary>
+        <RangePager label={title} range={range} onChange={page => setPosition(previous => ({ ...previous, page }))} />
+        <ul className="identity-tools__entry-rows" aria-label={`${title}: its tools one by one`}>
+          {visible.map(entry => {
+            const row = toolEntryShown(section, held, entry);
+            const control = row.control;
+            const entryError = error?.tool === entry.name ? error : null;
+            return (
+              <li
+                className="identity-tools__entry"
+                tabIndex={-1}
+                ref={jump?.name === entry.name ? target : undefined}
+                key={entry.name}
+                data-testid={`identity-tool-entry:${entry.name}`}
+                data-mark={row.mark}
+                data-invalid={entryError ? "true" : undefined}
+              >
+                <span className="identity-tools__head">
+                  <span className="identity-tools__entry-title">{row.title}</span>
+                  <StatusPill tone={TONE[row.tone] ?? "neutral"} variant="quiet" testId="identity-tool-entry-state">{row.label}</StatusPill>
+                </span>
+                {row.description ? <span className="identity-tools__hint">{row.description}</span> : null}
+                {row.lines.map((line, index) => (
+                  <span className="identity-tools__line" key={index}>{line}</span>
+                ))}
+                {row.verdicts.map((verdict) => (
+                  <span
+                    className="identity-tools__line"
+                    key={verdict.action}
+                    data-testid={`identity-tool-entry-${verdict.action}:${entry.name}`}
+                    data-allowed={verdict.allowed ? "true" : "false"}
+                    data-reason={verdict.reason}
+                    title={verdict.reason}
+                  >
+                    {verdict.sentence}
+                  </span>
+                ))}
+                {control ? (
+                  <div className="cc-btn-row">
+                    <Button
+                      size="sm"
+                      onClick={() => onDraft(control.action === "add" ? withToolAdded(section, held, entry) : withToolHandedBack(section, held, entry))}
+                      data-testid={`identity-tool-entry-control:${entry.name}`}
+                      data-action={control.action}
+                      data-undo={control.undo ? "true" : undefined}
+                    >
+                      {control.label}
+                    </Button>
+                  </div>
+                ) : null}
+                {row.unsaved ? (
+                  <span className="identity-tools__unsaved" data-testid={`identity-tool-entry-unsaved:${entry.name}`}>{row.unsaved}</span>
+                ) : null}
+                {entryError ? (
+                  <>
+                    <span className="identity-form__error" role="alert" data-testid={`identity-tool-entry-error:${entry.name}`}>{entryError.sentence}</span>
+                    {entryError.detail ? (
+                      <TechnicalDetails summary="Details" inline={false} copyAll={false} showCount={false} className="identity-refusal__details">
+                        <span className="identity-refusal__gateway">{entryError.detail}</span>
+                      </TechnicalDetails>
+                    ) : null}
+                  </>
+                ) : null}
+                {/* The name under the title, as a detail: not where the title is the name itself. */}
+                {row.nameDetail ? (
+                  <TechnicalId value={row.nameDetail} label="Tool name" copy={false} className="identity-tools__entry-name" />
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      </details>
+      {hiddenProblem ? (
+        <Button className="identity-tools__review" size="sm" onClick={() => onJump({ unit, name: entries[problem].name })}>
+          Review {entries[problem].title}
+        </Button>
+      ) : null}
+    </>
   );
 }

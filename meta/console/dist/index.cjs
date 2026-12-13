@@ -90720,10 +90720,12 @@ function AgentToolsField({
   load.current = loadTools;
   const tell = import_react100.default.useRef(onSection);
   tell.current = onSection;
+  const [jump, setJump] = import_react100.default.useState();
   const turn = import_react100.default.useRef(0);
   const ask = import_react100.default.useCallback(() => {
     if (!asked) return;
     const mine = turn.current += 1;
+    setJump(void 0);
     setKept({ key, read: { kind: "reading" } });
     tell.current(null);
     const answer = (result2) => {
@@ -90744,7 +90746,7 @@ function AgentToolsField({
   const groupName = import_react100.default.useId();
   const rowsShown = Boolean(section && read?.kind === "answer");
   const errorAtRow = Boolean(error48 && section && rowsShown && (error48.family ? section.tools.units.some((unit) => unit.id === error48.family) : error48.tool ? section.tools.units.some((unit) => unit.entries.some((entry) => entry.name === error48.tool)) : false));
-  const held = section ? draft ?? toolDraftOf(section) : null;
+  const held = import_react100.default.useMemo(() => section ? draft ?? toolDraftOf(section) : null, [section, draft]);
   const resetEffects = section && held ? toolsResetEffects(section, held) : [];
   const resetWithMove = section ? toolsResetGoesWithMove(section) : false;
   const reset = section && held && toolsResetOffered(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "identity-tools__reset", children: [
@@ -90757,7 +90759,7 @@ function AgentToolsField({
     /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-form__label", children: "Tools" }),
     /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-form__hint", children: words3.hint }),
     dropped ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__unsaved", role: "status", "data-testid": "identity-tools-dropped", children: TOOL_CHOICES_DROPPED_WITH_PROFILE }) : null,
-    error48 && (!error48.family && !error48.tool || !rowsShown || error48.tool && !errorAtRow) ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
+    error48 && !errorAtRow ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tools-error", children: error48.family ? "".concat(toolUnitTitle({ kind: "family", id: error48.family }), ": ").concat(error48.sentence) : error48.tool ? "".concat(toolTitlesOf(section)(error48.tool), ": ").concat(error48.sentence) : error48.sentence }),
       error48.detail ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-error-details", children: /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-refusal__gateway", children: error48.detail }) }) : null
     ] }) : null,
@@ -90776,6 +90778,7 @@ function AgentToolsField({
           /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOL_CHOICES_HELD_BACK }),
           /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-drop", children: "Drop the choices made in this form" })
         ] }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(ToolFinder, { section, held, onJump: setJump }),
         /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("ul", { className: "identity-tools__rows", "data-testid": "identity-tools-rows", "aria-label": words3.rows, children: section.tools.units.map((unit) => {
           const shown = toolUnitShown(section, unit, formatAbsoluteTime);
           const hint = toolUnitHint(unit);
@@ -90817,67 +90820,16 @@ function AgentToolsField({
                 ] }, option.value)) }) : control.why ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-why:".concat(unit.id), children: control.why }) : null,
                 unsaved ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-unsaved:".concat(unit.id), children: toolChoiceUnsavedNote(section, chosen, held) }) : null,
                 unit.entriesUnreadable ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-entries-unread:".concat(unit.id), children: TOOL_ENTRIES_UNREADABLE }) : null,
-                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
-                  "details",
+                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+                  ToolEntries,
                   {
-                    className: "identity-tools__entries",
-                    "data-testid": "identity-tool-entries:".concat(unit.id),
-                    open: unit.entries.some((entry) => entry.add.allowed || entry.stored === "add" || toolAddedIn(held, entry)),
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("summary", { className: "identity-tools__entries-summary", children: toolEntriesSummary(held, unit) }),
-                      /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: unit.entries.map((entry) => {
-                        const row = toolEntryShown(section, held, entry);
-                        const control2 = row.control;
-                        const entryError = error48?.tool === entry.name ? error48 : null;
-                        return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
-                          "li",
-                          {
-                            className: "identity-tools__entry",
-                            "data-testid": "identity-tool-entry:".concat(entry.name),
-                            "data-mark": row.mark,
-                            "data-invalid": entryError ? "true" : void 0,
-                            children: [
-                              /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("span", { className: "identity-tools__head", children: [
-                                /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
-                                /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
-                              ] }),
-                              row.description ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
-                              row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
-                              row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
-                                "span",
-                                {
-                                  className: "identity-tools__line",
-                                  "data-testid": "identity-tool-entry-".concat(verdict.action, ":").concat(entry.name),
-                                  "data-allowed": verdict.allowed ? "true" : "false",
-                                  "data-reason": verdict.reason,
-                                  title: verdict.reason,
-                                  children: verdict.sentence
-                                },
-                                verdict.action
-                              )),
-                              control2 ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
-                                Button,
-                                {
-                                  size: "sm",
-                                  onClick: () => onDraft(control2.action === "add" ? withToolAdded(section, held, entry) : withToolHandedBack(section, held, entry)),
-                                  "data-testid": "identity-tool-entry-control:".concat(entry.name),
-                                  "data-action": control2.action,
-                                  "data-undo": control2.undo ? "true" : void 0,
-                                  children: control2.label
-                                }
-                              ) }) : null,
-                              row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
-                              entryError ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
-                                /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
-                                entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
-                              ] }) : null,
-                              row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
-                            ]
-                          },
-                          entry.name
-                        );
-                      }) })
-                    ]
+                    section,
+                    held,
+                    unit,
+                    onDraft,
+                    error: error48,
+                    jump: jump?.unit === unit ? jump : void 0,
+                    onJump: setJump
                   }
                 ) : null,
                 rowError ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
@@ -90926,6 +90878,181 @@ function AgentToolsField({
     ] })
   ] });
 }
+var ENTRIES_PER_PAGE = 12;
+function ToolFinder({ section, held, onJump }) {
+  const { units } = section.tools;
+  const total = units.reduce((sum, unit) => sum + unit.entries.length, 0);
+  const choices = import_react100.default.useCallback(() => units.flatMap((unit) => {
+    const family = toolUnitTitle(unit);
+    return unit.entries.map((entry) => {
+      const { title, nameDetail, label: label2, control, unsaved } = toolEntryShown(section, held, entry);
+      const state = control?.action === "add" && !control.undo ? "Can add" : label2;
+      const detail = [family, state, nameDetail].filter(Boolean).join(" \xB7 ");
+      return {
+        key: entry.name,
+        label: title,
+        detail,
+        rank: unsaved ? 0 : control ? 1 : 2,
+        search: [title, detail, unit.id, entry.description].join(" ").toLowerCase()
+      };
+    });
+  }).sort((a2, b2) => a2.rank - b2.rank), [section, units, held]);
+  if (total <= ENTRIES_PER_PAGE) return null;
+  return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("div", { className: "identity-tools__find", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("span", { children: [
+      plural(total, "tool"),
+      " \xB7 ",
+      plural(units.length, "family", "families")
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+      SearchPicker,
+      {
+        label: "Find a tool",
+        noun: "tool",
+        caption: "Find tool",
+        searchIcon: true,
+        className: "identity-tools__finder",
+        testId: "identity-tools-find",
+        searchPlaceholder: "Search by tool, family or status",
+        value: "",
+        choices,
+        onChange: (name2) => {
+          const unit = units.find((family) => family.entries.some((entry) => entry.name === name2));
+          if (unit) onJump({ unit, name: name2 });
+        }
+      }
+    )
+  ] });
+}
+function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJump }) {
+  const title = toolUnitTitle(unit);
+  const { entries } = unit;
+  const target = import_react100.default.useRef(null);
+  const problem = error48?.tool ? entries.findIndex((entry) => entry.name === error48.tool) : -1;
+  const [position3, setPosition] = import_react100.default.useState(() => {
+    const first = entries.findIndex((entry) => entry.add.allowed || entry.stored === "add" || toolAddedIn(held, entry));
+    return {
+      open: first >= 0,
+      page: Math.floor(Math.max(0, first) / ENTRIES_PER_PAGE),
+      problem: -1,
+      jump: void 0
+    };
+  });
+  if (position3.problem !== problem || position3.jump !== jump) {
+    const next = problem !== position3.problem && problem >= 0 ? problem : jump && jump !== position3.jump ? entries.findIndex((entry) => entry.name === jump.name) : -1;
+    setPosition({
+      open: next >= 0 || position3.open,
+      page: next >= 0 ? Math.floor(next / ENTRIES_PER_PAGE) : position3.page,
+      jump,
+      problem
+    });
+  }
+  import_react100.default.useLayoutEffect(() => {
+    const row = target.current;
+    if (!jump || !row) return;
+    row.focus({ preventScroll: true });
+    const drawer = row.closest(".cc-drawer");
+    if (!drawer) {
+      row.scrollIntoView?.({ block: "center", inline: "nearest" });
+      return;
+    }
+    const bounds = row.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(drawer).scrollPaddingTop) || 0;
+    const finder = drawer.hasAttribute("data-pinned-heading") ? drawer.querySelector(".identity-tools__find")?.getBoundingClientRect().height ?? 0 : 0;
+    const top = inset + finder;
+    const gap = Math.max(0, (drawer.clientHeight - top - bounds.height) / 2);
+    drawer.scrollTop += bounds.top - drawer.getBoundingClientRect().top - top - gap;
+  }, [jump]);
+  const range = pageRange(entries.length, ENTRIES_PER_PAGE, position3.page);
+  const visible = position3.open || range.total === 1 ? entries.slice(range.start, range.end) : [];
+  const hiddenProblem = problem >= 0 && (!position3.open || problem < range.start || problem >= range.end);
+  return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
+      "details",
+      {
+        className: "identity-tools__entries",
+        "data-testid": "identity-tool-entries:".concat(unit.id),
+        open: position3.open,
+        onToggle: (event) => {
+          const open = event.currentTarget.open;
+          setPosition((previous3) => previous3.open === open ? previous3 : { ...previous3, open });
+        },
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+            "summary",
+            {
+              className: "identity-tools__entries-summary",
+              onClick: (event) => {
+                event.preventDefault();
+                setPosition((previous3) => ({ ...previous3, open: !previous3.open }));
+              },
+              children: toolEntriesSummary(held, unit)
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(RangePager, { label: title, range, onChange: (page) => setPosition((previous3) => ({ ...previous3, page })) }),
+          /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: visible.map((entry) => {
+            const row = toolEntryShown(section, held, entry);
+            const control = row.control;
+            const entryError = error48?.tool === entry.name ? error48 : null;
+            return /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(
+              "li",
+              {
+                className: "identity-tools__entry",
+                tabIndex: -1,
+                ref: jump?.name === entry.name ? target : void 0,
+                "data-testid": "identity-tool-entry:".concat(entry.name),
+                "data-mark": row.mark,
+                "data-invalid": entryError ? "true" : void 0,
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)("span", { className: "identity-tools__head", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
+                    /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
+                  ] }),
+                  row.description ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
+                  row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
+                  row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+                    "span",
+                    {
+                      className: "identity-tools__line",
+                      "data-testid": "identity-tool-entry-".concat(verdict.action, ":").concat(entry.name),
+                      "data-allowed": verdict.allowed ? "true" : "false",
+                      "data-reason": verdict.reason,
+                      title: verdict.reason,
+                      children: verdict.sentence
+                    },
+                    verdict.action
+                  )),
+                  control ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(
+                    Button,
+                    {
+                      size: "sm",
+                      onClick: () => onDraft(control.action === "add" ? withToolAdded(section, held, entry) : withToolHandedBack(section, held, entry)),
+                      "data-testid": "identity-tool-entry-control:".concat(entry.name),
+                      "data-action": control.action,
+                      "data-undo": control.undo ? "true" : void 0,
+                      children: control.label
+                    }
+                  ) }) : null,
+                  row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
+                  entryError ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(import_jsx_runtime126.Fragment, { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
+                    entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime126.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
+                  ] }) : null,
+                  row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime126.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
+                ]
+              },
+              entry.name
+            );
+          }) })
+        ]
+      }
+    ),
+    hiddenProblem ? /* @__PURE__ */ (0, import_jsx_runtime126.jsxs)(Button, { className: "identity-tools__review", size: "sm", onClick: () => onJump({ unit, name: entries[problem].name }), children: [
+      "Review ",
+      entries[problem].title
+    ] }) : null
+  ] });
+}
 
 // src/panels/IdentityChangePanels.tsx
 var import_jsx_runtime127 = require("react/jsx-runtime");
@@ -90956,7 +91083,7 @@ function useFieldErrorFocus(errors, toolsError) {
     const error48 = field.querySelector(".identity-form__error");
     const target = error48?.closest('[data-invalid="true"]') ?? field;
     const control = target.querySelector("input:checked:enabled") ?? target.querySelector("input:enabled, textarea:enabled, select:enabled, button:enabled");
-    control?.focus({ preventScroll: true });
+    (control ?? (target.hasAttribute("tabindex") ? target : null))?.focus({ preventScroll: true });
     (error48 ?? target).scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [problem]);
   return ref;
@@ -115222,7 +115349,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9c3d2bba08d3".trim() : "";
+  const named = true ? "f7bb491514a8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

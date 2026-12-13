@@ -21730,8 +21730,50 @@ button.agent-connections__peer:focus-visible {
 .roster__drawer .identity-confirm {
   margin-top: var(--_cc-sp-4, 8px);
 }
+.identity-tools__find {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.cc-drawer[data-pinned-heading] .identity-tools__find {
+  position: sticky;
+  top: var(--_cc-drawer-offset, 0px);
+  z-index: 2;
+  background: var(--_cc-surface-card);
+  padding-block: 4px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.cc-drawer[data-pinned-heading] .identity-tools__find ~ * :is(button, select, summary, input) {
+  scroll-margin-block-start: 40px;
+}
+.identity-tools__finder {
+  min-height: 28px;
+}
+.identity-tools__entries > .cc-pages {
+  margin-top: 6px;
+}
+.identity-tools__entry:focus {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -1px;
+  border-radius: var(--_cc-radius-sm);
+}
+.identity-tools__review {
+  white-space: normal;
+  height: auto;
+  overflow-wrap: anywhere;
+}
+.identity-tools__head,
+.identity-tools__entry > * {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .identity-tools__rows {
   display: flex;
+  overflow-wrap: anywhere;
   flex-direction: column;
   margin: 0;
   padding: 0;
@@ -21803,6 +21845,7 @@ button.agent-connections__peer:focus-visible {
 }
 .identity-tools__entries-summary {
   cursor: pointer;
+  padding-block: 6px;
   font-size: var(--_cc-panel-fs-meta);
   line-height: 1.4;
   color: var(--_cc-foreground-meta);

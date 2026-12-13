@@ -151,7 +151,7 @@ function useFieldErrorFocus(errors: FieldErrors, toolsError: ToolsFieldError | n
     const target = error?.closest<HTMLElement>('[data-invalid="true"]') ?? field;
     const control = target.querySelector<HTMLElement>("input:checked:enabled")
       ?? target.querySelector<HTMLElement>("input:enabled, textarea:enabled, select:enabled, button:enabled");
-    control?.focus({ preventScroll: true });
+    (control ?? (target.hasAttribute("tabindex") ? target : null))?.focus({ preventScroll: true });
     (error ?? target).scrollIntoView?.({ block: "center", inline: "nearest" });
   }, [problem]);
   return ref;

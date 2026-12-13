@@ -115100,7 +115100,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7d1dc3f408ab".trim() : "";
+  const named = true ? "7fdc6b6d634b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -117326,6 +117326,14 @@ function internAgents(current, next) {
   return changed ? interned : current;
 }
 var PANEL_ROUTABLE_EVENTS = /* @__PURE__ */ new Set([
+  // The live log needs the same boundaries as a replay. Without these,
+  // summary chunks appear in replies and a retry appends to a stale draft.
+  "turn_started",
+  "retrying",
+  "compaction_started",
+  "compaction_completed",
+  "compaction_failed",
+  "requested_compaction_skipped",
   "mcp_app",
   "user_input",
   "interaction_started",

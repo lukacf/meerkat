@@ -322,6 +322,40 @@ describe("SchedulesPanel", () => {
     expect(present(view, "schedules-drawer")).toBe(true);
   });
 
+  it.each(["saved", "takeover", "refused"])("isolates a late %s response from a newer draft", async outcome => {
+    const { run } = demo();
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const view = render(panel({ run: async (identity, command, params) => {
+      if (command === "updateSchedule") {
+        await wait;
+        if (outcome !== "saved") throw Object.assign(new Error("refused"), {
+          rpcError: { code: -32009, message: "refused", data: {
+            kind: outcome === "takeover" ? "sender_takeover_required" : "schedule_revision_conflict", sender: "ops@example.test",
+          } },
+        });
+      }
+      return run(identity, command, params);
+    } }));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-view:list"));
+    fireEvent.click(view.getByTestId("schedules-edit:sch_inbox_sweep"));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "First draft" } });
+    fireEvent.submit(view.getByTestId("schedule-form:support"));
+    expect(view.getByTestId("schedule-form-save")).toHaveTextContent("Saving");
+    expect(view.getByTestId("schedule-form-content")).toBeDisabled();
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    expect(view.getByTestId("schedule-form-content")).toBeEnabled();
+    expect(view.getByTestId("schedule-form-save")).not.toHaveTextContent("Saving");
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "Second draft" } });
+    await act(async () => { finish(); });
+    await waitFor(() => expect(view.getByTestId("schedule-form-save")).toBeEnabled());
+    expect(view.getByTestId("schedule-form-content")).toHaveValue("Second draft");
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
+    expect(view.queryByTestId("schedules-takeover")).toBeNull();
+  });
+
   it("asks before a resume or an edit takes a schedule over from its sender", async () => {
     const { run } = demo();
     const takeover = Object.assign(new Error("takeover"), {

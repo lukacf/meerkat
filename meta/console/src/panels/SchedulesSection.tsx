@@ -189,6 +189,7 @@ export function ScheduleForm({
       className={["console-schedules__form", className].filter(Boolean).join(" ")}
       data-testid={`schedule-form:${identity}`}
       aria-label={schedule ? "Edit schedule" : "New schedule"}
+      aria-busy={saving || undefined}
       onSubmit={onSubmit}
       onKeyDown={inline ? event => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || saving) return;
@@ -197,139 +198,141 @@ export function ScheduleForm({
         onCancel();
       } : undefined}
     >
-      {lead}
-      <label className="console-schedules__field">
-        Name (optional)
-        <input
-          className="cc-input"
-          autoFocus={inline}
-          data-testid="schedule-form-name"
-          value={draft.name}
-          onChange={(event) => change({ name: event.target.value })}
-        />
-      </label>
-      <label className="console-schedules__field">
-        Message
-        <textarea
-          className="cc-input"
-          data-testid="schedule-form-content"
-          rows={3}
-          value={draft.content}
-          onChange={(event) => change({ content: event.target.value })}
-        />
-      </label>
-      <label className="console-schedules__field">
-        When
-        <span className="cc-select">
-          <select
-            className="cc-select__control"
-            data-testid="schedule-form-timing"
-            value={draft.timing}
-            onChange={(event) => change({ timing: event.target.value as ConsoleScheduleTimingKind })}
-          >
-            {schedule ? (
-              <option value="keep">{`Keep: ${describeScheduleTrigger(schedule.trigger, formatTime)}`}</option>
-            ) : null}
-            <option value="once">Once</option>
-            <option value="interval">Repeating</option>
-            <option value="daily">Daily</option>
-          </select>
-          <KitGlyph name="chevron" className="cc-select__chevron" />
-        </span>
-      </label>
-      {draft.timing === "once" ? (
+      <fieldset className="console-schedules__inputs" aria-label="Schedule details" disabled={saving}>
+        {lead}
         <label className="console-schedules__field">
-          At
+          Name (optional)
           <input
             className="cc-input"
-            type="datetime-local"
-            data-testid="schedule-form-at"
-            value={draft.at}
-            onChange={(event) => change({ at: event.target.value })}
+            autoFocus={inline}
+            data-testid="schedule-form-name"
+            value={draft.name}
+            onChange={(event) => change({ name: event.target.value })}
           />
         </label>
-      ) : null}
-      {draft.timing === "interval" ? (
-        <>
-          <div className="console-schedules__inline">
-            <label className="console-schedules__field">
-              Every
-              <input
-                className="cc-input"
-                type="number"
-                min={1}
-                step={1}
-                data-testid="schedule-form-every"
-                value={draft.every}
-                onChange={(event) => change({ every: event.target.value })}
-              />
-            </label>
-            <label className="console-schedules__field">
-              Unit
-              <span className="cc-select">
-                <select
-                  className="cc-select__control"
-                  data-testid="schedule-form-unit"
-                  value={draft.unit}
-                  onChange={(event) => change({ unit: event.target.value as ConsoleScheduleIntervalUnit })}
-                >
-                  <option value="minutes">minutes</option>
-                  <option value="hours">hours</option>
-                  <option value="days">days</option>
-                </select>
-                <KitGlyph name="chevron" className="cc-select__chevron" />
-              </span>
-            </label>
-          </div>
-          <label className="console-schedules__field">
-            First send (optional; one interval from now when blank)
-            <input
-              className="cc-input"
-              type="datetime-local"
-              data-testid="schedule-form-start"
-              value={draft.start}
-              onChange={(event) => change({ start: event.target.value })}
-            />
-          </label>
-        </>
-      ) : null}
-      {draft.timing === "daily" ? (
-        <>
+        <label className="console-schedules__field">
+          Message
+          <textarea
+            className="cc-input"
+            data-testid="schedule-form-content"
+            rows={3}
+            value={draft.content}
+            onChange={(event) => change({ content: event.target.value })}
+          />
+        </label>
+        <label className="console-schedules__field">
+          When
+          <span className="cc-select">
+            <select
+              className="cc-select__control"
+              data-testid="schedule-form-timing"
+              value={draft.timing}
+              onChange={(event) => change({ timing: event.target.value as ConsoleScheduleTimingKind })}
+            >
+              {schedule ? (
+                <option value="keep">{`Keep: ${describeScheduleTrigger(schedule.trigger, formatTime)}`}</option>
+              ) : null}
+              <option value="once">Once</option>
+              <option value="interval">Repeating</option>
+              <option value="daily">Daily</option>
+            </select>
+            <KitGlyph name="chevron" className="cc-select__chevron" />
+          </span>
+        </label>
+        {draft.timing === "once" ? (
           <label className="console-schedules__field">
             At
             <input
               className="cc-input"
-              type="time"
-              data-testid="schedule-form-time"
-              value={draft.time}
-              onChange={(event) => change({ time: event.target.value })}
+              type="datetime-local"
+              data-testid="schedule-form-at"
+              value={draft.at}
+              onChange={(event) => change({ at: event.target.value })}
             />
           </label>
-          <fieldset className="console-schedules__days">
-            <legend>On (every day when none is picked)</legend>
-            {WEEKDAYS.map(({ day, label }) => (
-              <label key={day}>
+        ) : null}
+        {draft.timing === "interval" ? (
+          <>
+            <div className="console-schedules__inline">
+              <label className="console-schedules__field">
+                Every
                 <input
-                  type="checkbox"
-                  data-testid={`schedule-form-day:${day}`}
-                  checked={draft.weekdays.includes(day)}
-                  onChange={() => onToggleWeekday(day)}
+                  className="cc-input"
+                  type="number"
+                  min={1}
+                  step={1}
+                  data-testid="schedule-form-every"
+                  value={draft.every}
+                  onChange={(event) => change({ every: event.target.value })}
                 />
-                {label}
               </label>
-            ))}
-          </fieldset>
-          <label className="console-schedules__field">
-            Time zone
-            <input
-              className="cc-input"
-              data-testid="schedule-form-timezone"
-              value={draft.timezone}
-              onChange={(event) => change({ timezone: event.target.value })}
-            />
-          </label>
-        </>
-      ) : null}
+              <label className="console-schedules__field">
+                Unit
+                <span className="cc-select">
+                  <select
+                    className="cc-select__control"
+                    data-testid="schedule-form-unit"
+                    value={draft.unit}
+                    onChange={(event) => change({ unit: event.target.value as ConsoleScheduleIntervalUnit })}
+                  >
+                    <option value="minutes">minutes</option>
+                    <option value="hours">hours</option>
+                    <option value="days">days</option>
+                  </select>
+                  <KitGlyph name="chevron" className="cc-select__chevron" />
+                </span>
+              </label>
+            </div>
+            <label className="console-schedules__field">
+              First send (optional; one interval from now when blank)
+              <input
+                className="cc-input"
+                type="datetime-local"
+                data-testid="schedule-form-start"
+                value={draft.start}
+                onChange={(event) => change({ start: event.target.value })}
+              />
+            </label>
+          </>
+        ) : null}
+        {draft.timing === "daily" ? (
+          <>
+            <label className="console-schedules__field">
+              At
+              <input
+                className="cc-input"
+                type="time"
+                data-testid="schedule-form-time"
+                value={draft.time}
+                onChange={(event) => change({ time: event.target.value })}
+              />
+            </label>
+            <fieldset className="console-schedules__days">
+              <legend>On (every day when none is picked)</legend>
+              {WEEKDAYS.map(({ day, label }) => (
+                <label key={day}>
+                  <input
+                    type="checkbox"
+                    data-testid={`schedule-form-day:${day}`}
+                    checked={draft.weekdays.includes(day)}
+                    onChange={() => onToggleWeekday(day)}
+                  />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+            <label className="console-schedules__field">
+              Time zone
+              <input
+                className="cc-input"
+                data-testid="schedule-form-timezone"
+                value={draft.timezone}
+                onChange={(event) => change({ timezone: event.target.value })}
+              />
+            </label>
+          </>
+        ) : null}
+      </fieldset>
       <p className="console-schedules__hint">
         Each send goes to {agentName || identity} as you, through the same checks as a message you send now.
       </p>
@@ -349,7 +352,7 @@ export function ScheduleForm({
           data-testid="schedule-form-cancel"
           onClick={onCancel}
         >
-          Cancel
+          {saving ? "Close" : "Cancel"}
         </button>
       </div>
     </form>
@@ -563,13 +566,15 @@ function AgentSchedules({
   // The section's own read was not made: the agent's mob is not loaded.
   const [notLoaded, setNotLoaded] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState<string | ScheduleFormState | null>(null);
   // A sender that is an agent reads by its display name, a console identity
   // in words; other senders (the console's own principals) read as they are.
   const directory = useAgentDirectory();
   const senderLabel = (sender: string) => directory.lookup(sender)?.label;
   const [confirmingDelete, setConfirmingDelete] = React.useState<string | null>(null);
   const [form, setForm] = React.useState<ScheduleFormState | null>(null);
+  const activeForm = React.useRef(form);
+  React.useLayoutEffect(() => { activeForm.current = form; }, [form]);
   // A change held back until the viewer confirms taking the schedule over.
   const [takeover, setTakeover] = React.useState<PendingScheduleTakeover | null>(null);
   const [stripRef, stripWidth] = useMeasuredWidth<HTMLDivElement>(480);
@@ -672,7 +677,7 @@ function AgentSchedules({
     params: Record<string, unknown>,
     key: string,
   ): Promise<boolean> {
-    setBusy(key);
+    setBusy(key === "form" && form ? form : key);
     setActionError(null);
     setTakeover(null);
     let done = false;
@@ -681,17 +686,18 @@ function AgentSchedules({
       done = true;
     } catch (error) {
       if (alive.current) {
+        const stale = key === "form" && activeForm.current !== form;
         const asked = scheduleTakeover(error);
         if (asked) {
           // No write occurred. Enable the prompt immediately, without
           // waiting for a refresh. Confirmation retains the original revision.
-          setTakeover({ identity, command, params, key, takeover: asked });
+          if (!stale) setTakeover({ identity, command, params, key, takeover: asked });
           setBusy(null);
           return false;
         }
-        setActionError(scheduleErrorMessage(error, command));
+        if (!stale || !activeForm.current) setActionError(scheduleErrorMessage(error, command));
         if (scheduleIsGone(error)) {
-          setForm(null);
+          setForm(current => current === form && current?.schedule?.scheduleId === params.schedule_id ? null : current);
           setConfirmingDelete(null);
         }
       }
@@ -707,7 +713,9 @@ function AgentSchedules({
     if (!takeover || busy) return;
     const { command, params, key } = takeover;
     void write(command, scheduleTakeoverParams(params), key).then((done) => {
-      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setForm(null);
+      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) {
+        setForm(current => current === form ? null : current);
+      }
     });
   }
 
@@ -755,7 +763,7 @@ function AgentSchedules({
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
     void write(command, request.params, "form").then((done) => {
-      if (done && alive.current) setForm(null);
+      if (done && alive.current) setForm(current => current === form ? null : current);
     });
   }
 
@@ -893,7 +901,7 @@ function AgentSchedules({
           draft={form.draft}
           error={form.error}
           busy={busy !== null}
-          saving={busy === "form"}
+          saving={busy === form}
           onChange={change}
           onToggleWeekday={toggleWeekday}
           onSubmit={submit}

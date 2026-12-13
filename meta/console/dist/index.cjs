@@ -94998,6 +94998,7 @@ function ScheduleForm({
       className: ["console-schedules__form", className].filter(Boolean).join(" "),
       "data-testid": "schedule-form:".concat(identity),
       "aria-label": schedule ? "Edit schedule" : "New schedule",
+      "aria-busy": saving || void 0,
       onSubmit,
       onKeyDown: inline ? (event) => {
         if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || saving) return;
@@ -95006,161 +95007,163 @@ function ScheduleForm({
         onCancel();
       } : void 0,
       children: [
-        lead,
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-          "Name (optional)",
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-            "input",
-            {
-              className: "cc-input",
-              autoFocus: inline,
-              "data-testid": "schedule-form-name",
-              value: draft.name,
-              onChange: (event) => change({ name: event.target.value })
-            }
-          )
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-          "Message",
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-            "textarea",
-            {
-              className: "cc-input",
-              "data-testid": "schedule-form-content",
-              rows: 3,
-              value: draft.content,
-              onChange: (event) => change({ content: event.target.value })
-            }
-          )
-        ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-          "When",
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "cc-select", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
-              "select",
-              {
-                className: "cc-select__control",
-                "data-testid": "schedule-form-timing",
-                value: draft.timing,
-                onChange: (event) => change({ timing: event.target.value }),
-                children: [
-                  schedule ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "keep", children: "Keep: ".concat(describeScheduleTrigger(schedule.trigger, formatTime2)) }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "once", children: "Once" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "interval", children: "Repeating" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "daily", children: "Daily" })
-                ]
-              }
-            ),
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
-          ] })
-        ] }),
-        draft.timing === "once" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-          "At",
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-            "input",
-            {
-              className: "cc-input",
-              type: "datetime-local",
-              "data-testid": "schedule-form-at",
-              value: draft.at,
-              onChange: (event) => change({ at: event.target.value })
-            }
-          )
-        ] }) : null,
-        draft.timing === "interval" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "console-schedules__inline", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-              "Every",
-              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-                "input",
-                {
-                  className: "cc-input",
-                  type: "number",
-                  min: 1,
-                  step: 1,
-                  "data-testid": "schedule-form-every",
-                  value: draft.every,
-                  onChange: (event) => change({ every: event.target.value })
-                }
-              )
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-              "Unit",
-              /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "cc-select", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
-                  "select",
-                  {
-                    className: "cc-select__control",
-                    "data-testid": "schedule-form-unit",
-                    value: draft.unit,
-                    onChange: (event) => change({ unit: event.target.value }),
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "minutes", children: "minutes" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "hours", children: "hours" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "days", children: "days" })
-                    ]
-                  }
-                ),
-                /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
-              ] })
-            ] })
-          ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("fieldset", { className: "console-schedules__inputs", "aria-label": "Schedule details", disabled: saving, children: [
+          lead,
           /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-            "First send (optional; one interval from now when blank)",
+            "Name (optional)",
             /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
               "input",
               {
                 className: "cc-input",
-                type: "datetime-local",
-                "data-testid": "schedule-form-start",
-                value: draft.start,
-                onChange: (event) => change({ start: event.target.value })
+                autoFocus: inline,
+                "data-testid": "schedule-form-name",
+                value: draft.name,
+                onChange: (event) => change({ name: event.target.value })
               }
             )
-          ] })
-        ] }) : null,
-        draft.timing === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+          ] }),
           /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+            "Message",
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+              "textarea",
+              {
+                className: "cc-input",
+                "data-testid": "schedule-form-content",
+                rows: 3,
+                value: draft.content,
+                onChange: (event) => change({ content: event.target.value })
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+            "When",
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "cc-select", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+                "select",
+                {
+                  className: "cc-select__control",
+                  "data-testid": "schedule-form-timing",
+                  value: draft.timing,
+                  onChange: (event) => change({ timing: event.target.value }),
+                  children: [
+                    schedule ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "keep", children: "Keep: ".concat(describeScheduleTrigger(schedule.trigger, formatTime2)) }) : null,
+                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "once", children: "Once" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "interval", children: "Repeating" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "daily", children: "Daily" })
+                  ]
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
+            ] })
+          ] }),
+          draft.timing === "once" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
             "At",
             /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
               "input",
               {
                 className: "cc-input",
-                type: "time",
-                "data-testid": "schedule-form-time",
-                value: draft.time,
-                onChange: (event) => change({ time: event.target.value })
+                type: "datetime-local",
+                "data-testid": "schedule-form-at",
+                value: draft.at,
+                onChange: (event) => change({ at: event.target.value })
               }
             )
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("fieldset", { className: "console-schedules__days", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("legend", { children: "On (every day when none is picked)" }),
-            WEEKDAYS3.map(({ day, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { children: [
+          ] }) : null,
+          draft.timing === "interval" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "console-schedules__inline", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+                "Every",
+                /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                  "input",
+                  {
+                    className: "cc-input",
+                    type: "number",
+                    min: 1,
+                    step: 1,
+                    "data-testid": "schedule-form-every",
+                    value: draft.every,
+                    onChange: (event) => change({ every: event.target.value })
+                  }
+                )
+              ] }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+                "Unit",
+                /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "cc-select", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+                    "select",
+                    {
+                      className: "cc-select__control",
+                      "data-testid": "schedule-form-unit",
+                      value: draft.unit,
+                      onChange: (event) => change({ unit: event.target.value }),
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "minutes", children: "minutes" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "hours", children: "hours" }),
+                        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "days", children: "days" })
+                      ]
+                    }
+                  ),
+                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
+                ] })
+              ] })
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+              "First send (optional; one interval from now when blank)",
               /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                 "input",
                 {
-                  type: "checkbox",
-                  "data-testid": "schedule-form-day:".concat(day),
-                  checked: draft.weekdays.includes(day),
-                  onChange: () => onToggleWeekday(day)
+                  className: "cc-input",
+                  type: "datetime-local",
+                  "data-testid": "schedule-form-start",
+                  value: draft.start,
+                  onChange: (event) => change({ start: event.target.value })
                 }
-              ),
-              label2
-            ] }, day))
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-            "Time zone",
-            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
-              "input",
-              {
-                className: "cc-input",
-                "data-testid": "schedule-form-timezone",
-                value: draft.timezone,
-                onChange: (event) => change({ timezone: event.target.value })
-              }
-            )
-          ] })
-        ] }) : null,
+              )
+            ] })
+          ] }) : null,
+          draft.timing === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+              "At",
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                "input",
+                {
+                  className: "cc-input",
+                  type: "time",
+                  "data-testid": "schedule-form-time",
+                  value: draft.time,
+                  onChange: (event) => change({ time: event.target.value })
+                }
+              )
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("fieldset", { className: "console-schedules__days", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("legend", { children: "On (every day when none is picked)" }),
+              WEEKDAYS3.map(({ day, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                  "input",
+                  {
+                    type: "checkbox",
+                    "data-testid": "schedule-form-day:".concat(day),
+                    checked: draft.weekdays.includes(day),
+                    onChange: () => onToggleWeekday(day)
+                  }
+                ),
+                label2
+              ] }, day))
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
+              "Time zone",
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                "input",
+                {
+                  className: "cc-input",
+                  "data-testid": "schedule-form-timezone",
+                  value: draft.timezone,
+                  onChange: (event) => change({ timezone: event.target.value })
+                }
+              )
+            ] })
+          ] }) : null
+        ] }),
         /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { className: "console-schedules__hint", children: [
           "Each send goes to ",
           agentName || identity,
@@ -95177,7 +95180,7 @@ function ScheduleForm({
               className: "cc-btn cc-btn--ghost",
               "data-testid": "schedule-form-cancel",
               onClick: onCancel,
-              children: "Cancel"
+              children: saving ? "Close" : "Cancel"
             }
           )
         ] })
@@ -95310,6 +95313,10 @@ function AgentSchedules({
   const senderLabel = (sender2) => directory.lookup(sender2)?.label;
   const [confirmingDelete, setConfirmingDelete] = import_react106.default.useState(null);
   const [form, setForm] = import_react106.default.useState(null);
+  const activeForm = import_react106.default.useRef(form);
+  import_react106.default.useLayoutEffect(() => {
+    activeForm.current = form;
+  }, [form]);
   const [takeover, setTakeover] = import_react106.default.useState(null);
   const [stripRef, stripWidth] = useMeasuredWidth3(480);
   const pages = useRecordPages(schedules, scheduleWords, { size: 12, label: "schedules", testId: "agent-schedules-search" });
@@ -95393,7 +95400,7 @@ function AgentSchedules({
   const planned = plural(strip.total, "planned run");
   const stripLabel = "Next 7 days, ".concat(planned);
   async function write(command, params, key) {
-    setBusy(key);
+    setBusy(key === "form" && form ? form : key);
     setActionError(null);
     setTakeover(null);
     let done = false;
@@ -95402,15 +95409,16 @@ function AgentSchedules({
       done = true;
     } catch (error48) {
       if (alive.current) {
+        const stale = key === "form" && activeForm.current !== form;
         const asked = scheduleTakeover(error48);
         if (asked) {
-          setTakeover({ identity, command, params, key, takeover: asked });
+          if (!stale) setTakeover({ identity, command, params, key, takeover: asked });
           setBusy(null);
           return false;
         }
-        setActionError(scheduleErrorMessage(error48, command));
+        if (!stale || !activeForm.current) setActionError(scheduleErrorMessage(error48, command));
         if (scheduleIsGone(error48)) {
-          setForm(null);
+          setForm((current) => current === form && current?.schedule?.scheduleId === params.schedule_id ? null : current);
           setConfirmingDelete(null);
         }
       }
@@ -95423,7 +95431,9 @@ function AgentSchedules({
     if (!takeover || busy) return;
     const { command, params, key } = takeover;
     void write(command, scheduleTakeoverParams(params), key).then((done) => {
-      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setForm(null);
+      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) {
+        setForm((current) => current === form ? null : current);
+      }
     });
   }
   function openNew(event) {
@@ -95462,7 +95472,7 @@ function AgentSchedules({
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
     void write(command, request.params, "form").then((done) => {
-      if (done && alive.current) setForm(null);
+      if (done && alive.current) setForm((current) => current === form ? null : current);
     });
   }
   function runAction(schedule, command) {
@@ -95580,7 +95590,7 @@ function AgentSchedules({
             draft: form.draft,
             error: form.error,
             busy: busy !== null,
-            saving: busy === "form",
+            saving: busy === form,
             onChange: change,
             onToggleWeekday: toggleWeekday,
             onSubmit: submit,
@@ -96149,6 +96159,10 @@ function SchedulesPanel({
   const [entries, setEntries] = import_react108.default.useState({});
   const [inFlight, setInFlight] = import_react108.default.useState(0);
   const [drawer, setDrawer] = import_react108.default.useState(null);
+  const activeDrawer = import_react108.default.useRef(drawer);
+  import_react108.default.useLayoutEffect(() => {
+    activeDrawer.current = drawer;
+  }, [drawer]);
   const [busy, setBusy] = import_react108.default.useState(null);
   const [actionError, setActionError] = import_react108.default.useState(null);
   const [takeover, setTakeover] = import_react108.default.useState(null);
@@ -96336,7 +96350,7 @@ function SchedulesPanel({
   const blockedForm = editMissing ? "This schedule is no longer available." : ownerMissing ? drawer.schedule || !canCreate ? "This agent is no longer available for scheduling." : "This agent is no longer available. Choose another agent to continue." : null;
   const planOf = (identity, scheduleId) => plans.find(({ schedule }) => schedule.identity === identity && schedule.scheduleId === scheduleId);
   async function write(identity, command, params, key) {
-    setBusy(key);
+    setBusy(key === "form" && drawer?.kind === "form" ? drawer : key);
     setActionError(null);
     setTakeover(null);
     let done = false;
@@ -96345,18 +96359,24 @@ function SchedulesPanel({
       done = true;
     } catch (error48) {
       if (alive.current) {
+        const stale = key === "form" && activeDrawer.current !== drawer;
         const asked = scheduleTakeover(error48);
         if (asked) {
-          setTakeover({ identity, command, params, key, takeover: asked });
+          if (!stale) setTakeover({ identity, command, params, key, takeover: asked });
           setBusy(null);
           return false;
         }
         const message = scheduleErrorMessage(error48, command);
-        setActionError(message);
-        setDrawer((current) => current?.kind === "form" ? { ...current, error: message } : current);
+        if (!stale || !activeDrawer.current) setActionError(message);
         if (scheduleIsGone(error48)) {
           setConfirmingDelete(null);
-          setDrawer(null);
+          setDrawer((current) => {
+            if (!current || current !== drawer || current.identity !== identity) return current;
+            const id = current.kind === "detail" ? current.scheduleId : current.schedule?.scheduleId;
+            return id && id === params.schedule_id ? null : current;
+          });
+        } else if (key === "form") {
+          setDrawer((current) => current === drawer && current?.kind === "form" ? { ...current, error: message } : current);
         }
       }
     }
@@ -96368,7 +96388,9 @@ function SchedulesPanel({
     if (!takeover || busy || !changeable.includes(takeover.identity) || blockedForm) return;
     const { identity, command, params, key } = takeover;
     void write(identity, command, scheduleTakeoverParams(params), key).then((done) => {
-      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setDrawer(null);
+      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) {
+        setDrawer((current) => current === drawer ? null : current);
+      }
     });
   }
   function openNew(preferred, takeFocus = true) {
@@ -96400,6 +96422,7 @@ function SchedulesPanel({
     });
   }
   function openDetail(schedule, mark2) {
+    setTakeover((current) => current?.command === CONSOLE_SCHEDULE_COMMANDS.update ? null : current);
     setDrawerFocus(true);
     setConfirmingDelete(null);
     setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId, mark: mark2 });
@@ -96420,7 +96443,7 @@ function SchedulesPanel({
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
     void write(form.identity, command, request.params, "form").then((done) => {
-      if (done && alive.current) setDrawer(null);
+      if (done && alive.current) setDrawer((current) => current === form ? null : current);
     });
   }
   function runAction(schedule, command) {
@@ -96884,7 +96907,7 @@ function SchedulesPanel({
             draft: form.draft,
             error: blockedForm ?? form.error,
             busy: busy !== null || Boolean(blockedForm),
-            saving: busy === "form",
+            saving: busy === form,
             onChange: (patch2) => patchForm({ draft: { ...form.draft, ...patch2 }, error: null }),
             onToggleWeekday: (day) => patchForm({ draft: toggleDraftWeekday(form.draft, day), error: null }),
             onSubmit: submit,
@@ -115038,7 +115061,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b09f788c1373".trim() : "";
+  const named = true ? "98b64d3f5dfa".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -403,6 +403,22 @@ describe("SchedulesSection", () => {
     ]);
   });
 
+  it("does not resurrect a sender confirmation after the submitted editor closes", async () => {
+    const { run } = gateway([item({ sender: "erin@example.test", revision: 2 })]);
+    const view = render(section(run, true));
+    await waitFor(() => expect(present(view, "schedule:sch_1")).toBe(true));
+    fireEvent.click(view.getByTestId("schedule-edit:sch_1"));
+    let reject!: (error: Error) => void;
+    run.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "First draft" } });
+    fireEvent.submit(view.getByTestId("schedule-form:alpha"));
+    expect(view.getByTestId("schedule-form-content")).toBeDisabled();
+    fireEvent.click(view.getByTestId("schedule-form-cancel"));
+    reject(rpcError(-32009, { kind: "sender_takeover_required", sender: "erin@example.test" }));
+    await waitFor(() => expect(view.getByTestId("schedules-new:alpha")).toBeEnabled());
+    expect(view.queryByTestId("schedules-takeover:alpha")).toBeNull();
+  });
+
   it("asks before an edit takes over a schedule another caller sends as", async () => {
     const { run, state } = gateway([item({ sender: "erin@example.test", revision: 2 })]);
     state.fail = (call) =>

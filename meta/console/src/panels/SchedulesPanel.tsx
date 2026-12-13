@@ -314,7 +314,11 @@ export function SchedulesPanel({
   const [entries, setEntries] = React.useState<Record<string, AgentSchedules>>({});
   const [inFlight, setInFlight] = React.useState(0);
   const [drawer, setDrawer] = React.useState<Drawer | null>(null);
-  const [busy, setBusy] = React.useState<string | null>(null);
+  // A new draft can open before a previous save settles, even for the
+  // same schedule. Its immutable drawer object identifies the submission.
+  const activeDrawer = React.useRef(drawer);
+  React.useLayoutEffect(() => { activeDrawer.current = drawer; }, [drawer]);
+  const [busy, setBusy] = React.useState<string | Drawer | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
   // A change held back until the viewer confirms taking the schedule over.
   const [takeover, setTakeover] = React.useState<PendingScheduleTakeover | null>(null);
@@ -529,7 +533,7 @@ export function SchedulesPanel({
 
   // ── Writes ──────────────────────────────────────────────────────────
   async function write(identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, key: string): Promise<boolean> {
-    setBusy(key);
+    setBusy(key === "form" && drawer?.kind === "form" ? drawer : key);
     setActionError(null);
     setTakeover(null);
     let done = false;
@@ -538,20 +542,26 @@ export function SchedulesPanel({
       done = true;
     } catch (error) {
       if (alive.current) {
+        const stale = key === "form" && activeDrawer.current !== drawer;
         const asked = scheduleTakeover(error);
         if (asked) {
           // No write occurred. Enable the prompt immediately, without
           // waiting for a refresh. Confirmation retains the original revision.
-          setTakeover({ identity, command, params, key, takeover: asked });
+          if (!stale) setTakeover({ identity, command, params, key, takeover: asked });
           setBusy(null);
           return false;
         }
         const message = scheduleErrorMessage(error, command);
-        setActionError(message);
-        setDrawer((current) => (current?.kind === "form" ? { ...current, error: message } : current));
+        if (!stale || !activeDrawer.current) setActionError(message);
         if (scheduleIsGone(error)) {
           setConfirmingDelete(null);
-          setDrawer(null);
+          setDrawer(current => {
+            if (!current || current !== drawer || current.identity !== identity) return current;
+            const id = current.kind === "detail" ? current.scheduleId : current.schedule?.scheduleId;
+            return id && id === params.schedule_id ? null : current;
+          });
+        } else if (key === "form") {
+          setDrawer(current => current === drawer && current?.kind === "form" ? { ...current, error: message } : current);
         }
       }
     }
@@ -566,7 +576,9 @@ export function SchedulesPanel({
     if (!takeover || busy || !changeable.includes(takeover.identity) || blockedForm) return;
     const { identity, command, params, key } = takeover;
     void write(identity, command, scheduleTakeoverParams(params), key).then((done) => {
-      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setDrawer(null);
+      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) {
+        setDrawer(current => current === drawer ? null : current);
+      }
     });
   }
 
@@ -601,6 +613,7 @@ export function SchedulesPanel({
   }
 
   function openDetail(schedule: ConsoleSchedule, mark?: string) {
+    setTakeover(current => current?.command === CONSOLE_SCHEDULE_COMMANDS.update ? null : current);
     setDrawerFocus(true);
     setConfirmingDelete(null);
     setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId, mark });
@@ -625,7 +638,7 @@ export function SchedulesPanel({
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
     void write(form.identity, command, request.params, "form").then((done) => {
-      if (done && alive.current) setDrawer(null);
+      if (done && alive.current) setDrawer(current => current === form ? null : current);
     });
   }
 
@@ -1108,7 +1121,7 @@ export function SchedulesPanel({
           draft={form.draft}
           error={blockedForm ?? form.error}
           busy={busy !== null || Boolean(blockedForm)}
-          saving={busy === "form"}
+          saving={busy === form}
           onChange={(patch) => patchForm({ draft: { ...form.draft, ...patch }, error: null })}
           onToggleWeekday={(day) => patchForm({ draft: toggleDraftWeekday(form.draft, day), error: null })}
           onSubmit={submit}

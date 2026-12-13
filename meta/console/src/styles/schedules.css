@@ -294,6 +294,10 @@
   border-radius: var(--_cc-radius-md);
   background: var(--_cc-surface-soft);
 }
+.console-schedules__inputs {
+  display: flex; flex-direction: column; gap: inherit;
+  min-width: 0; padding: 0; margin: 0; border: 0;
+}
 .console-schedules__field {
   display: flex; flex-direction: column; gap: 4px;
   min-width: 0;

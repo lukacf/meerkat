@@ -47,6 +47,47 @@ describe("reading a large colony", () => {
     expect(ledger.totals(null).events).toBe(1);
   });
 
+  it("refreshes day charts across late events, aliases, hour changes and expiry without sharing mutable results", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const first = NOW - LEDGER_WINDOW_MS;
+    const previous = { bins: 24, binMs: 60 * MIN, endMs: NOW };
+    const hourly = (who = "worker", endMs = NOW) => ledger.series(who, "events", { ...previous, endMs });
+    const total = (who = "worker") => ledger.totals(who, { sinceMs: first, untilMs: NOW });
+    for (let i = 0; i < 120; i++) {
+      ledger.ingest(frame("user_input", first + i * MIN, {}, { identity: "worker" }));
+    }
+    const original = hourly();
+    const counts = total();
+    expect(original.slice(0, 3)).toEqual([60, 60, 0]);
+    expect(counts.events).toBe(120);
+    original[0] = 0;
+    counts.events = 0;
+    expect(hourly()[0]).toBe(60);
+    expect(total().events).toBe(120);
+
+    ledger.ingest(frame("user_input", first + 91 * MIN, {}, { identity: "worker" }));
+    ledger.ingest(frame("run_started", first + MIN, {}, { identity: "worker", runId: "late" }));
+    expect(hourly()[1]).toBe(61);
+    expect(ledger.series("worker", "turnsStarted", previous)[0]).toBe(1);
+    expect(total().events).toBe(121);
+    expect(hourly("worker", NOW + 1).slice(0, 2)).toEqual([60, 60]);
+    expect(hourly("worker", NOW + MIN * 60)[0]).toBe(61);
+
+    ledger.ingest(frame("user_input", first + MIN, {}, { identity: "lead" }));
+    ledger.setResolver(id => id === "worker" ? "lead" : id);
+    expect(hourly("lead")[0]).toBe(61);
+    expect(total("lead").events).toBe(122);
+    now += MIN;
+    const sweep = frame("user_input", now, {}, { identity: "other" });
+    for (let i = 0; i < 500; i++) ledger.ingest(sweep);
+    expect(hourly("lead")[0]).toBe(60);
+    expect(total("lead").events).toBe(121);
+    ledger.reset();
+    expect(total("lead").events).toBe(0);
+    expect(hourly("lead").every(value => value === 0)).toBe(true);
+  });
+
   it("expires late arrivals and minute counts on their own boundaries between history sweeps", () => {
     let now = NOW;
     const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });

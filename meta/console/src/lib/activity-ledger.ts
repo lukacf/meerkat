@@ -148,6 +148,10 @@ export interface ActivityLedgerOptions {
 
 interface IdentityRecord {
   buckets: Map<number, LedgerCounts>;
+  // One bounded summary of each kind per busy agent. A change to another
+  // agent, a filter, or a new identity alias leaves these counts intact.
+  hourly?: { first: number; events: number[]; turnsStarted: number[] };
+  total?: { first: number; end: number; counts: LedgerCounts };
   lastMs: number;
   /** Lower bound on the timestamps that can expire at the next sweep. */
   oldestMs: number;
@@ -235,6 +239,36 @@ function visitMinutes<T>(
   for (const [minute, value] of buckets) {
     if (minute >= first && minute < end) visit(value, minute);
   }
+}
+
+function invalidateCounts(record: IdentityRecord): void {
+  record.hourly = undefined;
+  record.total = undefined;
+}
+
+/** The roster and its drawers read both 24-hour series together. Their
+ * bins shift by whole minutes, so the first included minute is a complete
+ * key even when the clock is partway through a minute. */
+function hourlyCounts(record: IdentityRecord, first: number) {
+  if (record.hourly?.first === first) return record.hourly;
+  const events = new Array<number>(24).fill(0);
+  const turnsStarted = new Array<number>(24).fill(0);
+  visitMinutes(record.buckets, first, first + MAX_BUCKETS, (counts, minute) => {
+    const index = Math.floor((minute - first) / 60);
+    events[index] += counts.events;
+    turnsStarted[index] += counts.turnsStarted;
+  }, record);
+  record.hourly = { first, events, turnsStarted };
+  return record.hourly;
+}
+
+function addCounts(out: LedgerCounts, counts: LedgerCounts): void {
+  // Message counts come from resolved pairs, independent of the buckets.
+  out.turnsStarted += counts.turnsStarted;
+  out.turnsFinished += counts.turnsFinished;
+  out.failures += counts.failures;
+  out.toolCalls += counts.toolCalls;
+  out.events += counts.events;
 }
 
 function lastPathSegment(value: string): string {
@@ -644,6 +678,7 @@ class Ledger implements ActivityLedger {
       record.buckets.set(minute, counts);
       if (record.buckets.size > MAX_BUCKETS) {
         record.buckets.delete(Math.min(...record.buckets.keys()));
+        invalidateCounts(record);
       }
     }
     let changed = false;
@@ -657,6 +692,7 @@ class Ledger implements ActivityLedger {
       const open = this.newestOpenRun(record);
       if (open) open.toolCalls += 1;
     }
+    if (changed) invalidateCounts(record);
     return changed;
   }
 
@@ -1068,8 +1104,10 @@ class Ledger implements ActivityLedger {
         return false;
       };
       for (const minute of record.buckets.keys()) {
-        if (minute < oldestMinute) record.buckets.delete(minute);
-        else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
+        if (minute < oldestMinute) {
+          record.buckets.delete(minute);
+          invalidateCounts(record);
+        } else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
       }
       for (const run of record.runs.values()) {
         if (expired(run.endMs ?? run.startMs ?? 0)) this.dropRun(record, run);
@@ -1183,7 +1221,15 @@ class Ledger implements ActivityLedger {
       for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, add);
     } else {
       const count = (counts: LedgerCounts, minute: number) => add(counts[metric], minute);
-      for (const record of this.recordsFor(identity)) visitMinutes(record.buckets, first, end, count, record);
+      const hourly = bins === 24 && binMs === 60 * LEDGER_BUCKET_MS;
+      for (const record of this.recordsFor(identity)) {
+        if (hourly && record.buckets.size >= 60 && (metric === "events" || metric === "turnsStarted")) {
+          const values = hourlyCounts(record, first)[metric];
+          for (let i = 0; i < bins; i++) out[i] += values[i];
+        } else {
+          visitMinutes(record.buckets, first, end, count, record);
+        }
+      }
     }
     return out;
   }
@@ -1204,14 +1250,21 @@ class Ledger implements ActivityLedger {
     // Totals include the minute containing each endpoint.
     const first = minuteOf(sinceMs);
     const end = minuteOf(untilMs) + 1;
-    const add = (counts: LedgerCounts) => {
-      out.turnsStarted += counts.turnsStarted;
-      out.turnsFinished += counts.turnsFinished;
-      out.failures += counts.failures;
-      out.toolCalls += counts.toolCalls;
-      out.events += counts.events;
-    };
-    for (const record of this.recordsFor(identity)) visitMinutes(record.buckets, first, end, add, record);
+    const add = (counts: LedgerCounts) => addCounts(out, counts);
+    for (const record of this.recordsFor(identity)) {
+      if (record.buckets.size < 60 || end - first < 60) {
+        visitMinutes(record.buckets, first, end, add, record);
+        continue;
+      }
+      // Reading today's total again a minute later is free for an idle agent.
+      const stop = Math.min(end, minuteOf(record.lastMs) + 1);
+      if (record.total?.first !== first || record.total.end !== stop) {
+        const counts = emptyCounts();
+        visitMinutes(record.buckets, first, stop, value => addCounts(counts, value), record);
+        record.total = { first, end: stop, counts };
+      }
+      add(record.total.counts);
+    }
     const sent = (n: number) => { out.messagesSent += n; };
     for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, sent);
     return out;

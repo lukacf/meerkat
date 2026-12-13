@@ -76078,6 +76078,29 @@ function visitMinutes(buckets, first, end, visit2, bounds) {
     if (minute >= first && minute < end) visit2(value, minute);
   }
 }
+function invalidateCounts(record15) {
+  record15.hourly = void 0;
+  record15.total = void 0;
+}
+function hourlyCounts(record15, first) {
+  if (record15.hourly?.first === first) return record15.hourly;
+  const events = new Array(24).fill(0);
+  const turnsStarted = new Array(24).fill(0);
+  visitMinutes(record15.buckets, first, first + MAX_BUCKETS, (counts, minute) => {
+    const index3 = Math.floor((minute - first) / 60);
+    events[index3] += counts.events;
+    turnsStarted[index3] += counts.turnsStarted;
+  }, record15);
+  record15.hourly = { first, events, turnsStarted };
+  return record15.hourly;
+}
+function addCounts(out, counts) {
+  out.turnsStarted += counts.turnsStarted;
+  out.turnsFinished += counts.turnsFinished;
+  out.failures += counts.failures;
+  out.toolCalls += counts.toolCalls;
+  out.events += counts.events;
+}
 function lastPathSegment(value) {
   return value.split("/").filter(Boolean).pop() || value;
 }
@@ -76426,6 +76449,7 @@ var Ledger = class {
       record15.buckets.set(minute, counts);
       if (record15.buckets.size > MAX_BUCKETS) {
         record15.buckets.delete(Math.min(...record15.buckets.keys()));
+        invalidateCounts(record15);
       }
     }
     let changed = false;
@@ -76442,6 +76466,7 @@ var Ledger = class {
       const open = this.newestOpenRun(record15);
       if (open) open.toolCalls += 1;
     }
+    if (changed) invalidateCounts(record15);
     return changed;
   }
   newestOpenRun(record15) {
@@ -76827,8 +76852,10 @@ var Ledger = class {
         return false;
       };
       for (const minute of record15.buckets.keys()) {
-        if (minute < oldestMinute) record15.buckets.delete(minute);
-        else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
+        if (minute < oldestMinute) {
+          record15.buckets.delete(minute);
+          invalidateCounts(record15);
+        } else next = Math.min(next, (minute + 1) * LEDGER_BUCKET_MS - 1);
       }
       for (const run of record15.runs.values()) {
         if (expired(run.endMs ?? run.startMs ?? 0)) this.dropRun(record15, run);
@@ -76931,7 +76958,15 @@ var Ledger = class {
       for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, add2);
     } else {
       const count3 = (counts, minute) => add2(counts[metric], minute);
-      for (const record15 of this.recordsFor(identity)) visitMinutes(record15.buckets, first, end, count3, record15);
+      const hourly = bins === 24 && binMs === 60 * LEDGER_BUCKET_MS;
+      for (const record15 of this.recordsFor(identity)) {
+        if (hourly && record15.buckets.size >= 60 && (metric === "events" || metric === "turnsStarted")) {
+          const values = hourlyCounts(record15, first)[metric];
+          for (let i2 = 0; i2 < bins; i2++) out[i2] += values[i2];
+        } else {
+          visitMinutes(record15.buckets, first, end, count3, record15);
+        }
+      }
     }
     return out;
   }
@@ -76949,14 +76984,20 @@ var Ledger = class {
     const out = emptyCounts();
     const first = minuteOf(sinceMs);
     const end = minuteOf(untilMs) + 1;
-    const add2 = (counts) => {
-      out.turnsStarted += counts.turnsStarted;
-      out.turnsFinished += counts.turnsFinished;
-      out.failures += counts.failures;
-      out.toolCalls += counts.toolCalls;
-      out.events += counts.events;
-    };
-    for (const record15 of this.recordsFor(identity)) visitMinutes(record15.buckets, first, end, add2, record15);
+    const add2 = (counts) => addCounts(out, counts);
+    for (const record15 of this.recordsFor(identity)) {
+      if (record15.buckets.size < 60 || end - first < 60) {
+        visitMinutes(record15.buckets, first, end, add2, record15);
+        continue;
+      }
+      const stop = Math.min(end, minuteOf(record15.lastMs) + 1);
+      if (record15.total?.first !== first || record15.total.end !== stop) {
+        const counts = emptyCounts();
+        visitMinutes(record15.buckets, first, stop, (value) => addCounts(counts, value), record15);
+        record15.total = { first, end: stop, counts };
+      }
+      add2(record15.total.counts);
+    }
     const sent = (n2) => {
       out.messagesSent += n2;
     };
@@ -116628,7 +116669,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "85e4c14621c4".trim() : "";
+  const named = true ? "ef05b1266211".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

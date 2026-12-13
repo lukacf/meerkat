@@ -1053,7 +1053,7 @@ async function equivalence(browser, baseUrl, turns) {
     if (JSON.stringify(a.rows) !== JSON.stringify(b.rows)) failures.push(`${where}: visible rows differ: ${JSON.stringify(a.rows).slice(0, 300)} vs ${JSON.stringify(b.rows).slice(0, 300)}`);
     if (a.railActive !== b.railActive) {
       const active = rail => rail.split("|").filter(label => label.endsWith(":true"))
-        .map(label => label.match(/^Jump to turn (\d+):/)?.[1] ?? label).join(", ");
+        .map(label => label.match(/^Jump to turn (\d+)\b/)?.[1] ?? label).join(", ");
       failures.push(`${where}: turn rail differs (windowed [${active(a.railActive)}], unwindowed [${active(b.railActive)}])`);
     }
     // Glyph anti-aliasing bleeds one column into the gutter and is not

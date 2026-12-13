@@ -109634,6 +109634,21 @@ function useVisibleTurns(bodyRef, enabled, slots) {
   return indexes;
 }
 
+// src/panels/turn-rail-range.ts
+function turnRailRange(count3, latestStart, visible) {
+  const newest = { start: latestStart, end: count3 };
+  const first = visible[0] ?? count3;
+  const capacity = count3 - latestStart + 1;
+  if (!latestStart || first >= latestStart || capacity <= 2) return newest;
+  const last = visible[visible.length - 1];
+  if (last < capacity - 1 || first === 0) return { start: 0, end: capacity - 1 };
+  const width = capacity - 2;
+  const step = Math.max(1, Math.floor(width / 2));
+  const snapped = Math.floor(first / step) * step - Math.floor(step / 2);
+  const start2 = Math.min(first, Math.max(1, snapped, last + 1 - width));
+  return { start: start2, end: start2 + width };
+}
+
 // src/panels/chat-header.tsx
 var import_react125 = __toESM(require("react"));
 var import_jsx_runtime145 = require("react/jsx-runtime");
@@ -110453,6 +110468,7 @@ var TurnMarker = import_react128.default.memo(function TurnMarker2({
   turn,
   identity,
   index: index3,
+  total,
   active,
   tabStop,
   onJump
@@ -110464,9 +110480,10 @@ var TurnMarker = import_react128.default.memo(function TurnMarker2({
       "button",
       {
         "aria-current": active ? "true" : void 0,
-        "aria-label": "Jump to turn ".concat(index3 + 1, ": ").concat(title),
+        "aria-label": "Jump to turn ".concat(index3 + 1, " of ").concat(total, ": ").concat(title),
         className: "conv-turn-rail__button".concat(active ? " is-active" : ""),
         "data-testid": "chat-turn-rail:".concat(identity, ":").concat(index3),
+        "data-rail-turn": index3,
         tabIndex: tabStop ? 0 : -1,
         onClick: (event) => {
           const first = turn.messages[0];
@@ -110478,7 +110495,15 @@ var TurnMarker = import_react128.default.memo(function TurnMarker2({
       }
     ),
     /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv-turn-preview__title", children: title }),
+      /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview__head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv-turn-preview__title", children: title }),
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview__position", children: [
+          "Turn ",
+          index3 + 1,
+          " of ",
+          total
+        ] })
+      ] }),
       /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv-turn-preview__body", children: preview3.body.slice(0, 320) })
     ] })
   ] });
@@ -110493,6 +110518,119 @@ function moveBetweenMarkers(event) {
   const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : at + (event.key === "ArrowDown" ? 1 : -1);
   buttons[next]?.focus({ preventScroll: true });
 }
+var TurnRail = import_react128.default.memo(function TurnRail2({
+  body,
+  nav,
+  identity,
+  turns,
+  slots,
+  height,
+  touch,
+  overflowing,
+  onJump
+}) {
+  const visible = useVisibleTurns(body, overflowing !== false, slots);
+  const latest = windowTurnRail(turns.length, height, touch);
+  const { start: start2, end } = turnRailRange(turns.length, latest.start, visible);
+  const size = end - start2 + Number(start2 > 0) + Number(end < turns.length);
+  const fits = height === null || size * (touch ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX) <= height;
+  const pitch = height === null ? TURN_RAIL_TICK_PX : Math.min(16, Math.floor(height / size));
+  const tabStop = visible.find((index3) => index3 >= start2 && index3 < end);
+  const readingEarlier = tabStop === void 0 && start2 > 0 && visible[0] < start2;
+  const requested = import_react128.default.useRef(null);
+  import_react128.default.useLayoutEffect(() => {
+    if (!requested.current) return;
+    if (nav.current !== document.activeElement) {
+      requested.current = null;
+      return;
+    }
+    const index3 = visible.find((i2) => turns[i2]?.id === requested.current);
+    if (index3 === void 0) return;
+    requested.current = null;
+    nav.current?.querySelector('[data-rail-turn="'.concat(index3, '"]'))?.focus({ preventScroll: true });
+  }, [nav, turns, visible]);
+  const edge = (earlier) => {
+    const count3 = earlier ? start2 : turns.length - end;
+    if (!count3) return null;
+    const target = earlier ? size === 2 ? 0 : start2 - 1 : end;
+    const direction = earlier ? "earlier" : "later";
+    const caption = "".concat(count3, " ").concat(direction, " ").concat(count3 === 1 ? "turn" : "turns");
+    const active = earlier && readingEarlier;
+    return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("li", { className: "conv-turn-rail__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+        "button",
+        {
+          type: "button",
+          className: "conv-turn-rail__button",
+          "aria-label": "Jump to turn ".concat(target + 1, " of ").concat(turns.length, " \xB7 ").concat(caption),
+          "aria-current": active ? "true" : void 0,
+          tabIndex: active ? 0 : -1,
+          "data-testid": "chat-turn-rail:".concat(identity, ":").concat(earlier ? "overflow" : "later"),
+          "data-rail-turn": target,
+          onClick: (event) => {
+            const turn = turns[target];
+            const first = turn.messages[0];
+            if (event.detail === 0 && !visible.includes(target)) {
+              requested.current = turn.id;
+              nav.current?.focus({ preventScroll: true });
+            } else if (event.detail > 0) event.currentTarget.blur();
+            onJump(first.scrollRowId ?? first.id);
+          },
+          children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("svg", { width: "10", height: "8", viewBox: "0 0 10 8", "aria-hidden": "true", className: "conv-turn-rail__more", children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+            "path",
+            {
+              d: earlier ? "M1.5 6L5 2.5L8.5 6" : "M1.5 2L5 5.5L8.5 2",
+              fill: "none",
+              stroke: "currentColor",
+              strokeWidth: "1.5",
+              strokeLinecap: "round",
+              strokeLinejoin: "round"
+            }
+          ) })
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv-turn-preview__title", children: caption }),
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview__body", children: [
+          "Jump to turn ",
+          target + 1,
+          " of ",
+          turns.length
+        ] })
+      ] })
+    ] }, direction);
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+    "nav",
+    {
+      className: "conv-turn-rail",
+      ref: nav,
+      "aria-label": "Conversation turns",
+      tabIndex: -1,
+      style: { "--conv-rail-step": "".concat(pitch, "px") },
+      "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
+      onKeyDown: moveBetweenMarkers,
+      "data-overflowing": overflowing === false || !fits ? "false" : void 0,
+      children: /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("ol", { className: "conv-turn-rail__list", children: [
+        edge(true),
+        turns.slice(start2, end).map((turn, offset) => /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+          TurnMarker,
+          {
+            turn,
+            identity,
+            index: start2 + offset,
+            total: turns.length,
+            active: visible.includes(start2 + offset),
+            tabStop: !readingEarlier && start2 + offset === (tabStop ?? end - 1),
+            onJump
+          },
+          turn.id
+        )),
+        edge(false)
+      ] })
+    }
+  );
+});
 var searchText = /* @__PURE__ */ new WeakMap();
 function transcriptFindMatches(messages, query) {
   const needle = query.trim().toLocaleLowerCase();
@@ -111765,12 +111903,6 @@ function ChatPane({
     setRevealedFrom({ identity, turnId, mountedTurns: turns.length - index3 });
     return true;
   };
-  const visibleTurnIndexes = useVisibleTurns(bodyRef, turns.length > 1, turnWindow.slots);
-  function scrollToTurn(turnIndex) {
-    const message = turns[turnIndex]?.messages[0];
-    const rowId = message?.scrollRowId ?? message?.id;
-    if (rowId) scroll.jumpToRow(rowId);
-  }
   const onLoadOlderRef = import_react128.default.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
   const requestOlderHistory = import_react128.default.useCallback((by) => {
@@ -111937,68 +112069,18 @@ function ChatPane({
     observer.observe(body);
     return () => observer.disconnect();
   }, [messages, visibleLiveSpeech, phase2]);
-  const railWindow = windowTurnRail(turns.length, railHeight, touchRail);
-  const railSlots = turns.length - railWindow.start + Number(railWindow.overflow > 0);
-  const railFits = railHeight === null || railSlots * (touchRail ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX) <= railHeight;
-  const railTabStop = visibleTurnIndexes.find((index3) => index3 >= railWindow.start) ?? turns.length - 1;
   const turnRail = turns.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
-    "nav",
+    TurnRail,
     {
-      className: "conv-turn-rail",
-      "aria-label": "Conversation turns",
-      "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
-      onKeyDown: moveBetweenMarkers,
-      "data-overflowing": transcriptOverflows === false || !railFits ? "false" : void 0,
-      ref: railRef,
-      children: /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("ol", { className: "conv-turn-rail__list", children: [
-        railWindow.overflow > 0 && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("li", { className: "conv-turn-rail__item", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
-            "button",
-            {
-              "aria-label": "Jump to the ".concat(railWindow.overflow, " earlier turns"),
-              className: "conv-turn-rail__button",
-              tabIndex: -1,
-              "data-testid": "chat-turn-rail:".concat(identity, ":overflow"),
-              onClick: (event) => {
-                scrollToTurn(0);
-                if (event.detail > 0) {
-                  event.currentTarget.blur();
-                }
-              },
-              type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
-                "span",
-                {
-                  className: "conv-turn-rail__tick conv-turn-rail__tick--overflow",
-                  "aria-hidden": "true"
-                }
-              )
-            }
-          ),
-          /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "conv-turn-preview__title", children: [
-              railWindow.overflow,
-              " earlier turns"
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "conv-turn-preview__body", children: "Jump to the start of the visible history." })
-          ] })
-        ] }, "rail-overflow"),
-        turns.slice(railWindow.start).map((turn, railIndex) => {
-          const turnIndex = railWindow.start + railIndex;
-          return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
-            TurnMarker,
-            {
-              turn,
-              identity,
-              index: turnIndex,
-              active: visibleTurnIndexes.includes(turnIndex),
-              tabStop: turnIndex === railTabStop,
-              onJump: jumpToFound
-            },
-            turn.id
-          );
-        })
-      ] })
+      body: bodyRef,
+      nav: railRef,
+      identity,
+      turns,
+      slots: turnWindow.slots,
+      height: railHeight,
+      touch: touchRail,
+      overflowing: transcriptOverflows,
+      onJump: jumpToFound
     }
   ) : null;
   function addFiles(fileList) {
@@ -114025,7 +114107,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "24d32f4bbb11".trim() : "";
+  const named = true ? "edefacef5cc0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

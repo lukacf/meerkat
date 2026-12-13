@@ -66,6 +66,7 @@ import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-r
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { useVisibleTurns } from "./visible-turns";
+import { turnRailRange } from "./turn-rail-range";
 import { ChatHeader, runningToolOf } from "./chat-header";
 import { transcriptSearchText } from "../lib/transcript-find";
 import { TranscriptFindBar, type FindJump } from "./TranscriptFindBar";
@@ -402,9 +403,8 @@ export function transcriptWindowStart(
  * Window the turn rail to the measured band (issue: long-running agents grew
  * a tick per turn and the ladder spilled past the pane — the list cannot
  * clip via overflow because the hover previews render outside it). The
- * newest turns keep individual ticks; everything older collapses into one
- * "earlier turns" jump slot. Returns the first railed turn index and the
- * number of railed turns; `overflow` is how many older turns collapsed.
+ * live edge keeps the latest turns and one earlier jump slot. When the
+ * reader moves back, turnRailRange uses the same budget around them.
  */
 export function windowTurnRail(
   turnCount: number,
@@ -456,11 +456,12 @@ function chatTurnPreview(turn: ChatTurn): ChatTurnPreview {
 // Only a few lines fit in the preview. Keep long replies and tool results
 // out of the hidden DOM, and skip unchanged markers while a reply streams.
 const TurnMarker = React.memo(function TurnMarker({
-  turn, identity, index, active, tabStop, onJump,
+  turn, identity, index, total, active, tabStop, onJump,
 }: {
   turn: ChatTurn;
   identity: string;
   index: number;
+  total: number;
   active: boolean;
   tabStop: boolean;
   onJump: (rowId: string) => void;
@@ -471,9 +472,10 @@ const TurnMarker = React.memo(function TurnMarker({
     <li className="conv-turn-rail__item">
       <button
         aria-current={active ? "true" : undefined}
-        aria-label={`Jump to turn ${index + 1}: ${title}`}
+        aria-label={`Jump to turn ${index + 1} of ${total}: ${title}`}
         className={`conv-turn-rail__button${active ? " is-active" : ""}`}
         data-testid={`chat-turn-rail:${identity}:${index}`}
+        data-rail-turn={index}
         tabIndex={tabStop ? 0 : -1}
         onClick={(event) => {
           const first = turn.messages[0];
@@ -485,7 +487,10 @@ const TurnMarker = React.memo(function TurnMarker({
         <span className="conv-turn-rail__tick" aria-hidden="true" />
       </button>
       <div className="conv-turn-preview" role="presentation">
-        <div className="conv-turn-preview__title">{title}</div>
+        <div className="conv-turn-preview__head">
+          <div className="conv-turn-preview__title">{title}</div>
+          <div className="conv-turn-preview__position">Turn {index + 1} of {total}</div>
+        </div>
         <div className="conv-turn-preview__body">{preview.body.slice(0, 320)}</div>
       </div>
     </li>
@@ -503,6 +508,95 @@ function moveBetweenMarkers(event: React.KeyboardEvent<HTMLElement>) {
     : at + (event.key === "ArrowDown" ? 1 : -1);
   buttons[next]?.focus({ preventScroll: true });
 }
+
+const TurnRail = React.memo(function TurnRail({
+  body, nav, identity, turns, slots, height, touch, overflowing, onJump,
+}: {
+  body: React.RefObject<HTMLDivElement | null>;
+  nav: React.RefObject<HTMLElement | null>;
+  identity: string;
+  turns: ChatTurn[];
+  slots: TurnWindow["slots"];
+  height: number | null;
+  touch: boolean;
+  overflowing: boolean | null;
+  onJump: (rowId: string) => void;
+}) {
+  const visible = useVisibleTurns(body, overflowing !== false, slots);
+  const latest = windowTurnRail(turns.length, height, touch);
+  const { start, end } = turnRailRange(turns.length, latest.start, visible);
+  const size = end - start + Number(start > 0) + Number(end < turns.length);
+  const fits = height === null || size * (touch ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX) <= height;
+  const pitch = height === null ? TURN_RAIL_TICK_PX : Math.min(16, Math.floor(height / size));
+  const tabStop = visible.find(index => index >= start && index < end);
+  // A two-slot touch rail has space for the earliest jump and latest
+  // turn only. Its earlier marker represents the whole collapsed range.
+  const readingEarlier = tabStop === undefined && start > 0 && visible[0] < start;
+  const requested = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!requested.current) return;
+    if (nav.current !== document.activeElement) { requested.current = null; return; }
+    const index = visible.find(i => turns[i]?.id === requested.current);
+    if (index === undefined) return;
+    requested.current = null;
+    nav.current?.querySelector<HTMLButtonElement>(`[data-rail-turn="${index}"]`)?.focus({ preventScroll: true });
+  }, [nav, turns, visible]);
+
+  const edge = (earlier: boolean) => {
+    const count = earlier ? start : turns.length - end;
+    if (!count) return null;
+    const target = earlier ? (size === 2 ? 0 : start - 1) : end;
+    const direction = earlier ? "earlier" : "later";
+    const caption = `${count} ${direction} ${count === 1 ? "turn" : "turns"}`;
+    const active = earlier && readingEarlier;
+    return (
+      <li className="conv-turn-rail__item" key={direction}>
+        <button type="button" className="conv-turn-rail__button"
+          aria-label={`Jump to turn ${target + 1} of ${turns.length} · ${caption}`}
+          aria-current={active ? "true" : undefined}
+          tabIndex={active ? 0 : -1}
+          data-testid={`chat-turn-rail:${identity}:${earlier ? "overflow" : "later"}`}
+          data-rail-turn={target}
+          onClick={event => {
+            const turn = turns[target]!;
+            const first = turn.messages[0]!;
+            if (event.detail === 0 && !visible.includes(target)) {
+              // This button can disappear as the reading position moves.
+              requested.current = turn.id;
+              nav.current?.focus({ preventScroll: true });
+            } else if (event.detail > 0) event.currentTarget.blur();
+            onJump(first.scrollRowId ?? first.id);
+          }}>
+          <svg width="10" height="8" viewBox="0 0 10 8" aria-hidden="true" className="conv-turn-rail__more">
+            <path d={earlier ? "M1.5 6L5 2.5L8.5 6" : "M1.5 2L5 5.5L8.5 2"}
+              fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <div className="conv-turn-preview" role="presentation">
+          <div className="conv-turn-preview__title">{caption}</div>
+          <div className="conv-turn-preview__body">Jump to turn {target + 1} of {turns.length}</div>
+        </div>
+      </li>
+    );
+  };
+  return (
+    <nav className="conv-turn-rail" ref={nav} aria-label="Conversation turns" tabIndex={-1}
+      style={{ "--conv-rail-step": `${pitch}px` } as React.CSSProperties}
+      aria-keyshortcuts="ArrowUp ArrowDown Home End" onKeyDown={moveBetweenMarkers}
+      data-overflowing={overflowing === false || !fits ? "false" : undefined}>
+      <ol className="conv-turn-rail__list">
+        {edge(true)}
+        {turns.slice(start, end).map((turn, offset) => (
+          <TurnMarker key={turn.id} turn={turn} identity={identity} index={start + offset} total={turns.length}
+            active={visible.includes(start + offset)}
+            tabStop={!readingEarlier && start + offset === (tabStop ?? end - 1)}
+            onJump={onJump} />
+        ))}
+        {edge(false)}
+      </ol>
+    </nav>
+  );
+});
 
 function isScaffoldUserText(text: string): boolean {
   const normalized = text.trimStart();
@@ -2250,14 +2344,6 @@ export function ChatPane({
     return true;
   };
 
-  const visibleTurnIndexes = useVisibleTurns(bodyRef, turns.length > 1, turnWindow.slots);
-
-  function scrollToTurn(turnIndex: number) {
-    const message = turns[turnIndex]?.messages[0];
-    const rowId = message?.scrollRowId ?? message?.id;
-    if (rowId) scroll.jumpToRow(rowId);
-  }
-
   const onLoadOlderRef = React.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
   const requestOlderHistory = React.useCallback((by?: ConsoleRequestBy) => {
@@ -2457,66 +2543,9 @@ export function ChatPane({
     return () => observer.disconnect();
   }, [messages, visibleLiveSpeech, phase]);
 
-  const railWindow = windowTurnRail(turns.length, railHeight, touchRail);
-  const railSlots = turns.length - railWindow.start + Number(railWindow.overflow > 0);
-  const railFits = railHeight === null || railSlots * (touchRail ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX) <= railHeight;
-  const railTabStop = visibleTurnIndexes.find(index => index >= railWindow.start) ?? turns.length - 1;
   const turnRail = turns.length > 1 ? (
-    <nav
-      className="conv-turn-rail"
-      aria-label="Conversation turns"
-      aria-keyshortcuts="ArrowUp ArrowDown Home End"
-      onKeyDown={moveBetweenMarkers}
-      data-overflowing={transcriptOverflows === false || !railFits ? "false" : undefined}
-      ref={railRef}
-    >
-      <ol className="conv-turn-rail__list">
-        {railWindow.overflow > 0 && (
-          <li className="conv-turn-rail__item" key="rail-overflow">
-            <button
-              aria-label={`Jump to the ${railWindow.overflow} earlier turns`}
-              className="conv-turn-rail__button"
-              tabIndex={-1}
-              data-testid={`chat-turn-rail:${identity}:overflow`}
-              onClick={(event) => {
-                scrollToTurn(0);
-                if (event.detail > 0) {
-                  event.currentTarget.blur();
-                }
-              }}
-              type="button"
-            >
-              <span
-                className="conv-turn-rail__tick conv-turn-rail__tick--overflow"
-                aria-hidden="true"
-              />
-            </button>
-            <div className="conv-turn-preview" role="presentation">
-              <div className="conv-turn-preview__title">
-                {railWindow.overflow} earlier turns
-              </div>
-              <div className="conv-turn-preview__body">
-                Jump to the start of the visible history.
-              </div>
-            </div>
-          </li>
-        )}
-        {turns.slice(railWindow.start).map((turn, railIndex) => {
-          const turnIndex = railWindow.start + railIndex;
-          return (
-            <TurnMarker
-              key={turn.id}
-              turn={turn}
-              identity={identity}
-              index={turnIndex}
-              active={visibleTurnIndexes.includes(turnIndex)}
-              tabStop={turnIndex === railTabStop}
-              onJump={jumpToFound}
-            />
-          );
-        })}
-      </ol>
-    </nav>
+    <TurnRail body={bodyRef} nav={railRef} identity={identity} turns={turns} slots={turnWindow.slots}
+      height={railHeight} touch={touchRail} overflowing={transcriptOverflows} onJump={jumpToFound} />
   ) : null;
 
   function addFiles(fileList: FileList | File[]) {

@@ -3924,6 +3924,54 @@ async function runChatPaneAutoScrollProof() {
   }
 }
 
+async function runPagedTurnRailProof() {
+  const identity = "person-worker-alpha";
+  const start = Date.now() - 300_000;
+  const frames = Array.from({ length: 200 }, (_, i) => ({
+    id: `rail-${i}`, identity, timestamp_ms: start + i * 1_000,
+    interaction_id: `rail-turn-${Math.floor(i / 2)}`, cursor: `console:${i + 1}`,
+    kind: i % 2 ? "interaction_complete" : "user_input",
+    payload: i % 2 ? { text: `Transfer confirmed by worker ${i}.` } : { content: `Verify transfer ${i}.` },
+  }));
+  await withWorkbench({ width: 1440, height: 900 }, {
+    includeBusyWorker: true, timelineFramesByIdentity: { [identity]: frames },
+  }, async page => {
+    await openSidebarAgentChat(page, "Person Worker Alpha");
+    const rail = page.getByRole("navigation", { name: "Conversation turns" });
+    await rail.locator('[data-rail-turn="99"].is-active').waitFor();
+    await rail.getByRole("button").last().focus();
+    for (const [key, direction] of [["Home", "overflow"], ["End", "later"]]) {
+      await page.keyboard.press(key);
+      const edge = rail.locator('[data-testid$=":' + direction + '"]');
+      assert.ok(await edge.evaluate(el => el === document.activeElement));
+      const target = await edge.getAttribute("data-rail-turn");
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(index => {
+        const node = document.activeElement;
+        return node?.dataset.railTurn === index && node.classList.contains("is-active");
+      }, target);
+      assert.ok(await rail.evaluate(el => {
+        const buttons = [...el.querySelectorAll("button")];
+        return buttons.length <= 48 && buttons.filter(b => b.tabIndex === 0).length === 1
+          && buttons.every(button => {
+            const b = button.getBoundingClientRect();
+            const hit = y => button.contains(document.elementFromPoint(b.x + b.width / 2, y));
+            return hit(b.top + 1) && hit(b.bottom - 1);
+          });
+      }));
+    }
+    await page.setViewportSize({ width: 390, height: 830 });
+    await page.locator(".conv__body").evaluate(el => { el.scrollTop = 0; });
+    await rail.locator('[data-rail-turn="0"].is-active').waitFor();
+    assert.equal(await rail.locator('[data-testid$=":overflow"]').count(), 0);
+    await rail.locator('[data-testid$=":later"]').click();
+    await page.waitForFunction(() => {
+      const current = document.querySelector(".conv-turn-rail__button.is-active");
+      return current && Number(current.dataset.railTurn) > 0;
+    });
+  });
+}
+
 async function runChatPaneTurnRailProof() {
   const baseTs = Date.parse("2026-05-23T21:35:00.000Z");
   const frames = [];
@@ -7815,6 +7863,7 @@ const scenarios = [
   { id: "sidebar-search-expands-collapsed-worker-section", family: "console", backend: "mock", run: runSidebarSearchExpandsCollapsedWorkerSectionProof },
   { id: "chat-pane-auto-scroll", family: "presentation", backend: "mock", run: runChatPaneAutoScrollProof },
   { id: "chat-pane-turn-rail", family: "presentation", backend: "mock", run: runChatPaneTurnRailProof },
+  { id: "chat-pane-paged-turn-rail", family: "presentation", backend: "mock", run: runPagedTurnRailProof },
   { id: "global-timeline-recent-seed", family: "console", backend: "mock", run: runGlobalTimelineRecentSeedProof },
   { id: "chat-pane-recent-first-page", family: "presentation", backend: "mock", run: runChatPaneRecentFirstPageProof },
   { id: "chat-pane-older-history-demand-paging", family: "presentation", backend: "mock", run: runChatPaneOlderHistoryDemandPagingProof },

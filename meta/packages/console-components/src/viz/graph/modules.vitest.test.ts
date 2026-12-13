@@ -147,6 +147,19 @@ describe("zoom and pan", () => {
     expect(followCardScroll(below, [far, close], 800, 600, "y")).toEqual(followed);
   });
 
+  it("keeps a nearby task visible when zooming over a wide gap", () => {
+    const view = { tx: -610, ty: -800, scale: 2 };
+    const close = { x: 700, y: 380, w: 200, h: 48 };
+    const far = { ...close, x: 2500, y: 1900 };
+    const followed = followCardScroll(view, [far, close], 800, 600, "zoom");
+    expect(followed).toEqual({ tx: -824, ty: -688, scale: 2 });
+    expect(followCardScroll(followed, [close], 800, 600, "zoom")).toBe(followed);
+    expect(followCardScroll(view, [], 800, 600, "zoom")).toBe(view);
+    // Keep the pivot when reading part of a card at high magnification.
+    const magnified = { ...view, scale: 3 };
+    expect(followCardScroll(magnified, [{ ...close, x: 270, y: 314 }], 128, 112, "zoom")).toBe(magnified);
+  });
+
   it("fits inside the padding, centres what fits, pins what does not, and never exceeds the limits", () => {
     const limits = { minScale: 0.5, maxScale: 1 };
     const small = fitViewport({ x: 0, y: 0, w: 200, h: 100 }, 800, 600, limits);

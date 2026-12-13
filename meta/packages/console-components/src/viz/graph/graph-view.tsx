@@ -569,10 +569,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       const { width, height } = size;
       const bounds = layoutRef.current.bounds;
       let value = enabled && byUser ? constrainDocument(requested, bounds, width, height, pad) : requested;
-      if (axis && enabled && graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad)
-        && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad)) {
-        const followed = followCardScroll(value, scrollCards, width, height, axis);
-        if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad);
+      if (enabled && byUser) {
+        const follow = value.scale !== current.scale ? "zoom" : axis;
+        if (follow && (follow === "zoom" || (graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad)
+          && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad)))) {
+          const followed = followCardScroll(value, scrollCards, width, height, follow);
+          if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad);
+        }
       }
       if (value === current) return current;
       if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
@@ -1314,11 +1317,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         const { enabled, size, pad } = scrollBounds.current;
         const { x, y, w, h } = layoutRef.current.bounds;
         const scale = viewportRef.current.scale;
-        const along = enabled && !dx && graphScrollAxis(x, w, size.width, scale, pad)
-          && !graphScrollAxis(y, h, size.height, scale, pad);
-        const sideways = (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
-        const moveX = sideways ? dy : dx;
-        const moveY = sideways ? 0 : dy;
+        const horizontal = enabled && graphScrollAxis(x, w, size.width, scale, pad);
+        const vertical = enabled && graphScrollAxis(y, h, size.height, scale, pad);
+        // Ignore trackpad drift on an axis that already fits the pane.
+        const along = horizontal && !vertical;
+        const down = vertical && !horizontal;
+        const sideways = !down && (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
+        const moveX = down ? 0 : sideways ? dy : dx;
+        const moveY = along || sideways ? 0 : dy;
         setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
         return;
       }

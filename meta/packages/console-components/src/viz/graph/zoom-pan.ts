@@ -53,16 +53,17 @@ export function constrainDocument(
   return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
 }
 
-/** A long link can leave whole stretches of the graph empty. When a
- * scroll lands in one of them, keep its offset and bring a nearby card
- * on that row or column into view. Never move a legible card away. */
+/** A long link can leave whole stretches of the graph empty. Keep a
+ * scroll on its chosen axis. For zoom, keep the point under the cursor
+ * unless all the cards would disappear. */
 export function followCardScroll(
   viewport: VizViewport,
   cards: readonly RevealBox[],
   width: number,
   height: number,
-  axis: "x" | "y",
+  axis: "x" | "y" | "zoom",
 ): VizViewport {
+  if (width <= 0 || height <= 0) return viewport;
   let nearest: RevealBox | undefined;
   let distance = Infinity;
   for (const card of cards) {
@@ -71,7 +72,13 @@ export function followCardScroll(
     const across = dx < width / 2;
     const down = dy < height / 2;
     if (across && down) return viewport;
-    if (axis === "x" ? !across : !down) continue;
+    if (axis === "zoom") {
+      // A wide card can fill the window even with its centre outside.
+      const halfW = card.w * viewport.scale / 2;
+      const halfH = card.h * viewport.scale / 2;
+      if (dx < width / 2 + halfW - Math.min(halfW, 64, width / 3)
+        && dy < height / 2 + halfH - Math.min(halfH, 24, height / 3)) return viewport;
+    } else if (axis === "x" ? !across : !down) continue;
     const score = dx / width + dy / height;
     if (score < distance) {
       nearest = card;
@@ -79,6 +86,7 @@ export function followCardScroll(
     }
   }
   if (!nearest) return viewport;
+  if (axis === "zoom") return revealViewport(viewport, nearest, width, height, Math.min(24, width / 4, height / 4));
   return axis === "x"
     ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale }
     : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };

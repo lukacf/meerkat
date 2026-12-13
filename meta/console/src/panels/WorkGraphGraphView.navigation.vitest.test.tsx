@@ -176,6 +176,10 @@ describe("WorkGraphGraphView movement", () => {
     expect(card().querySelector(".cc-viz-card__title tspan")?.textContent).toContain("#0");
     expect(card().querySelector(".cc-viz-card__meta")).not.toBeNull();
     expect(view.queryByLabelText("Scroll graph horizontally")).toBeNull();
+    const [x, y] = shiftOf(transformOf(view));
+    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: 52, deltaX: 4 });
+    expect(shiftOf(transformOf(view))).toEqual([x, y - 52]);
+    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: -52 });
     view.rerender(<WorkGraphGraphView {...props} density="compact" />);
     expect(card().querySelector(".cc-viz-card__title tspan")).toBeNull();
     expect(card().querySelector(".cc-viz-card__title")?.textContent).toContain("#0");
@@ -190,7 +194,7 @@ describe("WorkGraphGraphView movement", () => {
     const rail = view.getByLabelText("Scroll graph horizontally") as HTMLInputElement;
     expect(view.queryByLabelText("Scroll graph vertically")).toBeNull();
     const [x, y] = shiftOf(transformOf(view));
-    fireEvent.wheel(frame, { deltaY: 165 });
+    fireEvent.wheel(frame, { deltaY: 165, deltaX: 2 });
     expect(shiftOf(transformOf(view))).toEqual([x - 165, y]);
     expect(rail.valueAsNumber).toBe(165);
     fireEvent.keyDown(rail, { key: "PageDown" });

@@ -58145,6 +58145,7 @@ function constrainDocument(viewport, bounds, width, height, pad4 = ZOOM.pad) {
   return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
 }
 function followCardScroll(viewport, cards, width, height, axis) {
+  if (width <= 0 || height <= 0) return viewport;
   let nearest;
   let distance = Infinity;
   for (const card of cards) {
@@ -58153,7 +58154,11 @@ function followCardScroll(viewport, cards, width, height, axis) {
     const across = dx < width / 2;
     const down = dy < height / 2;
     if (across && down) return viewport;
-    if (axis === "x" ? !across : !down) continue;
+    if (axis === "zoom") {
+      const halfW = card.w * viewport.scale / 2;
+      const halfH = card.h * viewport.scale / 2;
+      if (dx < width / 2 + halfW - Math.min(halfW, 64, width / 3) && dy < height / 2 + halfH - Math.min(halfH, 24, height / 3)) return viewport;
+    } else if (axis === "x" ? !across : !down) continue;
     const score = dx / width + dy / height;
     if (score < distance) {
       nearest = card;
@@ -58161,6 +58166,7 @@ function followCardScroll(viewport, cards, width, height, axis) {
     }
   }
   if (!nearest) return viewport;
+  if (axis === "zoom") return revealViewport(viewport, nearest, width, height, Math.min(24, width / 4, height / 4));
   return axis === "x" ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale } : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
 }
 function zoomAt(viewport, factor, px, py) {
@@ -58664,9 +58670,12 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       const { width, height } = size2;
       const bounds = layoutRef.current.bounds;
       let value = enabled && byUser ? constrainDocument(requested, bounds, width, height, pad4) : requested;
-      if (axis && enabled && graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad4) && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad4)) {
-        const followed = followCardScroll(value, scrollCards2, width, height, axis);
-        if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad4);
+      if (enabled && byUser) {
+        const follow = value.scale !== current.scale ? "zoom" : axis;
+        if (follow && (follow === "zoom" || graphScrollAxis(bounds.x, bounds.w, width, value.scale, pad4) && graphScrollAxis(bounds.y, bounds.h, height, value.scale, pad4))) {
+          const followed = followCardScroll(value, scrollCards2, width, height, follow);
+          if (followed !== value) value = constrainDocument(followed, bounds, width, height, pad4);
+        }
       }
       if (value === current) return current;
       if (enabled && byUser && value.tx === current.tx && value.ty === current.ty && value.scale === current.scale) return current;
@@ -59319,10 +59328,13 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
         const { enabled, size: size2, pad: pad4 } = scrollBounds.current;
         const { x: x3, y: y4, w: w2, h: h2 } = layoutRef.current.bounds;
         const scale = viewportRef.current.scale;
-        const along2 = enabled && !dx && graphScrollAxis(x3, w2, size2.width, scale, pad4) && !graphScrollAxis(y4, h2, size2.height, scale, pad4);
-        const sideways = (event.shiftKey || along2 || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
-        const moveX = sideways ? dy : dx;
-        const moveY = sideways ? 0 : dy;
+        const horizontal2 = enabled && graphScrollAxis(x3, w2, size2.width, scale, pad4);
+        const vertical2 = enabled && graphScrollAxis(y4, h2, size2.height, scale, pad4);
+        const along2 = horizontal2 && !vertical2;
+        const down = vertical2 && !horizontal2;
+        const sideways = !down && (event.shiftKey || along2 || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
+        const moveX = down ? 0 : sideways ? dy : dx;
+        const moveY = along2 || sideways ? 0 : dy;
         setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
         return;
       }
@@ -116007,7 +116019,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7f2d4b90dec6".trim() : "";
+  const named = true ? "99a0f557386d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

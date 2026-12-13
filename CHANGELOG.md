@@ -35,6 +35,13 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- Core and its SDKs advance together for the paired Meta Console release.
+  The Console now opens large work graphs in a grouped overview and keeps
+  the current turn in view as a long conversation grows. See the
+  [Meta changelog](meta/CHANGELOG.md) for the Console changes.
+
 ## [0.9.23] - 2026-12-12
 
 ### Breaking

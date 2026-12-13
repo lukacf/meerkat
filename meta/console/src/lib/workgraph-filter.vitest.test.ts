@@ -6,6 +6,7 @@ import {
   WORKGRAPH_DEFAULT_FILTER,
   WORKGRAPH_NOBODY,
   applyWorkGraphFilter,
+  createWorkGraphFilter,
   workGraphFilterIsDefault,
   workGraphOutlineRows,
   workGraphScopeText,
@@ -98,6 +99,41 @@ describe("the work ledger's default", () => {
     expect(sorted(view.context)).toEqual(["done-goal"]);
     // The context row is still a hidden finished item as far as the count goes.
     expect(view.hidden.total).toBe(2);
+  });
+
+  it("indexes overlapping open goals once, all the way through a deep hierarchy", () => {
+    const items = Array.from({ length: 4100 }, (_, i) => item(String(i), i, {
+      status: i === 0 || i === 2010 ? "open" : "completed",
+    }));
+    const edges = items.slice(1, -1).map((row, i) => parent(row.id!, String(i)));
+    const graph = buildWorkGraphModel({ items, edges, now: NOW });
+    const result = applyWorkGraphFilter(graph, filter({ openedGoals: ["missing", "0", "2000", "10"] }));
+    expect(result.matched.size).toBe(items.length - 1);
+    expect(result.matched.has("4098")).toBe(true);
+    expect(result.shown.has("4099")).toBe(false);
+    expect(result.hidden.total).toBe(1);
+  });
+
+  it("keeps identical graph and outline sets while the text, facet counts and hidden totals change", () => {
+    const graph = model();
+    const apply = createWorkGraphFilter(graph);
+    const blocked = filter({ statuses: ["blocked"], text: "bin" });
+    const first = apply(blocked);
+    const next = { ...blocked, text: "binaries hardware" };
+    const counts = { total: 100, failed: 1 };
+    const second = apply(next, { unheld: counts });
+    expect(second.shown).toBe(first.shown);
+    expect(second.context).toBe(first.context);
+    expect(second.statuses).not.toEqual(first.statuses);
+    expect(second.hidden.total).toBe(100);
+    expect(second).toEqual(applyWorkGraphFilter(graph, next, { unheld: counts }));
+    const kept = apply(next, { keep: ["build"] });
+    expect(kept.shown).not.toBe(first.shown);
+    expect(kept.context.has("build")).toBe(true);
+    const changed = createWorkGraphFilter(buildWorkGraphModel({
+      items: ITEMS.map(row => row.id === "sign" ? { ...row, description: "Replaced" } : row), edges: EDGES,
+    }));
+    expect(changed(next).matched.size).toBe(0);
   });
 
   it("opens one goal's finished items while the rest stay hidden", () => {

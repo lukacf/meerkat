@@ -36,7 +36,7 @@ import type { WorkGraphActivityDay, WorkGraphModel } from "../lib/workgraph-layo
 import {
   WORKGRAPH_DEFAULT_FILTER,
   WORKGRAPH_NOBODY,
-  applyWorkGraphFilter,
+  createWorkGraphFilter,
   workGraphFilterCleared,
   workGraphFilterNarrows,
   workGraphFilterShowFinished,
@@ -1087,9 +1087,10 @@ export function WorkGraphPanel({
   // remains immediate, including Escape and the Clear filters action.
   const deferred = React.useDeferredValue(filter);
   const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
+  const filterWork = React.useMemo(() => createWorkGraphFilter(model, directory), [model, directory]);
   const shownView = React.useMemo(
-    () => applyWorkGraphFilter(model, applied, { directory, keep: keptId ? [keptId] : [], unheld }),
-    [model, applied, directory, keptId, unheld],
+    () => filterWork(applied, { keep: keptId ? [keptId] : [], unheld }),
+    [filterWork, applied, keptId, unheld],
   );
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const blockers = React.useMemo(
@@ -1246,7 +1247,7 @@ export function WorkGraphPanel({
   const frameById = React.useMemo(() => new Map(model.frames.map(frame => [frame.id, frame])), [model]);
   const { pages, sections, otherTotal, goalTotal } = React.useMemo(() => {
     if (viewMode !== "tree") return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
-    const rows = workGraphOutlineRows(model, shownView).map(row => ({
+    const rows = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map(row => ({
       item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth,
     }));
     const groups = groupWorkGraphTree(rows);
@@ -1276,7 +1277,7 @@ export function WorkGraphPanel({
       return { goals, looseItems, start };
     });
     return { pages, sections, otherTotal, goalTotal };
-  }, [viewMode, model, shownView, filter.showFinished, frameById, unfoldedGoals]);
+  }, [viewMode, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const { goals, looseItems, start: otherStart } = sections[range.index] ?? { goals: [], looseItems: [], start: 0 };

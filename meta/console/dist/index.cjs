@@ -98346,21 +98346,37 @@ function chipMatches(chip, entry) {
   if (chip === "ready") return entry.ready;
   return entry.status === chip;
 }
-function applyWorkGraphFilter(model, filter, options = {}) {
+function sameOrder(a2, b2) {
+  if (a2.size !== b2.size) return false;
+  const other = b2.values();
+  for (const id of a2) if (other.next().value !== id) return false;
+  return true;
+}
+function createWorkGraphFilter(model, directory) {
+  const rows2 = /* @__PURE__ */ new Map();
+  let previous3;
+  return (filter, options = {}) => {
+    const view = filterWork(model, filter, { ...options, directory }, rows2);
+    if (previous3 && sameOrder(view.shown, previous3.shown) && sameOrder(view.context, previous3.context)) {
+      view.shown = previous3.shown;
+      view.context = previous3.context;
+    }
+    previous3 = view;
+    return view;
+  };
+}
+function filterWork(model, filter, options, rows2) {
   const words3 = filter.text.toLowerCase().split(/\s+/).filter(Boolean);
   const holderFilter = new Set(filter.holders);
   const labelFilter = new Set(filter.labels);
-  const opened = new Set(filter.openedGoals);
+  const opened = new Set(filter.showFinished ? [] : filter.openedGoals);
+  for (const id of opened) {
+    const entry = model.items.get(id);
+    if (entry) for (const child of entry.childIds) opened.add(child);
+  }
   const offered = filter.showFinished ? [...WORKGRAPH_OPEN_CHIPS, ...WORKGRAPH_FINISHED_CHIPS] : WORKGRAPH_OPEN_CHIPS;
   const statusFilter = filter.statuses.filter((chip) => offered.includes(chip));
   const narrowsStatus = filter.statuses.length > 0;
-  const underOpenedGoal = (entry) => {
-    if (opened.size === 0) return false;
-    for (let current = entry.id; current; current = model.items.get(current)?.parentId ?? null) {
-      if (opened.has(current)) return true;
-    }
-    return false;
-  };
   const matched = /* @__PURE__ */ new Set();
   const hidden = { completed: 0, cancelled: 0, failed: 0, total: 0, byStatus: true };
   let finished = 0;
@@ -98382,7 +98398,7 @@ function applyWorkGraphFilter(model, filter, options = {}) {
     const entry = model.items.get(id);
     const terminal = isWorkGraphTerminal(entry.status);
     if (terminal && !counted) finished += 1;
-    if (terminal && !filter.showFinished && !underOpenedGoal(entry)) {
+    if (terminal && !filter.showFinished && !opened.has(id)) {
       if (!counted) {
         hidden.total += 1;
         if (entry.status === "completed") hidden.completed += 1;
@@ -98392,27 +98408,34 @@ function applyWorkGraphFilter(model, filter, options = {}) {
       continue;
     }
     inScope += 1;
-    const holder = workGraphHolderOf(entry, options.directory);
+    let row = rows2?.get(id);
+    if (!row) {
+      row = { holder: workGraphHolderOf(entry, options.directory) };
+      rows2?.set(id, row);
+    }
+    const { holder } = row;
     const labels2 = entry.item.labels ?? [];
+    if (words3.length) {
+      const text18 = row.text ?? (row.text = [entry.title, entry.item.description, holder.name, entry.id, ...labels2].join(" ").toLowerCase());
+      if (!words3.every((word) => text18.includes(word))) continue;
+    }
     const passesStatus = !narrowsStatus || statusFilter.some((chip) => chipMatches(chip, entry));
     const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
     const passesLabel = labelFilter.size === 0 || labels2.some((label2) => labelFilter.has(label2));
-    const searchable = words3.length ? [entry.title, entry.item.description, holder.name, entry.id, ...labels2].join(" ").toLowerCase() : "";
-    const passesText = words3.every((word) => searchable.includes(word));
-    if (passesHolder && passesLabel && passesText) {
+    if (passesHolder && passesLabel) {
       for (const chip of offered) {
         if (chipMatches(chip, entry)) statusCounts.set(chip, (statusCounts.get(chip) ?? 0) + 1);
       }
     }
-    if (passesStatus && passesLabel && passesText) {
+    if (passesStatus && passesLabel) {
       const known = holderCounts.get(holder.id);
       if (known) known.count += 1;
       else holderCounts.set(holder.id, { name: holder.name, count: 1 });
     }
-    if (passesStatus && passesHolder && passesText) {
-      for (const label2 of new Set(labels2)) labelCounts.set(label2, (labelCounts.get(label2) ?? 0) + 1);
+    if (passesStatus && passesHolder) {
+      for (const label2 of labels2.length > 1 ? new Set(labels2) : labels2) labelCounts.set(label2, (labelCounts.get(label2) ?? 0) + 1);
     }
-    if (passesStatus && passesHolder && passesLabel && passesText) matched.add(id);
+    if (passesStatus && passesHolder && passesLabel) matched.add(id);
   }
   const shown = new Set(matched);
   const context = /* @__PURE__ */ new Set();
@@ -101462,9 +101485,10 @@ function WorkGraphPanel({
   }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
   const deferred = import_react115.default.useDeferredValue(filter);
   const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
+  const filterWork2 = import_react115.default.useMemo(() => createWorkGraphFilter(model, directory), [model, directory]);
   const shownView = import_react115.default.useMemo(
-    () => applyWorkGraphFilter(model, applied, { directory, keep: keptId ? [keptId] : [], unheld }),
-    [model, applied, directory, keptId, unheld]
+    () => filterWork2(applied, { keep: keptId ? [keptId] : [], unheld }),
+    [filterWork2, applied, keptId, unheld]
   );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
   const blockers = import_react115.default.useMemo(
@@ -101580,7 +101604,7 @@ function WorkGraphPanel({
   const frameById = import_react115.default.useMemo(() => new Map(model.frames.map((frame2) => [frame2.id, frame2])), [model]);
   const { pages, sections, otherTotal, goalTotal } = import_react115.default.useMemo(() => {
     if (viewMode !== "tree") return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
-    const rows2 = workGraphOutlineRows(model, shownView).map((row) => ({
+    const rows2 = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map((row) => ({
       item: model.items.get(row.id).item,
       itemId: row.id,
       depth: row.depth
@@ -101612,7 +101636,7 @@ function WorkGraphPanel({
       return { goals: goals2, looseItems: looseItems2, start: start2 };
     });
     return { pages: pages2, sections: sections2, otherTotal: otherTotal2, goalTotal: goalTotal2 };
-  }, [viewMode, model, shownView, filter.showFinished, frameById, unfoldedGoals]);
+  }, [viewMode, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const { goals, looseItems, start: otherStart } = sections[range.index] ?? { goals: [], looseItems: [], start: 0 };
@@ -114362,7 +114386,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c923f493c88a".trim() : "";
+  const named = true ? "82e8bd0766cd".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

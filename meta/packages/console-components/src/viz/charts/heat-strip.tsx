@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { NumberedName } from "../../panel-kit/numbered-name";
@@ -55,6 +55,9 @@ export function HeatStrip({
   gap = 2,
   rowLabelWidth = 96,
   scale,
+  stretch = false,
+  selectedCell,
+  onSelectCell,
   formatCell,
   caption,
   className,
@@ -74,6 +77,11 @@ export function HeatStrip({
   rowLabelWidth?: number;
   /** Share a color scale across pages. Defaults to the visible data. */
   scale?: (value: number) => number;
+  /** Stretch the columns across the available width without changing row height. */
+  stretch?: boolean;
+  /** Pin a cell while the reader inspects other cells with the pointer or arrow keys. */
+  selectedCell?: { key: string; column: number };
+  onSelectCell?: (row: HeatRow, column: number) => void;
   formatCell?: (row: HeatRow, column: number, value: number) => string;
   /** The table twin's caption; `label` otherwise. */
   caption?: string;
@@ -100,7 +108,7 @@ export function HeatStrip({
     return () => observer.disconnect();
   }, []);
   const naturalWidth = Math.max(1, rowLabelWidth + columnCount * (cell + gap) - gap);
-  const width = Math.min(naturalWidth, available ?? naturalWidth);
+  const width = stretch ? available ?? naturalWidth : Math.min(naturalWidth, available ?? naturalWidth);
   const labelWidth = width < naturalWidth ? Math.min(rowLabelWidth, Math.floor(width * 0.4)) : rowLabelWidth;
   const columnGap = width < naturalWidth ? Math.min(2, gap) : gap;
   const columnStep = (width - labelWidth + columnGap) / Math.max(1, columnCount);
@@ -113,19 +121,25 @@ export function HeatStrip({
     const value = row?.values[column] ?? 0;
     return formatCell ? formatCell(row, column, value) : `${row?.label ?? ""} · ${columns?.[column] ?? column + 1} · ${value}`;
   };
-  const pick = (event: PointerEvent<SVGSVGElement>) => {
+  const cellAt = (event: MouseEvent<SVGSVGElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     const x = ((event.clientX - box.left) / Math.max(1, box.width)) * width - labelWidth;
     const y = ((event.clientY - box.top) / Math.max(1, box.height)) * height - tickH;
     const column = Math.floor(x / columnStep);
     const row = Math.floor(y / step);
-    if (row < 0 || row >= rows.length || column < 0 || column >= columnCount) setActive(null);
-    else setActive(current => current?.row === row && current.column === column ? current : { row, column });
+    return row < 0 || row >= rows.length || column < 0 || column >= columnCount ? null : { row, column };
   };
+  const pick = (event: PointerEvent<SVGSVGElement>) => {
+    const next = cellAt(event);
+    setActive(current => current?.row === next?.row && current?.column === next?.column ? current : next);
+  };
+  const pinnedRow = selectedCell ? rows.findIndex(row => row.key === selectedCell.key) : -1;
+  const pinned = selectedCell && pinnedRow >= 0 && selectedCell.column >= 0 && selectedCell.column < columnCount
+    ? { row: pinnedRow, column: selectedCell.column } : null;
   const selected = active && rows[active.row] && active.column < columnCount ? active : null;
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing || !rows.length || !columnCount) return;
-    let { row, column } = selected ?? { row: 0, column: 0 };
+    let { row, column } = selected ?? pinned ?? { row: 0, column: 0 };
     switch (event.key) {
       case "ArrowUp": row--; break;
       case "ArrowDown": row++; break;
@@ -134,8 +148,12 @@ export function HeatStrip({
       case "Home": column = 0; break;
       case "End": column = columnCount - 1; break;
       case "Enter":
-        if (!rows[row].onOpen) return;
-        if (!event.repeat) rows[row].onOpen?.();
+      case " ":
+        if (!onSelectCell && !rows[row].onOpen) return;
+        if (!event.repeat) {
+          if (onSelectCell) onSelectCell(rows[row], column);
+          else rows[row].onOpen?.();
+        }
         break;
       case "Escape": setActive(null); return;
       default: return;
@@ -167,20 +185,25 @@ export function HeatStrip({
   }), [rows, labelWidth, step, tickH, gap]);
   return (
     <div className={cx("cc-heat", className)} data-testid={testId}>
-      <span ref={boxRef} className="cc-heat__box" style={{ width: naturalWidth, height }}>
+      <span ref={boxRef} className="cc-heat__box" style={{ width: stretch ? "100%" : naturalWidth, height }}>
         <svg
-          className="cc-heat__svg"
+          className={cx("cc-heat__svg", onSelectCell && "is-interactive")}
           width={width}
           height={height}
           style={{ width, height }}
           viewBox={`0 0 ${width} ${height}`}
           role="img"
           aria-label={label}
+          aria-keyshortcuts={onSelectCell ? "Enter Space" : undefined}
           tabIndex={rows.length && columnCount ? 0 : undefined}
+          onClick={onSelectCell ? event => {
+            const hit = cellAt(event);
+            if (hit) onSelectCell(rows[hit.row], hit.column);
+          } : undefined}
           onPointerDown={pick}
           onPointerMove={pick}
           onPointerLeave={(event) => { if (event.pointerType !== "touch") setActive(null); }}
-          onFocus={() => setActive((current) => current ?? (rows.length ? { row: 0, column: 0 } : null))}
+          onFocus={() => setActive((current) => current ?? pinned ?? (rows.length ? { row: 0, column: 0 } : null))}
           onBlur={() => setActive(null)}
           onKeyDown={onKeyDown}
         >
@@ -193,6 +216,12 @@ export function HeatStrip({
             ) : null;
           })}
           {cells}
+          {pinned && (
+            <rect className="cc-heat__pin"
+              x={labelWidth + pinned.column * columnStep} y={cellY + pinned.row * step}
+              width={cellWidth} height={cell} rx={2}
+            />
+          )}
           {selected && (
             <rect className="cc-heat__cursor"
               x={labelWidth + selected.column * columnStep} y={cellY + selected.row * step}

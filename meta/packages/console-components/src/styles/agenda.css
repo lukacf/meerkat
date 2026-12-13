@@ -44,6 +44,8 @@
 }
 .cc-agenda__svg {
   display: block;
+  /* Keep the fallback plot in its lane on the first frame and during resizes. */
+  max-width: 100%;
   overflow: visible;
   fill: none;
   stroke: none;

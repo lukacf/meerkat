@@ -407,6 +407,36 @@ describe("micro charts", () => {
     expect(view.container.querySelector("tbody th")?.textContent).toBe("Triage");
   });
 
+  it("previews cells separately from the pinned hour and confirms the right cell by key or pointer", () => {
+    const rows = [
+      { key: "tue", label: "Tue", values: [0, 3] },
+      { key: "wed", label: "Wed", values: [8, 34] },
+    ];
+    const select = vi.fn();
+    const view = render(<HeatStrip label="Week" rows={rows} columns={["10:00", "11:00"]}
+      selectedCell={{ key: "wed", column: 1 }} onSelectCell={select} />);
+    const chart = view.getByRole("img", { name: "Week" });
+    fireEvent.focus(chart);
+    expect(view.getByRole("status").textContent).toBe("Wed · 11:00 · 34");
+    const pin = chart.querySelector(".cc-heat__pin");
+    fireEvent.keyDown(chart, { key: "ArrowUp" });
+    expect(view.getByRole("status").textContent).toBe("Tue · 11:00 · 3");
+    expect(select).not.toHaveBeenCalled();
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(select).toHaveBeenLastCalledWith(rows[0], 1);
+    fireEvent.keyDown(chart, { key: "Escape" });
+    expect(chart.querySelector(".cc-heat__cursor") === null).toBe(true);
+    expect(chart.querySelector(".cc-heat__pin") === pin && !!pin).toBe(true);
+    fireEvent.keyDown(chart, { key: " " });
+    expect(select).toHaveBeenLastCalledWith(rows[1], 1);
+    // Hit the first column with a scaled, offset SVG. The label is outside.
+    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 10, 236, 68));
+    fireEvent.click(chart, { clientX: 120, clientY: 41 });
+    expect(select).toHaveBeenCalledTimes(2);
+    fireEvent.click(chart, { clientX: 302, clientY: 41 });
+    expect(select).toHaveBeenLastCalledWith(rows[0], 0);
+  });
+
   it("keeps the keys of wrapped heat rows legible and opens the focused row without remounting every cell", () => {
     const onOpen = vi.fn();
     const rows = [

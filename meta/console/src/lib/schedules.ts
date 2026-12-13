@@ -117,6 +117,11 @@ export type ConsoleScheduleTrigger =
     year?: ConsoleScheduleCalendarField;
   };
 
+/** A schedule id belongs to its target agent. */
+export function scheduleKey(identity: string, scheduleId: string): string {
+  return JSON.stringify([identity, scheduleId]);
+}
+
 /** One console schedule as the pane shows it. */
 export interface ConsoleSchedule {
   scheduleId: string;

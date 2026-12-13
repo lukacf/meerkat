@@ -20,6 +20,7 @@ import {
   scheduleDraftFromSchedule,
   scheduleErrorMessage,
   scheduleIsGone,
+  scheduleKey,
   scheduleResumeParams,
   scheduleTakeover,
   scheduleTakeoverParams,
@@ -39,7 +40,6 @@ import {
   formatRunTime,
   nextPlannedRun,
   planScheduleRuns,
-  createScheduleWeek,
   scheduleKindWords,
   shortIntervalWords,
   type ScheduleKind,
@@ -50,10 +50,10 @@ import {
   ScheduleForm,
   ScheduleTakeoverNotice,
   toggleDraftWeekday,
-  useMeasuredWidth,
   type PendingScheduleTakeover,
 } from "./SchedulesSection";
 import { filterWords } from "./record-pages";
+import { ScheduleWeek } from "./ScheduleWeek";
 import { RangePager, groupedPageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
@@ -77,7 +77,6 @@ import {
   FigureTile,
   FilterBar,
   GlanceStrip,
-  HeatStrip,
   IconButton,
   KitGlyph,
   LoadingState,
@@ -126,10 +125,6 @@ function scheduleReadPool() {
 const DAY_MS = 24 * 3_600_000;
 /** A repeat with more runs than this in the agenda's window is drawn as a band. */
 const BAND_THRESHOLD = 32;
-
-function scheduleKey(identity: string, scheduleId: string): string {
-  return JSON.stringify([identity, scheduleId]);
-}
 
 export type SchedulesView = "agenda" | "week" | "list";
 type AgendaRange = "day" | "week";
@@ -342,7 +337,6 @@ export function SchedulesPanel({
   // A drawer the viewer opened takes focus (spec A3.10); one a deep link
   // opened on load does not steal it.
   const [drawerFocus, setDrawerFocus] = React.useState(true);
-  const [weekRef, weekWidth] = useMeasuredWidth<HTMLDivElement>(640);
 
   const runRef = React.useRef(run);
   runRef.current = run;
@@ -507,8 +501,6 @@ export function SchedulesPanel({
     if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS);
     return sum + plan.runs.filter(run => run <= nowMinute + DAY_MS).length;
   }, 0), [plans, nowMinute]);
-  const weekFor = React.useMemo(() => view === "week" ? createScheduleWeek(nowMinute) : null, [view, nowMinute]);
-  const weekRows = React.useMemo(() => weekFor?.(filtered).rows ?? [], [weekFor, filtered]);
   const refused = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
   const updatedAt = shown.reduce<number | null>((latest, identity) => {
@@ -613,12 +605,12 @@ export function SchedulesPanel({
     });
   }
 
-  function openDetail(schedule: ConsoleSchedule, mark?: string) {
+  const openDetail = React.useCallback((schedule: ConsoleSchedule, mark?: string) => {
     setTakeover(current => current?.command === CONSOLE_SCHEDULE_COMMANDS.update ? null : current);
     setDrawerFocus(true);
     setConfirmingDelete(null);
     setDrawer({ kind: "detail", identity: schedule.identity, scheduleId: schedule.scheduleId, mark });
-  }
+  }, []);
 
   // A takeover confirms the edit as it was asked: editing the form again
   // drops the question, and the next save asks again if it has to.
@@ -903,42 +895,9 @@ export function SchedulesPanel({
     </div>
   );
 
-  // ── Week ────────────────────────────────────────────────────────────
-  let busiest: { label: string; hour: number; count: number } | null = null;
-  for (const row of weekRows) {
-    row.hours.forEach((count, hour) => {
-      if (count > 0 && (!busiest || count > busiest.count)) busiest = { label: row.label, hour, count };
-    });
-  }
-  const weekTotal = weekRows.reduce((sum, row) => sum + row.hours.reduce((a, b) => a + b, 0), 0);
-  const pad = (value: number) => String(value).padStart(2, "0");
-  const peak = busiest as { label: string; hour: number; count: number } | null;
-  const weekLabel = `${plural(weekTotal, "planned run")} from now through ${weekRows.at(-1)?.label}`
-    + (peak ? `, busiest ${peak.label} at ${pad(peak.hour)}:00 with ${plural(peak.count, "run")}` : "");
-  const cell = Math.max(10, Math.min(26, Math.floor((weekWidth - 72 - 23 * 3) / 24)));
   const week = (
-    <div className="schedules__week" ref={weekRef} data-testid="schedules-week-view">
-      {weekTotal ? (
-        <>
-          <HeatStrip
-            rows={weekRows.map((row) => ({ key: String(row.start), label: row.label, values: row.hours }))}
-            columns={Array.from({ length: 24 }, (_, hour) => `${pad(hour)}:00`)}
-            columnTick={(index) => (index % 3 === 0 ? pad(index) : null)}
-            label={weekLabel}
-            cell={cell}
-            gap={3}
-            rowLabelWidth={72}
-            formatCell={(row, column, value) => `${row.label} · ${pad(column)}:00 · ${plural(value, "run")}`}
-            testId="schedules-week"
-          />
-          <p className="schedules__caption">
-            {weekLabel}. {phaseFilter === "paused" ? "Paused schedules plan no runs." : "Paused schedules are not counted."}
-          </p>
-        </>
-      ) : (
-        <EmptyState inline illustration="timeline" title={`Nothing runs from now through ${weekRows.at(-1)?.label}.`} testId="schedules-week-empty" />
-      )}
-    </div>
+    <ScheduleWeek plans={filtered} now={nowMinute} nameOf={nameOf} onOpen={openDetail}
+      selectedKey={selectedKey} filter={`${phaseFilter}:${query}`} />
   );
 
   // ── List ────────────────────────────────────────────────────────────

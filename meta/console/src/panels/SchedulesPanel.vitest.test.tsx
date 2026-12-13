@@ -250,6 +250,43 @@ describe("SchedulesPanel", () => {
     expect((week.querySelector("svg")?.getAttribute("aria-label") || "").includes("planned runs from now through")).toBe(true);
   });
 
+  it("shows a busy hour eight jobs at a time and keeps it distinct from the preview", async () => {
+    const due = new Date(NOW.getTime() + 3_600_000).toISOString();
+    const run = async (identity: string) => ({
+      identity,
+      schedules: Array.from({ length: 520 }, (_, index) => ({
+        identity, schedule_id: `check_${index}`, name: `Check ${index}`,
+        phase: "active", content: "Check the queue", revision: 1,
+        trigger: { type: "once", due_at_utc: due }, next_due_at_utc: due,
+      })),
+    });
+    const view = render(panel({ run }, [DEMO_SCHEDULE_AGENTS[0]]));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-view:week"));
+    const hour = view.getByTestId("schedules-hour");
+    const jobs = () => within(hour).getAllByTestId(/^schedules-hour-job:/);
+    expect(jobs().length).toBe(8);
+    expect(hour.textContent).toContain("520 runs · 520 schedules");
+    fireEvent.change(view.getByLabelText("Select range of schedules in this hour"), { target: { value: "64" } });
+    expect(hour.textContent).toContain("513–520 of 520");
+    const last = jobs().at(-1)!;
+    const job = last.dataset.testid!.split(":")[1];
+    fireEvent.click(last);
+    expect(present(view, `schedules-detail:${job}`)).toBe(true);
+    expect(last.getAttribute("aria-current")).toBe("true");
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    const chart = view.getByTestId("schedules-week").querySelector("svg")!;
+    fireEvent.focus(chart);
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(jobs().at(-1) === last).toBe(true);
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(hour.textContent).toContain("No runs planned for this hour.");
+    fireEvent.change(view.getByTestId("schedules-search"), { target: { value: "Check 519" } });
+    expect(jobs().length).toBe(1);
+    expect(hour.textContent).toContain("1 run · 1 schedule");
+    expect(present(view, "schedules-hour-job:check_519")).toBe(true);
+  });
+
   it("lists schedules by agent with the viewer's actions, and confirms a delete", async () => {
     const { run, calls } = demo();
     const view = render(panel({ run }));

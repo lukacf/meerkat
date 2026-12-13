@@ -89,6 +89,15 @@ describe("Roster words", () => {
     expect(rosterActivity(writer)).toBe("stalled");
   });
 
+  it("shows a repair hold even when the last run was busy or stalled", () => {
+    for (const agent of [analyst, writer]) {
+      const held = { ...agent, state: "needs_repair" };
+      expect(rosterActivity(held)).toBe("needs repair");
+      expect(rosterHealthChip(held)).toEqual({ label: "Needs repair", tone: "warn" });
+      expect(rosterDotTone(held)).toBe("warn");
+    }
+  });
+
   it("raises a chip only for health problems and never tones status with the accent", () => {
     expect(rosterHealthChip(coordinator)).toBe(null);
     expect(rosterHealthChip(writer)).toEqual({ label: "Stalled", tone: "crit" });

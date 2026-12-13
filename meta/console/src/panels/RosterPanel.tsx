@@ -10,7 +10,7 @@ import { AgentConnections } from "./AgentConnections";
 import { resetOffered, restartOffered } from "../lib/side-chat";
 import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
 import {
-  AGENT_TYPE_NAMES as TYPE_NAMES, agentParentReference, agentStateWord as stateWord,
+  AGENT_TYPE_NAMES as TYPE_NAMES, agentHealth, agentParentReference, agentStateWord as stateWord,
   distinctAgentGroup, isAgentRetired as isRetired, isAgentWorking as isWorking,
   type AgentHealth, type AgentTypeFilter as Membership,
 } from "../lib/agent-status";
@@ -153,14 +153,10 @@ const ROSTER_VIEW_CHOICES: readonly RosterViewChoice[] = ["auto", "cards", "list
 
 /** From this pane width the roster shows cards unless someone chose. */
 export const ROSTER_CARDS_MIN_WIDTH = 720;
-/** A health problem worth a chip: degraded or stalled (wedged), or broken. */
+/** The same problems and priority as the status pill. */
 export function rosterHealthChip(agent: ConsoleAgent): { label: string; tone: Tone } | null {
-  if (isRetired(agent)) return null;
-  if (stateWord(agent) === "broken") return { label: "Broken", tone: "crit" };
-  const health = agent.progress?.health;
-  if (health === "wedged") return { label: "Stalled", tone: "crit" };
-  if (health === "degraded") return { label: "Degraded", tone: "warn" };
-  return null;
+  const health = agentHealth(agent);
+  return health.problem ? { label: health.word, tone: health.tone } : null;
 }
 
 export function rosterDotTone(agent: ConsoleAgent): Tone {
@@ -178,6 +174,7 @@ export function rosterActivity(agent: ConsoleAgent): string {
   if (state === "retiring") return "retiring";
   if (isRetired(agent)) return "retired";
   if (state === "broken") return "needs attention";
+  if (state === "needs_repair") return "needs repair";
   // A wedged agent still has its run open; it is stuck, not working.
   if (agent.progress?.health === "wedged") return "stalled";
   const phase = responsePhaseWords(agent.response_phase);

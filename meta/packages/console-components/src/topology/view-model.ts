@@ -121,7 +121,7 @@ export function fallbackTopologyStatus(agent: TopoAgent, runOpen: boolean): Cons
   const state = agent.state;
   const retired = state === "retired" || state === "retiring" || state === "stopped" || state === "completed";
   const health = agent.agent?.progress?.health;
-  const stuck = state === "broken" || health === "wedged";
+  const stuck = state === "broken" || state === "needs_repair" || health === "wedged";
   const phase = agent.responsePhase;
   const working = !retired && !stuck && (
     phase === "waiting" || phase === "tool-executing" || phase === "generating"
@@ -129,6 +129,7 @@ export function fallbackTopologyStatus(agent: TopoAgent, runOpen: boolean): Cons
     || (runOpen && phase === undefined && agent.agent?.progress?.run_state !== "idle")
   );
   if (state === "broken") return { working, health: "crit", healthWord: "Broken", retired };
+  if (state === "needs_repair") return { working, health: "warn", healthWord: "Needs repair", retired };
   if (health === "wedged") return { working, health: "crit", healthWord: "Stalled", retired };
   if (health === "degraded" || state.includes("degrade") || agent.labels.console_degraded === "true") {
     return { working, health: "warn", healthWord: "Degraded", retired };
@@ -143,6 +144,8 @@ export interface TopologyProblem {
   text: string;
   /** The summary's grouping word: "degraded", "stalled", "not wired", "route failing". */
   word: string;
+  /** A route is one problem, but its label can describe multiple deliveries. */
+  count?: number;
   node?: string;
   edge?: string;
 }
@@ -241,17 +244,21 @@ function vizKind(agent: TopoAgent, section: string, wiringRoles?: ReadonlySet<st
   return "agent";
 }
 
-function nodeStatusWord(status: ConsoleTopologyAgentStatus): { tone: VizTone; status: string; word: string } {
-  if (status.retired) return { tone: "neutral", status: "retired", word: "Retired" };
-  if (status.health === "crit") return { tone: "crit", status: (status.healthWord || "Stalled").toLowerCase(), word: status.healthWord || "Stalled" };
+function nodeStatusWord(status: ConsoleTopologyAgentStatus, state?: string): { tone: VizTone; status: string; word: string } {
+  if (status.retired) return { tone: "neutral", status: "retired", word: state === "retiring" ? "Retiring" : "Retired" };
+  // An agent can be degraded and actively working. Keep the warning in
+  // its label, and report progress separately with the live mark.
+  if (status.health) {
+    const word = status.healthWord || (status.health === "crit" ? "Stalled" : "Degraded");
+    return { tone: status.health, status: word.toLowerCase(), word };
+  }
   if (status.working) return { tone: "live", status: "working", word: "Working" };
-  if (status.health === "warn") return { tone: "warn", status: (status.healthWord || "Degraded").toLowerCase(), word: status.healthWord || "Degraded" };
   return { tone: "neutral", status: "idle", word: "Idle" };
 }
 
 /** The node's state in one word and tone, as its pill and tooltip read it. */
-export function topologyStatusPresentation(status: ConsoleTopologyAgentStatus): { tone: Tone | "live"; word: string } {
-  const presentation = nodeStatusWord(status);
+export function topologyStatusPresentation(status: ConsoleTopologyAgentStatus, state?: string): { tone: Tone | "live"; word: string } {
+  const presentation = nodeStatusWord(status, state);
   return { tone: presentation.tone, word: presentation.word };
 }
 
@@ -341,7 +348,7 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
   for (const agent of visibleAgents) {
     const status = statusById.get(agent.id)!;
     const section = sectionById.get(agent.id);
-    const presentation = nodeStatusWord(status);
+    const presentation = nodeStatusWord(status, agent.state);
     const scope = options.memoryScopes?.get(agent.ref.identity || agent.id) || options.memoryScopes?.get(agent.id);
     const lane = agent.kind === "external" ? TOPOLOGY_LANE_OTHER_TEAMS : section || "Other";
     if (agent.kind === "external") hasExternal = true;
@@ -464,8 +471,9 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
   for (const agent of graph.agents) {
     const status = statusById.get(agent.id)!;
     if (!status.health || status.retired) continue;
-    const word = (status.healthWord || (status.health === "crit" ? "Stalled" : "Degraded")).toLowerCase();
-    problems.push({ id: `agent:${agent.id}`, tone: status.health, text: `${agent.label} is ${word}`, word, node: agent.id });
+    const word = nodeStatusWord(status).status;
+    const text = word === "needs repair" ? `${agent.label} needs repair` : `${agent.label} is ${word}`;
+    problems.push({ id: `agent:${agent.id}`, tone: status.health, text, word, node: agent.id });
   }
   for (const edge of graph.edges) {
     if (edge.relation === "route" && edge.failedDeliveries) {
@@ -473,7 +481,8 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
         id: `route:${edge.id}`,
         tone: "crit",
         text: `${plural(edge.failedDeliveries, "delivery", "deliveries")} to ${labelOf(graph, edge.to)} failed`,
-        word: edge.failedDeliveries === 1 ? "delivery failed" : "deliveries failed",
+        word: "delivery failed",
+        count: edge.failedDeliveries,
         edge: edge.id,
       });
     } else if (edge.degraded) {
@@ -590,12 +599,15 @@ export function topologySummaryFacts(view: Pick<TopologyViewModel, "counts" | "p
   const byWord = new Map<string, { tone: "warn" | "crit"; count: number }>();
   for (const problem of view.problems) {
     const entry = byWord.get(problem.word) || { tone: problem.tone, count: 0 };
-    entry.count += 1;
+    entry.count += problem.count ?? 1;
     if (problem.tone === "crit") entry.tone = "crit";
     byWord.set(problem.word, entry);
   }
   for (const [word, entry] of Array.from(byWord).slice(0, 2)) {
-    facts.push({ key: `problem:${word}`, text: `${entry.count} ${word}`, tone: entry.tone });
+    const text = word === "delivery failed"
+      ? `${plural(entry.count, "delivery", "deliveries")} failed`
+      : `${entry.count} ${word === "needs repair" && entry.count > 1 ? "need repair" : word}`;
+    facts.push({ key: `problem:${word}`, text, tone: entry.tone });
   }
   return facts;
 }

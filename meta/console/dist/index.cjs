@@ -60424,10 +60424,11 @@ function fallbackTopologyStatus(agent, runOpen) {
   const state = agent.state;
   const retired = state === "retired" || state === "retiring" || state === "stopped" || state === "completed";
   const health = agent.agent?.progress?.health;
-  const stuck = state === "broken" || health === "wedged";
+  const stuck = state === "broken" || state === "needs_repair" || health === "wedged";
   const phase2 = agent.responsePhase;
   const working = !retired && !stuck && (phase2 === "waiting" || phase2 === "tool-executing" || phase2 === "generating" || agent.agent?.progress?.run_state === "run_open" || runOpen && phase2 === void 0 && agent.agent?.progress?.run_state !== "idle");
   if (state === "broken") return { working, health: "crit", healthWord: "Broken", retired };
+  if (state === "needs_repair") return { working, health: "warn", healthWord: "Needs repair", retired };
   if (health === "wedged") return { working, health: "crit", healthWord: "Stalled", retired };
   if (health === "degraded" || state.includes("degrade") || agent.labels.console_degraded === "true") {
     return { working, health: "warn", healthWord: "Degraded", retired };
@@ -60456,15 +60457,17 @@ function vizKind(agent, section, wiringRoles) {
   if (leads && (!wiringRoles || wiringRoles.has(agent.role))) return "coordinator";
   return "agent";
 }
-function nodeStatusWord2(status) {
-  if (status.retired) return { tone: "neutral", status: "retired", word: "Retired" };
-  if (status.health === "crit") return { tone: "crit", status: (status.healthWord || "Stalled").toLowerCase(), word: status.healthWord || "Stalled" };
+function nodeStatusWord2(status, state) {
+  if (status.retired) return { tone: "neutral", status: "retired", word: state === "retiring" ? "Retiring" : "Retired" };
+  if (status.health) {
+    const word = status.healthWord || (status.health === "crit" ? "Stalled" : "Degraded");
+    return { tone: status.health, status: word.toLowerCase(), word };
+  }
   if (status.working) return { tone: "live", status: "working", word: "Working" };
-  if (status.health === "warn") return { tone: "warn", status: (status.healthWord || "Degraded").toLowerCase(), word: status.healthWord || "Degraded" };
   return { tone: "neutral", status: "idle", word: "Idle" };
 }
-function topologyStatusPresentation(status) {
-  const presentation = nodeStatusWord2(status);
+function topologyStatusPresentation(status, state) {
+  const presentation = nodeStatusWord2(status, state);
   return { tone: presentation.tone, word: presentation.word };
 }
 function labelOf(graph, id) {
@@ -60539,7 +60542,7 @@ function buildTopologyView(graph, options) {
   for (const agent of visibleAgents) {
     const status = statusById.get(agent.id);
     const section = sectionById.get(agent.id);
-    const presentation = nodeStatusWord2(status);
+    const presentation = nodeStatusWord2(status, agent.state);
     const scope = options.memoryScopes?.get(agent.ref.identity || agent.id) || options.memoryScopes?.get(agent.id);
     const lane = agent.kind === "external" ? TOPOLOGY_LANE_OTHER_TEAMS : section || "Other";
     if (agent.kind === "external") hasExternal = true;
@@ -60650,8 +60653,9 @@ function buildTopologyView(graph, options) {
   for (const agent of graph.agents) {
     const status = statusById.get(agent.id);
     if (!status.health || status.retired) continue;
-    const word = (status.healthWord || (status.health === "crit" ? "Stalled" : "Degraded")).toLowerCase();
-    problems.push({ id: "agent:".concat(agent.id), tone: status.health, text: "".concat(agent.label, " is ").concat(word), word, node: agent.id });
+    const word = nodeStatusWord2(status).status;
+    const text18 = word === "needs repair" ? "".concat(agent.label, " needs repair") : "".concat(agent.label, " is ").concat(word);
+    problems.push({ id: "agent:".concat(agent.id), tone: status.health, text: text18, word, node: agent.id });
   }
   for (const edge of graph.edges) {
     if (edge.relation === "route" && edge.failedDeliveries) {
@@ -60659,7 +60663,8 @@ function buildTopologyView(graph, options) {
         id: "route:".concat(edge.id),
         tone: "crit",
         text: "".concat(plural(edge.failedDeliveries, "delivery", "deliveries"), " to ").concat(labelOf(graph, edge.to), " failed"),
-        word: edge.failedDeliveries === 1 ? "delivery failed" : "deliveries failed",
+        word: "delivery failed",
+        count: edge.failedDeliveries,
         edge: edge.id
       });
     } else if (edge.degraded) {
@@ -60751,12 +60756,13 @@ function topologySummaryFacts(view) {
   const byWord = /* @__PURE__ */ new Map();
   for (const problem of view.problems) {
     const entry = byWord.get(problem.word) || { tone: problem.tone, count: 0 };
-    entry.count += 1;
+    entry.count += problem.count ?? 1;
     if (problem.tone === "crit") entry.tone = "crit";
     byWord.set(problem.word, entry);
   }
   for (const [word, entry] of Array.from(byWord).slice(0, 2)) {
-    facts.push({ key: "problem:".concat(word), text: "".concat(entry.count, " ").concat(word), tone: entry.tone });
+    const text18 = word === "delivery failed" ? "".concat(plural(entry.count, "delivery", "deliveries"), " failed") : "".concat(entry.count, " ").concat(word === "needs repair" && entry.count > 1 ? "need repair" : word);
+    facts.push({ key: "problem:".concat(word), text: text18, tone: entry.tone });
   }
   return facts;
 }
@@ -61654,7 +61660,10 @@ var PHASE_WORDS = {
   waiting: "Waiting for a reply"
 };
 function topologyNowLine(agent, status, openTool, now3) {
-  if (status?.retired) return { text: "Retired", live: false };
+  const { word } = topologyStatusPresentation(status || { working: false }, agent.state);
+  if (status?.retired) return { text: word, live: false };
+  if (word === "Needs repair") return { text: "Its saved session needs repair", live: false };
+  if (status?.health === "crit") return { text: word === "Stalled" ? "The open run has stopped making progress" : word, live: false };
   if (status?.working) {
     const phase2 = agent.responsePhase ? PHASE_WORDS[agent.responsePhase] : void 0;
     if (openTool) {
@@ -61666,10 +61675,9 @@ function topologyNowLine(agent, status, openTool, now3) {
     }
     return { text: phase2 || "Working on a turn", live: true };
   }
-  if (status?.health === "crit") return { text: status.healthWord === "Broken" ? "Broken" : "Stuck: its run makes no progress", live: false };
   const lastMs = agent.agent?.progress?.last_progress_at_ms;
   const since = typeof lastMs === "number" && lastMs > 0 ? formatRelativeTime2(lastMs, now3) : "";
-  return { text: "Idle", ...since ? { detail: "last active ".concat(since) } : {}, live: false };
+  return { text: word, ...since ? { detail: "last active ".concat(since) } : {}, live: false };
 }
 function label(graph, id) {
   return graph.byId.get(id)?.label || graph.sources.find((source) => source.id === id)?.label || id;
@@ -61734,7 +61742,7 @@ function connectionRows(graph, agent, window2, management, canMutate) {
 function AgentDrawer(props) {
   const { agent, graph, management, onRequestMutation, now: now3 } = props;
   const status = props.statusOf(agent.id);
-  const presentation = topologyStatusPresentation(status || { working: false });
+  const presentation = topologyStatusPresentation(status || { working: false }, agent.state);
   const nowLine2 = props.nowOf(agent);
   const activity2 = props.activityOf(agent);
   const activityUnit = activity2?.unit === "messages" ? "message" : "turn";
@@ -89398,9 +89406,9 @@ function agentNowLine(agent, activity2, nowMs) {
   if (health.kind === "retired" || health.kind === "retiring") return { text: health.word, live: false };
   if (health.kind === "broken") return { text: "Broken: it may need a respawn or a reset", live: false };
   if (health.kind === "stalled") {
-    return { text: lastProgress ? "No progress for ".concat(shortSpan(nowMs - lastProgress), ", its run still open") : "No progress, its run still open", live: false };
+    return { text: lastProgress ? "No progress for ".concat(shortSpan(nowMs - lastProgress), " \xB7 run still open") : "No progress \xB7 run still open", live: false };
   }
-  if (health.kind === "needs_repair") return { text: "Its saved session waits for a repair", live: false };
+  if (health.kind === "needs_repair") return { text: "Its saved session needs repair", live: false };
   if (agentWorking(agent, activity2)) {
     const tool = activity2.live.openTool;
     const run = activity2.live.openRun;
@@ -93364,6 +93372,7 @@ function rosterActivity(agent) {
   if (state === "retiring") return "retiring";
   if (isAgentRetired(agent)) return "retired";
   if (state === "broken") return "needs attention";
+  if (state === "needs_repair") return "needs repair";
   if (agent.progress?.health === "wedged") return "stalled";
   const phase2 = responsePhaseWords(agent.response_phase);
   if (phase2) return phase2;
@@ -116605,7 +116614,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e3c92908360b".trim() : "";
+  const named = true ? "319bf087c52b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

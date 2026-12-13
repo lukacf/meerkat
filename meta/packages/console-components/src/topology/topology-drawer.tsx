@@ -100,7 +100,10 @@ export function topologyNowLine(
   openTool: { name: string; startedAtMs: number } | null,
   now: number,
 ): TopologyNowLine {
-  if (status?.retired) return { text: "Retired", live: false };
+  const { word } = topologyStatusPresentation(status || { working: false }, agent.state);
+  if (status?.retired) return { text: word, live: false };
+  if (word === "Needs repair") return { text: "Its saved session needs repair", live: false };
+  if (status?.health === "crit") return { text: word === "Stalled" ? "The open run has stopped making progress" : word, live: false };
   if (status?.working) {
     const phase = agent.responsePhase ? PHASE_WORDS[agent.responsePhase] : undefined;
     if (openTool) {
@@ -112,11 +115,10 @@ export function topologyNowLine(
     }
     return { text: phase || "Working on a turn", live: true };
   }
-  if (status?.health === "crit") return { text: status.healthWord === "Broken" ? "Broken" : "Stuck: its run makes no progress", live: false };
   // When it last moved: the runtime's own progress clock.
   const lastMs = agent.agent?.progress?.last_progress_at_ms;
   const since = typeof lastMs === "number" && lastMs > 0 ? formatRelativeTime(lastMs, now) : "";
-  return { text: "Idle", ...(since ? { detail: `last active ${since}` } : {}), live: false };
+  return { text: word, ...(since ? { detail: `last active ${since}` } : {}), live: false };
 }
 
 function label(graph: TopoGraph, id: string): string {
@@ -203,7 +205,7 @@ function connectionRows(
 function AgentDrawer(props: TopologyDrawerProps & { agent: TopoAgent }): React.JSX.Element {
   const { agent, graph, management, onRequestMutation, now } = props;
   const status = props.statusOf(agent.id);
-  const presentation = topologyStatusPresentation(status || { working: false });
+  const presentation = topologyStatusPresentation(status || { working: false }, agent.state);
   const nowLine = props.nowOf(agent);
   const activity = props.activityOf(agent);
   const activityUnit = activity?.unit === "messages" ? "message" : "turn";

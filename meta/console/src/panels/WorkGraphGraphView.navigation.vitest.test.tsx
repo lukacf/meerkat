@@ -244,6 +244,65 @@ describe("WorkGraphGraphView movement", () => {
     expect(view.getByTestId("workgraph-trace-center")).toBe(center);
   });
 
+  it("draws just the group being read and restores its page, position and focus", () => {
+    sizeTheCanvas(860, 400);
+    const tasks = Array.from({ length: 60 }, (_, i) => item("task-" + i, i));
+    const under = tasks.slice(1, 50).map(task => parent(task.id!, tasks[0]!.id!));
+    const visible = new Set(tasks.map(task => task.id!));
+    const view = render(<WorkGraphGraphView items={tasks} visible={visible} edges={under} attention={[]} />);
+    const overview = view.getByTestId("workgraph-overview");
+    const goal = () => overview.querySelector<HTMLButtonElement>('[data-group="goal:task-0"]')!;
+    fireEvent.click(goal());
+    fireEvent.click(view.getByLabelText("Next group items"));
+    const first = () => overview.querySelector("[data-item-id]")?.getAttribute("data-item-id");
+    const here = first();
+    expect(here).toBeTruthy();
+    overview.scrollTop = 90;
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    expect(view.getByTestId("workgraph-card-group").textContent).toContain("50 items");
+    expect(nodeIds(view.container)).toEqual(tasks.slice(0, 50).map(task => task.id!).sort());
+    expect(first()).toBeUndefined();
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-show-overview"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(first()).toBe(here);
+    expect(overview.scrollTop).toBe(90);
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-show-cards"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(goal());
+  });
+
+  it("rechecks the holder on refresh and leaves the group when it disappears or the filter changes", () => {
+    sizeTheCanvas();
+    const tasks = (count: number) => Array.from({ length: 40 }, (_, i) => item("job-" + i, i, {
+      owner: { key: { kind: "identity", id: i < count ? "office" : "travel" }, display_name: i < count ? "Office" : "Travel" },
+    }));
+    const props = { visible: new Set(tasks(20).map(task => task.id!)), edges: [], attention: [] };
+    const view = render(<WorkGraphGraphView {...props} items={tasks(20)} />);
+    const open = () => {
+      fireEvent.click(view.getByRole("button", { name: /^Open Office,/ }));
+      fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    };
+    open();
+    expect(nodeIds(view.container)).toHaveLength(20);
+    view.rerender(<WorkGraphGraphView {...props} items={tasks(2)} />);
+    expect(nodeIds(view.container)).toEqual(["job-0", "job-1"]);
+    view.rerender(<WorkGraphGraphView {...props} items={tasks(0)} />);
+    expect(view.queryByTestId("workgraph-card-group")).toBeNull();
+    expect(nodeIds(view.container)).toHaveLength(40);
+    view.rerender(<WorkGraphGraphView {...props} items={tasks(20)} />);
+    expect(nodeIds(view.container)).toHaveLength(40);
+    fireEvent.click(view.getByTestId("workgraph-show-overview"));
+    open();
+    fireEvent.click(view.getByTestId("workgraph-all-cards"));
+    expect(nodeIds(view.container)).toHaveLength(40);
+    fireEvent.click(view.getByTestId("workgraph-show-overview"));
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    expect(nodeIds(view.container)).toHaveLength(20);
+    view.rerender(<WorkGraphGraphView {...props} items={tasks(20)} filterKey="different" />);
+    expect(nodeIds(view.container)).toHaveLength(40);
+    expect(view.queryByTestId("workgraph-card-group")).toBeNull();
+  });
+
   it("puts real work under a lone goal and keeps its open cards at reading size", () => {
     sizeTheCanvas(560, 260);
     const many = [item("goal", 0), ...Array.from({ length: 25 }, (_, i) => item("task-" + i, i + 1))];

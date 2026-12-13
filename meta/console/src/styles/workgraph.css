@@ -350,6 +350,12 @@
   gap: 0 8px;
   min-width: 0;
 }
+.workgraph-graph__focus.is-group { flex-wrap: nowrap; gap: 8px; }
+.workgraph-graph__focus.is-group .workgraph-graph__focus-counts { flex: none; }
+.workgraph-graph__focus.is-group .cc-btn { flex: none; margin-left: auto; }
+@container work-canvas (width < 270px) {
+  .workgraph-graph__focus.is-group .workgraph-graph__focus-counts { display: none; }
+}
 .workgraph-graph__focus-label { color: var(--_cc-foreground-muted); }
 .workgraph-graph__focus-title {
   flex: 0 1 auto;

@@ -112,6 +112,14 @@ export function buildWorkGraphOverview(
   };
 }
 
+export type WorkOverview = ReturnType<typeof buildWorkGraphOverview>;
+
+export function findWorkGroup(map: WorkOverview, key: string | null | undefined) {
+  if (!key) return undefined;
+  const groups = key.startsWith("goal:") ? map.goals : key.startsWith("holder:") ? map.holder : map.status;
+  return groups.find(group => group.key === key);
+}
+
 /** Links between real endpoints only. Put the longest chain first, in
  * path order, and include each other link once. */
 export function orderWorkLinks(model: WorkGraphModel, visible: readonly WorkGraphModelLink[]) {

@@ -1,6 +1,6 @@
 import React from "react";
 import { WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
-import { WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
+import { buildWorkGraphOverview, findWorkGroup, WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
 import { useRecordPages } from "./record-pages";
 import type { workPanelAssignees } from "../lib/work-panel-door";
 import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
@@ -976,6 +976,7 @@ function WorkGraphZoomBar({
   onOverview,
   onFit,
   inFocus,
+  inGroup,
   onShowOutline,
   crossFrameHidden,
 }: {
@@ -985,6 +986,7 @@ function WorkGraphZoomBar({
   onOverview?: () => void;
   onFit: () => void;
   inFocus?: boolean;
+  inGroup?: boolean;
   onShowOutline?: () => void;
   crossFrameHidden: number;
 }): React.JSX.Element {
@@ -1030,7 +1032,7 @@ function WorkGraphZoomBar({
         />
       </div>
       {onOverview ? (
-        <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>{inFocus ? "Trace" : "Overview"}</Button>
+        <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>{inFocus ? "Trace" : inGroup ? "Back to group" : "Overview"}</Button>
       ) : null}
       <span className="workgraph-graph__hint">
         <span>Scroll to move, Ctrl + scroll to zoom</span>
@@ -1173,6 +1175,26 @@ export function WorkGraphGraphView({
   const autoGroup = visible && (visible.size > WORKGRAPH_OVERVIEW_THRESHOLD || tooLarge === key);
   const keepOverview = canGroup && !revealRequest && (cards === null ? autoGroup : !cards);
   const overview = keepOverview && !focusId;
+  // Only a switch from the overview has a return point. Keep its page,
+  // trace and grouping state, without mounting a second set of work rows.
+  const [cardOrigin, setCardOrigin] = React.useState<{ key: string; group?: string } | null>(null);
+  const fromMap = !!(cards && canGroup && !revealRequest && cardOrigin?.key === key);
+  const needMap = keepOverview || fromMap;
+  const map = React.useMemo(() => needMap && visible
+    ? buildWorkGraphOverview(model, visible, context, hiddenRelations, directory) : null,
+    [needMap, visible, model, context, hiddenRelations, directory]);
+  // Use fresh membership after every refresh. Keep only the group key
+  // across a view switch, never a copy of the items or their permissions.
+  const group = map && fromMap ? findWorkGroup(map, cardOrigin?.group) : undefined;
+  const groupIds = React.useMemo(() => group && new Set(group.items.map(item => item.id)), [group]);
+  const outsideGroup = !!(selectedId && groupIds && !groupIds.has(selectedId));
+  const cardGroup = !focusId && !outsideGroup ? group : undefined;
+  const cardIds = cardGroup ? groupIds : visible;
+  React.useLayoutEffect(() => {
+    if (!cardOrigin) return;
+    if (!fromMap) setCardOrigin(null);
+    else if (cardOrigin.group && (!group || (outsideGroup && !focusId))) setCardOrigin({ key });
+  }, [fromMap, key, cardOrigin, group, outsideGroup, focusId]);
   // Fitting a long path or a wide fan down to 25% still loses most
   // nodes. Trace the full reachable set before the canvas cap applies.
   const [detailCards, setDetailCards] = React.useState(false);
@@ -1201,22 +1223,26 @@ export function WorkGraphGraphView({
       directory,
       now: minute * 60_000,
       doneBy,
-      visible,
+      visible: cardIds,
       context,
       openedGoals,
       focusId,
       crossFrameLinks,
     }),
-    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks],
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, cardIds, context, openedGoals, focusId, crossFrameLinks],
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
   const mainRef = React.useRef<HTMLDivElement>(null);
   const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace), Boolean(selectedId || aside));
   const switched = React.useRef(false);
-  const switchView = (individual: boolean) => {
+  const switchView = (individual: boolean, group?: string, anchor?: string) => {
     switched.current = true;
     if (dependencies) setDetailCards(individual);
-    else setCards(individual);
+    else {
+      setCardOrigin(individual && overview ? { key, group } : null);
+      if (anchor && !selectedId) pendingReveal.current = anchor;
+      setCards(individual);
+    }
   };
   React.useLayoutEffect(() => {
     if (!switched.current) return;
@@ -1282,11 +1308,16 @@ export function WorkGraphGraphView({
   // while a drawer that gave way lets the canvas take its room. Larger
   // sets already place the requested item in the middle of its links.
   const focusKey = graph.focus?.id ?? null;
+  const previousGroup = React.useRef(cardGroup?.key);
   const previousFilter = React.useRef(filterKey);
   React.useLayoutEffect(() => {
-    if (filterKey !== previousFilter.current && !focusKey) graphRef.current?.fit();
+    if (!focusKey && (filterKey !== previousFilter.current || (previousGroup.current && !cardGroup))) {
+      pendingReveal.current = null;
+      graphRef.current?.fit();
+    }
     previousFilter.current = filterKey;
-  }, [filterKey, focusKey]);
+    previousGroup.current = cardGroup?.key;
+  }, [filterKey, focusKey, cardGroup?.key]);
   // Nothing was shown before the first render: a view that is built on one
   // item's dependencies (they were asked for in the Outline) opens them
   // whole as well.
@@ -1353,7 +1384,10 @@ export function WorkGraphGraphView({
   const follow = (itemId: string) => {
     if (trace) setDetailReveal({ id: itemId });
     else {
-      if (overview) setCards(true);
+      if (overview) {
+        setCardOrigin({ key });
+        setCards(true);
+      }
       followed.current = itemId;
     }
     onSelect?.(itemId);
@@ -1450,9 +1484,10 @@ export function WorkGraphGraphView({
   const main = (
     <div className="workgraph-graph__main" ref={mainRef} onClickCapture={rememberPosition} onKeyDown={event => {
       if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
-        || event.target instanceof HTMLSelectElement || (!trace && !overview)) return;
+        || event.target instanceof HTMLSelectElement || (!trace && !overview && !cardGroup)) return;
       if (selectedId) onSelect?.(null);
       else if (trace) onFocus?.(null);
+      else if (cardGroup && !aside) switchView(false);
       else return;
       event.preventDefault();
       event.stopPropagation();
@@ -1494,17 +1529,27 @@ export function WorkGraphGraphView({
           reveal={detailReveal}
         />
       ) : null}
-      {keepOverview ? (
+      {cardGroup ? (
+        <div className="workgraph-graph__focus is-group" data-testid="workgraph-card-group">
+          <strong className="workgraph-graph__focus-title" title={cardGroup.name}><NumberedName>{cardGroup.name}</NumberedName></strong>
+          <span className="workgraph-graph__focus-counts">{plural(cardGroup.items.length, "item")}</span>
+          <Button size="sm" data-testid="workgraph-all-cards" onClick={() => {
+            setCardOrigin({ key });
+            mainRef.current?.querySelector<HTMLButtonElement>('[data-testid="workgraph-show-overview"]')?.focus();
+          }}>All cards</Button>
+        </div>
+      ) : null}
+      {map ? (
         <WorkGraphOverview
           filterKey={filterKey}
           model={model}
-          visible={visible}
+          map={map}
           context={context}
-          hiddenRelations={hiddenRelations}
+          inCards={fromMap}
           highlightCriticalPath={highlightCriticalPath}
           onSelect={onSelect}
           selectedId={selectedId}
-          onCards={() => switchView(true)}
+          onCards={(group, anchor) => switchView(true, group, anchor)}
           returnTarget={returnTarget}
           hidden={!overview}
           footer={footer}
@@ -1582,6 +1627,7 @@ export function WorkGraphGraphView({
           listen={listenToScale}
           notDrawn={graph.notDrawn}
           inFocus={!!dependencies}
+          inGroup={!!cardGroup}
           onOverview={canReturn ? () => switchView(false) : undefined}
           onFit={() => {
             if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);

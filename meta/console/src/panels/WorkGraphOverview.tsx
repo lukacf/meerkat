@@ -2,24 +2,23 @@ import React from "react";
 import { AgentAvatar, Button, KitGlyph, SegmentedControl, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
-import type { VizRelation } from "../../../packages/console-components/src/viz";
 import { workGraphHolderOf } from "../lib/workgraph-filter";
 import { WorkGraphLinks } from "./WorkGraphLinks";
 import { workGraphStatusWord } from "../lib/workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "../lib/workgraph-layout";
 import {
-  buildWorkGraphOverview, groupBreakdown, orderedGroupItems, orderWorkLinks, workState, workStateLabel,
+  findWorkGroup, groupBreakdown, orderedGroupItems, orderWorkLinks, workState, workStateLabel,
 } from "../lib/workgraph-overview";
-import type { WorkGroup, WorkGroupBy } from "../lib/workgraph-overview";
+import type { WorkGroup, WorkGroupBy, WorkOverview } from "../lib/workgraph-overview";
 
 type WorkGraphOverviewProps = {
   filterKey?: string;
   model: WorkGraphModel;
-  visible: ReadonlySet<string>;
+  map: WorkOverview;
   context?: ReadonlySet<string>;
-  hiddenRelations: readonly VizRelation[];
   highlightCriticalPath: boolean;
-  onCards: () => void;
+  onCards: (groupKey?: string, anchor?: string) => void;
+  inCards: boolean;
   footer?: React.ReactNode;
   hidden: boolean;
   selectedId?: string;
@@ -119,20 +118,18 @@ const GROUP_OPTIONS = [
 ] as const;
 
 export function WorkGraphOverview({
-  model, visible, context, filterKey, hiddenRelations, highlightCriticalPath, hidden, onCards, footer, selectedId, onSelect, returnTarget,
+  model, map, context, filterKey, highlightCriticalPath, hidden, inCards, onCards, footer, selectedId, onSelect, returnTarget,
 }: WorkGraphOverviewProps) {
-  const directory = useAgentDirectory();
-  const map = React.useMemo(() => buildWorkGraphOverview(model, visible, context, hiddenRelations, directory),
-    [model, visible, context, hiddenRelations, directory]);
   const [by, setBy] = React.useState<WorkGroupBy>(map.groupBy);
   const [open, setOpen] = React.useState<string | null>(null);
   const [pages, setPages] = React.useState<Record<string, number>>({});
   const scroll = React.useRef<HTMLDivElement>(null);
   const back = React.useRef<HTMLButtonElement>(null);
   const position = React.useRef(0);
+  const beforeCards = React.useRef<number | null>(null);
   const previous = React.useRef<string | null>(null);
   const scope = React.useRef(filterKey);
-  const group = map.goals.find(g => g.key === open) ?? map[by].find(g => g.key === open);
+  const group = findWorkGroup(map, open);
   const items = React.useMemo(() => group ? orderedGroupItems(group) : [], [group]);
 
   // A refresh can remove the last item in the group. Return to the same
@@ -145,13 +142,22 @@ export function WorkGraphOverview({
       scope.current = filterKey;
       previous.current = null;
       position.current = 0;
+      beforeCards.current = null;
       if (root) root.scrollTop = 0;
       setOpen(null);
       setPages(current => Object.keys(current).length ? {} : current);
       return;
     }
+    if (!root || hidden) {
+      if (open && !group) setOpen(null);
+      return;
+    }
+    if (beforeCards.current !== null) {
+      scrollSurface(root).scrollTop = beforeCards.current;
+      beforeCards.current = null;
+    }
     const wasOpen = previous.current;
-    if (!root || wasOpen === (group?.key ?? null)) return;
+    if (wasOpen === (group?.key ?? null)) return;
     previous.current = group?.key ?? null;
     const surface = scrollSurface(root);
     if (group) {
@@ -166,7 +172,32 @@ export function WorkGraphOverview({
       (button ?? root).focus({ preventScroll: true });
       button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
-  }, [group?.key, filterKey]);
+  }, [open, group?.key, filterKey, hidden]);
+
+  const leaveGroup = (event: React.KeyboardEvent) => {
+    if (event.key === "Escape" && group && !selectedId && !event.defaultPrevented && !event.nativeEvent.isComposing
+      && !(event.target instanceof HTMLSelectElement)) {
+      event.stopPropagation();
+      setOpen(null);
+    }
+  };
+
+  const openCards = () => {
+    const surface = scroll.current && scrollSurface(scroll.current);
+    beforeCards.current = surface?.scrollTop ?? null;
+    // The first task on a later page can be well outside the canvas.
+    // Carry a visible row across, without opening a drawer or selecting it.
+    let anchor: string | undefined;
+    if (group && scroll.current && surface) {
+      const bounds = surface.getBoundingClientRect();
+      const rows = scroll.current.querySelectorAll<HTMLButtonElement>("[data-item-id]");
+      anchor = Array.from(rows).find(row => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > bounds.top && rect.top < bounds.bottom;
+      })?.dataset.itemId;
+    }
+    onCards(group?.key, anchor);
+  };
 
   const page = (key: string, count: number, size: number, label: string) => {
     const range = pageRange(count, size, pages[key] ?? 0);
@@ -223,17 +254,12 @@ export function WorkGraphOverview({
     <>
       <div hidden={hidden} className="work-map" data-testid="workgraph-overview" ref={scroll}
         role="region" aria-label="WorkGraph overview" tabIndex={-1}
-        onKeyDown={event => {
-          if (event.key === "Escape" && group && !selectedId && !(event.target instanceof HTMLSelectElement)) {
-            event.stopPropagation();
-            setOpen(null);
-          }
-        }}>
+        onKeyDown={leaveGroup}>
         {/* Keep the trace and page state when browsing a group, but drop
             the link rows and their keyboard targets while it is open. */}
         <WorkGraphLinks model={model} links={map.links} critical={map.critical} filterKey={filterKey}
-          hidden={Boolean(group)} highlightCriticalPath={highlightCriticalPath} card={card} />
-        {group ? (
+          hidden={inCards || Boolean(group)} highlightCriticalPath={highlightCriticalPath} card={card} />
+        {inCards ? null : group ? (
           <section data-section="items">
             <div className="work-map__head">
               <button type="button" ref={back} className="work-map__back" onClick={() => setOpen(null)}>
@@ -281,18 +307,18 @@ export function WorkGraphOverview({
           </>
         )}
       </div>
-      <div hidden={hidden} className="work-map__footer">
+      {hidden ? null : <div className="work-map__footer" onKeyDown={leaveGroup}>
         <div className="workgraph-graph__bar">
           <span className="work-map__note">
             {group ? group.name : map.links.length || map.goalCount ? "Overview" : "No visible links"}
             {" · "}{plural(group ? items.length : map.goalCount + map.otherCount, "item")}
           </span>
-          <Button size="sm" data-testid="workgraph-show-cards" onClick={onCards}>
+          <Button size="sm" data-testid="workgraph-show-cards" onClick={openCards}>
             <KitGlyph name="graph" /> Card view
           </Button>
         </div>
-        {hidden ? null : footer}
-      </div>
+        {footer}
+      </div>}
     </>
   );
 }

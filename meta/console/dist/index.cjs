@@ -100071,6 +100071,11 @@ function buildWorkGraphOverview(model, visible, context, hiddenRelations, direct
     groupBy: holders.size > 1 && holders.size <= 24 ? "holder" : "status"
   };
 }
+function findWorkGroup(map4, key) {
+  if (!key) return void 0;
+  const groups = key.startsWith("goal:") ? map4.goals : key.startsWith("holder:") ? map4.holder : map4.status;
+  return groups.find((group) => group.key === key);
+}
 function orderWorkLinks(model, visible) {
   const critical = new Set(model.criticalPath.edgeIds);
   const path2 = /* @__PURE__ */ new Map();
@@ -101066,32 +101071,28 @@ var GROUP_OPTIONS = [
 ];
 function WorkGraphOverview({
   model,
-  visible,
+  map: map4,
   context,
   filterKey,
-  hiddenRelations,
   highlightCriticalPath,
   hidden,
+  inCards,
   onCards,
   footer: footer2,
   selectedId,
   onSelect,
   returnTarget
 }) {
-  const directory = useAgentDirectory();
-  const map4 = import_react114.default.useMemo(
-    () => buildWorkGraphOverview(model, visible, context, hiddenRelations, directory),
-    [model, visible, context, hiddenRelations, directory]
-  );
   const [by, setBy] = import_react114.default.useState(map4.groupBy);
   const [open, setOpen] = import_react114.default.useState(null);
   const [pages, setPages] = import_react114.default.useState({});
   const scroll = import_react114.default.useRef(null);
   const back = import_react114.default.useRef(null);
   const position3 = import_react114.default.useRef(0);
+  const beforeCards = import_react114.default.useRef(null);
   const previous3 = import_react114.default.useRef(null);
   const scope = import_react114.default.useRef(filterKey);
-  const group = map4.goals.find((g2) => g2.key === open) ?? map4[by].find((g2) => g2.key === open);
+  const group = findWorkGroup(map4, open);
   const items = import_react114.default.useMemo(() => group ? orderedGroupItems(group) : [], [group]);
   import_react114.default.useLayoutEffect(() => {
     const root4 = scroll.current;
@@ -101099,13 +101100,22 @@ function WorkGraphOverview({
       scope.current = filterKey;
       previous3.current = null;
       position3.current = 0;
+      beforeCards.current = null;
       if (root4) root4.scrollTop = 0;
       setOpen(null);
       setPages((current) => Object.keys(current).length ? {} : current);
       return;
     }
+    if (!root4 || hidden) {
+      if (open && !group) setOpen(null);
+      return;
+    }
+    if (beforeCards.current !== null) {
+      scrollSurface(root4).scrollTop = beforeCards.current;
+      beforeCards.current = null;
+    }
     const wasOpen = previous3.current;
-    if (!root4 || wasOpen === (group?.key ?? null)) return;
+    if (wasOpen === (group?.key ?? null)) return;
     previous3.current = group?.key ?? null;
     const surface = scrollSurface(root4);
     if (group) {
@@ -101119,7 +101129,27 @@ function WorkGraphOverview({
       (button ?? root4).focus({ preventScroll: true });
       button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     }
-  }, [group?.key, filterKey]);
+  }, [open, group?.key, filterKey, hidden]);
+  const leaveGroup = (event) => {
+    if (event.key === "Escape" && group && !selectedId && !event.defaultPrevented && !event.nativeEvent.isComposing && !(event.target instanceof HTMLSelectElement)) {
+      event.stopPropagation();
+      setOpen(null);
+    }
+  };
+  const openCards = () => {
+    const surface = scroll.current && scrollSurface(scroll.current);
+    beforeCards.current = surface?.scrollTop ?? null;
+    let anchor;
+    if (group && scroll.current && surface) {
+      const bounds = surface.getBoundingClientRect();
+      const rows2 = scroll.current.querySelectorAll("[data-item-id]");
+      anchor = Array.from(rows2).find((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.bottom > bounds.top && rect.top < bounds.bottom;
+      })?.dataset.itemId;
+    }
+    onCards(group?.key, anchor);
+  };
   const page = (key, count3, size, label2) => {
     const range = pageRange(count3, size, pages[key] ?? 0);
     const controls = /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
@@ -101173,12 +101203,7 @@ function WorkGraphOverview({
         role: "region",
         "aria-label": "WorkGraph overview",
         tabIndex: -1,
-        onKeyDown: (event) => {
-          if (event.key === "Escape" && group && !selectedId && !(event.target instanceof HTMLSelectElement)) {
-            event.stopPropagation();
-            setOpen(null);
-          }
-        },
+        onKeyDown: leaveGroup,
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(
             WorkGraphLinks,
@@ -101187,12 +101212,12 @@ function WorkGraphOverview({
               links: map4.links,
               critical: map4.critical,
               filterKey,
-              hidden: Boolean(group),
+              hidden: inCards || Boolean(group),
               highlightCriticalPath,
               card
             }
           ),
-          group ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("section", { "data-section": "items", children: [
+          inCards ? null : group ? /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("section", { "data-section": "items", children: [
             /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-map__head", children: [
               /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("button", { type: "button", ref: back, className: "work-map__back", onClick: () => setOpen(null), children: [
                 /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "arrow-right" }),
@@ -101243,19 +101268,19 @@ function WorkGraphOverview({
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { hidden, className: "work-map__footer", children: [
+    hidden ? null : /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-map__footer", onKeyDown: leaveGroup, children: [
       /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "workgraph-graph__bar", children: [
         /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("span", { className: "work-map__note", children: [
           group ? group.name : map4.links.length || map4.goalCount ? "Overview" : "No visible links",
           " \xB7 ",
           plural(group ? items.length : map4.goalCount + map4.otherCount, "item")
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: onCards, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)(Button, { size: "sm", "data-testid": "workgraph-show-cards", onClick: openCards, children: [
           /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(KitGlyph, { name: "graph" }),
           " Card view"
         ] })
       ] }),
-      hidden ? null : footer2
+      footer2
     ] })
   ] });
 }
@@ -101836,6 +101861,7 @@ function WorkGraphZoomBar({
   onOverview,
   onFit,
   inFocus,
+  inGroup,
   onShowOutline,
   crossFrameHidden
 }) {
@@ -101890,7 +101916,7 @@ function WorkGraphZoomBar({
         }
       )
     ] }),
-    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : "Overview" }) : null,
+    onOverview ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : inGroup ? "Back to group" : "Overview" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("span", { className: "workgraph-graph__hint", children: [
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: "Drag to move, pinch to zoom" })
@@ -102025,6 +102051,23 @@ function WorkGraphGraphView({
   const autoGroup = visible && (visible.size > WORKGRAPH_OVERVIEW_THRESHOLD || tooLarge === key);
   const keepOverview = canGroup && !revealRequest && (cards === null ? autoGroup : !cards);
   const overview = keepOverview && !focusId;
+  const [cardOrigin, setCardOrigin] = import_react115.default.useState(null);
+  const fromMap = !!(cards && canGroup && !revealRequest && cardOrigin?.key === key);
+  const needMap = keepOverview || fromMap;
+  const map4 = import_react115.default.useMemo(
+    () => needMap && visible ? buildWorkGraphOverview(model, visible, context, hiddenRelations, directory) : null,
+    [needMap, visible, model, context, hiddenRelations, directory]
+  );
+  const group = map4 && fromMap ? findWorkGroup(map4, cardOrigin?.group) : void 0;
+  const groupIds = import_react115.default.useMemo(() => group && new Set(group.items.map((item) => item.id)), [group]);
+  const outsideGroup = !!(selectedId && groupIds && !groupIds.has(selectedId));
+  const cardGroup = !focusId && !outsideGroup ? group : void 0;
+  const cardIds = cardGroup ? groupIds : visible;
+  import_react115.default.useLayoutEffect(() => {
+    if (!cardOrigin) return;
+    if (!fromMap) setCardOrigin(null);
+    else if (cardOrigin.group && (!group || outsideGroup && !focusId)) setCardOrigin({ key });
+  }, [fromMap, key, cardOrigin, group, outsideGroup, focusId]);
   const [detailCards, setDetailCards] = import_react115.default.useState(false);
   const [detailReveal, setDetailReveal] = import_react115.default.useState(null);
   const detailTarget = import_react115.default.useRef(null);
@@ -102051,22 +102094,26 @@ function WorkGraphGraphView({
       directory,
       now: minute * 6e4,
       doneBy,
-      visible,
+      visible: cardIds,
       context,
       openedGoals,
       focusId,
       crossFrameLinks
     }),
-    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, visible, context, openedGoals, focusId, crossFrameLinks]
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, cardIds, context, openedGoals, focusId, crossFrameLinks]
   );
   const graphRef = import_react115.default.useRef(null);
   const mainRef = import_react115.default.useRef(null);
   const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace), Boolean(selectedId || aside));
   const switched = import_react115.default.useRef(false);
-  const switchView = (individual) => {
+  const switchView = (individual, group2, anchor) => {
     switched.current = true;
     if (dependencies) setDetailCards(individual);
-    else setCards(individual);
+    else {
+      setCardOrigin(individual && overview ? { key, group: group2 } : null);
+      if (anchor && !selectedId) pendingReveal.current = anchor;
+      setCards(individual);
+    }
   };
   import_react115.default.useLayoutEffect(() => {
     if (!switched.current) return;
@@ -102119,11 +102166,16 @@ function WorkGraphGraphView({
     }
   };
   const focusKey = graph.focus?.id ?? null;
+  const previousGroup = import_react115.default.useRef(cardGroup?.key);
   const previousFilter = import_react115.default.useRef(filterKey);
   import_react115.default.useLayoutEffect(() => {
-    if (filterKey !== previousFilter.current && !focusKey) graphRef.current?.fit();
+    if (!focusKey && (filterKey !== previousFilter.current || previousGroup.current && !cardGroup)) {
+      pendingReveal.current = null;
+      graphRef.current?.fit();
+    }
     previousFilter.current = filterKey;
-  }, [filterKey, focusKey]);
+    previousGroup.current = cardGroup?.key;
+  }, [filterKey, focusKey, cardGroup?.key]);
   const shownFocus = import_react115.default.useRef(null);
   import_react115.default.useEffect(() => {
     if (shownFocus.current === focusKey) return void 0;
@@ -102169,7 +102221,10 @@ function WorkGraphGraphView({
   const follow = (itemId2) => {
     if (trace) setDetailReveal({ id: itemId2 });
     else {
-      if (overview) setCards(true);
+      if (overview) {
+        setCardOrigin({ key });
+        setCards(true);
+      }
       followed.current = itemId2;
     }
     onSelect?.(itemId2);
@@ -102257,9 +102312,10 @@ function WorkGraphGraphView({
     ) : null
   ] }) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-graph__main", ref: mainRef, onClickCapture: rememberPosition, onKeyDown: (event) => {
-    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview) return;
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || !trace && !overview && !cardGroup) return;
     if (selectedId) onSelect?.(null);
     else if (trace) onFocus?.(null);
+    else if (cardGroup && !aside) switchView(false);
     else return;
     event.preventDefault();
     event.stopPropagation();
@@ -102291,18 +102347,26 @@ function WorkGraphGraphView({
       },
       trace.focus.id
     ) : null,
-    keepOverview ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
+    cardGroup ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-graph__focus is-group", "data-testid": "workgraph-card-group", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { className: "workgraph-graph__focus-title", title: cardGroup.name, children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(NumberedName, { children: cardGroup.name }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "workgraph-graph__focus-counts", children: plural(cardGroup.items.length, "item") }),
+      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", "data-testid": "workgraph-all-cards", onClick: () => {
+        setCardOrigin({ key });
+        mainRef.current?.querySelector('[data-testid="workgraph-show-overview"]')?.focus();
+      }, children: "All cards" })
+    ] }) : null,
+    map4 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(
       WorkGraphOverview,
       {
         filterKey,
         model,
-        visible,
+        map: map4,
         context,
-        hiddenRelations,
+        inCards: fromMap,
         highlightCriticalPath,
         onSelect,
         selectedId,
-        onCards: () => switchView(true),
+        onCards: (group2, anchor) => switchView(true, group2, anchor),
         returnTarget,
         hidden: !overview,
         footer: footer2
@@ -102373,6 +102437,7 @@ function WorkGraphGraphView({
           listen: listenToScale,
           notDrawn: graph.notDrawn,
           inFocus: !!dependencies,
+          inGroup: !!cardGroup,
           onOverview: canReturn ? () => switchView(false) : void 0,
           onFit: () => {
             if (canReturn && (graph.notDrawn > 0 || fitScale.current < READABLE_FIT_SCALE)) switchView(false);
@@ -115865,7 +115930,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f428052964b5".trim() : "";
+  const named = true ? "dfdd4f6b7a33".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

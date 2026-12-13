@@ -73456,7 +73456,7 @@ var UNIT_SECONDS = {
   days: 86400
 };
 function localDateTimeInput(date6) {
-  return "".concat(date6.getFullYear(), "-").concat(twoDigits(date6.getMonth() + 1), "-").concat(twoDigits(date6.getDate())) + "T".concat(twoDigits(date6.getHours()), ":").concat(twoDigits(date6.getMinutes()));
+  return "".concat(String(date6.getFullYear()).padStart(4, "0"), "-").concat(twoDigits(date6.getMonth() + 1), "-").concat(twoDigits(date6.getDate())) + "T".concat(twoDigits(date6.getHours()), ":").concat(twoDigits(date6.getMinutes()));
 }
 function viewerTimeZone() {
   try {
@@ -73512,28 +73512,32 @@ function scheduleDraftFromSchedule(schedule, now3, timezone) {
 }
 function parseLocalDateTime(value) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value.trim())) return null;
-  const date6 = new Date(value.trim());
-  return Number.isNaN(date6.getTime()) ? null : date6;
+  const input = value.trim();
+  const date6 = new Date(input);
+  return localDateTimeInput(date6) === input.slice(0, 16) ? date6 : null;
 }
 function scheduleDraftTrigger(draft, now3) {
   if (draft.timing === "once") {
     const at = parseLocalDateTime(draft.at);
-    if (!at) return { error: "Pick the date and time to send at." };
-    if (at.getTime() <= now3.getTime()) return { error: "Pick a time in the future." };
+    if (!at) return { field: "at", error: "Pick the date and time to send at." };
+    if (at.getTime() <= now3.getTime()) return { field: "at", error: "Pick a time in the future." };
     return { trigger: { type: "once", due_at_utc: at.toISOString() } };
   }
   if (draft.timing === "interval") {
     const every = Number(draft.every.trim());
-    if (!Number.isSafeInteger(every) || every < 1) return { error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
+    if (!Number.isSafeInteger(every) || every < 1) return { field: "every", error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
     const seconds = every * UNIT_SECONDS[draft.unit];
     let start2;
     if (draft.start.trim()) {
       const parsed = parseLocalDateTime(draft.start);
-      if (!parsed) return { error: "Pick the date and time of the first send." };
+      if (!parsed) return { field: "start", error: "Pick the date and time of the first send." };
       start2 = parsed;
     } else {
       start2 = new Date(now3.getTime() + seconds * 1e3);
       start2.setMilliseconds(0);
+    }
+    if (!Number.isSafeInteger(seconds) || !Number.isFinite(new Date(start2.getTime() + seconds * 1e3).getTime())) {
+      return { field: "every", error: "Choose a shorter interval." };
     }
     return { trigger: { type: "interval", start_at_utc: start2.toISOString(), every_seconds: seconds } };
   }
@@ -73541,9 +73545,9 @@ function scheduleDraftTrigger(draft, now3) {
     const time4 = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
     const hour = time4 ? Number(time4[1]) : Number.NaN;
     const minute = time4 ? Number(time4[2]) : Number.NaN;
-    if (!time4 || hour > 23 || minute > 59) return { error: "Pick the time of day to send at." };
+    if (!time4 || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
     const timezone = draft.timezone.trim();
-    if (!timezone) return { error: "Name the time zone, for example UTC or Europe/Paris." };
+    if (!timezone) return { field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris." };
     const weekdays = [...new Set(draft.weekdays)].filter((day) => day >= 0 && day <= 6).sort((left, right) => left - right);
     return {
       trigger: {
@@ -73557,12 +73561,12 @@ function scheduleDraftTrigger(draft, now3) {
       }
     };
   }
-  return { error: "Pick when to send." };
+  return { field: "timing", error: "Pick when to send." };
 }
 function scheduleCreateParams(draft, now3) {
   const content3 = draft.content.trim();
-  if (!content3) return { error: "Write the message to send." };
-  if (draft.timing === "keep") return { error: "Pick when to send." };
+  if (!content3) return { field: "content", error: "Write the message to send." };
+  if (draft.timing === "keep") return { field: "timing", error: "Pick when to send." };
   const timing2 = scheduleDraftTrigger(draft, now3);
   if ("error" in timing2) return timing2;
   const name2 = draft.name.trim();
@@ -73570,7 +73574,7 @@ function scheduleCreateParams(draft, now3) {
 }
 function scheduleUpdateParams(schedule, draft, now3) {
   const content3 = draft.content.trim();
-  if (!content3) return { error: "Write the message to send." };
+  if (!content3) return { field: "content", error: "Write the message to send." };
   const params = { schedule_id: schedule.scheduleId, content: content3 };
   const name2 = draft.name.trim();
   if (name2 !== (schedule.name ?? "")) params.name = name2;
@@ -94992,9 +94996,28 @@ function ScheduleForm({
   notice,
   className
 }) {
+  const formRef = import_react106.default.useRef(null);
+  const errorId = import_react106.default.useId();
+  const issue2 = typeof error48 === "string" ? null : error48;
+  const localZone = import_react106.default.useMemo(viewerTimeZone, []);
+  import_react106.default.useLayoutEffect(() => {
+    if (!issue2) return;
+    const form = formRef.current;
+    const field = form?.querySelector('[name="'.concat(issue2.field, '"]'));
+    field?.focus({ preventScroll: true });
+    field?.closest("label")?.scrollIntoView?.({ block: "nearest" });
+    form?.querySelector(".console-schedules__issue")?.scrollIntoView?.({ block: "nearest" });
+  }, [issue2]);
+  function fieldProps(name2) {
+    return issue2?.field === name2 ? { name: name2, "aria-invalid": true, "aria-describedby": errorId } : { name: name2 };
+  }
+  function fieldError(name2) {
+    return issue2?.field === name2 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "console-schedules__issue", id: errorId, role: "alert", "data-testid": "schedule-form-error", children: issue2.error }) : null;
+  }
   return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
     "form",
     {
+      ref: formRef,
       className: ["console-schedules__form", className].filter(Boolean).join(" "),
       "data-testid": "schedule-form:".concat(identity),
       "aria-label": schedule ? "Edit schedule" : "New schedule",
@@ -95029,12 +95052,14 @@ function ScheduleForm({
               {
                 className: "cc-input",
                 "data-testid": "schedule-form-content",
+                ...fieldProps("content"),
                 rows: 3,
                 value: draft.content,
                 onChange: (event) => change({ content: event.target.value })
               }
             )
           ] }),
+          fieldError("content"),
           /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
             "When",
             /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "cc-select", children: [
@@ -95043,6 +95068,7 @@ function ScheduleForm({
                 {
                   className: "cc-select__control",
                   "data-testid": "schedule-form-timing",
+                  ...fieldProps("timing"),
                   value: draft.timing,
                   onChange: (event) => change({ timing: event.target.value }),
                   children: [
@@ -95056,19 +95082,24 @@ function ScheduleForm({
               /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
             ] })
           ] }),
+          fieldError("timing"),
           draft.timing === "once" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-            "At",
+            "At (",
+            localZone,
+            ")",
             /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
               "input",
               {
                 className: "cc-input",
                 type: "datetime-local",
                 "data-testid": "schedule-form-at",
+                ...fieldProps("at"),
                 value: draft.at,
                 onChange: (event) => change({ at: event.target.value })
               }
             )
           ] }) : null,
+          fieldError("at"),
           draft.timing === "interval" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "console-schedules__inline", children: [
               /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
@@ -95081,6 +95112,7 @@ function ScheduleForm({
                     min: 1,
                     step: 1,
                     "data-testid": "schedule-form-every",
+                    ...fieldProps("every"),
                     value: draft.every,
                     onChange: (event) => change({ every: event.target.value })
                   }
@@ -95107,20 +95139,26 @@ function ScheduleForm({
                 ] })
               ] })
             ] }),
+            fieldError("every"),
             /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
-              "First send (optional; one interval from now when blank)",
+              "First send (",
+              localZone,
+              ", optional)",
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: "Leave blank to start one interval from now." }),
               /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                 "input",
                 {
                   className: "cc-input",
                   type: "datetime-local",
                   "data-testid": "schedule-form-start",
+                  ...fieldProps("start"),
                   value: draft.start,
                   onChange: (event) => change({ start: event.target.value })
                 }
               )
             ] })
           ] }) : null,
+          fieldError("start"),
           draft.timing === "daily" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "console-schedules__field", children: [
               "At",
@@ -95130,13 +95168,15 @@ function ScheduleForm({
                   className: "cc-input",
                   type: "time",
                   "data-testid": "schedule-form-time",
+                  ...fieldProps("time"),
                   value: draft.time,
                   onChange: (event) => change({ time: event.target.value })
                 }
               )
             ] }),
+            fieldError("time"),
             /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("fieldset", { className: "console-schedules__days", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("legend", { children: "On (every day when none is picked)" }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("legend", { children: "Days (every day if left blank)" }),
               WEEKDAYS3.map(({ day, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { children: [
                 /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                   "input",
@@ -95157,12 +95197,14 @@ function ScheduleForm({
                 {
                   className: "cc-input",
                   "data-testid": "schedule-form-timezone",
+                  ...fieldProps("timezone"),
                   value: draft.timezone,
                   onChange: (event) => change({ timezone: event.target.value })
                 }
               )
             ] })
-          ] }) : null
+          ] }) : null,
+          fieldError("timezone")
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("p", { className: "console-schedules__hint", children: [
           "Each send goes to ",
@@ -95170,7 +95212,7 @@ function ScheduleForm({
           " as you, through the same checks as a message you send now."
         ] }),
         notice,
-        error48 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedule-form-error", children: error48 }) : null,
+        typeof error48 === "string" && error48 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", role: "alert", className: "console-schedules__error", testId: "schedule-form-error", children: error48 }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "cc-btn-row console-schedules__actions", children: [
           /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("button", { type: "submit", className: "cc-btn cc-btn--primary", "data-testid": "schedule-form-save", disabled: busy, children: saving ? "Saving..." : schedule ? "Save" : "Create schedule" }),
           /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
@@ -95467,7 +95509,7 @@ function AgentSchedules({
     if (!form || busy) return;
     const request = form.schedule ? scheduleUpdateParams(form.schedule, form.draft, now3()) : scheduleCreateParams(form.draft, now3());
     if ("error" in request) {
-      setForm({ ...form, error: request.error });
+      setForm({ ...form, error: request });
       return;
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
@@ -96438,7 +96480,7 @@ function SchedulesPanel({
     const at = new Date(clock3());
     const request = form.schedule ? scheduleUpdateParams(form.schedule, form.draft, at) : scheduleCreateParams(form.draft, at);
     if ("error" in request) {
-      patchForm({ error: request.error });
+      patchForm({ error: request });
       return;
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
@@ -115061,7 +115103,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "98b64d3f5dfa".trim() : "";
+  const named = true ? "3c5b33b49930".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

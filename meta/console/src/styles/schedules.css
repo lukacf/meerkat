@@ -307,13 +307,36 @@
 .console-schedules__field .cc-select,
 .console-schedules__field .cc-select__control { width: 100%; }
 .console-schedules__field textarea.cc-input { font-size: 12.5px; }
+.console-schedules__field [aria-invalid="true"] { border-color: var(--_cc-negative-ink); }
+.console-schedules__issue {
+  margin: -6px 0 0;
+  color: var(--_cc-negative-ink);
+  font-size: var(--_cc-panel-fs-body);
+  overflow-wrap: anywhere;
+}
 .console-schedules__inline { display: flex; flex-wrap: wrap; gap: 10px; }
 .console-schedules__inline > .console-schedules__field { flex: 1 1 120px; }
 .console-schedules__days {
-  display: flex; flex-wrap: wrap; gap: 10px;
-  margin: 0; padding: 6px 10px;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  min-width: 0;
+  margin: 0; padding: 4px;
   border: 1px solid var(--_cc-border-soft); border-radius: var(--_cc-radius-sm);
   font-size: 12px; color: var(--_cc-foreground-muted);
 }
 .console-schedules__days legend { padding: 0 4px; font-size: var(--_cc-panel-fs-meta); color: var(--_cc-foreground-meta); }
-.console-schedules__days label { display: inline-flex; align-items: center; gap: 4px; }
+.console-schedules__days label {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  gap: 4px;
+  padding-block: 4px;
+  border-radius: var(--_cc-radius-sm);
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  cursor: pointer;
+}
+.console-schedules__days label:hover { background: var(--_cc-surface-hover); }
+.console-schedules__days label:has(:checked) { color: var(--_cc-foreground); font-weight: 600; }
+.console-schedules__days input { margin: 0; accent-color: var(--_cc-member-accent); cursor: inherit; }
+.console-schedules__days label:has(:disabled) { cursor: default; }

@@ -28,6 +28,7 @@ import {
   type ConsoleSchedule,
   type ConsoleScheduleCommand,
   type ConsoleScheduleDraft,
+  type ScheduleDraftIssue,
   type ConsoleScheduleEditing,
   type ConsoleScheduleOffer,
 } from "../lib/schedules";
@@ -218,7 +219,7 @@ interface AgentSchedules {
 
 type Drawer =
   | { kind: "detail"; identity: string; scheduleId: string; mark?: string }
-  | { kind: "form"; identity: string; schedule: ConsoleSchedule | null; draft: ConsoleScheduleDraft; error: string | null };
+  | { kind: "form"; identity: string; schedule: ConsoleSchedule | null; draft: ConsoleScheduleDraft; error: string | ScheduleDraftIssue | null };
 
 function rpcKind(error: unknown): string | null {
   const rpc = (error as { rpcError?: { data?: { kind?: unknown } } } | null)?.rpcError;
@@ -633,7 +634,7 @@ export function SchedulesPanel({
     const at = new Date(clock());
     const request = form.schedule ? scheduleUpdateParams(form.schedule, form.draft, at) : scheduleCreateParams(form.draft, at);
     if ("error" in request) {
-      patchForm({ error: request.error });
+      patchForm({ error: request });
       return;
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;

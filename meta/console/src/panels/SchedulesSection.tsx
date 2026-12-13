@@ -27,6 +27,7 @@ import {
   type ConsoleSchedule,
   type ConsoleScheduleCommand,
   type ConsoleScheduleDraft,
+  type ScheduleDraftIssue,
   type ConsoleScheduleEditing,
   type ConsoleScheduleIntervalUnit,
   type ConsoleScheduleTakeover,
@@ -141,7 +142,7 @@ export interface ScheduleFormProps {
   /** The schedule being edited; null for a new one. */
   schedule: ConsoleSchedule | null;
   draft: ConsoleScheduleDraft;
-  error: string | null;
+  error: string | ScheduleDraftIssue | null;
   /** A write is running: the save button waits. */
   busy: boolean;
   /** This form's save is the running write. */
@@ -184,8 +185,38 @@ export function ScheduleForm({
   notice,
   className,
 }: ScheduleFormProps): React.JSX.Element {
+  const formRef = React.useRef<HTMLFormElement>(null);
+  const errorId = React.useId();
+  const issue = typeof error === "string" ? null : error;
+  const localZone = React.useMemo(viewerTimeZone, []);
+  React.useLayoutEffect(() => {
+    if (!issue) return;
+    const form = formRef.current;
+    const field = form?.querySelector<HTMLElement>(`[name="${issue.field}"]`);
+    // The drawer may have a pinned header. Reveal the label as well as
+    // the input and its message, including on a second submit.
+    field?.focus({ preventScroll: true });
+    field?.closest("label")?.scrollIntoView?.({ block: "nearest" });
+    form?.querySelector(".console-schedules__issue")?.scrollIntoView?.({ block: "nearest" });
+  }, [issue]);
+
+  function fieldProps(name: ScheduleDraftIssue["field"]) {
+    return issue?.field === name
+      ? { name, "aria-invalid": true, "aria-describedby": errorId }
+      : { name };
+  }
+
+  function fieldError(name: ScheduleDraftIssue["field"]) {
+    return issue?.field === name ? (
+      <p className="console-schedules__issue" id={errorId} role="alert" data-testid="schedule-form-error">
+        {issue.error}
+      </p>
+    ) : null;
+  }
+
   return (
     <form
+      ref={formRef}
       className={["console-schedules__form", className].filter(Boolean).join(" ")}
       data-testid={`schedule-form:${identity}`}
       aria-label={schedule ? "Edit schedule" : "New schedule"}
@@ -215,17 +246,20 @@ export function ScheduleForm({
           <textarea
             className="cc-input"
             data-testid="schedule-form-content"
+            {...fieldProps("content")}
             rows={3}
             value={draft.content}
             onChange={(event) => change({ content: event.target.value })}
           />
         </label>
+        {fieldError("content")}
         <label className="console-schedules__field">
           When
           <span className="cc-select">
             <select
               className="cc-select__control"
               data-testid="schedule-form-timing"
+              {...fieldProps("timing")}
               value={draft.timing}
               onChange={(event) => change({ timing: event.target.value as ConsoleScheduleTimingKind })}
             >
@@ -239,18 +273,21 @@ export function ScheduleForm({
             <KitGlyph name="chevron" className="cc-select__chevron" />
           </span>
         </label>
+        {fieldError("timing")}
         {draft.timing === "once" ? (
           <label className="console-schedules__field">
-            At
+            At ({localZone})
             <input
               className="cc-input"
               type="datetime-local"
               data-testid="schedule-form-at"
+              {...fieldProps("at")}
               value={draft.at}
               onChange={(event) => change({ at: event.target.value })}
             />
           </label>
         ) : null}
+        {fieldError("at")}
         {draft.timing === "interval" ? (
           <>
             <div className="console-schedules__inline">
@@ -262,6 +299,7 @@ export function ScheduleForm({
                   min={1}
                   step={1}
                   data-testid="schedule-form-every"
+                  {...fieldProps("every")}
                   value={draft.every}
                   onChange={(event) => change({ every: event.target.value })}
                 />
@@ -283,18 +321,22 @@ export function ScheduleForm({
                 </span>
               </label>
             </div>
+            {fieldError("every")}
             <label className="console-schedules__field">
-              First send (optional; one interval from now when blank)
+              First send ({localZone}, optional)
+              <span>Leave blank to start one interval from now.</span>
               <input
                 className="cc-input"
                 type="datetime-local"
                 data-testid="schedule-form-start"
+                {...fieldProps("start")}
                 value={draft.start}
                 onChange={(event) => change({ start: event.target.value })}
               />
             </label>
           </>
         ) : null}
+        {fieldError("start")}
         {draft.timing === "daily" ? (
           <>
             <label className="console-schedules__field">
@@ -303,12 +345,14 @@ export function ScheduleForm({
                 className="cc-input"
                 type="time"
                 data-testid="schedule-form-time"
+                {...fieldProps("time")}
                 value={draft.time}
                 onChange={(event) => change({ time: event.target.value })}
               />
             </label>
+            {fieldError("time")}
             <fieldset className="console-schedules__days">
-              <legend>On (every day when none is picked)</legend>
+              <legend>Days (every day if left blank)</legend>
               {WEEKDAYS.map(({ day, label }) => (
                 <label key={day}>
                   <input
@@ -326,18 +370,20 @@ export function ScheduleForm({
               <input
                 className="cc-input"
                 data-testid="schedule-form-timezone"
+                {...fieldProps("timezone")}
                 value={draft.timezone}
                 onChange={(event) => change({ timezone: event.target.value })}
               />
             </label>
           </>
         ) : null}
+        {fieldError("timezone")}
       </fieldset>
       <p className="console-schedules__hint">
         Each send goes to {agentName || identity} as you, through the same checks as a message you send now.
       </p>
       {notice}
-      {error ? (
+      {typeof error === "string" && error ? (
         <Notice tone="crit" role="alert" className="console-schedules__error" testId="schedule-form-error">
           {error}
         </Notice>
@@ -534,7 +580,7 @@ interface ScheduleFormState {
   /** The schedule being edited; null for a new one. */
   schedule: ConsoleSchedule | null;
   draft: ConsoleScheduleDraft;
-  error: string | null;
+  error: ScheduleDraftIssue | null;
 }
 
 /**
@@ -758,7 +804,7 @@ function AgentSchedules({
       ? scheduleUpdateParams(form.schedule, form.draft, now())
       : scheduleCreateParams(form.draft, now());
     if ("error" in request) {
-      setForm({ ...form, error: request.error });
+      setForm({ ...form, error: request });
       return;
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;

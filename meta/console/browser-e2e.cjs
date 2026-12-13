@@ -1351,6 +1351,23 @@ async function runCompactSchedulesProof() {
     await page.getByTestId("schedules-new-tool").click();
     await page.getByTestId("schedule-form-save").waitFor();
     assert.ok(await oneRow(), "the drawer reclaims the hidden summary space");
+    const message = page.getByTestId("schedule-form-content");
+    await page.getByTestId("schedule-form-save").click();
+    assert.ok(await message.evaluate(field => {
+      const error = document.getElementById(field.getAttribute("aria-describedby"));
+      const drawer = field.closest(".cc-drawer");
+      const top = drawer.hasAttribute("data-pinned-heading")
+        ? drawer.querySelector("header").getBoundingClientRect().bottom
+        : drawer.getBoundingClientRect().top;
+      return document.activeElement === field && error
+        && field.closest("label").getBoundingClientRect().top >= top
+        && error.getBoundingClientRect().bottom <= drawer.getBoundingClientRect().bottom;
+    }), "the label, focused message and error are all in the drawer's reading area");
+    await page.getByTestId("schedule-form-timing").selectOption("daily");
+    const days = page.locator('[data-testid^="schedule-form-day:"]');
+    assert.equal(await days.count(), 7);
+    assert.ok(await days.evaluateAll(inputs =>
+      new Set(inputs.map(input => Math.round(input.getBoundingClientRect().top))).size === 1));
     await page.setViewportSize({ width: 320, height: 812 });
     assert.ok(await oneRow(), "the drawer keeps its tools in a row in portrait");
   });

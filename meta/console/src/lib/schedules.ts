@@ -443,7 +443,7 @@ export interface ConsoleScheduleDraft {
 
 /** A local `YYYY-MM-DDTHH:MM`, the value of a `datetime-local` input. */
 export function localDateTimeInput(date: Date): string {
-  return `${date.getFullYear()}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`
+  return `${String(date.getFullYear()).padStart(4, "0")}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())}`
     + `T${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
 }
 
@@ -514,33 +514,46 @@ export function scheduleDraftFromSchedule(
 
 function parseLocalDateTime(value: string): Date | null {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value.trim())) return null;
-  const date = new Date(value.trim());
-  return Number.isNaN(date.getTime()) ? null : date;
+  // Date rolls February 30 and times skipped by a clock change forward.
+  // Never schedule a different wall time from the one the user entered.
+  const input = value.trim();
+  const date = new Date(input);
+  return localDateTimeInput(date) === input.slice(0, 16) ? date : null;
+}
+
+export interface ScheduleDraftIssue {
+  field: "content" | "timing" | "at" | "every" | "start" | "time" | "timezone";
+  error: string;
 }
 
 /** The trigger the form describes, or what is wrong with it. */
 export function scheduleDraftTrigger(
   draft: ConsoleScheduleDraft,
   now: Date,
-): { trigger: ConsoleScheduleTrigger } | { error: string } {
+): { trigger: ConsoleScheduleTrigger } | ScheduleDraftIssue {
   if (draft.timing === "once") {
     const at = parseLocalDateTime(draft.at);
-    if (!at) return { error: "Pick the date and time to send at." };
-    if (at.getTime() <= now.getTime()) return { error: "Pick a time in the future." };
+    if (!at) return { field: "at", error: "Pick the date and time to send at." };
+    if (at.getTime() <= now.getTime()) return { field: "at", error: "Pick a time in the future." };
     return { trigger: { type: "once", due_at_utc: at.toISOString() } };
   }
   if (draft.timing === "interval") {
     const every = Number(draft.every.trim());
-    if (!Number.isSafeInteger(every) || every < 1) return { error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
+    if (!Number.isSafeInteger(every) || every < 1) return { field: "every", error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
     const seconds = every * UNIT_SECONDS[draft.unit];
     let start: Date;
     if (draft.start.trim()) {
       const parsed = parseLocalDateTime(draft.start);
-      if (!parsed) return { error: "Pick the date and time of the first send." };
+      if (!parsed) return { field: "start", error: "Pick the date and time of the first send." };
       start = parsed;
     } else {
       start = new Date(now.getTime() + seconds * 1_000);
       start.setMilliseconds(0);
+    }
+    // Check the derived dates as well as the input. A valid integer can
+    // still exceed Date's range after conversion to milliseconds.
+    if (!Number.isSafeInteger(seconds) || !Number.isFinite(new Date(start.getTime() + seconds * 1_000).getTime())) {
+      return { field: "every", error: "Choose a shorter interval." };
     }
     return { trigger: { type: "interval", start_at_utc: start.toISOString(), every_seconds: seconds } };
   }
@@ -548,9 +561,9 @@ export function scheduleDraftTrigger(
     const time = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
     const hour = time ? Number(time[1]) : Number.NaN;
     const minute = time ? Number(time[2]) : Number.NaN;
-    if (!time || hour > 23 || minute > 59) return { error: "Pick the time of day to send at." };
+    if (!time || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
     const timezone = draft.timezone.trim();
-    if (!timezone) return { error: "Name the time zone, for example UTC or Europe/Paris." };
+    if (!timezone) return { field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris." };
     const weekdays = [...new Set(draft.weekdays)].filter((day) => day >= 0 && day <= 6).sort((left, right) => left - right);
     return {
       trigger: {
@@ -566,7 +579,7 @@ export function scheduleDraftTrigger(
       },
     };
   }
-  return { error: "Pick when to send." };
+  return { field: "timing", error: "Pick when to send." };
 }
 
 /**
@@ -576,10 +589,10 @@ export function scheduleDraftTrigger(
 export function scheduleCreateParams(
   draft: ConsoleScheduleDraft,
   now: Date,
-): { params: Record<string, unknown> } | { error: string } {
+): { params: Record<string, unknown> } | ScheduleDraftIssue {
   const content = draft.content.trim();
-  if (!content) return { error: "Write the message to send." };
-  if (draft.timing === "keep") return { error: "Pick when to send." };
+  if (!content) return { field: "content", error: "Write the message to send." };
+  if (draft.timing === "keep") return { field: "timing", error: "Pick when to send." };
   const timing = scheduleDraftTrigger(draft, now);
   if ("error" in timing) return timing;
   const name = draft.name.trim();
@@ -598,9 +611,9 @@ export function scheduleUpdateParams(
   schedule: ConsoleSchedule,
   draft: ConsoleScheduleDraft,
   now: Date,
-): { params: Record<string, unknown> } | { error: string } {
+): { params: Record<string, unknown> } | ScheduleDraftIssue {
   const content = draft.content.trim();
-  if (!content) return { error: "Write the message to send." };
+  if (!content) return { field: "content", error: "Write the message to send." };
   const params: Record<string, unknown> = { schedule_id: schedule.scheduleId, content };
   const name = draft.name.trim();
   if (name !== (schedule.name ?? "")) params.name = name;

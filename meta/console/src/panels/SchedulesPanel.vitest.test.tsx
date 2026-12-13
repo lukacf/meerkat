@@ -301,6 +301,31 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(view.getByTestId("schedules-group:billing").textContent?.includes("Ledger check")).toBe(true));
   });
 
+  it("focuses the invalid field even on a repeated submit and clears the error after editing", async () => {
+    const { run, calls } = demo();
+    const view = render(panel({ run }));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    const form = view.getByTestId(/^schedule-form:/);
+    const at = within(form).getByTestId("schedule-form-at");
+    fireEvent.change(within(form).getByTestId("schedule-form-content"), { target: { value: "Check the ledger" } });
+    fireEvent.change(at, { target: { value: "2010-02-02T12:30" } });
+    for (let i = 0; i < 2; i++) {
+      view.getByTestId("schedule-form-save").focus();
+      fireEvent.submit(form);
+      expect(at).toHaveFocus();
+      expect(at).toHaveAccessibleDescription("Pick a time in the future.");
+    }
+    fireEvent.change(within(form).getByTestId("schedule-form-timing"), { target: { value: "daily" } });
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
+    const zone = within(form).getByTestId("schedule-form-timezone");
+    fireEvent.change(zone, { target: { value: " " } });
+    fireEvent.submit(form);
+    expect(zone).toHaveFocus();
+    expect(zone).toHaveAccessibleDescription(/Name the time zone/);
+    expect(calls.some(call => call.command === "createSchedule")).toBe(false);
+  });
+
   it("keeps the form with the refusal when the gateway refuses a write", async () => {
     const { run } = demo();
     const refusing = vi.fn(async (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>) => {

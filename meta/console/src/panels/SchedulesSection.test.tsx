@@ -326,6 +326,13 @@ describe("SchedulesSection", () => {
 
     expect(view.getByTestId("schedule-form-error").textContent).toBe("Write the message to send.");
     expect(view.getByTestId("schedule-form-error").getAttribute("role")).toBe("alert");
+    const message = view.getByTestId("schedule-form-content");
+    expect(document.activeElement).toBe(message);
+    expect(message.getAttribute("aria-invalid")).toBe("true");
+    expect(message.getAttribute("aria-describedby")).toBe(view.getByTestId("schedule-form-error").id);
+    fireEvent.change(message, { target: { value: "Check the queue" } });
+    expect(message.hasAttribute("aria-invalid")).toBe(false);
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
     expect(state.calls.some((call) => call.command === "createSchedule")).toBe(false);
   });
 

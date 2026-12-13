@@ -116708,7 +116708,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ab0e192f3c29".trim() : "";
+  const named = true ? "35a1fe3b5c9c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -122498,7 +122498,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     }, signal);
   }, [consoleController, consoleTransport, inspectScope, inspectionIds, panelRefreshFlight]);
-  const refreshPanelData = import_react137.default.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening } = {}) => {
+  async function refreshPanelData({ access = true, afterEvents, workGraph = "person", opening } = {}) {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t) => t.kind === "identity-inspect"
@@ -122523,7 +122523,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
-  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, refreshInspectIdentity, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
+  }
   const refreshPanelDataRef = import_react137.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);

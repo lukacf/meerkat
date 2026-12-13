@@ -5787,12 +5787,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, signal);
   }, [consoleController, consoleTransport, inspectScope, inspectionIds, panelRefreshFlight]);
 
-  const refreshPanelData = React.useCallback(async ({ access = true, afterEvents, workGraph = "person", opening }: {
+  // Subscribers already read the latest function through refreshPanelDataRef.
+  // Caching it separately links old renders as the panel and roster change
+  // in turn, retaining their WorkGraph and agent snapshots.
+  async function refreshPanelData({ access = true, afterEvents, workGraph = "person", opening }: {
     access?: boolean;
     afterEvents?: ExperienceSignal;
     workGraph?: "person" | "owed";
     opening?: ReadonlySet<string>;
-  } = {}) => {
+  } = {}) {
     const openPanels = visiblePanelTargets;
     const inspects = openPanels.filter(
       (t): t is Extract<MetaDockTarget, { kind: "identity-inspect" }> =>
@@ -5829,7 +5832,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
-  }, [baseUrl, visiblePanelTargets, hasMobControlSurface, refreshInspectIdentity, refreshAccessData, refreshDecisions, refreshGatingAudit, refreshMemoryData, refreshRoutingData, refreshTopologyData, refreshWorkGraphData]);
+  }
 
   const refreshPanelDataRef = React.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;

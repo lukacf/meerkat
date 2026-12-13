@@ -69,10 +69,15 @@ afterEach(async () => {
 });
 
 describe("question sets in the Console", () => {
+  // Scope accessible name lookups to the attention section while the two
+  // counts settle. Walking the entire dock slows each retry on busy CI.
+  const attentionButton = async (name: string | RegExp) =>
+    within(await screen.findByTestId("approval-attention")).findByRole("button", { name });
+
   it("counts an open question set in Needs you and on the Approvals view, and opens the inbox on its card", async () => {
     const { fake } = gateway(person);
     render(<ConsoleApp baseUrl="" transport={fake} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Needs you, 0 pending approvals, 1 question set" }));
+    fireEvent.click(await attentionButton("Needs you, 0 pending approvals, 1 question set"));
     const card = await screen.findByTestId(`question-set:${PENDING_ID}`);
     expect(within(card).getByText("Release plan")).toBeVisible();
     expect(screen.getByTestId("question-set-list").contains(card)).toBe(true);
@@ -81,7 +86,7 @@ describe("question sets in the Console", () => {
   });
 
   const openInbox = async () => {
-    fireEvent.click(await screen.findByRole("button", { name: /^Needs you/ }));
+    fireEvent.click(await attentionButton(/^Needs you/));
     return screen.findByTestId(`question-set:${PENDING_ID}`);
   };
   /** The words and ids of the set: none may be left on the page once the
@@ -191,7 +196,7 @@ describe("question sets in the Console", () => {
     list(new Error("gateway timeout"));
     render(<ConsoleApp baseUrl="" transport={fake} />);
     // The approvals were read (none waits): that count stays, and the words say what was not read.
-    const needsYou = await screen.findByRole("button", { name: "Needs you, 0 pending approvals, Questions unavailable" });
+    const needsYou = await attentionButton("Needs you, 0 pending approvals, Questions unavailable");
     expect(screen.getByTestId("approval-attention").querySelector(".cc-approval-attention__count")?.textContent).toBe("0");
     fireEvent.click(needsYou);
     const notice = await screen.findByTestId("question-set-unavailable");
@@ -199,7 +204,7 @@ describe("question sets in the Console", () => {
     list([questionSet()]);
     fireEvent.click(within(notice).getByRole("button", { name: "Try again" }));
     expect(await screen.findByTestId(`question-set:${PENDING_ID}`)).toBeTruthy();
-    expect(await screen.findByRole("button", { name: "Needs you, 0 pending approvals, 1 question set" })).toBeTruthy();
+    expect(await attentionButton("Needs you, 0 pending approvals, 1 question set")).toBeTruthy();
   });
 
   it("shows a caller who is not a signed-in person the question and what to do, and sends nothing", async () => {

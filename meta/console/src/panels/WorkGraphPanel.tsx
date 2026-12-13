@@ -10,7 +10,6 @@ import {
   WORKGRAPH_EVENTS_LIMIT,
   WORKGRAPH_OUTLINE_ROW_CAP,
   WORKGRAPH_SNAPSHOT_LIMIT,
-  buildWorkGraphModel,
   isWorkGraphTerminal,
   workGraphActivityDays,
   workGraphAge,
@@ -32,6 +31,7 @@ import {
   workGraphModeWord,
   workGraphStatusWord,
 } from "../lib/workgraph-layout";
+import { createWorkGraphProjection } from "../lib/workgraph-projection";
 import type { WorkGraphActivityDay, WorkGraphModel } from "../lib/workgraph-layout";
 import {
   WORKGRAPH_DEFAULT_FILTER,
@@ -426,8 +426,8 @@ export function groupWorkGraphTree(
 /// and completed blocker resolves (an absent, cancelled or failed one still
 /// blocks, as the server's readiness rule says).
 export function workGraphBlockersOf(
-  items: WorkGraphWireItem[],
-  edges: WorkGraphWireEdge[],
+  items: readonly WorkGraphWireItem[],
+  edges: readonly WorkGraphWireEdge[],
 ): Map<string, string[]> {
   const byId = new Map<string, WorkGraphWireItem>();
   for (const item of items) {
@@ -1008,8 +1008,9 @@ export function WorkGraphPanel({
   // Whether the items include finished ones. A host that reads the working
   // set alone says so, with the runtime's counts of the finished items.
   const finishedHeld = data.finishedHeld !== false;
-  const model = React.useMemo(
-    () => buildWorkGraphModel({
+  const project = React.useMemo(createWorkGraphProjection, []);
+  const projection = React.useMemo(
+    () => project({
       items: data.items,
       edges: data.edges,
       attention: data.attention,
@@ -1018,12 +1019,9 @@ export function WorkGraphPanel({
       finishedHeld,
       liveComplete: data.liveComplete !== false,
     }),
-    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
+    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
   );
-  const blockers = React.useMemo(
-    () => workGraphBlockersOf(data.items, data.edges),
-    [data.items, data.edges],
-  );
+  const { model } = projection;
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(measureRef);
   // What is shown: open work unless the person asks for finished items too,
@@ -1073,21 +1071,27 @@ export function WorkGraphPanel({
   const keptId = viewChoice === "tree" ? null : selected;
   // The finished items the model does not hold: the runtime's counts of
   // them (null: it gave none). Undefined while the model holds them.
+  const countedFinished = data.finishedCounts?.total;
+  const countedFailed = data.finishedCounts?.failed ?? 0;
   const unheld = React.useMemo(() => {
-    if (!finishedHeld) return data.finishedCounts ?? null;
+    if (!finishedHeld) return countedFinished === undefined ? null : { total: countedFinished, failed: countedFailed };
     // Hiding a partial history must not make its missing items disappear
     // from the hidden total or leave no way to show them again.
     if (!filter.showFinished && !filter.openedGoals.length && data.truncated
       && data.total != null && data.liveTotal != null && data.total > data.liveTotal) {
-      return { total: data.total - data.liveTotal, failed: data.finishedCounts?.failed ?? 0 };
+      return { total: data.total - data.liveTotal, failed: countedFailed };
     }
     return undefined;
-  }, [finishedHeld, data.finishedCounts, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
+  }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
   const shownView = React.useMemo(
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld],
   );
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  const blockers = React.useMemo(
+    () => viewMode === "tree" ? workGraphBlockersOf(projection.items, projection.edges) : new Map<string, string[]>(),
+    [viewMode, projection],
+  );
   // Pick a default once the pane is visible and has work. Crossing 720px
   // or hiding a dock tab must not discard an active trace or outline page.
   // Only an explicit choice carries over to another mount.

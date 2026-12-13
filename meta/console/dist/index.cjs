@@ -98239,6 +98239,66 @@ function topologyLineage(result) {
 // src/panels/WorkGraphPanel.tsx
 var import_react115 = __toESM(require("react"));
 
+// src/lib/workgraph-projection.ts
+function sameValue(a2, b2, depth = 0) {
+  if (Object.is(a2, b2)) return true;
+  if (!a2 || !b2 || typeof a2 !== "object" || typeof b2 !== "object" || depth > 32) return false;
+  if (Array.isArray(a2)) {
+    if (!Array.isArray(b2) || a2.length !== b2.length) return false;
+    for (let i2 = 0; i2 < a2.length; i2++) {
+      if (!sameValue(a2[i2], b2[i2], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b2)) return false;
+  const keys2 = Object.keys(a2);
+  if (keys2.length !== Object.keys(b2).length) return false;
+  for (const key of keys2) {
+    if (!Object.hasOwn(b2, key) || !sameValue(
+      a2[key],
+      b2[key],
+      depth + 1
+    )) return false;
+  }
+  return true;
+}
+function crossedGate(input, before, after) {
+  if (before === after) return false;
+  const low = Math.min(before, after);
+  const high = Math.max(before, after);
+  const crossed = (value) => {
+    if (!value) return false;
+    const at = Date.parse(value);
+    return low < at && at <= high;
+  };
+  for (const item of input.items) {
+    const status = workGraphItemStatus(item);
+    if (status === "in_progress" && !input.readyItemIds) {
+      if (crossed(item.claim?.lease_expires_at)) return true;
+    } else if (status !== "open") continue;
+    if (crossed(item.due_at) || crossed(item.not_before) || crossed(item.snoozed_until)) return true;
+  }
+  return false;
+}
+function createWorkGraphProjection() {
+  let previous3;
+  return (input) => {
+    const now3 = input.now ?? Date.now();
+    const captured = input.readyItemIds && input.capturedAt ? Date.parse(input.capturedAt) : NaN;
+    const at = Number.isFinite(captured) ? captured : now3;
+    if (previous3) {
+      const old = previous3.input;
+      if (old.items.length === input.items.length && old.edges.length === input.edges.length && old.finishedHeld === input.finishedHeld && old.liveComplete === input.liveComplete && sameValue(old.readyItemIds, input.readyItemIds) && sameValue(old.attention, input.attention) && sameValue(old.items, input.items) && sameValue(old.edges, input.edges) && !crossedGate(input, previous3.at, at)) {
+        return previous3.result;
+      }
+    }
+    const model = buildWorkGraphModel({ ...input, now: now3 });
+    const result = { model, items: input.items, edges: input.edges };
+    previous3 = { input, at, result };
+    return result;
+  };
+}
+
 // src/lib/workgraph-filter.ts
 var WORKGRAPH_OPEN_CHIPS = ["in_progress", "blocked", "ready"];
 var WORKGRAPH_FINISHED_CHIPS = ["completed", "cancelled", "failed"];
@@ -101314,8 +101374,9 @@ function WorkGraphPanel({
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
   const finishedHeld = data.finishedHeld !== false;
-  const model = import_react115.default.useMemo(
-    () => buildWorkGraphModel({
+  const project = import_react115.default.useMemo(createWorkGraphProjection, []);
+  const projection = import_react115.default.useMemo(
+    () => project({
       items: data.items,
       edges: data.edges,
       attention: data.attention,
@@ -101324,12 +101385,9 @@ function WorkGraphPanel({
       finishedHeld,
       liveComplete: data.liveComplete !== false
     }),
-    [data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
+    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
   );
-  const blockers = import_react115.default.useMemo(
-    () => workGraphBlockersOf(data.items, data.edges),
-    [data.items, data.edges]
-  );
+  const { model } = projection;
   const measureRef = import_react115.default.useRef(null);
   const width = useMeasuredWidth4(measureRef);
   const [filter, setFilterState] = import_react115.default.useState(workGraphFilterMemory);
@@ -101369,18 +101427,24 @@ function WorkGraphPanel({
   }, [selectedId]);
   const selected = selectedId && model.items.has(selectedId) ? selectedId : null;
   const keptId = viewChoice === "tree" ? null : selected;
+  const countedFinished = data.finishedCounts?.total;
+  const countedFailed = data.finishedCounts?.failed ?? 0;
   const unheld = import_react115.default.useMemo(() => {
-    if (!finishedHeld) return data.finishedCounts ?? null;
+    if (!finishedHeld) return countedFinished === void 0 ? null : { total: countedFinished, failed: countedFailed };
     if (!filter.showFinished && !filter.openedGoals.length && data.truncated && data.total != null && data.liveTotal != null && data.total > data.liveTotal) {
-      return { total: data.total - data.liveTotal, failed: data.finishedCounts?.failed ?? 0 };
+      return { total: data.total - data.liveTotal, failed: countedFailed };
     }
     return void 0;
-  }, [finishedHeld, data.finishedCounts, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
+  }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
   const shownView = import_react115.default.useMemo(
     () => applyWorkGraphFilter(model, filter, { directory, keep: keptId ? [keptId] : [], unheld }),
     [model, filter, directory, keptId, unheld]
   );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  const blockers = import_react115.default.useMemo(
+    () => viewMode === "tree" ? workGraphBlockersOf(projection.items, projection.edges) : /* @__PURE__ */ new Map(),
+    [viewMode, projection]
+  );
   import_react115.default.useLayoutEffect(() => {
     if (viewChoice === null && width !== null && shownView.inScope > 0) setViewChoice(viewMode);
   }, [viewChoice, width, shownView.inScope, viewMode]);
@@ -114272,7 +114336,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "83361595ea39".trim() : "";
+  const named = true ? "1de07f88f91e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

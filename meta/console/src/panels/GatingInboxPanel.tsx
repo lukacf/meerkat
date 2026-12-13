@@ -94,6 +94,8 @@ interface GatingInboxPanelProps {
   refreshingAudit?: boolean;
   /** When the recorded approvals last loaded. */
   auditUpdatedAtMs?: number | null;
+  /** False until the current runtime has provided its own audit. */
+  auditLoaded?: boolean;
   /** Why the last refresh of the recorded approvals failed, if it did. */
   auditError?: string | null;
   /** How many records the audit read asks for: a full read is a window of
@@ -695,6 +697,7 @@ export function GatingInboxPanel({
   onRefreshAudit,
   refreshingAudit = false,
   auditUpdatedAtMs,
+  auditLoaded = true,
   auditError,
   auditLimit,
   auditRetention,
@@ -977,6 +980,17 @@ export function GatingInboxPanel({
         {hostList}
       </>
     );
+  } else if (!auditLoaded) {
+    content = auditError && !refreshingAudit ? (
+      <EmptyState
+        kind="unavailable"
+        role="alert"
+        testId="gating-audit-error"
+        title="Couldn’t load approval records"
+        body={auditError}
+        action={onRefreshAudit && <Button size="sm" onClick={onRefreshAudit}>Retry</Button>}
+      />
+    ) : <LoadingState label="Loading approval records" rows={4} />;
   } else {
     const rows: AuditRow[] = tab === "auto" ? automaticallyAllowed : auditEntries;
     const stripEvents = tab === "auto"
@@ -1014,10 +1028,11 @@ export function GatingInboxPanel({
   // Refresh and freshness belong to the list on screen: the pending queue on
   // Pending, the recorded approvals on Audit and Auto, nothing on Policies.
   const refreshShown = tab === "pending" ? onRefresh : tab === "policies" ? undefined : onRefreshAudit;
-  const refreshingShown = tab === "pending" ? refreshing : tab !== "policies" && refreshingAudit;
+  const loadingAudit = !auditLoaded && (!auditError || refreshingAudit);
+  const refreshingShown = tab === "pending" ? refreshing : tab !== "policies" && (refreshingAudit || loadingAudit);
   const updatedShown = tab === "pending" ? resource?.updatedAtMs : tab === "policies" ? undefined : auditUpdatedAtMs ?? undefined;
   // A failed refresh keeps the records already loaded and says so.
-  const errorShown = (tab === "auto" || tab === "audit") && auditError
+  const errorShown = auditLoaded && (tab === "auto" || tab === "audit") && auditError
     ? `Couldn't refresh the approval records (${auditError}). Showing the ones loaded before.`
     : null;
 
@@ -1028,7 +1043,7 @@ export function GatingInboxPanel({
       pendingKnown ? { key: "pending", text: `${pendingCount.toLocaleString()} pending`, tone: pendingCount > 0 ? "warn" : undefined, testId: "gating-summary-pending" } : null,
       openAlerts > 0 ? { key: "alerts", text: plural(openAlerts, "alert"), tone: "warn", testId: "gating-summary-alerts" } : null,
       openQuestions > 0 ? { key: "questions", text: plural(openQuestions, "question set"), tone: "warn", testId: "gating-summary-questions" } : null,
-      { key: "auto", text: automaticWords },
+      auditLoaded ? { key: "auto", text: automaticWords } : null,
       nextWords ? { key: "deadline", text: nextWords.past ? "a deadline has passed" : `next deadline ${nextWords.text}`, announce: false, testId: "gating-summary-deadline" } : null,
     ];
   const glance = approvalsUnsupported ? null : (
@@ -1056,8 +1071,9 @@ export function GatingInboxPanel({
       />
       <FigureTile
         label="Decided today"
-        value={decidedToday.total}
-        foot={decidedToday.total
+        loading={loadingAudit}
+        value={auditLoaded ? decidedToday.total : "–"}
+        foot={loadingAudit ? undefined : !auditLoaded ? "records unavailable" : decidedToday.total
           ? joinMeta(
             decidedToday.approve ? `${decidedToday.approve} approved` : null,
             decidedToday.reject ? `${decidedToday.reject} rejected` : null,
@@ -1070,10 +1086,11 @@ export function GatingInboxPanel({
       />
       <FigureTile
         label="Risk mix"
-        value={mix.total}
-        unit={mix.total === 1 ? "action" : "actions"}
+        loading={loadingAudit}
+        value={auditLoaded ? mix.total : "–"}
+        unit={!auditLoaded ? undefined : mix.total === 1 ? "action" : "actions"}
         meter={mix.total ? <RiskMix mix={mix} /> : undefined}
-        foot={mix.total ? riskLegend(mix).join(" · ") : "no actions recorded"}
+        foot={loadingAudit ? undefined : !auditLoaded ? "records unavailable" : mix.total ? riskLegend(mix).join(" · ") : "no actions recorded"}
         title={riskLegend(mix, true).join(", ")}
         className="gating-glance__risk"
         testId="gating-glance:risk"
@@ -1087,6 +1104,7 @@ export function GatingInboxPanel({
         className="gating__head"
         title="Approvals"
         summary={summary}
+        summaryScope={auditLoaded ? resource?.scopeKey : "unavailable"}
         summaryTestId="gating-summary"
         refreshing={refreshingShown}
         freshness={{ at: updatedShown ?? undefined, updating: refreshingShown }}
@@ -1117,8 +1135,8 @@ export function GatingInboxPanel({
         onSelect={setTab}
         tabs={[
           { id: "pending", label: "Pending", count: pendingKnown ? waiting : null, testId: "gating-tab:pending" },
-          { id: "auto", label: "Auto", count: automaticCount, testId: "gating-tab:auto" },
-          { id: "audit", label: "Audit", count: audit.length, testId: "gating-tab:audit" },
+          { id: "auto", label: "Auto", count: auditLoaded ? automaticCount : null, testId: "gating-tab:auto" },
+          { id: "audit", label: "Audit", count: auditLoaded ? audit.length : null, testId: "gating-tab:audit" },
           { id: "policies", label: "Policies", testId: "gating-tab:policies" },
         ]}
       />

@@ -387,7 +387,8 @@ export interface ConsoleAppProps {
 }
 
 type RoutingPanelData = ReturnType<typeof buildRoutingSectionView>;
-type GatingPanelData = { pending: unknown[]; audit: unknown[]; updatedAtMs?: number; retention?: string | null };
+type GatingPanelData = { scope: string; audit: unknown[]; updatedAtMs?: number; retention?: string | null; error?: string };
+const EMPTY_GATING_DATA: GatingPanelData = { scope: "", audit: [] };
 /** The recorded approvals the Approvals panel reads: the newest 50. */
 const GATING_AUDIT_LIMIT = 50;
 /** How many open durable decisions the Approvals panel reads a page, of
@@ -1757,10 +1758,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // How the routing reads went, for the scope (principal and runtime) they
   // were made under: the panel shows no access, a failure or freshness.
   const [routingRead, setRoutingRead] = React.useState<RoutingReadState>(emptyRoutingRead);
-  const [gatingData, setGatingData] = React.useState<GatingPanelData>({
-    pending: [],
-    audit: [],
-  });
   const [accessData, setAccessData] = React.useState<AccessPanelData>({
     scope: "", loading: false,
     status: null,
@@ -4527,11 +4524,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => (listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals),
     [listedApprovals, placeHostListAgent],
   );
-  // The records of the gating audit name an agent the same way.
-  const placedGatingAudit = React.useMemo(
-    () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent) as typeof gatingData.audit,
-    [gatingData.audit, placeHostListAgent],
-  );
   // The question sets agents asked (`meta/gating/questions`), read and
   // answered like the approvals: for this scope, as the signed-in person.
   const listedQuestionSets = useQuestionSets({
@@ -5636,24 +5628,46 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Access is read when its panel opens or its scope changes, on Refresh and
   // after a save, and when the owner signals a newer access revision
   // (access_changed); a refresh caused by activity leaves it out.
-  // The recorded approvals behind the Approvals panel's Audit and Auto tabs.
-  const [gatingAuditError, setGatingAuditError] = React.useState<string | null>(null);
-  const refreshGatingAudit = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("gating-audit", async () => {
+  // A read belongs to the current principal, runtime and grant. A delayed
+  // response from the previous visit must neither block nor populate this
+  // audit, even after switching back to the same runtime.
+  const auditScope = React.useMemo(() => createConsoleId("gating-audit"), [accessScope, experience?.access?.can_administer]);
+  const auditScopeRef = React.useRef(auditScope);
+  auditScopeRef.current = auditScope;
+  const [auditRead, setAuditRead] = React.useState<GatingPanelData>();
+  const gatingData = auditRead?.scope === auditScope ? auditRead : EMPTY_GATING_DATA;
+  const placedGatingAudit = React.useMemo(
+    () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent) as typeof gatingData.audit,
+    [gatingData.audit, placeHostListAgent],
+  );
+  const refreshGatingAudit = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(auditScope, async () => {
+    if (auditScope !== auditScopeRef.current) return;
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT }) as { entries?: unknown[]; retention?: unknown };
-      setGatingData({
-        pending: [],
+      if (auditScope !== auditScopeRef.current) return;
+      setAuditRead({
+        scope: auditScope,
         audit: Array.isArray(audit?.entries) ? audit.entries : [],
         updatedAtMs: Date.now(),
         retention: typeof audit?.retention === "string" ? audit.retention : null,
       });
-      setGatingAuditError(null);
     } catch (error) {
-      // The panel keeps the loaded records and shows why the refresh failed.
-      setGatingAuditError(errorMessage(error));
+      if (auditScope !== auditScopeRef.current) return;
+      // A transient failure leaves the last successful read available. A
+      // refusal removes the rows and all the counts and exports they feed.
+      const failure = classifyConsoleSendFailure(error);
+      const denied = failure.kind === "access_denied" || failure.kind === "unauthenticated"
+        || failure.kind === "caller_changed" || failure.kind === "caller_unknown";
+      const unavailable = (error as { kind?: unknown } | null)?.kind === "console-capability-unavailable"
+        || jsonRpcErrorCode(error) === -32601;
+      setAuditRead(current => ({
+        ...(current?.scope === auditScope && !denied && !unavailable ? current : { scope: auditScope, audit: [] }),
+        error: denied ? "You don’t have access to these approval records."
+          : unavailable ? "Approval records are unavailable on this connection." : errorMessage(error),
+      }));
       throw error;
     }
-  }, signal), [baseUrl, panelRefreshFlight]);
+  }, signal), [auditScope, baseUrl, panelRefreshFlight]);
 
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
@@ -5744,7 +5758,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshDecisions("person"),
     ] : []),
   ]));
-  const auditInbox = useManualPanelRefresh(approvalScope, () => refreshGatingAudit().catch(() => {}));
+  const auditInbox = useManualPanelRefresh(auditScope, () => refreshGatingAudit().catch(() => {}));
 
   // Routing reads need routing access (runtime.admin): a refusal shows the
   // no-access state, never "no routes". The data belongs to the principal
@@ -8369,7 +8383,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onRefreshAudit={auditInbox.refresh}
           refreshingAudit={auditInbox.refreshing}
           auditUpdatedAtMs={gatingData.updatedAtMs}
-          auditError={gatingAuditError}
+          auditLoaded={gatingData.updatedAtMs !== undefined}
+          auditError={gatingData.error}
           auditLimit={GATING_AUDIT_LIMIT}
           auditRetention={gatingData.retention}
           audit={placedGatingAudit}
@@ -8516,7 +8531,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onRefreshAudit={auditInbox.refresh}
           refreshingAudit={auditInbox.refreshing}
           auditUpdatedAtMs={gatingData.updatedAtMs}
-          auditError={gatingAuditError}
+          auditLoaded={gatingData.updatedAtMs !== undefined}
+          auditError={gatingData.error}
           auditLimit={GATING_AUDIT_LIMIT}
           auditRetention={gatingData.retention}
           audit={placedGatingAudit}

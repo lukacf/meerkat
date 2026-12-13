@@ -32140,6 +32140,7 @@ function PanelHeader({
   actions,
   scope,
   summary,
+  summaryScope,
   summaryTestId,
   freshness,
   refreshing,
@@ -32177,7 +32178,7 @@ function PanelHeader({
             /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { className: "cc-panel-head__scope", children: scope })
           ] }) : heading3,
           subtitle ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { className: "cc-panel-head__sub", children: subtitle }) : null,
-          hasSummary ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(PanelSummary, { facts, freshness, testId: summaryTestId }) : null
+          hasSummary ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(PanelSummary, { facts, freshness, testId: summaryTestId }, summaryScope) : null
         ] }),
         hasRight ? /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)("div", { className: "cc-panel-head__actions", children: [
           view ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(
@@ -81211,6 +81212,7 @@ function GatingInboxPanel({
   onRefreshAudit,
   refreshingAudit = false,
   auditUpdatedAtMs,
+  auditLoaded = true,
   auditError,
   auditLimit,
   auditRetention,
@@ -81445,6 +81447,18 @@ function GatingInboxPanel({
       ),
       hostList
     ] });
+  } else if (!auditLoaded) {
+    content3 = auditError && !refreshingAudit ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(
+      EmptyState,
+      {
+        kind: "unavailable",
+        role: "alert",
+        testId: "gating-audit-error",
+        title: "Couldn\u2019t load approval records",
+        body: auditError,
+        action: onRefreshAudit && /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(Button, { size: "sm", onClick: onRefreshAudit, children: "Retry" })
+      }
+    ) : /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(LoadingState, { label: "Loading approval records", rows: 4 });
   } else {
     const rows2 = tab2 === "auto" ? automaticallyAllowed : auditEntries;
     const stripEvents = tab2 === "auto" ? automaticallyAllowed.flatMap(({ record: record15, at, raw }, index3) => at === null ? [] : [{
@@ -81463,15 +81477,16 @@ function GatingInboxPanel({
     ] });
   }
   const refreshShown = tab2 === "pending" ? onRefresh : tab2 === "policies" ? void 0 : onRefreshAudit;
-  const refreshingShown = tab2 === "pending" ? refreshing : tab2 !== "policies" && refreshingAudit;
+  const loadingAudit = !auditLoaded && (!auditError || refreshingAudit);
+  const refreshingShown = tab2 === "pending" ? refreshing : tab2 !== "policies" && (refreshingAudit || loadingAudit);
   const updatedShown = tab2 === "pending" ? resource?.updatedAtMs : tab2 === "policies" ? void 0 : auditUpdatedAtMs ?? void 0;
-  const errorShown = (tab2 === "auto" || tab2 === "audit") && auditError ? "Couldn't refresh the approval records (".concat(auditError, "). Showing the ones loaded before.") : null;
+  const errorShown = auditLoaded && (tab2 === "auto" || tab2 === "audit") && auditError ? "Couldn't refresh the approval records (".concat(auditError, "). Showing the ones loaded before.") : null;
   const automaticWords = "".concat(automaticCount.toLocaleString(), " allowed automatically").concat(auditCapped ? " in the last ".concat(audit.length.toLocaleString(), " records") : "");
   const summary = approvalsUnsupported ? [{ key: "unsupported", text: "Not available on this connection", announce: false }] : [
     pendingKnown ? { key: "pending", text: "".concat(pendingCount.toLocaleString(), " pending"), tone: pendingCount > 0 ? "warn" : void 0, testId: "gating-summary-pending" } : null,
     openAlerts > 0 ? { key: "alerts", text: plural(openAlerts, "alert"), tone: "warn", testId: "gating-summary-alerts" } : null,
     openQuestions > 0 ? { key: "questions", text: plural(openQuestions, "question set"), tone: "warn", testId: "gating-summary-questions" } : null,
-    { key: "auto", text: automaticWords },
+    auditLoaded ? { key: "auto", text: automaticWords } : null,
     nextWords ? { key: "deadline", text: nextWords.past ? "a deadline has passed" : "next deadline ".concat(nextWords.text), announce: false, testId: "gating-summary-deadline" } : null
   ];
   const glance = approvalsUnsupported ? null : /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(GlanceStrip, { ariaLabel: "Approvals at a glance", testId: "gating-glance", className: "gating-glance", children: [
@@ -81506,8 +81521,9 @@ function GatingInboxPanel({
       FigureTile,
       {
         label: "Decided today",
-        value: decidedToday.total,
-        foot: decidedToday.total ? joinMeta(
+        loading: loadingAudit,
+        value: auditLoaded ? decidedToday.total : "\u2013",
+        foot: loadingAudit ? void 0 : !auditLoaded ? "records unavailable" : decidedToday.total ? joinMeta(
           decidedToday.approve ? "".concat(decidedToday.approve, " approved") : null,
           decidedToday.reject ? "".concat(decidedToday.reject, " rejected") : null,
           decidedToday.escalate ? "".concat(decidedToday.escalate, " escalated") : null,
@@ -81521,10 +81537,11 @@ function GatingInboxPanel({
       FigureTile,
       {
         label: "Risk mix",
-        value: mix.total,
-        unit: mix.total === 1 ? "action" : "actions",
+        loading: loadingAudit,
+        value: auditLoaded ? mix.total : "\u2013",
+        unit: !auditLoaded ? void 0 : mix.total === 1 ? "action" : "actions",
         meter: mix.total ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(RiskMix, { mix }) : void 0,
-        foot: mix.total ? riskLegend(mix).join(" \xB7 ") : "no actions recorded",
+        foot: loadingAudit ? void 0 : !auditLoaded ? "records unavailable" : mix.total ? riskLegend(mix).join(" \xB7 ") : "no actions recorded",
         title: riskLegend(mix, true).join(", "),
         className: "gating-glance__risk",
         testId: "gating-glance:risk"
@@ -81538,6 +81555,7 @@ function GatingInboxPanel({
         className: "gating__head",
         title: "Approvals",
         summary,
+        summaryScope: auditLoaded ? resource?.scopeKey : "unavailable",
         summaryTestId: "gating-summary",
         refreshing: refreshingShown,
         freshness: { at: updatedShown ?? void 0, updating: refreshingShown },
@@ -81569,8 +81587,8 @@ function GatingInboxPanel({
         onSelect: setTab,
         tabs: [
           { id: "pending", label: "Pending", count: pendingKnown ? waiting : null, testId: "gating-tab:pending" },
-          { id: "auto", label: "Auto", count: automaticCount, testId: "gating-tab:auto" },
-          { id: "audit", label: "Audit", count: audit.length, testId: "gating-tab:audit" },
+          { id: "auto", label: "Auto", count: auditLoaded ? automaticCount : null, testId: "gating-tab:auto" },
+          { id: "audit", label: "Audit", count: auditLoaded ? audit.length : null, testId: "gating-tab:audit" },
           { id: "policies", label: "Policies", testId: "gating-tab:policies" }
         ]
       }
@@ -117031,7 +117049,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "240cabe1005b".trim() : "";
+  const named = true ? "bf14496e7a4a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119005,6 +119023,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
 
 // src/ConsoleApp.tsx
 var import_jsx_runtime154 = require("react/jsx-runtime");
+var EMPTY_GATING_DATA = { scope: "", audit: [] };
 var GATING_AUDIT_LIMIT = 50;
 var DECISION_PAGE_LIMIT = 100;
 var emptyRoutingRead = () => ({
@@ -119871,10 +119890,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     deliveries: []
   });
   const [routingRead, setRoutingRead] = import_react138.default.useState(emptyRoutingRead);
-  const [gatingData, setGatingData] = import_react138.default.useState({
-    pending: [],
-    audit: []
-  });
   const [accessData, setAccessData] = import_react138.default.useState({
     scope: "",
     loading: false,
@@ -121800,10 +121815,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     () => listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals,
     [listedApprovals, placeHostListAgent]
   );
-  const placedGatingAudit = import_react138.default.useMemo(
-    () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
-    [gatingData.audit, placeHostListAgent]
-  );
   const listedQuestionSets = useQuestionSets({
     scopeKey: approvalScope,
     owner: consoleController,
@@ -122697,22 +122708,38 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
-  const [gatingAuditError, setGatingAuditError] = import_react138.default.useState(null);
-  const refreshGatingAudit = import_react138.default.useCallback((signal) => panelRefreshFlight("gating-audit", async () => {
+  const auditScope = import_react138.default.useMemo(() => createConsoleId("gating-audit"), [accessScope, experience?.access?.can_administer]);
+  const auditScopeRef = import_react138.default.useRef(auditScope);
+  auditScopeRef.current = auditScope;
+  const [auditRead, setAuditRead] = import_react138.default.useState();
+  const gatingData = auditRead?.scope === auditScope ? auditRead : EMPTY_GATING_DATA;
+  const placedGatingAudit = import_react138.default.useMemo(
+    () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
+    [gatingData.audit, placeHostListAgent]
+  );
+  const refreshGatingAudit = import_react138.default.useCallback((signal) => panelRefreshFlight(auditScope, async () => {
+    if (auditScope !== auditScopeRef.current) return;
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
-      setGatingData({
-        pending: [],
+      if (auditScope !== auditScopeRef.current) return;
+      setAuditRead({
+        scope: auditScope,
         audit: Array.isArray(audit?.entries) ? audit.entries : [],
         updatedAtMs: Date.now(),
         retention: typeof audit?.retention === "string" ? audit.retention : null
       });
-      setGatingAuditError(null);
     } catch (error49) {
-      setGatingAuditError(errorMessage(error49));
+      if (auditScope !== auditScopeRef.current) return;
+      const failure2 = classifyConsoleSendFailure(error49);
+      const denied = failure2.kind === "access_denied" || failure2.kind === "unauthenticated" || failure2.kind === "caller_changed" || failure2.kind === "caller_unknown";
+      const unavailable = error49?.kind === "console-capability-unavailable" || jsonRpcErrorCode(error49) === -32601;
+      setAuditRead((current) => ({
+        ...current?.scope === auditScope && !denied && !unavailable ? current : { scope: auditScope, audit: [] },
+        error: denied ? "You don\u2019t have access to these approval records." : unavailable ? "Approval records are unavailable on this connection." : errorMessage(error49)
+      }));
       throw error49;
     }
-  }, signal), [baseUrl, panelRefreshFlight]);
+  }, signal), [auditScope, baseUrl, panelRefreshFlight]);
   const [decisionRead, setDecisionRead] = import_react138.default.useState({ scope: "", cards: [] });
   const decisionReadRef = import_react138.default.useRef(decisionRead);
   decisionReadRef.current = decisionRead;
@@ -122776,7 +122803,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       refreshDecisions("person")
     ] : []
   ]));
-  const auditInbox = useManualPanelRefresh(approvalScope, () => refreshGatingAudit().catch(() => {
+  const auditInbox = useManualPanelRefresh(auditScope, () => refreshGatingAudit().catch(() => {
   }));
   const refreshRoutingData = import_react138.default.useCallback((signal) => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
@@ -124742,7 +124769,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onRefreshAudit: auditInbox.refresh,
           refreshingAudit: auditInbox.refreshing,
           auditUpdatedAtMs: gatingData.updatedAtMs,
-          auditError: gatingAuditError,
+          auditLoaded: gatingData.updatedAtMs !== void 0,
+          auditError: gatingData.error,
           auditLimit: GATING_AUDIT_LIMIT,
           auditRetention: gatingData.retention,
           audit: placedGatingAudit,
@@ -124878,7 +124906,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onRefreshAudit: auditInbox.refresh,
           refreshingAudit: auditInbox.refreshing,
           auditUpdatedAtMs: gatingData.updatedAtMs,
-          auditError: gatingAuditError,
+          auditLoaded: gatingData.updatedAtMs !== void 0,
+          auditError: gatingData.error,
           auditLimit: GATING_AUDIT_LIMIT,
           auditRetention: gatingData.retention,
           audit: placedGatingAudit,

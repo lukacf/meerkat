@@ -443,6 +443,21 @@ describe("panel header v2", () => {
     expect(view.container.querySelector(".cc-panel-head__progress") !== null).toBe(true);
   });
 
+  it("clears the previous scope’s live counts without replacing the controls", () => {
+    const header = (scope: string, text: string) => (
+      <PanelHeader title="Approvals" summaryScope={scope} summary={[{ text }]}
+        tools={<IconButton label="Refresh" glyph="refresh" />} />
+    );
+    const view = render(header("ops", "2 requests"));
+    const refresh = view.getByRole("button", { name: "Refresh" });
+    refresh.focus();
+    view.rerender(header("ops", "3 requests"));
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("3 requests");
+    view.rerender(header("support", "1 request"));
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("");
+    expect(refresh).toHaveFocus();
+  });
+
   it("announces count changes politely, never the first render", () => {
     vi.useFakeTimers();
     try {

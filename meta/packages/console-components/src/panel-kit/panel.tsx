@@ -325,6 +325,7 @@ export function PanelHeader({
   actions,
   scope,
   summary,
+  summaryScope,
   summaryTestId,
   freshness,
   refreshing,
@@ -343,6 +344,8 @@ export function PanelHeader({
   /** The scope chip next to the title (a SelectField variant="chip"). */
   scope?: ReactNode;
   summary?: ReadonlyArray<SummaryFact | null | false | undefined>;
+  /** Reset queued announcements when the figures belong to a new scope. */
+  summaryScope?: string;
   summaryTestId?: string;
   freshness?: PanelFreshness;
   refreshing?: boolean;
@@ -385,7 +388,7 @@ export function PanelHeader({
           heading
         )}
         {subtitle ? <div className="cc-panel-head__sub">{subtitle}</div> : null}
-        {hasSummary ? <PanelSummary facts={facts} freshness={freshness} testId={summaryTestId} /> : null}
+        {hasSummary ? <PanelSummary key={summaryScope} facts={facts} freshness={freshness} testId={summaryTestId} /> : null}
       </div>
       {hasRight ? (
         <div className="cc-panel-head__actions">

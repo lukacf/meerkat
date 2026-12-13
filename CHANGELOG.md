@@ -132,6 +132,11 @@ them.
 
 ### Fixed
 
+- **Live session recovery.** A different session cannot take over a
+  registration while the previous session still owns a live channel.
+  Recovery keeps revoked channels closed and discards the media verdict
+  of an abandoned open. A completed close retains its recorded verdict.
+
 - Recovery now rejects a staged input that has no associated run before
   it can change the machine. When a stored row has no run, registration
   returns it to the queue. The [recovery model study](docs/reference/machine-authority.mdx#can-recovery-verification-use-a-smaller-model)

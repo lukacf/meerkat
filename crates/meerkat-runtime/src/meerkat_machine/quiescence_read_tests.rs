@@ -1413,6 +1413,25 @@ async fn the_shipped_live_open_close_and_settlement_methods_show_in_the_read() {
     };
     let channel_id = meerkat_live::LiveChannelId::new("live-quiescence-read");
 
+    // A caller cannot reserve a future channel by announcing a close
+    // settlement before the first admission. The same id must still open.
+    let before = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(matches!(
+        machine
+            .defer_live_close_settlement(&session_id, &channel_id)
+            .await,
+        Err(crate::RuntimeDriverError::ValidationFailed { .. })
+    ));
+    let refused = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!refused.live_close_settlement_deferred, "{refused:#?}");
+    assert_eq!(before.live_opens_admitted, refused.live_opens_admitted);
+    assert!(
+        machine
+            .live_close_settlement_deferred_channels(&session_id)
+            .await
+            .is_empty()
+    );
+
     let open_authority = machine
         .resolve_live_open_admission(&session_id, &channel_id, &identity)
         .await

@@ -2248,9 +2248,11 @@ Each `meta/workgraph/snapshot` page holds up to 1,000 items. On gateways
 that support cursors, the panel follows a second page automatically,
 including links between pages. **Load more** extends the window by two
 pages at a time. Refreshes start from the first page with the chosen
-window size. A change to the ledger during paging can leave gaps, so the
-panel keeps the verified pages and asks you to refresh. Older gateways
-can return only the first page. When a notice says that part of the
+window size. If a scheduled start, due time, snooze or lease expires
+between pages, the panel reads the window again to check which items
+are ready. If readiness changes again or the ledger moves during
+paging, the panel keeps the verified pages and asks you to refresh.
+Older gateways can return only the first page. When a notice says that part of the
 ledger is loaded, search and status counts cover the loaded items.
 
 Two additional requests with a zero limit count all items and failures.

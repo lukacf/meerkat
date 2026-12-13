@@ -75,9 +75,9 @@ function cutOf(snapshot: WorkGraphSnapshotResult | null, limit: number): boolean
   return (snapshot?.items?.length ?? 0) >= limit;
 }
 
-/** Ordinary refreshes read at most two pages per scope. The operator
- * can extend the window for a larger ledger. Each refresh starts from
- * a fresh first page because cursors belong to one ledger observation. */
+/** Ordinary refreshes cover two pages per scope. The operator can
+ * extend the window. If readiness changes while reading, the same
+ * window can be retried once from a fresh first page. */
 export const WORKGRAPH_INITIAL_PAGES = 2;
 
 interface SnapshotPrefix {
@@ -94,21 +94,23 @@ interface SnapshotWindow {
   extended?: boolean;
 }
 
-// A lease, due date or snooze can change readiness without a ledger
-// event. Compare server capture times, independent of the client clock.
-function sameReadinessWindow(before: WorkGraphSnapshotResult, after: WorkGraphSnapshotResult): boolean {
-  const start = Date.parse(before.captured_at ?? "");
-  const end = Date.parse(after.captured_at ?? "");
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return false;
-  if (start === end) return true;
-  const crossed = (value?: string) => {
-    if (!value) return false;
-    const at = Date.parse(value);
-    return start < at && at <= end;
-  };
-  return !before.items?.some(item =>
-    crossed(item.not_before) || crossed(item.snoozed_until) || crossed(item.due_at)
-    || crossed(item.claim?.lease_expires_at));
+// A snapshot's event sequence does not advance when a time gate opens.
+// Remember the first future gate across all accepted pages. Each row is
+// checked once, even when Load more follows many cursors. A page without
+// timing data is safe on legacy gateways only if no gate depends on it.
+function nextReadinessChange(page: WorkGraphSnapshotResult, capturedAt: number): number | null {
+  let earliest = Infinity;
+  for (const item of page.items ?? []) {
+    if (item.status && item.status !== "open" && item.status !== "in_progress") continue;
+    if (!item.not_before && !item.snoozed_until && !item.due_at && !item.claim?.lease_expires_at) continue;
+    for (const value of [item.not_before, item.snoozed_until, item.due_at, item.claim?.lease_expires_at]) {
+      if (!value) continue;
+      const at = Date.parse(value);
+      if (!Number.isFinite(at) || !Number.isFinite(capturedAt)) return null;
+      if (at > capturedAt) earliest = Math.min(earliest, at);
+    }
+  }
+  return earliest;
 }
 
 function sameScope(first: WorkGraphLedgerRead["scope"], page: WorkGraphSnapshotResult): boolean {
@@ -121,6 +123,7 @@ async function snapshotWindow(
   params: { limit: number; include_terminal?: boolean; statuses?: string[] },
   maxPages: number,
   previous?: SnapshotPrefix,
+  canRestart = true,
 ): Promise<SnapshotWindow> {
   const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
   const resume = previous && previous.visited.size + 1 < pageLimit ? previous : undefined;
@@ -132,7 +135,10 @@ async function snapshotWindow(
   const seen = new Set(first.items?.map(item => item.id));
   const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
   let cursor: string | undefined = first.next_cursor;
+  const restart = () => snapshotWindow(read, params, pageLimit, undefined, false);
   let moved = false;
+  let capturedAt = Date.parse(first.captured_at ?? "");
+  let nextChange = nextReadinessChange(first, capturedAt);
   while (cursor && visited.size + 1 < pageLimit) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
@@ -152,6 +158,19 @@ async function snapshotWindow(
       cursor = undefined;
       break;
     }
+    // Judge earlier answers at this page's server time. Its own rows
+    // have already been judged at that time, even if a gate just opened.
+    const at = Date.parse(page.captured_at ?? "");
+    const gate = nextReadinessChange(page, at);
+    const undated = !resume && !first.captured_at && !page.captured_at;
+    if (gate === null || nextChange === null || !(undated || (capturedAt <= at && at < nextChange))) {
+      if (canRestart) return restart();
+      moved = true;
+      cursor = undefined;
+      break;
+    }
+    capturedAt = at;
+    nextChange = Math.min(nextChange, gate);
     for (const item of page.items) seen.add(item.id);
     pages.push(page);
     cursor = page.truncated === false ? undefined : page.next_cursor;
@@ -164,9 +183,7 @@ async function snapshotWindow(
   const last = pages[pages.length - 1];
   // A continuation after an operator pause may be stale. Start over
   // once, using the usual bounded walk. Refusals still propagate.
-  if (resume && (moved || !sameReadinessWindow(first, last))) {
-    return snapshotWindow(read, params, pageLimit);
-  }
+  if (resume && moved) return restart();
   // Each continuation contributes edges to earlier pages as well as
   // its internal edges. Keep that evidence with the rows it describes.
   const result = {

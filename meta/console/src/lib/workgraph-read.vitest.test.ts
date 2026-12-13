@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildWorkGraphModel } from "./workgraph-layout";
 
 import type { WorkGraphEventsResult, WorkGraphSnapshotResult, WorkGraphWireEvent, WorkGraphWireItem } from "../types";
 import {
@@ -679,6 +680,92 @@ describe("WorkGraph snapshot cursors", () => {
   }));
   const openRead = { limit: 1, finished: false, counts: "changed", previous: null } as const;
   const counts = [{ total_items: 15 }, { total_items: 2 }];
+
+  const gate = "2026-11-18T09:00:10Z";
+  const gatedPage = { ...page, items: [{ ...item("open"), not_before: gate }, item("done", "completed")], ready_item_ids: [] };
+  const later = { ...last, captured_at: gate };
+
+  it.each(["not_before", "due_at", "snoozed_until", "lease"] as const)(
+    "rechecks an earlier page when %s passes during a fresh read without a ledger event",
+    async field => {
+      const row = field === "lease"
+        ? { ...item("open", "in_progress"), claim: { lease_expires_at: gate } }
+        : { ...item("open"), [field]: gate };
+      const first = { ...gatedPage, items: [row, item("done", "completed")] };
+      const fresh = { ...first, captured_at: gate, ready_item_ids: ["open"] };
+      const gateway = reader([first, later, fresh, later]);
+      const ledger = await readWorkGraphLedger(gateway.read, 2);
+      expect(ledger.readyItemIds).toEqual(["open"]);
+      expect(buildWorkGraphModel(ledger).items.get("open")).toMatchObject({ ready: true, waitsUnseen: false });
+      expect(ledger.truncated).toBe(false);
+      expect(gateway.calls.map(request => request.cursor)).toEqual([undefined, page.next_cursor, undefined, page.next_cursor]);
+    },
+  );
+
+  it("checks gates on middle pages, including pages added after resuming", async () => {
+    const middle = { ...openPages[2], items: [{ ...item("task-2"), snoozed_until: gate }], ready_item_ids: [] };
+    const end = { ...openPages[3], captured_at: gate };
+    const fresh = openPages.slice(0, 4).map(row => ({ ...row, captured_at: gate }));
+    const first = await readWorkGraphPanel(reader([...openPages.slice(0, 2), ...counts]).read, openRead);
+    const gateway = reader([middle, end, ...fresh, ...counts]);
+    const next = await readWorkGraphPanel(gateway.read, {
+      ...openRead, previous: first.memory, extend: true, maxPages: 4,
+    });
+    expect(next.ledger.readyItemIds).toContain("task-2");
+    expect(gateway.calls[2]).toEqual({ limit: 1 });
+    expect(next.ledger.more).toBe(true);
+  });
+
+  it("stops after one restart if the clock keeps crossing gates, without mixing answers", async () => {
+    const gateway = reader([gatedPage, later, gatedPage, later]);
+    const result = await readWorkGraphWorkingSet(gateway.read, 2);
+    expect(result).toMatchObject({ moved: true, more: false, truncated: true, liveComplete: false, capturedAt: AT });
+    expect(result.items).toEqual(gatedPage.items);
+    expect(result.edges).toEqual(gatedPage.edges);
+    expect(result.readyItemIds).toEqual([]);
+    expect(buildWorkGraphModel(result).items.get("open")?.waitsUnseen).toBe(false);
+    expect(gateway.calls).toHaveLength(4);
+  });
+
+  it("does not re-read gates already observed on their own page or still ahead of the last", async () => {
+    const future = { ...gatedPage, items: [{ ...item("open"), due_at: "2026-11-18T09:00:11Z" }, item("done", "completed")] };
+    const observed = { ...later, items: [{ ...item("older"), not_before: gate }], ready_item_ids: ["older"] };
+    const gateway = reader([future, observed]);
+    const result = await readWorkGraphLedger(gateway.read, 2);
+    expect(gateway.calls).toHaveLength(2);
+    expect(result.readyItemIds).toEqual(["older"]);
+    expect(result.capturedAt).toBe(gate);
+  });
+
+  it("carries the earliest gate over unchanged pages and propagates a refusal on retry", async () => {
+    const first = { ...openPages[0], items: [{ ...item("task-0"), due_at: gate }], ready_item_ids: [] };
+    const middle = { ...openPages[1], captured_at: "2026-11-18T09:00:09Z" };
+    const third = { ...openPages[2], captured_at: gate };
+    const gateway = reader([first, middle, third, new Error("refused")]);
+    await expect(readWorkGraphWorkingSet(gateway.read, 1, 5)).rejects.toThrow("refused");
+    expect(gateway.calls.map(request => request.cursor)).toEqual([undefined, "position-1", "position-2", undefined]);
+  });
+
+  it("keeps a verified prefix when a later gate changes on the second attempt", async () => {
+    const middle = { ...openPages[1], items: [{ ...item("task-1"), snoozed_until: gate }], ready_item_ids: [] };
+    const firstTry = [openPages[0], middle, { ...openPages[2], captured_at: gate }];
+    const gateway = reader([...firstTry, ...firstTry, ...counts]);
+    const partial = await readWorkGraphPanel(gateway.read, { ...openRead, maxPages: 5 });
+    expect(partial.ledger.items.map(row => row.id)).toEqual(["task-0", "task-1"]);
+    expect(partial.ledger.moved).toBe(true);
+    expect(partial.ledger.more).toBe(false);
+    expect(partial.memory.prefix).toBeUndefined();
+    expect(partial.ledger.readyItemIds).toEqual(["task-0"]);
+  });
+
+  it("does not mix a timed first page with an undated gate on the next page", async () => {
+    const undated = { ...last, captured_at: undefined, items: [{ ...item("older"), due_at: gate }] };
+    const gateway = reader([page, undated, page, undated]);
+    const partial = await readWorkGraphWorkingSet(gateway.read, 2);
+    expect(partial.moved).toBe(true);
+    expect(partial.liveComplete).toBe(false);
+    expect(partial.items).toEqual(page.items);
+  });
 
   it("extends only the original open pages, with no replay, count reads or separately held rows", async () => {
     const gateway = reader([...openPages.slice(0, 2), ...counts, ...openPages.slice(2)]);

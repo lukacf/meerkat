@@ -10394,6 +10394,34 @@ textarea.cc-input {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+.cc-select__text {
+  position: absolute;
+  inset: 3px 24px 3px 9px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: pre;
+  background: var(--_cc-surface-canvas);
+  color: var(--_cc-foreground);
+  font: 12px/1 var(--_cc-font-display);
+}
+.cc-select__text > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cc-select__text > :last-child {
+  flex: none;
+  max-width: 62%;
+  display: flex;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+@media (forced-colors: active) {
+  .cc-select__text {
+    display: none;
+  }
+}
 .cc-select__chevron {
   position: absolute;
   right: 8px;
@@ -16172,6 +16200,18 @@ svg[data-svg=fit],
 }
 .runtime-panel-control .cc-select__control {
   max-width: 220px;
+}
+@container cc-panel (width < 480px) {
+  .runtime-scoped-panel .cc-panel-head--v2:has(.runtime-panel-control) {
+    grid-template-rows: minmax(var(--_cc-panel-control-h), auto);
+    row-gap: 5px;
+  }
+  .runtime-scoped-panel .cc-panel-head__title-row:has(.runtime-panel-control) {
+    display: contents;
+  }
+  .runtime-scoped-panel .cc-panel-head__scope:has(.runtime-panel-control) {
+    grid-column: 1 / -1;
+  }
 }
 .console-confirm {
   position: fixed;
@@ -28237,12 +28277,12 @@ button.memory-flow__hit:focus-visible {
     grid-template-columns: minmax(184px, 1fr);
   }
 }
-.workgraph .cc-panel-head__scope .cc-field {
+.workgraph__head .cc-panel-head__scope .cc-field {
   flex-direction: row;
   align-items: center;
   gap: 0;
 }
-.workgraph .cc-panel-head__scope .cc-field__label {
+.workgraph__head .cc-panel-head__scope .cc-field__label {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -28250,10 +28290,15 @@ button.memory-flow__hit:focus-visible {
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.workgraph .cc-panel-head__scope select {
+.workgraph__head .cc-panel-head__scope select {
   height: 26px;
   border-radius: var(--_cc-radius-pill);
   font-size: var(--_cc-fs-control);
+}
+@container cc-panel (width >= 480px) {
+  .workgraph__head .cc-panel-head__scope:has(.runtime-panel-control) {
+    max-width: clamp(120px, 100cqw - 364px, 220px);
+  }
 }
 .workgraph__critical-toggle.cc-btn {
   height: 24px;

@@ -397,6 +397,17 @@
 .runtime-scoped-panel > :last-child { flex:1; min-height:0; }
 .runtime-panel-control .cc-select__control { max-width: 220px; }
 
+/* The team stays in the same row while its panel loads. It can use the
+   full width below the header controls, including in a narrow split. */
+@container cc-panel (width < 480px) {
+  .runtime-scoped-panel .cc-panel-head--v2:has(.runtime-panel-control) {
+    grid-template-rows: minmax(var(--_cc-panel-control-h), auto);
+    row-gap: 5px;
+  }
+  .runtime-scoped-panel .cc-panel-head__title-row:has(.runtime-panel-control) { display: contents; }
+  .runtime-scoped-panel .cc-panel-head__scope:has(.runtime-panel-control) { grid-column: 1 / -1; }
+}
+
 /* Confirming a destructive change should not depend on the size of the
    current pane, or inherit the browser's unthemed prompt. */
 .console-confirm {

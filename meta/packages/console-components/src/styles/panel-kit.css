@@ -603,6 +603,25 @@ textarea.cc-input {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+/* Only the closed value is shortened. The native select still controls
+   focus, typeahead, the menu and the full accessible value. */
+.cc-select__text {
+  position: absolute;
+  inset: 3px 24px 3px 9px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: pre;
+  background: var(--_cc-surface-canvas);
+  color: var(--_cc-foreground);
+  font: 12px/1 var(--_cc-font-display);
+}
+.cc-select__text > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.cc-select__text > :last-child { flex: none; max-width: 62%; display: flex; justify-content: flex-end; overflow: hidden; }
+@media (forced-colors: active) {
+  .cc-select__text { display: none; }
+}
 .cc-select__chevron {
   position: absolute;
   right: 8px;

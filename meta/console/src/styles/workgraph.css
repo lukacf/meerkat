@@ -19,12 +19,12 @@
 /* The team picker sits next to the title as a quiet chip; the native
    select keeps its name ("Work Graph team"), its visible label is for
    assistive tech only. */
-.workgraph .cc-panel-head__scope .cc-field {
+.workgraph__head .cc-panel-head__scope .cc-field {
   flex-direction: row;
   align-items: center;
   gap: 0;
 }
-.workgraph .cc-panel-head__scope .cc-field__label {
+.workgraph__head .cc-panel-head__scope .cc-field__label {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -32,10 +32,18 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.workgraph .cc-panel-head__scope select {
+.workgraph__head .cc-panel-head__scope select {
   height: 26px;
   border-radius: var(--_cc-radius-pill);
   font-size: var(--_cc-fs-control);
+}
+
+/* Reserve the title and graph switch's space even on the first read.
+   A long team name can then shrink in place while the controls load. */
+@container cc-panel (width >= 480px) {
+  .workgraph__head .cc-panel-head__scope:has(.runtime-panel-control) {
+    max-width: clamp(120px, 100cqw - 364px, 220px);
+  }
 }
 
 /* The critical path toggle: a pill under LONGEST CHAIN, accent while on. */

@@ -27,6 +27,7 @@ export function TeamPanel({
       ref={connect}
       className="runtime-panel-control"
       label="Team"
+      preserveSuffix
       ariaLabel={name}
       value={value}
       options={options}

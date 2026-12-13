@@ -83,6 +83,19 @@ export interface SelectOption {
   disabled?: boolean;
 }
 
+// Keep a short final word or identifier visible when several names
+// begin alike. The native control and its menu keep the complete text.
+function selectionWithSuffix(value: string) {
+  const characters = Array.from(value);
+  if (characters.length <= 12) return null;
+  const end = value.match(/[\s/._-]\S.{0,7}$/u)?.[0] ?? characters.slice(-6).join("");
+  return (
+    <span className="cc-select__text" aria-hidden="true">
+      <span>{value.slice(0, -end.length)}</span><span>{end}</span>
+    </span>
+  );
+}
+
 /** A styled native select with a visible (or visually hidden) label and the
  * kit chevron. The native element keeps keyboard and assistive behaviour.
  * `variant="chip"` is the quiet scope chip next to a panel title (A3.1):
@@ -96,6 +109,7 @@ export function SelectField({
   variant = "field",
   className,
   selectClassName,
+  preserveSuffix,
   testId,
   ariaLabel,
   ...rest
@@ -107,11 +121,14 @@ export function SelectField({
   onChange: (value: string, event: ChangeEvent<HTMLSelectElement>) => void;
   variant?: "field" | "chip";
   selectClassName?: string;
+  /** Truncate long names in the middle when the field is too narrow. */
+  preserveSuffix?: boolean;
   testId?: string;
   /** Accessible name when it must differ from the visible label. */
   ariaLabel?: string;
 }) {
   const id = useId();
+  const selected = preserveSuffix ? options.find(option => option.value === value)?.label : undefined;
   return (
     <div className={cx("cc-field", variant === "chip" && "cc-field--chip", className)}>
       <label htmlFor={id} className={showLabel ? "cc-field__label" : "cc-visually-hidden"}>
@@ -125,6 +142,7 @@ export function SelectField({
           onChange={(event) => onChange(event.target.value, event)}
           data-testid={testId}
           aria-label={ariaLabel}
+          title={selected}
           {...rest}
         >
           {options.map((option) => (
@@ -133,6 +151,7 @@ export function SelectField({
             </option>
           ))}
         </select>
+        {selected ? selectionWithSuffix(selected) : null}
         <KitGlyph name="chevron" className="cc-select__chevron" />
       </span>
     </div>

@@ -2325,7 +2325,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           <div className="runtime-scoped-panel" key={`${kind}:${teamVisit}`}>
             {loaded ? render(picker) : (
               <PanelShell>
-                <PanelHeader title={title} scope={picker} />
+                <PanelHeader className={kind === "workgraph" ? "workgraph__head" : undefined} title={title} scope={picker} />
                 <LoadingState label={`Loading ${kind === "memory" ? "memory" : "work graph"}`} rows={5} />
               </PanelShell>
             )}

@@ -399,6 +399,24 @@ describe("fields", () => {
     expect(select.closest(".cc-field--chip") !== null).toBe(true);
   });
 
+  it("keeps a distinguishing suffix without changing the native team names", () => {
+    const prefix = "Research and development — operations";
+    const options = ["104", "105"].map(value => ({ value, label: `${prefix} team ${value}` }));
+    const field = (value: string) => (
+      <SelectField label="Team" preserveSuffix value={value} options={options} onChange={() => {}} />
+    );
+    const view = render(field("104"));
+    const select = view.getByRole("combobox", { name: "Team" }) as HTMLSelectElement;
+    expect(select.title).toBe(options[0].label);
+    expect(select.selectedOptions[0].label).toBe(options[0].label);
+    const display = view.container.querySelector(".cc-select__text");
+    expect(display?.getAttribute("aria-hidden")).toBe("true");
+    expect(display?.lastChild?.textContent?.trim()).toBe("team 104");
+    view.rerender(field("105"));
+    expect(select.selectedOptions[0].label).toBe(options[1].label);
+    expect(display?.lastChild?.textContent?.trim()).toBe("team 105");
+  });
+
   it("shows the search shortcut only while the search is empty", () => {
     const view = render(<SearchField label="Search agents" value="" onChange={() => {}} shortcut="/" />);
     expect(view.container.querySelector(".cc-search__key")?.textContent).toBe("/");

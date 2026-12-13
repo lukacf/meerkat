@@ -31918,6 +31918,15 @@ function SearchField({
     ] })
   ] });
 }
+function selectionWithSuffix(value) {
+  const characters = Array.from(value);
+  if (characters.length <= 12) return null;
+  const end = value.match(/[\s/._-]\S.{0,7}$/u)?.[0] ?? characters.slice(-6).join("");
+  return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-select__text", "aria-hidden": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { children: value.slice(0, -end.length) }),
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("span", { children: end })
+  ] });
+}
 function SelectField({
   label: label2,
   showLabel = true,
@@ -31927,11 +31936,13 @@ function SelectField({
   variant = "field",
   className,
   selectClassName,
+  preserveSuffix,
   testId,
   ariaLabel,
   ...rest
 }) {
   const id = (0, import_react12.useId)();
+  const selected = preserveSuffix ? options.find((option) => option.value === value)?.label : void 0;
   return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: cx("cc-field", variant === "chip" && "cc-field--chip", className), children: [
     /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("label", { htmlFor: id, className: showLabel ? "cc-field__label" : "cc-visually-hidden", children: label2 }),
     /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("span", { className: "cc-select", children: [
@@ -31944,10 +31955,12 @@ function SelectField({
           onChange: (event) => onChange(event.target.value, event),
           "data-testid": testId,
           "aria-label": ariaLabel,
+          title: selected,
           ...rest,
           children: options.map((option) => /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("option", { value: option.value, disabled: option.disabled, children: option.label }, option.value))
         }
       ),
+      selected ? selectionWithSuffix(selected) : null,
       /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(KitGlyph, { name: "chevron", className: "cc-select__chevron" })
     ] })
   ] });
@@ -89260,6 +89273,7 @@ function TeamPanel({
       ref: connect,
       className: "runtime-panel-control",
       label: "Team",
+      preserveSuffix: true,
       ariaLabel: name2,
       value,
       options,
@@ -117094,7 +117108,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9588e7132b60".trim() : "";
+  const named = true ? "62f9298c688f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120345,7 +120359,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         ],
         onChange: (key) => setPanelRuntimeSelection({ scope: persistentSendScope, key }),
         children: (picker) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "runtime-scoped-panel", children: loaded2 ? render(picker) : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(PanelShell, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { title, scope: picker }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(PanelHeader, { className: kind === "workgraph" ? "workgraph__head" : void 0, title, scope: picker }),
           /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(LoadingState, { label: "Loading ".concat(kind === "memory" ? "memory" : "work graph"), rows: 5 })
         ] }) }, "".concat(kind, ":").concat(teamVisit))
       }

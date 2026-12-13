@@ -2011,6 +2011,29 @@ describe("long-term agents in the console", () => {
     view.unmount();
   }, 60_000);
 
+  it("reads a nested inspection record’s member state and offers only supplied repair instructions", async () => {
+    const family = createScriptedIdentityFamily();
+    const hold = { session_id: "s1", hold: "repair", diagnose_command: "diagnose s1", apply_command: "repair s1" };
+    for (const [health, label, session_repair] of [
+      ["broken", "Broken"], ["needs_repair", "Needs repair"], ["retired", "Retired"], ["dormant", "Dormant"],
+      ["needs_repair", "Needs repair", { hold: "repair" }], ["dormant", "Needs repair", hold],
+    ] as const) {
+      window.localStorage.clear();
+      seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+      const inspect = () => ({ identity: { identity: "warden", display_name: "The warden", health, session_repair, addressable: true }, peers: [] });
+      const view = render(<ConsoleApp baseUrl="" transport={transport(family, { inspect })} />);
+      expect((await find(view, "inspect-state:warden")).textContent).toBe(label);
+      expect(view.getByTestId("inspect-status:warden").textContent).toBe(label);
+      expect(present(view, "inspect-session-repair:warden")).toBe(session_repair === hold);
+      if (session_repair === hold) {
+        expect(view.getByTestId("inspect-session-repair-diagnose").textContent).toContain(hold.diagnose_command);
+        expect(view.getByTestId("inspect-session-repair-apply").textContent).toContain(hold.apply_command);
+      }
+      view.unmount();
+      cleanup();
+    }
+  }, 60_000);
+
   it("an_agent_its_hosts_configuration_also_lists_says_so_at_its_status", async () => {
     const family = createScriptedIdentityFamily();
     const status = (extra: Record<string, unknown> = {}) => ({

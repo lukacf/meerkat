@@ -155,6 +155,29 @@ describe("AgentDetailsPanel", () => {
     expect(view.getByTestId("inspect-panel:identity:coordinator").querySelector(".cc-panel-head .cc-agent__avatar.is-live") !== null).toBe(true);
   });
 
+  it.each([
+    ["broken", "active", "Broken", "Broken"],
+    ["active", "broken", "Broken", "Broken"],
+    ["active", "needs repair", "Needs repair", "Its saved session"],
+    ["needs_repair", "active", "Needs repair", "Its saved session"],
+    ["stopped", "active", "Stopped", "Retired"],
+    ["active", "retired", "Retired", "Retired"],
+  ])("agrees across the badge and overview with roster %s and details %s", (member, label, badge, summary) => {
+    const busy: ConsoleAgent = {
+      ...agent, state: member, response_phase: "tool-executing",
+      progress: { run_state: "run_open", in_flight_work: 1, last_progress_at_ms: NOW - 30_000, last_progress_event: "became_busy", health: "healthy" },
+    };
+    const view = render(
+      <AgentDetailsPanel identity="identity:coordinator" inspect={inspect({ state: label })} agent={busy} stateLabel={label} actions={{}} />,
+    );
+    expect(view.getByTestId("inspect-status:identity:coordinator").textContent).toBe(badge);
+    expect(view.getByTestId("inspect-state:identity:coordinator").textContent).toBe(badge);
+    const now = view.getByTestId("inspect-now:identity:coordinator").querySelector(".agent-details__now");
+    expect(now?.textContent).toContain(summary);
+    expect(now).not.toHaveAttribute("data-live", "true");
+    expect(view.container.querySelector(".cc-panel-head .cc-agent__avatar.is-live")).toBeNull();
+  });
+
   it("says of a broken agent what may bring it back, and never that a respawn or a reset is what it needs", () => {
     // A broken agent is not always one a respawn or a reset brings back: an
     // agent whose record lacks a label its host requires runs again once

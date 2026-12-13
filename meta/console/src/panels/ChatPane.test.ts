@@ -717,7 +717,7 @@ test("an agent being up is not an activity in the composer", () => {
 
 test("a stale phase cannot make a stuck or retired agent look busy", () => {
   const progress = { run_state: "run_open", health: "wedged", in_flight_work: 1, last_progress_at_ms: 0, last_progress_event: "unchanged" };
-  for (const agent of [{ state: "broken" }, { state: "stopped" }, { state: "retiring" }, { state: "retired" }, { progress }]) {
+  for (const agent of [{ state: "broken" }, { state: "needs_repair" }, { state: "stopped" }, { state: "retiring" }, { state: "retired" }, { progress }]) {
     const html = renderChat({ entries: [], phase: "tool-executing", agent });
     assert.doesNotMatch(html, /data-working="true"|running a tool|msg__typing|Send a message to Agent/i);
     assert.match(html, /No messages yet/);

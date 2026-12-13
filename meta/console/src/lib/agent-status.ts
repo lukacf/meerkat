@@ -73,9 +73,10 @@ export function responsePhaseActivity(agent: Pick<AgentStatusFields, "response_p
   return hasActiveResponsePhase(agent) ? "working" : "unknown";
 }
 
-/** Stuck: broken, or stalled (its run is open but nothing moves). Stuck is not working. */
+/** A broken member, a session held for repair or a stalled run cannot make progress. */
 export function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
-  return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
+  const state = agentStateWord(agent);
+  return state === "broken" || state === "needs_repair" || agent.progress?.health === "wedged";
 }
 
 export interface AgentWorkingOptions {
@@ -144,7 +145,7 @@ const HEALTH: Readonly<Record<AgentHealthKind, AgentHealth>> = {
 /**
  * The one health rule, from the member state, the owner's progress health
  * and the console's degraded label: retired and retiring agents first, then
- * broken, stalled (`progress.health` "wedged"), needs repair, degraded
+ * broken, needs repair, stalled (`progress.health` "wedged"), degraded
  * (`progress.health` "degraded", a `console_degraded` label or a degraded
  * state). The team runtime cannot judge a busy member's health and reports
  * it `unknown`: a working agent then reads Working (never "Unknown"), and
@@ -156,8 +157,8 @@ export function agentHealth(agent: AgentStatusFields, options: AgentWorkingOptio
   if (state === "retiring") return HEALTH.retiring;
   if (isAgentRetired(agent)) return HEALTH.retired;
   if (state === "broken") return HEALTH.broken;
-  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (state === "needs_repair") return HEALTH.needs_repair;
+  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (
     agent.progress?.health === "degraded"
     || agent.labels?.console_degraded === "true"

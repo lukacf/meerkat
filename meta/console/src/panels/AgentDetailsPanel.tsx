@@ -5,7 +5,7 @@ import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
 import { peerDirectory, type FindPeer } from "../lib/agent-peers";
 import { AgentConnections } from "./AgentConnections";
-import { agentHealth, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
+import { agentHealth, agentStateWord, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type LedgerRunSpan } from "../lib/activity-ledger";
 import {
   DAY_MS,
@@ -102,6 +102,17 @@ export type ConsoleInspectView = IdentityInspectViewState & {
   roster_listing_superseded?: boolean;
 };
 
+/** Newer inspection records can give just availability. An ordinary
+ * "active" default must not hide a member that has stopped or failed. */
+function inspectedMemberState(label: string | null, agent: ConsoleAgent | null | undefined): string {
+  const inspected = label?.trim().toLowerCase() ?? "";
+  if (inspected === "needs repair") return "needs_repair";
+  if (agent && (!inspected || inspected === "active" || inspected === "running" || inspected === "ready")) {
+    return agentStateWord(agent) || inspected;
+  }
+  return inspected;
+}
+
 /** Status words and tone for an identity: the repair hold and health problems
  * outrank the lifecycle state; a busy agent whose health the team cannot
  * judge reads Working, never Unknown. */
@@ -111,16 +122,18 @@ export function agentStatusChip(
   working = false,
 ): { label: string; tone: Tone } {
   const state = stateLabel.trim().toLowerCase();
-  if (state === "needs repair") return { label: "Needs repair", tone: "warn" };
-  if (state === "retired" || state === "retiring" || state === "stopped") {
+  if (state === "needs repair" || state === "needs_repair") return { label: "Needs repair", tone: "warn" };
+  if (state === "retired" || state === "retiring" || state === "stopped" || state === "completed") {
     return { label: humanizeEnum(state), tone: "neutral" };
   }
   if (state === "broken") return { label: "Broken", tone: "crit" };
   if (health === "wedged") return { label: "Stalled", tone: "crit" };
   if (health === "degraded") return { label: "Degraded", tone: "warn" };
   if (working) return { label: "Working", tone: "live" };
+  if (state === "dormant") return { label: "Dormant", tone: "neutral" };
   if (health === "healthy") return { label: "Healthy", tone: "ok" };
   if (health === "unknown") return { label: "Not observed", tone: "locked" };
+  if (state === "running") return { label: "Active", tone: "ok" };
   return { label: humanizeEnum(state || "unknown"), tone: statusTone(state) };
 }
 
@@ -274,7 +287,6 @@ export function AgentDetailsPanel({
   const role = view?.role || agent?.role;
   // The gateway's inspect payload carries no progress; the roster row does.
   const progress = view?.progress ?? agent?.progress;
-  const health = progress?.health;
   const activity = agentActivity(ledger, {
     identity: agent?.identity || identity,
     member_id: agent?.member_id || identity,
@@ -283,7 +295,7 @@ export function AgentDetailsPanel({
     progress,
   }, nowMs);
   const statusFields = {
-    state: agent?.state ?? stateLabel ?? undefined,
+    state: inspectedMemberState(stateLabel, agent),
     response_phase: view?.response_phase !== undefined ? view.response_phase : agent?.response_phase,
     progress,
     labels: agent?.labels ?? view?.labels,
@@ -291,9 +303,10 @@ export function AgentDetailsPanel({
   };
   const working = isAgentWorking(statusFields, { openRun: activity.openRun });
   const fullHealth: AgentHealth = agentHealth(statusFields, { openRun: activity.openRun });
-  const status = stateLabel !== null ? agentStatusChip(stateLabel, health, working) : null;
+  const health = fullHealth.kind === "degraded" ? "degraded" : fullHealth.kind === "unobserved" ? "unknown" : progress?.health;
+  const status = stateLabel !== null ? agentStatusChip(statusFields.state, health, working) : null;
   const nowLine = agent
-    ? agentNowLine({ ...agent, progress, response_phase: statusFields.response_phase }, activity, nowMs)
+    ? agentNowLine({ ...agent, ...statusFields }, activity, nowMs)
     : working
       ? { text: "Working", live: true }
       : { text: fullHealth.word, live: false };

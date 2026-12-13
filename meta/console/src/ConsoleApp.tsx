@@ -591,15 +591,12 @@ function normalizeConsoleInspectView(
       ? (record.identity as Record<string, unknown>)
       : null;
   if (!identityRecord) return null;
-  // The newer inspect answer (`identity{health, visibility, runtime_key,
-  // runtime_member_id, ...}`, `peers`): its `health` is the record's
-  // availability ("ready", "hidden_by_policy", "retired"), not a member
-  // state, so it never becomes the state the status words read ("Ready"):
-  // a retired record reads retired, any other is a live member whose health
-  // words come from its progress. The runtime key and visibility stay for
-  // Technical details.
+  // A nested identity uses health for availability. Only the lifecycle
+  // tokens carry a member state. In particular, "ready" says nothing about
+  // the agent's current activity or the health of its run.
   const text = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
   const availability = text(identityRecord.health);
+  const lifecycle = availability === "retired" || availability === "broken" || availability === "needs_repair" || availability === "dormant";
   const normalized = normalizeIdentityInspectViewState({
     identity: identityRecord.identity,
     display_name: identityRecord.display_name,
@@ -607,7 +604,8 @@ function normalizeConsoleInspectView(
       identityRecord.labels && typeof identityRecord.labels === "object"
         ? (identityRecord.labels as Record<string, unknown>).role
         : undefined,
-    state: availability === "retired" ? "retired" : text(identityRecord.state) ?? "active",
+    state: lifecycle ? availability : text(identityRecord.state) ?? "active",
+    session_repair: identityRecord.session_repair,
     progress: identityRecord.progress,
     addressability:
       identityRecord.addressable === true ? "addressable" : "internal_only",

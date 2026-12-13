@@ -69626,6 +69626,9 @@ function lastActivityField(...values) {
 function sideChatAudienceField(value) {
   return value === "private_to_you" || value === "private_to_creator" || value === "shared" ? { side_chat_audience: value } : {};
 }
+function rosterState(row) {
+  return row.session_repair ? "needs_repair" : row.state;
+}
 function normalizeAgents(experience, modules) {
   const identityStatusRows = Array.isArray(experience?.identity_status?.rows) ? experience.identity_status.rows : [];
   const normalizedIdentityStatusRows = identityStatusRows.map((entry) => normalizeIdentityStatusRow(entry)).filter((entry) => entry !== null);
@@ -69656,7 +69659,7 @@ function normalizeAgents(experience, modules) {
         label: String(entry.label || statusRow?.display_name || entry.display_name || statusRow?.identity || entry.identity || entry.member_id || entry.agent_id || "unknown"),
         kind: String(entry.kind || statusRow?.role || entry.role || "module_agent"),
         ...statusRow?.role !== void 0 ? { role: statusRow.role } : entry.role !== void 0 ? { role: String(entry.role) } : {},
-        ...statusRow?.state !== void 0 ? { state: statusRow.state } : entry.state !== void 0 ? { state: String(entry.state) } : {},
+        ...statusRow?.state !== void 0 ? { state: rosterState(statusRow) } : entry.state !== void 0 ? { state: String(entry.state) } : {},
         ...statusRow?.addressability ? { addressability: statusRow.addressability } : {},
         ...statusRow?.generation !== void 0 ? { generation: statusRow.generation } : {},
         ...statusRow?.progress !== void 0 ? { progress: statusRow.progress } : {},
@@ -69692,7 +69695,7 @@ function normalizeAgents(experience, modules) {
         label: String(statusRow.display_name || statusRow.identity),
         kind: String(statusRow.role || "identity"),
         ...statusRow.role !== void 0 ? { role: statusRow.role } : {},
-        state: statusRow.state,
+        state: rosterState(statusRow),
         addressability: statusRow.addressability,
         ...statusRow.generation !== void 0 ? { generation: statusRow.generation } : {},
         ...statusRow.progress !== void 0 ? { progress: statusRow.progress } : {},
@@ -69722,7 +69725,7 @@ function normalizeAgents(experience, modules) {
         label: String(statusRow?.display_name || identity || "unknown"),
         kind: String(statusRow?.role || "identity"),
         ...statusRow?.role !== void 0 ? { role: statusRow.role } : {},
-        ...statusRow?.state !== void 0 ? { state: statusRow.state } : {},
+        ...statusRow?.state !== void 0 ? { state: rosterState(statusRow) } : {},
         ...statusRow?.addressability ? { addressability: statusRow.addressability } : {},
         ...statusRow?.generation !== void 0 ? { generation: statusRow.generation } : {},
         ...statusRow?.progress !== void 0 ? { progress: statusRow.progress } : {},
@@ -69862,7 +69865,8 @@ function hasActiveResponsePhase(agent) {
   return typeof agent.response_phase === "string" && ACTIVE_RESPONSE_PHASES.has(agent.response_phase);
 }
 function isAgentStuck(agent) {
-  return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
+  const state = agentStateWord(agent);
+  return state === "broken" || state === "needs_repair" || agent.progress?.health === "wedged";
 }
 function isAgentWorking(agent, options = {}) {
   if (isAgentRetired(agent) || isAgentStuck(agent)) return false;
@@ -69886,8 +69890,8 @@ function agentHealth(agent, options = {}) {
   if (state === "retiring") return HEALTH.retiring;
   if (isAgentRetired(agent)) return HEALTH.retired;
   if (state === "broken") return HEALTH.broken;
-  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (state === "needs_repair") return HEALTH.needs_repair;
+  if (agent.progress?.health === "wedged") return HEALTH.stalled;
   if (agent.progress?.health === "degraded" || agent.labels?.console_degraded === "true" || state.includes("degrade")) {
     return HEALTH.degraded;
   }
@@ -94651,18 +94655,28 @@ function inboxCauseWords(cause) {
 
 // src/panels/AgentDetailsPanel.tsx
 var import_jsx_runtime130 = require("react/jsx-runtime");
+function inspectedMemberState(label2, agent) {
+  const inspected = label2?.trim().toLowerCase() ?? "";
+  if (inspected === "needs repair") return "needs_repair";
+  if (agent && (!inspected || inspected === "active" || inspected === "running" || inspected === "ready")) {
+    return agentStateWord(agent) || inspected;
+  }
+  return inspected;
+}
 function agentStatusChip(stateLabel, health, working = false) {
   const state = stateLabel.trim().toLowerCase();
-  if (state === "needs repair") return { label: "Needs repair", tone: "warn" };
-  if (state === "retired" || state === "retiring" || state === "stopped") {
+  if (state === "needs repair" || state === "needs_repair") return { label: "Needs repair", tone: "warn" };
+  if (state === "retired" || state === "retiring" || state === "stopped" || state === "completed") {
     return { label: humanizeEnum(state), tone: "neutral" };
   }
   if (state === "broken") return { label: "Broken", tone: "crit" };
   if (health === "wedged") return { label: "Stalled", tone: "crit" };
   if (health === "degraded") return { label: "Degraded", tone: "warn" };
   if (working) return { label: "Working", tone: "live" };
+  if (state === "dormant") return { label: "Dormant", tone: "neutral" };
   if (health === "healthy") return { label: "Healthy", tone: "ok" };
   if (health === "unknown") return { label: "Not observed", tone: "locked" };
+  if (state === "running") return { label: "Active", tone: "ok" };
   return { label: humanizeEnum(state || "unknown"), tone: statusTone(state) };
 }
 function reachabilityWords(addressability) {
@@ -94743,7 +94757,6 @@ function AgentDetailsPanel({
   const name2 = agent ? agentDisplayTitle({ ...agent, label: agent.label || view?.display_name || "" }) : (view?.display_name && view.display_name !== identity ? view.display_name : "") || agentDisplayName(identity, directory) || identity;
   const role = view?.role || agent?.role;
   const progress = view?.progress ?? agent?.progress;
-  const health = progress?.health;
   const activity2 = agentActivity(ledger, {
     identity: agent?.identity || identity,
     member_id: agent?.member_id || identity,
@@ -94752,7 +94765,7 @@ function AgentDetailsPanel({
     progress
   }, nowMs);
   const statusFields2 = {
-    state: agent?.state ?? stateLabel ?? void 0,
+    state: inspectedMemberState(stateLabel, agent),
     response_phase: view?.response_phase !== void 0 ? view.response_phase : agent?.response_phase,
     progress,
     labels: agent?.labels ?? view?.labels,
@@ -94760,8 +94773,9 @@ function AgentDetailsPanel({
   };
   const working = isAgentWorking(statusFields2, { openRun: activity2.openRun });
   const fullHealth = agentHealth(statusFields2, { openRun: activity2.openRun });
-  const status = stateLabel !== null ? agentStatusChip(stateLabel, health, working) : null;
-  const nowLine2 = agent ? agentNowLine({ ...agent, progress, response_phase: statusFields2.response_phase }, activity2, nowMs) : working ? { text: "Working", live: true } : { text: fullHealth.word, live: false };
+  const health = fullHealth.kind === "degraded" ? "degraded" : fullHealth.kind === "unobserved" ? "unknown" : progress?.health;
+  const status = stateLabel !== null ? agentStatusChip(statusFields2.state, health, working) : null;
+  const nowLine2 = agent ? agentNowLine({ ...agent, ...statusFields2 }, activity2, nowMs) : working ? { text: "Working", live: true } : { text: fullHealth.word, live: false };
   const repair = view?.session_repair;
   const findPeer = import_react104.default.useMemo(() => peerDirectory(agents ?? []), [agents]);
   const peers = import_react104.default.useMemo(() => {
@@ -116608,7 +116622,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "6878daa05012".trim() : "";
+  const named = true ? "ad0e341f4589".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -118633,11 +118647,13 @@ function normalizeConsoleInspectView(value) {
   if (!identityRecord) return null;
   const text18 = (value2) => typeof value2 === "string" && value2.trim() ? value2.trim() : void 0;
   const availability = text18(identityRecord.health);
+  const lifecycle = availability === "retired" || availability === "broken" || availability === "needs_repair" || availability === "dormant";
   const normalized = normalizeIdentityInspectViewState({
     identity: identityRecord.identity,
     display_name: identityRecord.display_name,
     role: identityRecord.labels && typeof identityRecord.labels === "object" ? identityRecord.labels.role : void 0,
-    state: availability === "retired" ? "retired" : text18(identityRecord.state) ?? "active",
+    state: lifecycle ? availability : text18(identityRecord.state) ?? "active",
+    session_repair: identityRecord.session_repair,
     progress: identityRecord.progress,
     addressability: identityRecord.addressable === true ? "addressable" : "internal_only",
     session_id: identityRecord.session_id,

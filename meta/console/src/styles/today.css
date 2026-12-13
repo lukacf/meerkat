@@ -5,6 +5,10 @@
    Header, glance strip, then a body that does not scroll itself: the
    drawer layout's main column scrolls (the day lanes, the filters and the
    story), and the detail drawer stays beside it. */
+@container cc-pane (max-width: 470px) or (max-height: 620px) {
+  .today .cc-glance-toggle { display: flex; }
+  .today .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .today__body {
   display: flex;
   flex-direction: column;
@@ -141,6 +145,64 @@
   .today__filters .cc-filterbar__search:has(~ .cc-filterbar__clear) { padding-right: 60px; }
   .today__filters .cc-filterbar__clear { position: absolute; top: 11px; right: var(--_cc-panel-pad-x); }
 }
+
+/* In a very short split, the collapsed chart and the event filters can
+   share a row. Leave the search field and the first event in sight. */
+.today__main.is-short .today__filters {
+  position: relative;
+  padding: 5px 8px;
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+.today__main.is-short .cc-filterbar__search {
+  flex: 1 1 100%;
+  max-width: 320px;
+  min-width: 0;
+  padding-right: 0;
+}
+.today__main.is-short .cc-filterbar__search :is(.cc-search__box, .cc-search__input) {
+  min-width: 0;
+  width: 100%;
+}
+.today__main.is-short .cc-filterbar__clear {
+  position: static;
+  flex: none;
+  padding-inline: 5px;
+}
+.today__event-type { flex: none; }
+.today__main.is-short .today__hour { padding-block: 4px; }
+.today__main.is-short .today__row { padding-block: 5px; }
+.today__main.is-inline {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.today__main.is-inline .today__lanes {
+  display: flex;
+  align-items: center;
+  background: var(--_cc-surface-card);
+  padding: 4px 0 4px 8px;
+}
+.today__main.is-inline .today__lane-controls { padding: 0; margin: 0; gap: 6px; }
+.today__main.is-inline .today__story { grid-column: 1 / -1; }
+@container cc-panel (max-width: 580px) {
+  .today__main.is-short .cc-search__key,
+  .today__main.is-inline .today__lane-prefix,
+  .today__main.is-inline .cc-search-picker__caption { display: none; }
+  .today__main.is-inline .today__find-agent { width: 28px; padding: 0; }
+  .today__main.is-short .cc-search__input:placeholder-shown { padding-right: 4px; }
+}
+/* Find agent stays in the chart on a narrow phone. */
+@container cc-panel (max-width: 414px) {
+  .today__main.is-inline .today__find-agent { display: none; }
+  .today__main.is-inline .cc-filterbar__clear { padding-inline: 1px; }
+  .today__main.is-inline .today__event-type .cc-select__control { padding-inline: 7px 18px; font-size: 11.5px; }
+  .today__main.is-inline .today__event-type .cc-select__chevron { right: 6px; }
+}
+@container cc-panel (max-width: 290px) {
+  .today__main.is-inline:has(.cc-filterbar__clear) { display: flex; }
+}
+.today__main.is-inline .cc-search__icon { display: none; }
+.today__main.is-inline .cc-search__input { padding-left: 8px; }
 
 /* ── The story ─────────────────────────────────────────────────── */
 .today__story {

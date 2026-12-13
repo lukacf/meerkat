@@ -312,6 +312,7 @@
 }
 .pane__body .topo__frame > .topo__body:has(.topo-groups__content) { min-height: 310px; }
 @container cc-pane (max-height: 460px) {
+  .pane__body .cc-panel > .today__body { min-height: clamp(96px, 100cqh - 106px, 240px); }
   .today .today__filters { position: relative; }
   .cc-panel .cc-panel-head--v2 { padding-block: 7px; }
 }

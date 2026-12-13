@@ -79087,6 +79087,7 @@ var VIEW_OPTIONS2 = [
 ];
 var ROW_ESTIMATE = { comfortable: 46, compact: 34 };
 var HOUR_ESTIMATE = 30;
+var needsSingleFilter = (height) => height > 0 && height < 240;
 function markerLabel(item) {
   if (item.kind === "span") return item.span.label;
   if (item.kind === "link") return item.link.label;
@@ -79214,7 +79215,11 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const updatedAt = import_react75.default.useRef(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
   const runs = import_react75.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const [chartOpen, setChartOpen] = import_react75.default.useState(true);
+  const [bodyHeight, setBodyHeight] = import_react75.default.useState(0);
+  const [chartChoice, setChartChoice] = import_react75.default.useState(null);
+  const chartOpen = chartChoice ?? (!bodyHeight || bodyHeight >= 400);
+  const short = needsSingleFilter(bodyHeight);
+  const restoreFilter = import_react75.default.useRef(false);
   const [fitTime, setFitTime] = import_react75.default.useState(false);
   const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
   const tools = import_react75.default.useMemo(
@@ -79235,7 +79240,6 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
   const [lanePage2, setLanePage] = import_react75.default.useState(0);
-  const [bodyHeight, setBodyHeight] = import_react75.default.useState(0);
   const chartId = import_react75.default.useId();
   const reposition = import_react75.default.useRef(true);
   const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
@@ -79250,8 +79254,13 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
     target.addEventListener("scroll", moved, { passive: true });
     const observer = new ResizeObserver(([entry]) => {
       moved();
-      const height = entry?.contentRect.height ?? 0;
-      if (height > 0) setBodyHeight(Math.round(height));
+      const height = Math.round(entry?.contentRect.height ?? 0);
+      if (!height) return;
+      const focus = target.ownerDocument.activeElement;
+      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
+        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
+      }
+      setBodyHeight(height);
     });
     observer.observe(target);
     return () => {
@@ -79259,6 +79268,13 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       target.removeEventListener("scroll", moved);
     };
   }, []);
+  import_react75.default.useLayoutEffect(() => {
+    if (!restoreFilter.current) return;
+    restoreFilter.current = false;
+    const main2 = storyRef.current?.parentElement;
+    if (!main2 || main2.ownerDocument.activeElement !== main2.ownerDocument.body) return;
+    main2.querySelector('.today__filters :is(select, .cc-filter-chip[aria-pressed="true"])')?.focus({ preventScroll: true });
+  }, [short]);
   const workingAgents = import_react75.default.useMemo(() => (agents ?? []).flatMap((agent) => {
     const id = agent.identity || agent.member_id;
     return id && isAgentWorking(agent) ? [id] : [];
@@ -79290,7 +79306,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const showPicker = showPager || Boolean(located) || (agents?.length ?? 0) > BACKFILL_AGENTS;
   const movePage = import_react75.default.useCallback((page) => {
     setLanePage(page);
-    setChartOpen(true);
+    setChartChoice(true);
   }, []);
   const totals = import_react75.default.useMemo(() => ledger.totals(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const bins = todayBins(view, range);
@@ -79571,7 +79587,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       onOpenApproval: canOpenApproval ? openApproval : void 0
     }
   ) : null;
-  const main = /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: "today__main", children: [
+  const main = /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: cx("today__main", short && "is-short", short && !chartOpen && !partial2 && hasChart && "is-inline"), children: [
     hasChart || showPicker ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("section", { className: "today__lanes", "aria-label": "Day lanes", children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline"), children: [
         hasChart ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(
@@ -79581,7 +79597,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
             "aria-label": "Agent activity",
             "aria-expanded": chartOpen,
             "aria-controls": chartId,
-            onClick: () => setChartOpen((open2) => !open2),
+            onClick: () => setChartChoice(!chartOpen),
             children: [
               /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(KitGlyph, { name: "chevron" }),
               " ",
@@ -79602,7 +79618,10 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
             "aria-pressed": fitTime,
             "aria-label": fitTime ? "Reset chart time, showing ".concat(axisLabel) : "Fit time to activity",
             title: fitTime ? "".concat(axisLabel, " \xB7 Show full time range") : "Zoom the chart to fit activity",
-            onClick: () => setFitTime((current) => !current),
+            onClick: () => {
+              setChartChoice(true);
+              setFitTime((current) => !current);
+            },
             children: [
               /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(KitGlyph, { name: fitTime ? "zoom-out" : "zoom-in" }),
               /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("span", { children: fitTime ? "Reset" : "Fit time" })
@@ -79624,7 +79643,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
             }
           }
         ),
-        showPager && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(PageControls, { index: lanes.page, total: lanes.pages, label: "agents", onChange: movePage, children: [
+        showPager && chartOpen && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(PageControls, { index: lanes.page, total: lanes.pages, label: "agents", onChange: movePage, children: [
           firstLane,
           "\u2013",
           lastLane,
@@ -79632,7 +79651,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
           lanes.ranked.length
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { id: chartId, className: "today__lane-chart", hidden: !chartOpen || !hasChart, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { id: chartId, className: "today__lane-chart", hidden: !chartOpen || !hasChart, onFocusCapture: () => setChartChoice(true), children: [
         fitTime && chartOpen && /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("span", { className: "today__fit-range", "aria-hidden": "true", children: axisLabel }),
         chartOpen && lanes.lanes.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
           ActivityChart,
@@ -79662,8 +79681,24 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       {
         className: "today__filters",
         ariaLabel: "Filter today",
-        search: { label: "Search today", value: query, onChange: setQuery, placeholder: "Search today", testId: "timeline-search" },
-        chips: STORY_FILTERS.map((option) => ({
+        search: { label: "Search today", value: query, onChange: setQuery, placeholder: short ? "Search" : "Search today", testId: "timeline-search" },
+        afterSearch: short && /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
+          SelectField,
+          {
+            label: "Event type",
+            variant: "chip",
+            showLabel: false,
+            value: filter,
+            className: cx("today__event-type", filter !== "all" && "is-pressed"),
+            testId: "timeline-event-type",
+            options: STORY_FILTERS.map((option) => ({
+              value: option.id,
+              label: "".concat(option.label, " (").concat(counts[option.id].toLocaleString(), ")")
+            })),
+            onChange: (value) => setFilter(value)
+          }
+        ),
+        chips: short ? void 0 : STORY_FILTERS.map((option) => ({
           label: option.label,
           count: counts[option.id],
           pressed: filter === option.id,
@@ -116482,7 +116517,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "87be10732329".trim() : "";
+  const named = true ? "b7e3077cbfdb".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

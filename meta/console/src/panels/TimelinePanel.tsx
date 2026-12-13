@@ -24,6 +24,7 @@ import {
   PanelHeader,
   PanelShell,
   RelativeTime,
+  SelectField,
   StatusMark,
   StatusPill,
   agentDisplayName,
@@ -126,6 +127,7 @@ const VIEW_OPTIONS: ReadonlyArray<{ id: TodayView; label: string; testId: string
 ];
 const ROW_ESTIMATE = { comfortable: 46, compact: 34 } as const;
 const HOUR_ESTIMATE = 30;
+const needsSingleFilter = (height: number) => height > 0 && height < 240;
 
 type StoryItem =
   | { kind: "hour"; key: string; startMs: number; count: number }
@@ -296,7 +298,14 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
 
   const runs = React.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const [chartOpen, setChartOpen] = React.useState(true);
+  const [bodyHeight, setBodyHeight] = React.useState(0);
+  // A full chart (two event bands, three named lanes and the rest of the
+  // team) and two lines of filters still need to leave a readable event.
+  // An explicit choice, including locating an agent, survives resizes.
+  const [chartChoice, setChartChoice] = React.useState<boolean | null>(null);
+  const chartOpen = chartChoice ?? (!bodyHeight || bodyHeight >= 400);
+  const short = needsSingleFilter(bodyHeight);
+  const restoreFilter = React.useRef(false);
   const [fitTime, setFitTime] = React.useState(false);
   // A mark's drawer can remain open when the chart is folded. Keep its
   // neighbours available until that drawer closes.
@@ -317,7 +326,6 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
   const [lanePage, setLanePage] = React.useState(0);
-  const [bodyHeight, setBodyHeight] = React.useState(0);
   const chartId = React.useId();
   const reposition = React.useRef(true);
   const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
@@ -334,8 +342,13 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     target.addEventListener("scroll", moved, { passive: true });
     const observer = new ResizeObserver(([entry]) => {
       moved();
-      const height = entry?.contentRect.height ?? 0;
-      if (height > 0) setBodyHeight(Math.round(height));
+      const height = Math.round(entry?.contentRect.height ?? 0);
+      if (!height) return;
+      const focus = target.ownerDocument.activeElement;
+      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
+        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
+      }
+      setBodyHeight(height);
     });
     observer.observe(target);
     return () => {
@@ -343,6 +356,17 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       target.removeEventListener("scroll", moved);
     };
   }, []);
+
+  React.useLayoutEffect(() => {
+    // When the chips and the native selector trade places, continue at the
+    // currently applied filter unless the user has already moved elsewhere.
+    if (!restoreFilter.current) return;
+    restoreFilter.current = false;
+    const main = storyRef.current?.parentElement;
+    if (!main || main.ownerDocument.activeElement !== main.ownerDocument.body) return;
+    main.querySelector<HTMLElement>('.today__filters :is(select, .cc-filter-chip[aria-pressed="true"])')
+      ?.focus({ preventScroll: true });
+  }, [short]);
 
   const workingAgents = React.useMemo(() => (agents ?? []).flatMap(agent => {
     const id = agent.identity || agent.member_id;
@@ -366,7 +390,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const showPicker = showPager || Boolean(located) || (agents?.length ?? 0) > BACKFILL_AGENTS;
   const movePage = React.useCallback((page: number) => {
     setLanePage(page);
-    setChartOpen(true);
+    setChartChoice(true);
   }, []);
 
   // Glance figures: the ledger counts turns, tools and messages (once per
@@ -684,13 +708,13 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   ) : null;
 
   const main = (
-    <div className="today__main">
+    <div className={cx("today__main", short && "is-short", short && !chartOpen && !partial && hasChart && "is-inline")}>
       {hasChart || showPicker ? (
       <section className="today__lanes" aria-label="Day lanes">
         <div className={cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
           {hasChart ? (
             <button type="button" aria-label="Agent activity" aria-expanded={chartOpen} aria-controls={chartId}
-              onClick={() => setChartOpen(open => !open)}>
+              onClick={() => setChartChoice(!chartOpen)}>
               <KitGlyph name="chevron" /> <span><span className="today__lane-prefix">Agent </span>activity</span>
             </button>
           ) : <span>Agent activity</span>}
@@ -698,7 +722,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
             <button type="button" className="today__fit-time" data-testid="timeline-fit-time"
               aria-controls={chartId} aria-pressed={fitTime} aria-label={fitTime ? `Reset chart time, showing ${axisLabel}` : "Fit time to activity"}
               title={fitTime ? `${axisLabel} · Show full time range` : "Zoom the chart to fit activity"}
-              onClick={() => setFitTime(current => !current)}>
+              onClick={() => { setChartChoice(true); setFitTime(current => !current); }}>
               <KitGlyph name={fitTime ? "zoom-out" : "zoom-in"} />
               <span>{fitTime ? "Reset" : "Fit time"}</span>
             </button>
@@ -710,13 +734,13 @@ export const TimelinePanel = React.memo(function TimelinePanel({
               onChange={agent => { setLocated(agent); movePage(0); }}
             />
           )}
-          {showPager && (
+          {showPager && chartOpen && (
             <PageControls index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
               {firstLane}–{lastLane} of {lanes.ranked.length}
             </PageControls>
           )}
         </div>
-        <div id={chartId} className="today__lane-chart" hidden={!chartOpen || !hasChart}>
+        <div id={chartId} className="today__lane-chart" hidden={!chartOpen || !hasChart} onFocusCapture={() => setChartChoice(true)}>
           {fitTime && chartOpen && <span className="today__fit-range" aria-hidden="true">{axisLabel}</span>}
           {chartOpen && lanes.lanes.length ? (
             <ActivityChart
@@ -750,8 +774,18 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       <FilterBar
         className="today__filters"
         ariaLabel="Filter today"
-        search={{ label: "Search today", value: query, onChange: setQuery, placeholder: "Search today", testId: "timeline-search" }}
-        chips={STORY_FILTERS.map((option) => ({
+        search={{ label: "Search today", value: query, onChange: setQuery, placeholder: short ? "Search" : "Search today", testId: "timeline-search" }}
+        afterSearch={short && (
+          <SelectField
+            label="Event type" variant="chip" showLabel={false} value={filter}
+            className={cx("today__event-type", filter !== "all" && "is-pressed")} testId="timeline-event-type"
+            options={STORY_FILTERS.map(option => ({
+              value: option.id, label: `${option.label} (${counts[option.id].toLocaleString()})`,
+            }))}
+            onChange={value => setFilter(value as StoryFilter)}
+          />
+        )}
+        chips={short ? undefined : STORY_FILTERS.map((option) => ({
           label: option.label,
           count: counts[option.id],
           pressed: filter === option.id,

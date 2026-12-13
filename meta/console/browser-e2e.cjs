@@ -2639,6 +2639,28 @@ async function runLargeColonyProof() {
     await summary.filter({ hasText: /520 agents active/ }).waitFor();
     assert.match(await summary.textContent(), /130 working now/);
     assert.ok(await page.locator(".cc-lanes__label").count() < 20);
+    // Keep an event in view on a short split. Preserve the category and
+    // keyboard focus as the selector and the filter buttons trade places.
+    const short = { width: 700, height: 320 };
+    await page.setViewportSize(short);
+    const category = id("timeline-event-type");
+    await category.waitFor();
+    assert.equal(await id("timeline-swimlanes").count(), 0);
+    assert.ok(await page.locator(".today__row").first().evaluate(row => {
+      const feed = row.closest(".cc-drawer-layout__main").getBoundingClientRect();
+      return row.getBoundingClientRect().top + 24 <= Math.min(innerHeight, feed.bottom);
+    }));
+    await category.selectOption("messages");
+    await category.focus();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "timeline-filter:messages");
+    assert.equal(await id("timeline-filter:messages").getAttribute("aria-pressed"), "true");
+    await page.setViewportSize(short);
+    await page.waitForFunction(() => document.activeElement?.dataset.testid === "timeline-event-type");
+    assert.equal(await category.inputValue(), "messages");
+    await category.selectOption("all");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await id("timeline-swimlanes").waitFor();
     const first = await page.locator(".cc-lanes__label-btn").first().textContent();
     await page.getByRole("button", { name: "Next agents" }).click();
     const second = await page.locator(".cc-lanes__label-btn").first().textContent();

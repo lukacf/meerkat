@@ -18607,11 +18607,25 @@ button.signal__event:hover .signal__event-label {
 .conv__find {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 5px 10px;
   border-bottom: 1px solid var(--_cc-border-soft);
   background: var(--_cc-surface-canvas);
+}
+.conv__find-query,
+.conv__find-actions {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+}
+.conv__find-query {
+  flex: 1 1 180px;
+}
+.conv__find-actions {
+  margin-inline-start: auto;
 }
 .conv__find input {
   flex: 1;
@@ -18639,6 +18653,14 @@ button.signal__event:hover .signal__event-label {
   color: var(--ink-muted);
   width: 28px;
   height: 28px;
+}
+.conv__find .conv__find-earlier {
+  width: auto;
+  padding-inline: 8px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink);
+  border: 1px solid var(--_cc-border-soft);
 }
 .conv__find button:hover:not(:disabled) {
   color: var(--ink);

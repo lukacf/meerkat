@@ -2986,10 +2986,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
 
   function earlierHistoryFor(identity: string, log: IdentityLog, agent: ConsoleAgent | null) {
-    if (!identityHasOlderHistory(log) || !log.oldestTimelineCursor || log.events.length < MAX_IDENTITY_LOG_EVENTS) {
-      return undefined;
-    }
+    if (!identityHasOlderHistory(log) || !log.oldestTimelineCursor) return undefined;
     return {
+      // Search can read earlier pages without displacing live messages.
+      // Keep inline loading available until the live buffer is full.
+      atLimit: log.events.length >= MAX_IDENTITY_LOG_EVENTS,
       before: log.oldestTimelineCursor,
       load: async (before: string) => {
         // A page outside the live log never advances its cursor or folds

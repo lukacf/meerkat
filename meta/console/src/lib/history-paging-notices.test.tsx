@@ -222,3 +222,90 @@ it("pauses automatic history reads after a page makes no progress, then accepts 
   expect(await live.findByText("Any update on the export?")).toBeTruthy();
   expect(live.queryByRole("button", { name: "Try again" })).toBeNull();
 });
+
+async function searchHistory(text: string) {
+  const live = await transcript();
+  await live.findByText("Did the export finish?");
+  fireEvent.click(await screen.findByTestId(`chat-find-open:${identity}`));
+  const box = await screen.findByTestId(`chat-find:${identity}`);
+  fireEvent.change(box, { target: { value: text } });
+  const button = await screen.findByRole("button", { name: "Search earlier messages" });
+  button.focus();
+  fireEvent.click(button);
+  const dialog = within(await screen.findByRole("dialog", { name: /Earlier history/ }));
+  return { live, dialog, button, box };
+}
+
+it("checks earlier pages on request, stops at a match and keeps the live history and draft intact", async () => {
+  const queries: ConsoleTimelineQueryInput[] = [];
+  render(<ConsoleApp baseUrl="" transport={transport(queries)} />);
+  const composer = await screen.findByTestId(`chat-composer:${identity}`);
+  fireEvent.change(composer, { target: { value: "Unsent draft" } });
+  const { live, dialog, button, box } = await searchHistory("nightly export.");
+  expect(await dialog.findByText("1 of 1")).toBeTruthy();
+  expect(dialog.getByText("Checked pages 1–2")).toBeTruthy();
+  expect(live.queryByText("Start the nightly export.")).toBeNull();
+  expect(dialog.getByRole("button", { name: "Older" })).toBeDisabled();
+  expect(queries.filter(q => q.before).map(q => q.before)).toEqual(["console:900", "console:500"]);
+  fireEvent.click(dialog.getByRole("button", { name: "Back to live chat" }));
+  expect(button).toHaveFocus();
+  expect(composer).toHaveValue("Unsent draft");
+  expect(box).toHaveValue("nightly export.");
+  // Browsing did not advance the live cursor.
+  await loadOlder(queries, "console:900");
+  expect(await live.findByText("Any update on the export?")).toBeTruthy();
+});
+
+it("limits a search to five pages per click and retries the failed cursor without skipping it", async () => {
+  const queries: ConsoleTimelineQueryInput[] = [];
+  const pages = { ...history };
+  for (let cursor = 900; cursor >= 894; cursor--) {
+    pages[`console:${cursor}`] = {
+      available: true, exhausted: false,
+      frames: [prompt(`q${cursor}`, cursor - 1, at(cursor - 840),
+        cursor === 894 ? "First match" : "Question " + cursor, `turn${cursor}`)],
+    };
+  }
+  render(<ConsoleApp baseUrl="" transport={transport(queries, pages)} />);
+  const { dialog } = await searchHistory("First match");
+  expect(await dialog.findByText("Checked pages 1–5")).toBeTruthy();
+  const before = () => queries.flatMap(q => q.before ?? []);
+  expect(before()).toEqual(["console:900", "console:899", "console:898", "console:897", "console:896"]);
+  const saved = pages["console:895"]!;
+  pages["console:895"] = { available: true, exhausted: false, frames: [] };
+  fireEvent.click(dialog.getByRole("button", { name: "Search earlier messages" }));
+  expect(await dialog.findByRole("alert")).toBeTruthy();
+  pages["console:895"] = saved;
+  fireEvent.click(dialog.getByRole("button", { name: "Try again" }));
+  expect(await dialog.findByText("First match")).toBeTruthy();
+  expect(dialog.getByText("Page 7")).toBeTruthy();
+  expect(before().slice(5)).toEqual(["console:895", "console:895", "console:894"]);
+  fireEvent.click(dialog.getByRole("button", { name: "Newer" }));
+  expect(await dialog.findByText("Question 895")).toBeTruthy();
+});
+
+it.each(["stop", "edit", "close"])("ignores an in-flight search after %s", async (action) => {
+  const queries: ConsoleTimelineQueryInput[] = [];
+  const endpoint = transport(queries);
+  const previous = endpoint.queryTimeline!;
+  let release!: (value: ConsoleTimelinePage) => void;
+  const waiting = new Promise<ConsoleTimelinePage>(resolve => { release = resolve; });
+  endpoint.queryTimeline = async input => {
+    if (input.before !== "console:500") return previous(input);
+    queries.push(input);
+    return waiting;
+  };
+  render(<ConsoleApp baseUrl="" transport={endpoint} />);
+  const { dialog } = await searchHistory("missing");
+  await vi.waitFor(() => expect(queries.at(-1)?.before).toBe("console:500"));
+  if (action === "edit") fireEvent.change(dialog.getByRole("searchbox"), { target: { value: "update" } });
+  else fireEvent.click(dialog.getByRole("button", { name: action === "close" ? "Back to live chat" : "Stop search" }));
+  await act(async () => { release({ ...history["console:500"]!, exhausted: false }); });
+  expect(queries.filter(q => q.before).map(q => q.before)).toEqual(["console:900", "console:500"]);
+  if (action === "close") expect(screen.queryByRole("dialog")).toBeNull();
+  else {
+    expect(dialog.getByText("Page 1")).toBeTruthy();
+    expect(dialog.getByText("Any update on the export?")).toBeTruthy();
+    if (action === "edit") expect(dialog.getByText("1 of 1")).toBeTruthy();
+  }
+});

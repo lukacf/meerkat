@@ -66,7 +66,8 @@ import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-r
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { ChatHeader, runningToolOf } from "./chat-header";
-import { transcriptMatchRanges, transcriptSearchText } from "../lib/transcript-find";
+import { transcriptSearchText } from "../lib/transcript-find";
+import { TranscriptFindBar, type FindJump } from "./TranscriptFindBar";
 import { EarlierHistoryDialog, type EarlierHistory } from "./EarlierHistoryDialog";
 
 const NO_TURN_IDS: ReadonlySet<string> = new Set();
@@ -533,120 +534,37 @@ export function transcriptFindMatches(messages: readonly Msg[], query: string): 
   return rows;
 }
 
-const FIND_HIGHLIGHT = "transcript-find";
-
-// CSS highlights are document-wide. Own just this pane's ranges so a
-// second pane opening or closing Find leaves its neighbour's match intact.
-type FindJump = (rowId: string, offset?: number) => void;
-
-function highlightRow(body: HTMLElement, rowId: string, query: string, onJump: FindJump): (() => void) | null {
-  const row = [...body.querySelectorAll<HTMLElement>("[data-conversation-row-id]")]
-    .find((candidate) => candidate.dataset.conversationRowId === rowId);
-  if (!row || row.closest("[hidden]")) return null;
-  const ranges = transcriptMatchRanges(row, query);
-
-  // The controller reveals the message. Centre its first occurrence if
-  // needed, without scrolling a parent pane or the host document.
-  const first = ranges[0];
-  if (!first) return () => {};
-  const rect = first.getBoundingClientRect?.();
-  if (rect?.height) {
-    const viewport = body.getBoundingClientRect();
-    if (rect.top < viewport.top || rect.bottom > viewport.bottom) {
-      const centre = Math.max(0, (viewport.height - rect.height) / 2);
-      onJump(rowId, centre - (rect.top - row.getBoundingClientRect().top));
-    }
-    const wrapper = first.startContainer.parentElement?.closest<HTMLElement>(".cc-rich-table-wrap");
-    if (wrapper && wrapper.scrollWidth > wrapper.clientWidth) {
-      const table = wrapper.getBoundingClientRect();
-      if (rect.left < table.left || rect.right > table.right) {
-        wrapper.scrollLeft += rect.left - table.left - Math.max(0, (table.width - rect.width) / 2);
-      }
-    }
-  }
-  if (!globalThis.CSS?.highlights || typeof Highlight === "undefined") return () => {};
-  const highlights = CSS.highlights.get(FIND_HIGHLIGHT) ?? new Highlight();
-  for (const range of ranges) highlights.add(range);
-  CSS.highlights.set(FIND_HIGHLIGHT, highlights);
-  return () => {
-    for (const range of ranges) highlights.delete(range);
-    if (!highlights.size && CSS.highlights.get(FIND_HIGHLIGHT) === highlights) CSS.highlights.delete(FIND_HIGHLIGHT);
-  };
-}
-
-function TranscriptFindBar({
-  identity,
-  messages,
-  bodyRef,
-  onJump,
-  onClose,
+function LiveTranscriptFind({
+  identity, messages, bodyRef, onJump, onClose, onEarlier,
 }: {
   identity: string;
   messages: readonly Msg[];
   bodyRef: React.RefObject<HTMLDivElement | null>;
   onJump: FindJump;
   onClose: () => void;
+  onEarlier?: (query: string) => void;
 }) {
   const [query, setQuery] = React.useState("");
-  const deferredQuery = React.useDeferredValue(query);
-  const matches = React.useMemo(() => transcriptFindMatches(messages, deferredQuery), [messages, deferredQuery]);
-  // Start at the newest result, then stay on that message as older
-  // pages arrive or a new answer begins matching the same query.
-  const [chosen, setChosen] = React.useState<string | null>(null);
-  const [visit, revisit] = React.useReducer((count: number) => count + 1, 0);
-  const chosenAt = chosen ? matches.indexOf(chosen) : -1;
-  const current = chosenAt >= 0 ? chosenAt : chosen && matches.length ? 0 : matches.length - 1;
-  const target = matches[current] ?? null;
-  React.useEffect(() => {
-    if (target && deferredQuery === query) setChosen(target);
-  }, [target, deferredQuery, query]);
-  React.useEffect(() => {
-    if (!target || deferredQuery !== query) return;
-    onJump(target);
-    // The jump can mount (or reveal) the row a few frames later.
-    let frames = 0;
-    let handle = 0;
-    let clear: (() => void) | null = null;
-    const tryHighlight = () => {
-      const body = bodyRef.current;
-      if (!body) return;
-      clear = highlightRow(body, target, deferredQuery, onJump);
-      if (!clear && ++frames < 30) handle = window.requestAnimationFrame(tryHighlight);
-    };
-    handle = window.requestAnimationFrame(tryHighlight);
-    return () => {
-      window.cancelAnimationFrame(handle);
-      clear?.();
-    };
-  }, [bodyRef, target, deferredQuery, query, onJump, visit]);
-  const step = (delta: number) => {
-    if (!matches.length || deferredQuery !== query) return;
-    if (matches.length === 1) revisit();
-    else setChosen(matches[(current + delta + matches.length) % matches.length]);
-  };
+  const find = React.useCallback((text: string) => transcriptFindMatches(messages, text), [messages]);
   return (
-    <div className="conv__find" role="search" aria-label="Find in transcript">
-      <input
-        aria-label="Find in transcript"
-        autoFocus
-        data-testid={`chat-find:${identity}`}
-        onChange={(event) => { setChosen(null); setQuery(event.target.value); }}
-        onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-          if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
-          if (event.key === "Escape") { event.preventDefault(); onClose(); }
-        }}
-        placeholder="Find in transcript"
-        type="search"
-        value={query}
-      />
-      <span aria-live="polite" className="conv__find-count" data-testid={`chat-find-count:${identity}`}>
-        {query.trim() ? (matches.length ? `${current + 1} of ${matches.length}` : "No matches") : ""}
-      </span>
-      <button aria-label="Previous match" disabled={!matches.length} onClick={() => step(-1)} type="button">↑</button>
-      <button aria-label="Next match" disabled={!matches.length} onClick={() => step(1)} type="button">↓</button>
-      <button aria-label="Close find" onClick={onClose} type="button">×</button>
-    </div>
+    <TranscriptFindBar
+      identity={identity}
+      query={query}
+      onChange={setQuery}
+      find={find}
+      bodyRef={bodyRef}
+      onJump={onJump}
+      onClose={onClose}
+      action={onEarlier && query.trim() ? (
+        <button
+          aria-haspopup="dialog"
+          aria-label="Search earlier messages"
+          className="conv__find-earlier"
+          onClick={() => onEarlier(query)}
+          type="button"
+        >Search earlier</button>
+      ) : null}
+    />
   );
 }
 
@@ -2437,11 +2355,14 @@ export function ChatPane({
     onLoadOlderRef.current?.(by);
   }, [scroll.captureBeforePrepend]);
   const manuallyLoadHistory = React.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
-  const [browsingHistory, setBrowsingHistory] = React.useState(false);
-  const browseEarlier = React.useCallback(() => setBrowsingHistory(true), []);
-  React.useEffect(() => { setBrowsingHistory(false); }, [identity, conversationId, viewportKey?.authority]);
+  const [historyQuery, setHistoryQuery] = React.useState<string | null>(null);
+  const browseEarlier = React.useCallback(() => setHistoryQuery(""), []);
+  const earlierIndex = React.useCallback((page: ConversationTimelineEntry[]) => {
+    const rows = buildChatMessages(page, { resolvePeerLabel });
+    return (query: string) => transcriptFindMatches(rows, query);
+  }, [resolvePeerLabel]);
+  React.useEffect(() => { setHistoryQuery(null); }, [identity, conversationId, viewportKey?.authority]);
   const hasOlderHistoryRef = React.useRef(hasOlderHistory);
-  hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory && !olderHistoryFailed;
   const loadingOlderHistoryRef = React.useRef(loadingOlderHistory);
   loadingOlderHistoryRef.current = loadingOlderHistory;
   const windowStartRef = React.useRef(windowStart);
@@ -2454,6 +2375,9 @@ export function ChatPane({
   // In-app Find in transcript (Ctrl+Shift+F in the pane): reaches turns
   // the window keeps out of the DOM, which the browser's find cannot.
   const [findOpen, setFindOpen] = React.useState(false);
+  // A local jump to the first match must not start a network search.
+  hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed
+    && !findOpen && historyQuery === null;
   const beforeFind = React.useRef<HTMLElement | null>(null);
   const openFind = React.useCallback(() => {
     const body = bodyRef.current;
@@ -2925,9 +2849,11 @@ export function ChatPane({
         </div>
       ) : null}
       {findOpen ? (
-        <TranscriptFindBar
+        <LiveTranscriptFind
+          key={identity}
           identity={identity}
           messages={messages}
+          onEarlier={earlierHistory ? setHistoryQuery : undefined}
           bodyRef={bodyRef}
           onJump={jumpToFound}
           onClose={closeFind}
@@ -2947,7 +2873,7 @@ export function ChatPane({
         hasOlderHistory={hasOlderHistory}
         loadingOlderHistory={loadingOlderHistory}
         olderHistoryFailed={olderHistoryFailed}
-        onBrowseEarlier={earlierHistory ? browseEarlier : undefined}
+        onBrowseEarlier={earlierHistory?.atLimit ? browseEarlier : undefined}
         windowStart={windowStart}
         windowedTurns={revealedTurns}
         previousDays={previousDays}
@@ -3094,8 +3020,14 @@ export function ChatPane({
         </div>
       </div>
     </div>
-    {browsingHistory && earlierHistory && (
-      <EarlierHistoryDialog source={earlierHistory} agentLabel={agentLabel} onClose={() => setBrowsingHistory(false)}>
+    {historyQuery !== null && earlierHistory && (
+      <EarlierHistoryDialog
+        source={earlierHistory}
+        initialQuery={historyQuery}
+        indexPage={earlierIndex}
+        agentLabel={agentLabel}
+        onClose={() => setHistoryQuery(null)}
+      >
         {page => <EarlierMessages entries={page} identity={identity} resolvePeerLabel={resolvePeerLabel} markdownUrlPolicy={markdownUrlPolicy} />}
       </EarlierHistoryDialog>
     )}

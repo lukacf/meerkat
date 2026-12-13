@@ -27962,6 +27962,9 @@ button.memory-flow__hit:focus-visible {
   inset: 0;
   min-height: 0;
 }
+.workgraph-graph__view .cc-viz-world text {
+  text-rendering: geometricPrecision;
+}
 .workgraph-graph__bar[hidden],
 .work-map[hidden] {
   display: none;
@@ -28202,6 +28205,12 @@ button.memory-flow__hit:focus-visible {
   stroke: var(--_cc-viz-edge-strong);
   stroke-width: 1.25;
   stroke-dasharray: 2 2.5;
+  pointer-events: none;
+}
+.workgraph-graph__node-link-dot {
+  fill: var(--_cc-viz-edge-strong);
+  stroke: var(--_cc-surface-card);
+  stroke-width: 1;
   pointer-events: none;
 }
 .workgraph-graph__node-links {

@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
@@ -64,6 +64,22 @@ describe("WorkGraphGraphView links between goals", () => {
     view.rerender(<WorkGraphGraphView items={items} edges={edges} attention={[]} selectedId="c" />);
     expect(edgeKinds(view.container)).toBe(3);
     expect(node(view.container, "c").querySelector(".workgraph-graph__node-links")).toBeNull();
+  });
+
+  it("keeps the cross-goal count off small labels and the loose frame title readable at low zoom", async () => {
+    sizeTheCanvas(1100, 780);
+    const view = render(<WorkGraphGraphView items={[...items, item("loose", 7)]} edges={edges} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const linked = () => node(view.container, "b");
+    for (let i = 0; i < 3; i++) fireEvent.wheel(frame, { ctrlKey: true, deltaY: 100, clientX: 40, clientY: 40 });
+    await waitFor(() => expect(linked().querySelector(".workgraph-graph__node-link-dot")).not.toBeNull());
+    expect(linked().querySelector(".workgraph-graph__node-links")).toBeNull();
+    expect(linked().getAttribute("aria-label")).toContain("1 link to other goals");
+    const heading = frame.querySelector(".cc-viz-frame__label");
+    expect(heading?.textContent).toContain("OTHER WORK");
+    expect(scaleOf(heading?.getAttribute("transform") ?? "")).toBeGreaterThan(1);
+    fireEvent.click(view.getByTestId("workgraph-graph-zoom:reset"));
+    await waitFor(() => expect(linked().querySelector(".workgraph-graph__node-links")?.textContent).toBe("1"));
   });
 
   it("draws every link when asked to", () => {

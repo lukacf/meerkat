@@ -1564,7 +1564,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         meta={meta}
         goal={goal}
         offscreen={offscreen}
-        decor={props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node, glyphBox, Boolean(meta)) : undefined}
+        decor={props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node, glyphBox, Boolean(meta), overview) : undefined}
       />
     );
   };
@@ -1673,12 +1673,18 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         <g className="cc-viz-world" data-testid={testIds.viewport} transform={viewportTransform(viewport)} style={worldStyle}>
           {placedFrames.map((frame) => {
             const source = frameById.get(frame.id);
+            const hasHeader = goalNodes.has(frame.id);
+            // Goal titles scale with their glyph. Give headings such as
+            // "Other work" a similar floor, limited by their header row.
+            const scale = hasHeader || !cards ? 1 : Math.max(1, Math.min(0.94 / labelScale, frame.header / 10));
+            const label = `${frame.label.toUpperCase()}${frame.meta ? `  ${frame.meta}` : ""}`;
             return (
               <FrameView
                 key={frame.id}
                 frame={frame}
-                hasHeaderNode={goalNodes.has(frame.id)}
-                label={`${frame.label.toUpperCase()}${frame.meta ? `  ${frame.meta}` : ""}`}
+                hasHeaderNode={hasHeader}
+                labelScale={scale}
+                label={scale === 1 ? label : fitText(label, (frame.w - 24) / scale, measures.lane)}
                 testId={frameTestId(source ?? { id: frame.id, label: frame.label })}
                 className={cx(classNames?.frame, source?.className)}
                 attributes={source?.attributes}

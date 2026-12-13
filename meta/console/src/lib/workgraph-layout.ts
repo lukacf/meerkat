@@ -940,10 +940,11 @@ export function workGraphCardMeta(
   );
 }
 
-function hoverText(entry: WorkGraphModelItem, ownerName: string): string {
+function hoverText(entry: WorkGraphModelItem, ownerName: string, links = 0): string {
   const lines = [entry.title, `Status: ${workGraphStatusWord(entry.status)}`];
   if (entry.ready && entry.status === "in_progress") lines.push("Lease expired · Ready to reclaim");
   if (ownerName) lines.push(`Owner: ${ownerName}`);
+  if (links) lines.push(`${plural(links, "link")} to other goals`);
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
@@ -1316,7 +1317,7 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
       ariaLabel: links > 0
         ? `${entry.title}, ${statusWord}, ${plural(links, "link")} to other goals`
         : `${entry.title}, ${statusWord}`,
-      title: hoverText(entry, owner?.name ?? ""),
+      title: hoverText(entry, owner?.name ?? "", links),
       data: { bound: bound(entry), critical: entry.critical, ...(links > 0 ? { crossLinks: links } : {}) },
     };
   });

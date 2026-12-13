@@ -1076,7 +1076,7 @@ function WorkGraphZoomBar({
 /// around an attention-bound node's mark (the item's status square, or the
 /// goal header's flag), and the count of the card's links to other goals
 /// that are not drawn (they are drawn while the item is selected).
-function renderNodeDecor(node: VizNode, box: VizNodeBox, twoLines = Boolean(node.sublabel)): React.ReactNode {
+function renderNodeDecor(node: VizNode, box: VizNodeBox, twoLines = Boolean(node.sublabel), overview = false): React.ReactNode {
   const data = node.data as WorkGraphNodeData | undefined;
   if (!data) return null;
   let ring: React.ReactNode = null;
@@ -1091,12 +1091,17 @@ function renderNodeDecor(node: VizNode, box: VizNodeBox, twoLines = Boolean(node
   }
   const links = data.crossLinks ?? 0;
   if (!ring && links === 0) return null;
+  // A 14px plate straddles the text on small cards and the header
+  // immediately above. Retain the count in the tooltip and accessible name.
+  const compact = overview || box.h < 32 || (twoLines && box.h < 44);
   const label = String(links);
   const width = 12 + label.length * 6;
   return (
     <>
       {ring}
-      {links > 0 ? (
+      {links > 0 && compact ? (
+        <circle className="workgraph-graph__node-link-dot" cx={box.w / 2 - 2} cy={-box.h / 2 + 1} r={2.25} />
+      ) : links > 0 ? (
         // On the card's top right corner, half over its edge.
         <g className="workgraph-graph__node-links" transform={`translate(${box.w / 2 - width / 2 - 8} ${-box.h / 2})`}>
           <rect x={-width / 2} y={-7} width={width} height={14} rx={7} />

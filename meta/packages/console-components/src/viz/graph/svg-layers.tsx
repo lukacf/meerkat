@@ -408,6 +408,7 @@ export interface FrameViewProps {
   frame: PlacedFrame;
   /** The goal node draws the header itself. */
   hasHeaderNode: boolean;
+  labelScale: number;
   label: string;
   testId?: string;
   className?: string;
@@ -415,7 +416,7 @@ export interface FrameViewProps {
 }
 
 /** A frame: a dashed rectangle, its label inside the top left unless a goal node is its header. */
-export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, label, testId, className, attributes }: FrameViewProps): React.JSX.Element {
+export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, labelScale, label, testId, className, attributes }: FrameViewProps): React.JSX.Element {
   return (
     <g
       className={cx("cc-viz-frame", frame.collapsed && "is-collapsed", `is-depth-${frame.depth}`, className)}
@@ -425,7 +426,8 @@ export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, l
     >
       <rect className="cc-viz-frame__box" x={frame.x} y={frame.y} width={frame.w} height={frame.h} rx={6} />
       {hasHeaderNode ? null : (
-        <text className="cc-viz-frame__label" x={frame.x + 14} y={frame.y + frame.header / 2 + 3.6}>
+        <text className="cc-viz-frame__label" y={3.6}
+          transform={`translate(${frame.x + 14} ${frame.y + frame.header / 2}) scale(${labelScale})`}>
           {label}
         </text>
       )}

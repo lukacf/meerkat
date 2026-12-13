@@ -249,6 +249,8 @@
   /* The shared graph minimum would paint across the toolbar. */
   min-height: 0;
 }
+/* Keep fractional text metrics stable while the SVG scales. */
+.workgraph-graph__view .cc-viz-world text { text-rendering: geometricPrecision; }
 /* The graph's own bar under the canvas: the zoom controls and the note on
    items not drawn. Nothing floats on the picture, so nothing covers it. */
 .workgraph-graph__bar[hidden], .work-map[hidden] { display: none; }
@@ -426,6 +428,12 @@
 }
 /* The count of a card's links to other goals, which are drawn while the
    card is selected: a small plate on the card's top right corner. */
+.workgraph-graph__node-link-dot {
+  fill: var(--_cc-viz-edge-strong);
+  stroke: var(--_cc-surface-card);
+  stroke-width: 1;
+  pointer-events: none;
+}
 .workgraph-graph__node-links { pointer-events: none; }
 .workgraph-graph__node-links rect {
   fill: var(--_cc-surface-card);

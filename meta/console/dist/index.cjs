@@ -57903,7 +57903,7 @@ var EdgeLabel = import_react55.default.memo(function EdgeLabel2(props) {
     }
   );
 });
-var FrameView = import_react55.default.memo(function FrameView2({ frame: frame2, hasHeaderNode, label: label2, testId, className, attributes }) {
+var FrameView = import_react55.default.memo(function FrameView2({ frame: frame2, hasHeaderNode, labelScale, label: label2, testId, className, attributes }) {
   return /* @__PURE__ */ (0, import_jsx_runtime83.jsxs)(
     "g",
     {
@@ -57913,7 +57913,15 @@ var FrameView = import_react55.default.memo(function FrameView2({ frame: frame2,
       ...attributesOf(attributes),
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("rect", { className: "cc-viz-frame__box", x: frame2.x, y: frame2.y, width: frame2.w, height: frame2.h, rx: 6 }),
-        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime83.jsx)("text", { className: "cc-viz-frame__label", x: frame2.x + 14, y: frame2.y + frame2.header / 2 + 3.6, children: label2 })
+        hasHeaderNode ? null : /* @__PURE__ */ (0, import_jsx_runtime83.jsx)(
+          "text",
+          {
+            className: "cc-viz-frame__label",
+            y: 3.6,
+            transform: "translate(".concat(frame2.x + 14, " ").concat(frame2.y + frame2.header / 2, ") scale(").concat(labelScale, ")"),
+            children: label2
+          }
+        )
       ]
     }
   );
@@ -59546,7 +59554,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
         meta: meta3,
         goal,
         offscreen,
-        decor: props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node2, glyphBox, Boolean(meta3)) : void 0
+        decor: props.renderNodeDecor && !exitingNode && !offscreen ? props.renderNodeDecor(node2, glyphBox, Boolean(meta3), overview) : void 0
       },
       exitingNode ? "exit:".concat(node2.id) : node2.id
     );
@@ -59651,12 +59659,16 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
           /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)("g", { className: "cc-viz-world", "data-testid": testIds.viewport, transform: viewportTransform(viewport), style: worldStyle, children: [
             placedFrames.map((frame2) => {
               const source = frameById.get(frame2.id);
+              const hasHeader = goalNodes.has(frame2.id);
+              const scale = hasHeader || !cards ? 1 : Math.max(1, Math.min(0.94 / labelScale, frame2.header / 10));
+              const label2 = "".concat(frame2.label.toUpperCase()).concat(frame2.meta ? "  ".concat(frame2.meta) : "");
               return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
                 FrameView,
                 {
                   frame: frame2,
-                  hasHeaderNode: goalNodes.has(frame2.id),
-                  label: "".concat(frame2.label.toUpperCase()).concat(frame2.meta ? "  ".concat(frame2.meta) : ""),
+                  hasHeaderNode: hasHeader,
+                  labelScale: scale,
+                  label: scale === 1 ? label2 : fitText(label2, (frame2.w - 24) / scale, measures.lane),
                   testId: frameTestId(source ?? { id: frame2.id, label: frame2.label }),
                   className: cx4(classNames?.frame, source?.className),
                   attributes: source?.attributes
@@ -64092,10 +64104,11 @@ function workGraphCardMeta(entry, model, options) {
     workGraphAge(entry.item.created_at, options.now)
   );
 }
-function hoverText(entry, ownerName) {
+function hoverText(entry, ownerName, links = 0) {
   const lines = [entry.title, "Status: ".concat(workGraphStatusWord(entry.status))];
   if (entry.ready && entry.status === "in_progress") lines.push("Lease expired \xB7 Ready to reclaim");
   if (ownerName) lines.push("Owner: ".concat(ownerName));
+  if (links) lines.push("".concat(plural(links, "link"), " to other goals"));
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
@@ -64378,7 +64391,7 @@ function buildWorkGraphGraph(model, options = {}) {
         "data-goal-id": frameGoal && frameGoal !== WORKGRAPH_OTHER_FRAME_ID ? frameGoal : void 0
       },
       ariaLabel: links > 0 ? "".concat(entry.title, ", ").concat(statusWord2, ", ").concat(plural(links, "link"), " to other goals") : "".concat(entry.title, ", ").concat(statusWord2),
-      title: hoverText(entry, owner?.name ?? ""),
+      title: hoverText(entry, owner?.name ?? "", links),
       data: { bound: bound(entry), critical: entry.critical, ...links > 0 ? { crossLinks: links } : {} }
     };
   });
@@ -102114,7 +102127,7 @@ function WorkGraphZoomBar({
     ) : null
   ] });
 }
-function renderNodeDecor(node2, box, twoLines = Boolean(node2.sublabel)) {
+function renderNodeDecor(node2, box, twoLines = Boolean(node2.sublabel), overview = false) {
   const data = node2.data;
   if (!data) return null;
   let ring = null;
@@ -102128,11 +102141,12 @@ function renderNodeDecor(node2, box, twoLines = Boolean(node2.sublabel)) {
   }
   const links = data.crossLinks ?? 0;
   if (!ring && links === 0) return null;
+  const compact3 = overview || box.h < 32 || twoLines && box.h < 44;
   const label2 = String(links);
   const width = 12 + label2.length * 6;
   return /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
     ring,
-    links > 0 ? (
+    links > 0 && compact3 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("circle", { className: "workgraph-graph__node-link-dot", cx: box.w / 2 - 2, cy: -box.h / 2 + 1, r: 2.25 }) : links > 0 ? (
       // On the card's top right corner, half over its edge.
       /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("g", { className: "workgraph-graph__node-links", transform: "translate(".concat(box.w / 2 - width / 2 - 8, " ").concat(-box.h / 2, ")"), children: [
         /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("rect", { x: -width / 2, y: -7, width, height: 14, rx: 7 }),
@@ -116121,7 +116135,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "fecd51b51139".trim() : "";
+  const named = true ? "9ab9d9c54591".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -393,6 +393,7 @@ test("graph edges carry their kind and words; done goals fold and cancelled item
   ]);
   assert.equal(quiet.crossFrameHidden, 2);
   assert.equal(quiet.nodes.find((node) => node.id === "announce")!.data?.crossLinks, 1);
+  assert.match(quiet.nodes.find((node) => node.id === "announce")!.title ?? "", /1 link to other goals/);
   assert.equal(quiet.nodes.find((node) => node.id === "announce")!.ariaLabel, "announce, Open, 1 link to other goals");
   assert.deepEqual(
     buildWorkGraphGraph(model, { now: NOW, selectedId: "loose" }).edges.map((edge) => edge.id).filter((id) => id.includes("loose")),

@@ -6,7 +6,7 @@ import { VIZ_TOKEN_FALLBACKS } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
 import { angleAt, edgeInWindow, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
 import { layoutGoalHeader } from "./goal-header";
-import { nodeToward, readingOrder } from "./keyboard";
+import { nodeToward, readingOrder, visibleTabStop } from "./keyboard";
 import { cardTitleLines, fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
 import { buildGraphModel, edgeIsDirected, highlightFor } from "./model";
 import { PARTICLES, admitMessages, easeTravel, travelMs, trimSeen } from "./particles";
@@ -262,6 +262,16 @@ describe("keyboard movement", () => {
     ["c", { id: "c", x: 100, y: 100, w: 12, h: 12 }],
     ["d", { id: "d", x: 40, y: 100, w: 12, h: 12 }],
   ]);
+  it("prefers the previous stop on screen and a whole card over a clipped one on another page", () => {
+    const order = readingOrder(boxes.values(), false);
+    const view = { x: 0, y: 80, w: 130, h: 40 };
+    expect(visibleTabStop(order, "c", view)).toBe("c");
+    expect(visibleTabStop(order, "a", view)).toBe("d");
+    expect(visibleTabStop(order, "a", { ...view, x: 42 })).toBe("c");
+    expect(visibleTabStop(order, "a", { ...view, x: 42, w: 4 })).toBe("d");
+    expect(visibleTabStop(order, "a", { ...view, x: 300 })).toBe("a");
+  });
+
   it("goes to the nearest node that way, keeping to the row or column", () => {
     expect(nodeToward(boxes, "a", "ArrowRight")).toBe("b");
     expect(nodeToward(boxes, "a", "ArrowDown")).toBe("d");

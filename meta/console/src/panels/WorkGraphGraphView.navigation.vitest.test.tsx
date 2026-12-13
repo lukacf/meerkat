@@ -173,6 +173,65 @@ describe("WorkGraphGraphView movement", () => {
     expect(scaleOf(transformOf(view))).toBe(1);
   });
 
+  it("tabs into the visible rows, pages between cards and reaches a partial last row", () => {
+    sizeTheCanvas(1040, 420);
+    const many = [item("goal", 0), ...Array.from({ length: 198 }, (_, i) => item("task-" + i, i + 1))];
+    const view = render(<WorkGraphGraphView items={many} edges={[parent("task-0", "goal")]} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const cells = view.getAllByTestId("workgraph-graph-node");
+    const y = (cell: Element) => shiftOf(cell.getAttribute("transform") ?? "")[1];
+    const tab = () => cells.find(cell => cell.getAttribute("tabindex") === "0")!;
+    const press = (key: string) => {
+      fireEvent.keyDown(tab(), { key });
+      expect(tab()).toHaveFocus();
+      const top = y(tab()) + shiftOf(transformOf(view))[1];
+      expect(top).toBeGreaterThan(0);
+      expect(top).toBeLessThan(420);
+      return tab();
+    };
+    const first = node(view.container, "goal");
+    expect(tab()).toBe(first);
+    const page = press("PageDown");
+    expect(y(page) - y(first)).toBeGreaterThan(250);
+    expect(y(press("PageDown")) - y(page)).toBeGreaterThan(250);
+    expect(press("PageUp")).toBe(page);
+    const last = press("End");
+    expect(y(last)).toBe(Math.max(...cells.map(y)));
+    expect(press("Home")).toBe(first);
+    fireEvent.blur(first);
+    fireEvent.wheel(frame, { deltaY: 20000 });
+    expect(tab()).not.toBe(first);
+    expect(tab().querySelector(".cc-viz-card")).not.toBeNull();
+    expect(cells.filter(cell => cell.tabIndex === 0)).toHaveLength(1);
+  });
+
+  it("pages horizontally along a long chain without losing arrow navigation", () => {
+    sizeTheCanvas(900, 420);
+    const tasks = Array.from({ length: 80 }, (_, i) => item("task-" + i, i));
+    const links = tasks.slice(1).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const view = render(<WorkGraphGraphView items={tasks} edges={links} attention={[]} />);
+    fireEvent.keyDown(node(view.container, "task-0"), { key: "PageDown" });
+    expect(node(view.container, "task-3")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(node(view.container, "task-4")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "PageUp" });
+    expect(node(view.container, "task-1")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(node(view.container, "task-79")).toHaveFocus();
+  });
+
+  it("continues sideways when a chain is the last row below other goals", () => {
+    sizeTheCanvas(900, 260);
+    const tasks = Array.from({ length: 64 }, (_, i) => item("task-" + i, i));
+    const links = tasks.slice(1).map((current, i) => blocks(tasks[i]!.id!, current.id!));
+    const view = render(<WorkGraphGraphView items={[...items, ...tasks]} edges={[...edges, ...links]} attention={[]} />);
+    expect(view.getByLabelText("Scroll graph vertically")).toBeTruthy();
+    fireEvent.keyDown(node(view.container, "task-0"), { key: "PageDown" });
+    expect(node(view.container, "task-3")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "PageUp", shiftKey: true });
+    expect(node(view.container, "task-0")).toHaveFocus();
+  });
+
   it("scrolls on a plain wheel and zooms with Ctrl held", () => {
     sizeTheCanvas();
     const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} />);

@@ -16,7 +16,7 @@ import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
 import { GraphScroll, GraphTooltip, Legend, Minimap, ZoomControls } from "./controls";
 import { edgeInWindow, edgeLength, edgeNormal, edgePath, edgeShape, angleAt, pointAt } from "./edge-geometry";
 import type { EdgeShape } from "./edge-geometry";
-import { isNavigationKey, nodeToward, readingOrder } from "./keyboard";
+import { isNavigationKey, nodeToward, readingOrder, visibleTabStop } from "./keyboard";
 import { LABEL_GAP, LABEL_HEIGHT, cardTitleLines, fitGroupLabel, fitText, labelAt, outwardSides, placeLabels } from "./labels";
 import type { LabelInput, LabelPlacement, LabelSide } from "./labels";
 import { buildGraphModel, highlightFor } from "./model";
@@ -54,6 +54,7 @@ import {
   reflowCardViewport,
   revealViewport,
   viewportTransform,
+  visibleWorld,
   wheelPixels,
   wheelZoomFactor,
   zoomAt,
@@ -454,9 +455,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Unlinked cards can use the space made by zooming out. Only rewrap
   // once the gesture settles. The natural layout remains the target of
   // Fit and the frame of reference for deciding whether to show Overview.
-  const mostlyGrid = scrollable && overflow && wrapLoose && !useCanvas
-    && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
-  const gridScale = mostlyGrid && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
+  const mostlyGrid = scrollable && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
+  const gridScale = mostlyGrid && overflow && !useCanvas && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
   const layout = React.useMemo(() => gridScale === 1 ? natural : computeGraphLayout({
     nodes: model.nodes, edges: model.edges, frames, density, layout: "layered",
     width: layoutWidth / gridScale, wrapLoose: true, looseScale: gridScale, wrapSmallFrames, clearSkippedRows,
@@ -735,10 +735,15 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const accentNodes = React.useMemo(() => new Set(props.accentPath?.nodes ?? []), [props.accentPath]);
   const accentEdges = React.useMemo(() => new Set(props.accentPath?.edges ?? []), [props.accentPath]);
 
-  const order = React.useMemo(() => readingOrder(layout.nodes.values(), cards), [layout.nodes, cards]);
-  const tabStopId = focusedId && model.byId.has(focusedId)
+  const columns = cards && !mostlyGrid;
+  const order = React.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
+  const [cardFocused, setCardFocused] = React.useState(false);
+  const preferred = focusedId && model.byId.has(focusedId)
     ? focusedId
     : selection.find((id) => model.byId.has(id)) ?? order[0]?.id ?? null;
+  const tabStopId = scrollable && !cardFocused && size.width > 0 && size.height > 0
+    ? visibleTabStop(order, preferred, visibleWorld(viewport, size.width, size.height))
+    : preferred;
 
   React.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
@@ -1380,9 +1385,29 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     const element = event.target instanceof Element ? event.target : null;
     if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
     const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
+    if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
+      if (!fromId || (!horizontal && !vertical)) return;
+      event.preventDefault();
+      const forward = event.key === "PageDown";
+      const movePage = (sideways: boolean) => {
+        const axis = sideways ? horizontal : vertical;
+        if (!axis) return false;
+        const arrow = sideways ? (forward ? "ArrowRight" : "ArrowLeft") : (forward ? "ArrowDown" : "ArrowUp");
+        const step = Math.round(axis.extent * 0.85);
+        const next = nodeToward(layout.nodes, fromId, arrow, columns, step / viewport.scale);
+        if (!next) return false;
+        const shift = forward ? -step : step;
+        setViewport(current => sideways ? { ...current, tx: current.tx + shift } : { ...current, ty: current.ty + shift }, true);
+        focusNode(next);
+        return true;
+      };
+      // A chain can continue sideways below a short stack of goal headers.
+      if ((event.shiftKey && horizontal) || !movePage(false)) movePage(true);
+      return;
+    }
     if (isNavigationKey(event.key)) {
       event.preventDefault();
-      const next = nodeToward(layout.nodes, fromId, event.key, cards);
+      const next = nodeToward(layout.nodes, fromId, event.key, columns);
       if (next) focusNode(next);
       return;
     }
@@ -1431,10 +1456,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const onFocus = (event: React.FocusEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
     const id = element?.closest("[data-node-id]")?.getAttribute("data-node-id");
-    if (id && element?.getAttribute("role") === "button" && id !== focusedId) {
-      setFocusedId(id);
-      reveal(id);
-      announce(id);
+    if (id && element?.getAttribute("role") === "button") {
+      if (scrollable) setCardFocused(true);
+      if (scrollable || id !== focusedId) reveal(id);
+      if (id !== focusedId) {
+        setFocusedId(id);
+        announce(id);
+      }
     }
   };
 
@@ -1688,6 +1716,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       onDoubleClick={onDoubleClick}
       onKeyDown={onKeyDown}
       onFocus={onFocus}
+      onBlur={scrollable ? () => setCardFocused(false) : undefined}
     >
       {useCanvas ? <canvas ref={canvasRef} className="cc-viz-graph__canvas" aria-hidden="true" /> : null}
       <svg ref={svgRef} className="cc-viz-graph__svg" data-testid={testIds.svg} width="100%" height="100%">

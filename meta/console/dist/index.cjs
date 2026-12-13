@@ -57285,7 +57285,20 @@ function readingOrder(boxes, columns) {
   });
   return list5;
 }
-function nodeToward(boxes, fromId, key, columns = false) {
+function visibleTabStop(order2, preferred, view) {
+  let first;
+  let partial2;
+  for (const box of order2) {
+    const dx = Math.min(box.x - view.x, view.x + view.w - box.x);
+    const dy = Math.min(box.y - view.y, view.y + view.h - box.y);
+    if (dx <= -box.w / 2 || dy <= -box.h / 2) continue;
+    if (dx >= 0 && dy >= 0 && box.id === preferred) return preferred;
+    if (dx >= box.w / 2 && dy >= box.h / 2) first ?? (first = box.id);
+    partial2 ?? (partial2 = box.id);
+  }
+  return first ?? partial2 ?? preferred;
+}
+function nodeToward(boxes, fromId, key, columns = false, distance = 0) {
   if (key === "Home" || key === "End") {
     const order2 = readingOrder(boxes.values(), columns);
     const target = key === "Home" ? order2[0] : order2[order2.length - 1];
@@ -57303,7 +57316,7 @@ function nodeToward(boxes, fromId, key, columns = false) {
     const dy = box.y - from.y;
     const ahead = dx * ux + dy * uy;
     if (ahead < 1) continue;
-    const score = ahead + 2 * Math.abs(dx * uy - dy * ux);
+    const score = Math.abs(ahead - distance) + 2 * Math.abs(dx * uy - dy * ux);
     if (score < bestScore) {
       bestScore = score;
       bestId = box.id;
@@ -58263,6 +58276,9 @@ function revealViewport(viewport, box, width, height, margin = 24) {
 function centreOn(viewport, wx, wy, width, height) {
   return { ...viewport, tx: width / 2 - wx * viewport.scale, ty: height / 2 - wy * viewport.scale };
 }
+function visibleWorld(viewport, width, height) {
+  return { x: -viewport.tx / viewport.scale, y: -viewport.ty / viewport.scale, w: width / viewport.scale, h: height / viewport.scale };
+}
 function contentOverflows(bounds, viewport, width, height) {
   if (width <= 0 || height <= 0) return false;
   return bounds.w * viewport.scale > width * 1.2 || bounds.h * viewport.scale > height * 1.2;
@@ -58611,8 +58627,8 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     return first;
   }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
   const overflow = wrapItemTitles && (natural.bounds.h > (size.height - fitPad - fitBottom) * 2 || natural.bounds.w > (size.width - 2 * fitPad) * 2);
-  const mostlyGrid = scrollable && overflow && wrapLoose && !useCanvas && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
-  const gridScale = mostlyGrid && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
+  const mostlyGrid = scrollable && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
+  const gridScale = mostlyGrid && overflow && !useCanvas && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
   const layout = import_react56.default.useMemo(() => gridScale === 1 ? natural : computeGraphLayout({
     nodes: model.nodes,
     edges: model.edges,
@@ -58859,8 +58875,11 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   }, [props.selectedEdge, selection, model]);
   const accentNodes = import_react56.default.useMemo(() => new Set(props.accentPath?.nodes ?? []), [props.accentPath]);
   const accentEdges = import_react56.default.useMemo(() => new Set(props.accentPath?.edges ?? []), [props.accentPath]);
-  const order2 = import_react56.default.useMemo(() => readingOrder(layout.nodes.values(), cards), [layout.nodes, cards]);
-  const tabStopId = focusedId && model.byId.has(focusedId) ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
+  const columns = cards && !mostlyGrid;
+  const order2 = import_react56.default.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
+  const [cardFocused, setCardFocused] = import_react56.default.useState(false);
+  const preferred = focusedId && model.byId.has(focusedId) ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
+  const tabStopId = scrollable && !cardFocused && size.width > 0 && size.height > 0 ? visibleTabStop(order2, preferred, visibleWorld(viewport, size.width, size.height)) : preferred;
   import_react56.default.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
   }, [props.focusId]);
@@ -59438,9 +59457,28 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     const element2 = event.target instanceof Element ? event.target : null;
     if (element2?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
     const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element2?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
+    if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
+      if (!fromId || !horizontal && !vertical) return;
+      event.preventDefault();
+      const forward = event.key === "PageDown";
+      const movePage = (sideways) => {
+        const axis = sideways ? horizontal : vertical;
+        if (!axis) return false;
+        const arrow = sideways ? forward ? "ArrowRight" : "ArrowLeft" : forward ? "ArrowDown" : "ArrowUp";
+        const step = Math.round(axis.extent * 0.85);
+        const next = nodeToward(layout.nodes, fromId, arrow, columns, step / viewport.scale);
+        if (!next) return false;
+        const shift = forward ? -step : step;
+        setViewport((current) => sideways ? { ...current, tx: current.tx + shift } : { ...current, ty: current.ty + shift }, true);
+        focusNode(next);
+        return true;
+      };
+      if (event.shiftKey && horizontal || !movePage(false)) movePage(true);
+      return;
+    }
     if (isNavigationKey(event.key)) {
       event.preventDefault();
-      const next = nodeToward(layout.nodes, fromId, event.key, cards);
+      const next = nodeToward(layout.nodes, fromId, event.key, columns);
       if (next) focusNode(next);
       return;
     }
@@ -59489,10 +59527,13 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   const onFocus = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
     const id = element2?.closest("[data-node-id]")?.getAttribute("data-node-id");
-    if (id && element2?.getAttribute("role") === "button" && id !== focusedId) {
-      setFocusedId(id);
-      reveal(id);
-      announce(id);
+    if (id && element2?.getAttribute("role") === "button") {
+      if (scrollable) setCardFocused(true);
+      if (scrollable || id !== focusedId) reveal(id);
+      if (id !== focusedId) {
+        setFocusedId(id);
+        announce(id);
+      }
     }
   };
   import_react56.default.useEffect(() => {
@@ -59715,6 +59756,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       onDoubleClick,
       onKeyDown,
       onFocus,
+      onBlur: scrollable ? () => setCardFocused(false) : void 0,
       children: [
         useCanvas ? /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("canvas", { ref: canvasRef, className: "cc-viz-graph__canvas", "aria-hidden": "true" }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime84.jsx)("svg", { ref: svgRef, className: "cc-viz-graph__svg", "data-testid": testIds.svg, width: "100%", height: "100%", children: drawable ? /* @__PURE__ */ (0, import_jsx_runtime84.jsxs)(import_jsx_runtime84.Fragment, { children: [
@@ -116234,7 +116276,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c70136358102".trim() : "";
+  const named = true ? "fee5d3b8fdc6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

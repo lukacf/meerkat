@@ -321,6 +321,48 @@ describe("GraphView", () => {
     }
   });
 
+  it("keeps the selected card, then its return focus, visible as a drawer changes the grid width", () => {
+    const height = 380;
+    let resize!: (width: number) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(readonly notify: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (!target.classList.contains("cc-viz-graph")) return;
+        resize = width => this.notify([{ target, contentRect: { width, height } } as ResizeObserverEntry], this);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const nodes = Array.from({ length: 200 }, (_, i): VizNode => ({ id: String(i), kind: "item", order: i, label: "Task " + i }));
+      const ref = React.createRef<GraphViewHandle>();
+      const grid = (selected: string[]) => <GraphView ref={ref} nodes={nodes} edges={[]} layout="layered"
+        ariaLabel="Tasks" testIdPrefix="t" legend="off" controls={false} minimap="off" renderer="svg"
+        wrapLoose wrapItemTitles wheelZoom="scroll" selection={selected} />;
+      const view = render(grid([]));
+      act(() => resize(1040));
+      const card = view.getByTestId("t-node:92");
+      const expectVisible = () => {
+        const { ty, scale } = ref.current!.viewport();
+        const y = Number(card.getAttribute("transform")!.match(/translate\([\d.]+ ([\d.]+)\)/)![1]);
+        expect(y * scale + ty).toBeGreaterThanOrEqual(24);
+        expect(y * scale + ty).toBeLessThanOrEqual(height - 24);
+      };
+      act(() => ref.current!.reveal("92"));
+      expectVisible();
+      view.rerender(grid(["92"]));
+      act(() => resize(700));
+      expectVisible();
+      view.rerender(grid([]));
+      act(() => ref.current!.focusNode("92"));
+      act(() => resize(1040));
+      expect(card).toHaveFocus();
+      expectVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("fits a small layered graph by its right-hand labels, inside the given padding", () => {
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const [width, height] = this.classList.contains("cc-viz-graph") ? [420, 64] : [0, 0];

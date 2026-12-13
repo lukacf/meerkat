@@ -137,6 +137,8 @@ export interface GraphLayout {
   frames: PlacedFrame[];
   clusters: PlacedCluster[];
   bundles: ClusterBundle[];
+  /** Layered: number of cards placed in independent rows. */
+  wrappedCards?: number;
   /** Routed edges (layered); other edges are straight centre to centre. */
   routes: Map<string, EdgeRoute>;
   /** Radial: the centre node and each peer's angle (labels sit outward). */
@@ -156,6 +158,8 @@ export interface LayoutOptions {
    * grid at `width`, instead of stacking in the block's first column.
    */
   wrapLoose?: boolean;
+  /** Settled zoom for an independent card grid. Reserve room for readable labels. */
+  looseScale?: number;
   /** Layered: let adjacent small goal frames share a row on wide screens. */
   wrapSmallFrames?: boolean;
   /**

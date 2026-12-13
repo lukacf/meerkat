@@ -55668,10 +55668,15 @@ var isCard = (node2) => node2.kind === "item" || node2.kind === "goal";
 function cardHeight(node2, width = node2.w) {
   return node2.itemTitleWidth !== void 0 && node2.itemTitleWidth > width - ITEM_TITLE_INSET ? node2.h + ITEM_TITLE_LINE : node2.h;
 }
-function layoutLinked(items, edges, clearSkips) {
+function layoutLinked(items, edges, clearSkips, grid) {
   if (items.length === 0) return { centres: /* @__PURE__ */ new Map(), w: 0, h: 0 };
   const rank2 = rankItems(items, edges);
   const layers = orderRanks(items, edges, rank2);
+  if (grid) {
+    const room = Math.floor((grid.width + LAYERED.rankGap) / layers.length) - LAYERED.rankGap;
+    const minW = Math.min(grid.minW, room);
+    items = items.map((node2) => isCard(node2) ? { ...node2, w: Math.max(node2.w, minW), h: Math.max(node2.h, grid.minH) } : node2);
+  }
   const byId = new Map(items.map((node2) => [node2.id, node2]));
   const preds = /* @__PURE__ */ new Map();
   const furthest = /* @__PURE__ */ new Map();
@@ -55735,7 +55740,7 @@ function layoutLinked(items, edges, clearSkips) {
   });
   return { centres, w: x3, h: (maxRow + 1) * rowHeight + maxRow * LAYERED.rowGap };
 }
-function layoutBlock(items, edges, wrapWidth, clearSkips) {
+function layoutBlock(items, edges, wrapWidth, clearSkips, scale) {
   if (items.length === 0) return { centres: /* @__PURE__ */ new Map(), w: 0, h: 0 };
   if (wrapWidth === null) return layoutLinked(items, edges, clearSkips);
   const ids = new Set(items.map((node2) => node2.id));
@@ -55747,16 +55752,17 @@ function layoutBlock(items, edges, wrapWidth, clearSkips) {
   }
   const stays = (node2) => linked.has(node2.id) || !isCard(node2) || typeof node2.rank === "number";
   const loose = items.filter((node2) => !stays(node2)).sort(compareNodes);
-  const block = layoutLinked(items.filter(stays), edges, clearSkips);
+  const grid = scale < 1 ? { width: wrapWidth, minW: Math.ceil(128 / scale), minH: Math.ceil(24 / scale) } : void 0;
+  const block = layoutLinked(items.filter(stays), edges, clearSkips, grid);
   if (loose.length === 0) return block;
-  const minimum = Math.max(...loose.map((node2) => node2.w));
+  const minimum = Math.max(grid?.minW ?? 0, ...loose.map((node2) => node2.w));
   const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
-  const fluid = loose.every((node2) => node2.itemTitleWidth !== void 0);
-  const cellW = fluid ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap)) : minimum;
+  const fluid = scale < 1 || loose.every((node2) => node2.itemTitleWidth !== void 0);
+  const cellW = fluid ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth / scale, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap)) : minimum;
   const centres = new Map(block.centres);
   let y4 = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
-  const fixedH = fluid ? 0 : Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
+  const fixedH = fluid ? grid?.minH ?? 0 : Math.max(LAYERED.minMarkRow, ...loose.map((node2) => node2.h));
   for (let first = 0; first < loose.length; first += columns) {
     const end = Math.min(first + columns, loose.length);
     let cellH = fixedH;
@@ -55778,6 +55784,7 @@ function layoutBlock(items, edges, wrapWidth, clearSkips) {
   }
   return {
     centres,
+    wrappedCards: loose.length,
     w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
     h: y4 - LAYERED.rowGap
   };
@@ -55813,7 +55820,8 @@ function routeBetween(from, to) {
 function layoutLayered(nodes, edges, frames, options) {
   const layout = emptyLayout("layered");
   if (nodes.length === 0) return layout;
-  const header = frameHeaderHeight(options.density);
+  const scale = options.looseScale && options.looseScale > 0 && options.looseScale < 1 ? options.looseScale : 1;
+  const header = Math.max(frameHeaderHeight(options.density), Math.ceil(22 / scale));
   const card = itemCardSize(options.density);
   const clearSkips = options.clearSkippedRows === true;
   const wrapWidthAt = (depth) => {
@@ -55929,7 +55937,8 @@ function layoutLayered(nodes, edges, frames, options) {
         }
       };
     }
-    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips);
+    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips, scale);
+    if (block.wrappedCards) layout.wrappedCards = (layout.wrappedCards ?? 0) + block.wrappedCards;
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -55968,7 +55977,8 @@ function layoutLayered(nodes, edges, frames, options) {
       }
     };
   };
-  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips);
+  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips, scale);
+  if (rootBlock.wrappedCards) layout.wrappedCards = rootBlock.wrappedCards;
   const measured2 = roots.map(measureFrame);
   const width = Math.max(rootBlock.w, ...measured2.map((frame2) => frame2.w), measured2.length > 0 && options.width > 0 ? options.width : 0);
   let y4 = LAYERED.pad;
@@ -55977,9 +55987,9 @@ function layoutLayered(nodes, edges, frames, options) {
   }
   if (rootBlock.h > 0) y4 += rootBlock.h + (measured2.length > 0 ? LAYERED.frameGap : 0);
   const gap = LAYERED.frameGap;
-  const minWidth = LAYERED.maxLooseWidth + 2 * LAYERED.padX;
+  const minWidth = LAYERED.maxLooseWidth / scale + 2 * LAYERED.padX;
   const columns = options.wrapSmallFrames ? Math.floor((options.width + gap) / (minWidth + gap)) : 1;
-  const small = (i2) => headers.has(roots[i2].frame.id) && measured2[i2].w <= minWidth && (roots[i2].frame.collapsed || roots[i2].children.length === 0 && roots[i2].items.length <= 1);
+  const small = (i2) => headers.has(roots[i2].frame.id) && measured2[i2].w <= minWidth && (roots[i2].frame.collapsed || roots[i2].children.length === 0 && roots[i2].items.length <= (scale < 1 ? 3 : 1));
   for (let first = 0; first < measured2.length; ) {
     let end = first + 1;
     if (columns > 1 && small(first)) {
@@ -56178,6 +56188,7 @@ function computeGraphLayout(input) {
     height: input.height ?? 0,
     density,
     wrapLoose: input.wrapLoose,
+    looseScale: input.looseScale,
     wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows
   };
@@ -58179,6 +58190,33 @@ function followCardScroll(viewport, cards, width, height, axis) {
   if (axis === "zoom") return revealViewport(viewport, nearest, width, height, Math.min(24, width / 4, height / 4));
   return axis === "x" ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale } : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
 }
+function reflowCardViewport(viewport, previous3, next, size, pad4, pivot) {
+  const { width, height } = size;
+  const { scale, tx, ty } = viewport;
+  const x3 = ((pivot?.x ?? width / 2) - tx) / scale;
+  const y4 = ((pivot?.y ?? height / 2) - ty) / scale;
+  let distance = Infinity;
+  let top = ty;
+  let left = tx;
+  for (const box of previous3.nodes.values()) {
+    const dx = Math.max(0, Math.abs(box.x - x3) - box.w / 2);
+    const dy = Math.max(0, Math.abs(box.y - y4) - box.h / 2);
+    const score = dx * dx + dy * dy;
+    if (score >= distance) continue;
+    const target = next.nodes.get(box.id);
+    if (!target) continue;
+    distance = score;
+    top = ty + (box.y - target.y) * scale;
+    left = tx + (box.x - target.x) * scale;
+    if (!score) break;
+  }
+  const bounds = next.bounds;
+  if (!graphScrollAxis(bounds.x, bounds.w, width, scale, pad4)) left = (width - bounds.w * scale) / 2 - bounds.x * scale;
+  if (previous3.bounds.y * scale + ty >= 0 || !graphScrollAxis(bounds.y, bounds.h, height, scale, pad4)) {
+    top = pad4 - bounds.y * scale;
+  }
+  return { tx: left, ty: top, scale };
+}
 function zoomAt(viewport, factor, px, py) {
   const scale = clampScale(viewport.scale * factor);
   if (scale === viewport.scale) return viewport;
@@ -58264,6 +58302,7 @@ var LANE_MIN_SCALE = 0.6;
 var LEGEND_NARROW = 560;
 var CARD_FIT_PAD = 24;
 var CARD_MIN_SCALE = 0.85;
+var CARD_DETAIL_SCALE = 0.72;
 var CARD_WINDOW_THRESHOLD = 64;
 var CARD_OVERSCAN = 88;
 var EXIT_MS = 200;
@@ -58526,7 +58565,16 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   if (cachedRef.current === null) cachedRef.current = cacheKey ? readPositionCache(cacheKey) : /* @__PURE__ */ new Map();
   const [settled, setSettled] = import_react56.default.useState(null);
   const nodeKey = import_react56.default.useMemo(() => model.nodes.map((node2) => node2.id).join("\0"), [model.nodes]);
-  const layout = import_react56.default.useMemo(() => {
+  const [viewport, setViewportState] = import_react56.default.useState(IDENTITY_VIEWPORT);
+  const viewportRef = import_react56.default.useRef(viewport);
+  viewportRef.current = viewport;
+  const userMovedRef = import_react56.default.useRef(false);
+  const onViewportChangeRef = import_react56.default.useRef(props.onViewportChange);
+  onViewportChangeRef.current = props.onViewportChange;
+  const scrollable = cards && wheelZoom === "scroll";
+  const [labelScale, setLabelScale] = import_react56.default.useState(viewport.scale);
+  const zoomPoint = import_react56.default.useRef(null);
+  const natural = import_react56.default.useMemo(() => {
     if (kind === "force") {
       const known = settled ?? cachedRef.current ?? /* @__PURE__ */ new Map();
       const layoutNodes = toLayoutNodes(model.nodes, density, measures.label);
@@ -58562,6 +58610,22 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     }
     return first;
   }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
+  const overflow = wrapItemTitles && (natural.bounds.h > (size.height - fitPad - fitBottom) * 2 || natural.bounds.w > (size.width - 2 * fitPad) * 2);
+  const mostlyGrid = scrollable && overflow && wrapLoose && !useCanvas && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
+  const gridScale = mostlyGrid && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
+  const layout = import_react56.default.useMemo(() => gridScale === 1 ? natural : computeGraphLayout({
+    nodes: model.nodes,
+    edges: model.edges,
+    frames,
+    density,
+    layout: "layered",
+    width: layoutWidth / gridScale,
+    wrapLoose: true,
+    looseScale: gridScale,
+    wrapSmallFrames,
+    clearSkippedRows,
+    measureItemTitle: expandedCards && gridScale >= CARD_DETAIL_SCALE ? measures.title : void 0
+  }), [natural, model, frames, density, layoutWidth, gridScale, wrapSmallFrames, clearSkippedRows, expandedCards, measures.title]);
   const layoutRef = import_react56.default.useRef(layout);
   layoutRef.current = layout;
   import_react56.default.useEffect(() => {
@@ -58654,13 +58718,6 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     const timer3 = setTimeout(() => setExiting(/* @__PURE__ */ new Map()), EXIT_MS);
     return () => clearTimeout(timer3);
   }, [model.byId, reduced, cards]);
-  const [viewport, setViewportState] = import_react56.default.useState(IDENTITY_VIEWPORT);
-  const viewportRef = import_react56.default.useRef(viewport);
-  viewportRef.current = viewport;
-  const userMovedRef = import_react56.default.useRef(false);
-  const onViewportChangeRef = import_react56.default.useRef(props.onViewportChange);
-  onViewportChangeRef.current = props.onViewportChange;
-  const scrollable = cards && wheelZoom === "scroll";
   const scrollCards = import_react56.default.useMemo(() => {
     if (!scrollable) return [];
     return Array.from(layout.nodes.values(), (box) => {
@@ -58694,15 +58751,14 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       return value;
     });
   }, []);
-  const overflow = wrapItemTitles && (layout.bounds.h > (size.height - fitPad - fitBottom) * 2 || layout.bounds.w > (size.width - 2 * fitPad) * 2);
   const limits = cards ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true } : kind === "lanes" ? { minScale: LANE_MIN_SCALE, maxScale: 1 } : kind === "clusters" ? { minScale: 0.3, maxScale: 1.6 } : { minScale: 0.45, maxScale: 1.5 };
   const fitBounds = import_react56.default.useMemo(() => {
-    if (kind === "clusters" && labels2 === "auto") return layout.bounds;
-    let { x: x0, y: y0 } = layout.bounds;
-    let x1 = layout.bounds.x + layout.bounds.w;
-    let y1 = layout.bounds.y + layout.bounds.h;
+    if (kind === "clusters" && labels2 === "auto") return natural.bounds;
+    let { x: x0, y: y0 } = natural.bounds;
+    let x1 = natural.bounds.x + natural.bounds.w;
+    let y1 = natural.bounds.y + natural.bounds.h;
     for (const node2 of model.nodes) {
-      const box = layout.nodes.get(node2.id);
+      const box = natural.nodes.get(node2.id);
       if (!box || isCardKind(node2.kind)) continue;
       if (kind === "layered") {
         const r3 = markGeometry(node2.kind, node2.size).outer;
@@ -58720,7 +58776,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       y1 = Math.max(y1, box.y + box.h / 2 + 22);
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }, [layout, model.nodes, measures.label, kind, labels2]);
+  }, [natural, model.nodes, measures.label, kind, labels2]);
   const fit = import_react56.default.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -58735,6 +58791,14 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
     else if (scrollBounds.current.enabled && userMovedRef.current) setViewport((current) => current, true, "x");
   }, [fit, size.width, setViewport]);
+  const grid = import_react56.default.useRef({ layout, gridScale, nodeKey });
+  import_react56.default.useLayoutEffect(() => {
+    const previous3 = grid.current;
+    grid.current = { layout, gridScale, nodeKey };
+    if (previous3.gridScale === gridScale || previous3.nodeKey !== nodeKey || !userMovedRef.current) return;
+    const point4 = zoomPoint.current;
+    setViewport((current) => reflowCardViewport(current, previous3.layout, layout, size, fitPad, point4), true);
+  }, [layout, gridScale, nodeKey, size, fitPad, setViewport]);
   const doFit = import_react56.default.useCallback(() => {
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
@@ -58759,7 +58823,6 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     else setViewport(whole, true);
   }, [setViewport, doFit, size.width, whole, fitMinScale]);
   const fitMap = kind === "lanes" || kind === "clusters" ? fitAll : doFit;
-  const [labelScale, setLabelScale] = import_react56.default.useState(viewport.scale);
   import_react56.default.useEffect(() => {
     if (viewport.scale === labelScale) return void 0;
     const timer3 = setTimeout(() => setLabelScale(viewport.scale), LABEL_SETTLE_MS);
@@ -59045,6 +59108,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   const legendItemTestId = (key) => testIds.legendItem ? testIds.legendItem(key) : prefixed("legend:".concat(key));
   const rootRect = () => rootRef.current?.getBoundingClientRect() ?? { left: 0, top: 0, width: size.width, height: size.height };
   const zoomBy = import_react56.default.useCallback((factor) => {
+    zoomPoint.current = null;
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = import_react56.default.useCallback((id, align = "nearest") => {
@@ -59067,8 +59131,12 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   }, [setViewport, size.width, size.height, chromeHeight, scrollable, fitPad]);
   const selectedNode = selection.length === 1 ? selection[0] : null;
   import_react56.default.useLayoutEffect(() => {
-    if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
-  }, [selectedNode, kind, reveal]);
+    if (selectedNode && (scrollable || kind === "lanes" || kind === "clusters")) reveal(selectedNode);
+    else if (scrollable && rootRef.current?.contains(document.activeElement)) {
+      const focused = document.activeElement?.closest("[data-node-id]")?.getAttribute("data-node-id");
+      if (focused) reveal(focused);
+    }
+  }, [selectedNode, scrollable, kind, reveal]);
   const groupId = props.clusterFocus?.id;
   import_react56.default.useLayoutEffect(() => {
     if (kind !== "clusters" || groupId == null || !size.measured) return;
@@ -59215,7 +59283,10 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       const dy = event.clientY - moving.y;
       moving.x = event.clientX;
       moving.y = event.clientY;
-      if (dx || dy) setViewport((current) => pinchAt(current, px, py, x3, y4, dx, dy), true);
+      if (dx || dy) {
+        zoomPoint.current = { x: (x3 + dx + px) / 2, y: (y4 + dy + py) / 2 };
+        setViewport((current) => pinchAt(current, px, py, x3, y4, dx, dy), true);
+      }
       return;
     }
     if (press && press.id === event.pointerId) {
@@ -59356,7 +59427,9 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       }
       const rect = element2.getBoundingClientRect();
       const factor = wheelZoomFactor(event);
-      setViewport((current) => zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top), true);
+      const point4 = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      zoomPoint.current = point4;
+      setViewport((current) => zoomAt(current, factor, point4.x, point4.y), true);
     };
     element2.addEventListener("wheel", handler, { passive: false });
     return () => element2.removeEventListener("wheel", handler);
@@ -59497,7 +59570,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   const renderNode = (node2, box, exitingNode) => {
     const card = isCardKind(node2.kind);
     const offscreen = card && model.nodes.length >= CARD_WINDOW_THRESHOLD && size.width > 0 && size.height > 0 && node2.id !== focusedId && !selectedSet.has(node2.id) && ((box.x + box.w / 2) * viewport.scale + viewport.tx < -CARD_OVERSCAN || (box.y + box.h / 2) * viewport.scale + viewport.ty < -CARD_OVERSCAN || (box.x - box.w / 2) * viewport.scale + viewport.tx > size.width + CARD_OVERSCAN || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
-    const overview = !offscreen && card && labelScale < 0.72;
+    const overview = !offscreen && card && labelScale < CARD_DETAIL_SCALE;
     const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node2.kind === "goal" ? 14 : 19))) : 1;
     const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node2.label;
@@ -116135,7 +116208,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9ab9d9c54591".trim() : "";
+  const named = true ? "8f49879d4cf0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

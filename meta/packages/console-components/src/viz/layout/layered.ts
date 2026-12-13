@@ -47,6 +47,7 @@ export const LAYERED = {
 interface Block {
   /** Centres relative to the block's top-left. */
   centres: Map<string, VizNodeBox>;
+  wrappedCards?: number;
   w: number;
   h: number;
 }
@@ -162,16 +163,31 @@ function cardHeight(node: LayoutNode, width: number = node.w): number {
     ? node.h + ITEM_TITLE_LINE : node.h;
 }
 
+interface GridSize {
+  width: number;
+  minW: number;
+  minH: number;
+}
+
 /**
  * The linked part of a block: ranks left to right, rows following the
  * predecessors. With `clearSkips`, a link that skips ranks runs straight
  * along its lower end's row: the node it leads to follows that end, and the
  * ranks between leave that row free.
  */
-function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[], clearSkips: boolean): Block {
+function layoutLinked(items: readonly LayoutNode[], edges: readonly LayoutEdge[], clearSkips: boolean, grid?: GridSize): Block {
   if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
   const rank = rankItems(items, edges);
   const layers = orderRanks(items, edges, rank);
+  // A short dependency chain above the grid can use the same label
+  // size. Never make a long chain wider than it was to achieve that.
+  if (grid) {
+    const room = Math.floor((grid.width + LAYERED.rankGap) / layers.length) - LAYERED.rankGap;
+    const minW = Math.min(grid.minW, room);
+    items = items.map(node => isCard(node)
+      ? { ...node, w: Math.max(node.w, minW), h: Math.max(node.h, grid.minH) }
+      : node);
+  }
   const byId = new Map(items.map((node) => [node.id, node]));
   const preds = new Map<string, string[]>();
   // All links leaving one card reserve the same row. Record only the
@@ -251,6 +267,7 @@ function layoutBlock(
   edges: readonly LayoutEdge[],
   wrapWidth: number | null,
   clearSkips: boolean,
+  scale: number,
 ): Block {
   if (items.length === 0) return { centres: new Map(), w: 0, h: 0 };
   if (wrapWidth === null) return layoutLinked(items, edges, clearSkips);
@@ -263,20 +280,23 @@ function layoutBlock(
   }
   const stays = (node: LayoutNode) => linked.has(node.id) || !isCard(node) || typeof node.rank === "number";
   const loose = items.filter((node) => !stays(node)).sort(compareNodes);
-  const block = layoutLinked(items.filter(stays), edges, clearSkips);
+  // As more columns fit, stop shrinking a title at the width of
+  // a short name and keep a clickable target at the smallest zoom.
+  const grid = scale < 1 ? { width: wrapWidth, minW: Math.ceil(128 / scale), minH: Math.ceil(24 / scale) } : undefined;
+  const block = layoutLinked(items.filter(stays), edges, clearSkips, grid);
   if (loose.length === 0) return block;
-  const minimum = Math.max(...loose.map((node) => node.w));
+  const minimum = Math.max(grid?.minW ?? 0, ...loose.map((node) => node.w));
   const columns = Math.max(1, Math.floor((wrapWidth + LAYERED.wrapGap) / (minimum + LAYERED.wrapGap)));
   const across = Math.min(columns, loose.length);
   // A phone often fits a single card. Spend any spare space on its
   // title before deciding whether the row needs a second line.
-  const fluid = loose.every(node => node.itemTitleWidth !== undefined);
+  const fluid = scale < 1 || loose.every(node => node.itemTitleWidth !== undefined);
   const cellW = fluid
-    ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
+    ? Math.max(minimum, Math.min(LAYERED.maxLooseWidth / scale, Math.floor((wrapWidth + LAYERED.wrapGap) / across) - LAYERED.wrapGap))
     : minimum;
   const centres = new Map(block.centres);
   let y = block.h > 0 ? block.h + LAYERED.wrapTop : 0;
-  const fixedH = fluid ? 0 : Math.max(LAYERED.minMarkRow, ...loose.map(node => node.h));
+  const fixedH = fluid ? grid?.minH ?? 0 : Math.max(LAYERED.minMarkRow, ...loose.map(node => node.h));
   for (let first = 0; first < loose.length; first += columns) {
     const end = Math.min(first + columns, loose.length);
     let cellH = fixedH;
@@ -296,6 +316,7 @@ function layoutBlock(
   }
   return {
     centres,
+    wrappedCards: loose.length,
     w: Math.max(block.w, across * cellW + (across - 1) * LAYERED.wrapGap),
     h: y - LAYERED.rowGap,
   };
@@ -312,7 +333,7 @@ interface FrameTree {
 interface FrameBox {
   w: number;
   h: number;
-  /** Adjacent single-card frames share a row height. */
+  /** Adjacent short frames share a row height. */
   place: (x: number, y: number, width: number, rowHeight?: number) => void;
 }
 
@@ -355,7 +376,8 @@ export function layoutLayered(
 ): GraphLayout {
   const layout = emptyLayout("layered");
   if (nodes.length === 0) return layout;
-  const header = frameHeaderHeight(options.density);
+  const scale = options.looseScale && options.looseScale > 0 && options.looseScale < 1 ? options.looseScale : 1;
+  const header = Math.max(frameHeaderHeight(options.density), Math.ceil(22 / scale));
   const card = itemCardSize(options.density);
   const clearSkips = options.clearSkippedRows === true;
   /**
@@ -490,7 +512,8 @@ export function layoutLayered(
         },
       };
     }
-    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips);
+    const block = layoutBlock(tree.items, tree.edges, wrapWidthAt(tree.depth), clearSkips, scale);
+    if (block.wrappedCards) layout.wrappedCards = (layout.wrappedCards ?? 0) + block.wrappedCards;
     const children = tree.children.map(measureFrame);
     const contentW = Math.max(block.w, ...children.map((child) => child.w), card.w);
     const childrenH = children.reduce((sum, child) => sum + child.h, 0) + Math.max(0, children.length - 1) * LAYERED.nestedGap;
@@ -530,7 +553,8 @@ export function layoutLayered(
     };
   };
 
-  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips);
+  const rootBlock = layoutBlock(rootItems, rootEdges, wrapWidthAt(0), clearSkips, scale);
+  if (rootBlock.wrappedCards) layout.wrappedCards = rootBlock.wrappedCards;
   const measured = roots.map(measureFrame);
   // Frames fill the width the view gives them (items stay left-aligned in them).
   const width = Math.max(rootBlock.w, ...measured.map((frame) => frame.w), measured.length > 0 && options.width > 0 ? options.width : 0);
@@ -542,10 +566,10 @@ export function layoutLayered(
   // Pack short, consecutive goals without reordering them. Use the
   // pane width here, even if a long chain elsewhere is many screens wide.
   const gap = LAYERED.frameGap;
-  const minWidth = LAYERED.maxLooseWidth + 2 * LAYERED.padX;
+  const minWidth = LAYERED.maxLooseWidth / scale + 2 * LAYERED.padX;
   const columns = options.wrapSmallFrames ? Math.floor((options.width + gap) / (minWidth + gap)) : 1;
   const small = (i: number) => headers.has(roots[i].frame.id) && measured[i].w <= minWidth
-    && (roots[i].frame.collapsed || (roots[i].children.length === 0 && roots[i].items.length <= 1));
+    && (roots[i].frame.collapsed || (roots[i].children.length === 0 && roots[i].items.length <= (scale < 1 ? 3 : 1)));
   for (let first = 0; first < measured.length;) {
     let end = first + 1;
     if (columns > 1 && small(first)) {

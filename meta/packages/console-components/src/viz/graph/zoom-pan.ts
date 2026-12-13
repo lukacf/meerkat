@@ -3,7 +3,7 @@
 // inner padding. Pure functions; GraphView owns the state. This is the one
 // zoom-pan module the console's graphs share.
 
-import type { LayoutBounds } from "../layout/types";
+import type { GraphLayout, LayoutBounds, LayoutPoint } from "../layout/types";
 import type { VizViewport } from "./types";
 
 export const ZOOM = {
@@ -90,6 +90,44 @@ export function followCardScroll(
   return axis === "x"
     ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale }
     : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
+}
+
+/** Keep the card under the zoom gesture on the same line when an
+ * independent grid gains or loses columns. If a whole axis fits, show
+ * it all. The document clamp handles the first and last scroll stops. */
+export function reflowCardViewport(
+  viewport: VizViewport,
+  previous: GraphLayout,
+  next: GraphLayout,
+  size: { width: number; height: number },
+  pad: number,
+  pivot: LayoutPoint | null,
+): VizViewport {
+  const { width, height } = size;
+  const { scale, tx, ty } = viewport;
+  const x = ((pivot?.x ?? width / 2) - tx) / scale;
+  const y = ((pivot?.y ?? height / 2) - ty) / scale;
+  let distance = Infinity;
+  let top = ty;
+  let left = tx;
+  for (const box of previous.nodes.values()) {
+    const dx = Math.max(0, Math.abs(box.x - x) - box.w / 2);
+    const dy = Math.max(0, Math.abs(box.y - y) - box.h / 2);
+    const score = dx * dx + dy * dy;
+    if (score >= distance) continue;
+    const target = next.nodes.get(box.id);
+    if (!target) continue;
+    distance = score;
+    top = ty + (box.y - target.y) * scale;
+    left = tx + (box.x - target.x) * scale;
+    if (!score) break;
+  }
+  const bounds = next.bounds;
+  if (!graphScrollAxis(bounds.x, bounds.w, width, scale, pad)) left = (width - bounds.w * scale) / 2 - bounds.x * scale;
+  if (previous.bounds.y * scale + ty >= 0 || !graphScrollAxis(bounds.y, bounds.h, height, scale, pad)) {
+    top = pad - bounds.y * scale;
+  }
+  return { tx: left, ty: top, scale };
 }
 
 /** Zoom by `factor` keeping the screen point (px, py) over the same world point. */

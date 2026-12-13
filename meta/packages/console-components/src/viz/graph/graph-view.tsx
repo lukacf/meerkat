@@ -51,6 +51,7 @@ import {
   graphScrollAxis,
   needsMinimap,
   pinchAt,
+  reflowCardViewport,
   revealViewport,
   viewportTransform,
   wheelPixels,
@@ -71,6 +72,7 @@ const LEGEND_NARROW = 560;
 const CARD_FIT_PAD = 24;
 /** Item cards never fit below this: their titles stay at 10 px or more. */
 const CARD_MIN_SCALE = 0.85;
+const CARD_DETAIL_SCALE = 0.72;
 const CARD_WINDOW_THRESHOLD = 64;
 const CARD_OVERSCAN = 88;
 const EXIT_MS = 200;
@@ -394,7 +396,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   if (cachedRef.current === null) cachedRef.current = cacheKey ? readPositionCache(cacheKey) : new Map();
   const [settled, setSettled] = React.useState<Map<string, LayoutPoint> | null>(null);
   const nodeKey = React.useMemo(() => model.nodes.map((node) => node.id).join("\u0000"), [model.nodes]);
-  const layout = React.useMemo<GraphLayout>(() => {
+  const [viewport, setViewportState] = React.useState<VizViewport>(IDENTITY_VIEWPORT);
+  const viewportRef = React.useRef(viewport);
+  viewportRef.current = viewport;
+  const userMovedRef = React.useRef(false);
+  const onViewportChangeRef = React.useRef(props.onViewportChange);
+  onViewportChangeRef.current = props.onViewportChange;
+  const scrollable = cards && wheelZoom === "scroll";
+  const [labelScale, setLabelScale] = React.useState(viewport.scale);
+  const zoomPoint = React.useRef<LayoutPoint | null>(null);
+  const natural = React.useMemo<GraphLayout>(() => {
     if (kind === "force") {
       const known = settled ?? cachedRef.current ?? new Map<string, LayoutPoint>();
       const layoutNodes = toLayoutNodes(model.nodes, density, measures.label);
@@ -436,6 +447,21 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     }
     return first;
   }, [kind, model, lanes, frames, center, density, layoutWidth, layoutHeight, measures.label, measures.title, expandedCards, settled, size.height, fitPad, fitTop, fitBottom, wrapLoose, wrapSmallFrames, wrapItemTitles, clearSkippedRows]);
+  // Shrinking a multi-screen document still leaves most cards out of
+  // view. Start at reading size and keep the usual fit for short chains.
+  const overflow = wrapItemTitles && (natural.bounds.h > (size.height - fitPad - fitBottom) * 2
+    || natural.bounds.w > (size.width - 2 * fitPad) * 2);
+  // Unlinked cards can use the space made by zooming out. Only rewrap
+  // once the gesture settles. The natural layout remains the target of
+  // Fit and the frame of reference for deciding whether to show Overview.
+  const mostlyGrid = scrollable && overflow && wrapLoose && !useCanvas
+    && (natural.wrappedCards ?? 0) > natural.nodes.size / 2;
+  const gridScale = mostlyGrid && viewport.scale < 1 && labelScale < 1 ? labelScale : 1;
+  const layout = React.useMemo(() => gridScale === 1 ? natural : computeGraphLayout({
+    nodes: model.nodes, edges: model.edges, frames, density, layout: "layered",
+    width: layoutWidth / gridScale, wrapLoose: true, looseScale: gridScale, wrapSmallFrames, clearSkippedRows,
+    measureItemTitle: expandedCards && gridScale >= CARD_DETAIL_SCALE ? measures.title : undefined,
+  }), [natural, model, frames, density, layoutWidth, gridScale, wrapSmallFrames, clearSkippedRows, expandedCards, measures.title]);
   const layoutRef = React.useRef(layout);
   layoutRef.current = layout;
 
@@ -541,13 +567,6 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   }, [model.byId, reduced, cards]);
 
   // Viewport: fit until the person moves the view; a refresh never resets their pan and zoom.
-  const [viewport, setViewportState] = React.useState<VizViewport>(IDENTITY_VIEWPORT);
-  const viewportRef = React.useRef(viewport);
-  viewportRef.current = viewport;
-  const userMovedRef = React.useRef(false);
-  const onViewportChangeRef = React.useRef(props.onViewportChange);
-  onViewportChangeRef.current = props.onViewportChange;
-  const scrollable = cards && wheelZoom === "scroll";
   const scrollCards = React.useMemo(() => {
     if (!scrollable) return [];
     return Array.from(layout.nodes.values(), box => {
@@ -584,10 +603,6 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       return value;
     });
   }, []);
-  // Shrinking a multi-screen document still leaves most cards out of
-  // view. Start at reading size and keep the usual fit for short chains.
-  const overflow = wrapItemTitles && (layout.bounds.h > (size.height - fitPad - fitBottom) * 2
-    || layout.bounds.w > (size.width - 2 * fitPad) * 2);
   const limits: FitLimits = cards
     ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true }
     : kind === "lanes"
@@ -599,12 +614,12 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const fitBounds = React.useMemo(() => {
     // Cluster captions sit inside the layout. Individual member names only
     // appear on demand, so even very long names should not shrink the map.
-    if (kind === "clusters" && labels === "auto") return layout.bounds;
-    let { x: x0, y: y0 } = layout.bounds;
-    let x1 = layout.bounds.x + layout.bounds.w;
-    let y1 = layout.bounds.y + layout.bounds.h;
+    if (kind === "clusters" && labels === "auto") return natural.bounds;
+    let { x: x0, y: y0 } = natural.bounds;
+    let x1 = natural.bounds.x + natural.bounds.w;
+    let y1 = natural.bounds.y + natural.bounds.h;
     for (const node of model.nodes) {
-      const box = layout.nodes.get(node.id);
+      const box = natural.nodes.get(node.id);
       if (!box || isCardKind(node.kind)) continue;
       if (kind === "layered") {
         // Layered marks carry their label on the right.
@@ -623,7 +638,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       y1 = Math.max(y1, box.y + box.h / 2 + 22);
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }, [layout, model.nodes, measures.label, kind, labels]);
+  }, [natural, model.nodes, measures.label, kind, labels]);
   const fit = React.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -640,6 +655,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (!userMovedRef.current && size.width > 0) setViewport(fit, false);
     else if (scrollBounds.current.enabled && userMovedRef.current) setViewport(current => current, true, "x");
   }, [fit, size.width, setViewport]);
+  const grid = React.useRef({ layout, gridScale, nodeKey });
+  React.useLayoutEffect(() => {
+    const previous = grid.current;
+    grid.current = { layout, gridScale, nodeKey };
+    if (previous.gridScale === gridScale || previous.nodeKey !== nodeKey || !userMovedRef.current) return;
+    const point = zoomPoint.current;
+    setViewport(current => reflowCardViewport(current, previous.layout, layout, size, fitPad, point), true);
+  }, [layout, gridScale, nodeKey, size, fitPad, setViewport]);
   const doFit = React.useCallback(() => {
     userMovedRef.current = false;
     setViewport(fitRef.current, false);
@@ -669,7 +692,6 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const fitMap = kind === "lanes" || kind === "clusters" ? fitAll : doFit;
 
   // The scale labels and edge labels are placed for: it settles 120 ms after zooming stops.
-  const [labelScale, setLabelScale] = React.useState(viewport.scale);
   React.useEffect(() => {
     if (viewport.scale === labelScale) return undefined;
     const timer = setTimeout(() => setLabelScale(viewport.scale), LABEL_SETTLE_MS);
@@ -998,6 +1020,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Interaction.
   const rootRect = () => rootRef.current?.getBoundingClientRect() ?? { left: 0, top: 0, width: size.width, height: size.height };
   const zoomBy = React.useCallback((factor: number) => {
+    zoomPoint.current = null;
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
   const reveal = React.useCallback((id: string, align: "nearest" | "start" = "nearest") => {
@@ -1022,8 +1045,14 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Wait for that size too, keeping the selected mark in the visible area.
   const selectedNode = selection.length === 1 ? selection[0] : null;
   React.useLayoutEffect(() => {
-    if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
-  }, [selectedNode, kind, reveal]);
+    if (selectedNode && (scrollable || kind === "lanes" || kind === "clusters")) reveal(selectedNode);
+    // When the drawer closes, its return target can move to another
+    // row as the grid widens. Only follow focus that is still in the map.
+    else if (scrollable && rootRef.current?.contains(document.activeElement)) {
+      const focused = document.activeElement?.closest("[data-node-id]")?.getAttribute("data-node-id");
+      if (focused) reveal(focused);
+    }
+  }, [selectedNode, scrollable, kind, reveal]);
   const groupId = props.clusterFocus?.id;
   React.useLayoutEffect(() => {
     if (kind !== "clusters" || groupId == null || !size.measured) return;
@@ -1182,7 +1211,10 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       const dy = event.clientY - moving.y;
       moving.x = event.clientX;
       moving.y = event.clientY;
-      if (dx || dy) setViewport((current) => pinchAt(current, px, py, x, y, dx, dy), true);
+      if (dx || dy) {
+        zoomPoint.current = { x: (x + dx + px) / 2, y: (y + dy + py) / 2 };
+        setViewport((current) => pinchAt(current, px, py, x, y, dx, dy), true);
+      }
       return;
     }
     if (press && press.id === event.pointerId) {
@@ -1336,7 +1368,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       }
       const rect = element.getBoundingClientRect();
       const factor = wheelZoomFactor(event);
-      setViewport((current) => zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top), true);
+      const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      zoomPoint.current = point;
+      setViewport((current) => zoomAt(current, factor, point.x, point.y), true);
     };
     element.addEventListener("wheel", handler, { passive: false });
     return () => element.removeEventListener("wheel", handler);
@@ -1507,7 +1541,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         || (box.y - box.h / 2) * viewport.scale + viewport.ty > size.height + CARD_OVERSCAN);
     // A fitted graph can be a quarter of full size. Keep the title and
     // status legible instead of reducing two lines to a few pixels each.
-    const overview = !offscreen && card && labelScale < 0.72;
+    const overview = !offscreen && card && labelScale < CARD_DETAIL_SCALE;
     const glyphScale = overview ? Math.max(1, Math.min(0.85 / labelScale, box.h / (node.kind === "goal" ? 14 : 19))) : 1;
     const glyphBox = glyphScale === 1 ? box : { ...box, w: box.w / glyphScale, h: box.h / glyphScale };
     let title = node.label;

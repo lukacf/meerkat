@@ -145,6 +145,34 @@ describe("WorkGraphGraphView movement", () => {
     expect(view.container.querySelectorAll(".cc-viz-glyph--card")).toHaveLength(3);
   });
 
+  it("rewraps a long grid after zoom settles and keeps the pointed row in sight", async () => {
+    sizeTheCanvas(1040, 420);
+    const many = Array.from({ length: 200 }, (_, i) => item("task-" + i, i));
+    const view = render(<WorkGraphGraphView items={many} edges={[]} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const cells = () => Array.from(frame.querySelectorAll('[data-testid="workgraph-graph-node"]'));
+    const center = (cell: Element) => shiftOf(cell.getAttribute("transform") ?? "");
+    const columns = () => new Set(cells().map(cell => center(cell)[0])).size;
+    const initial = columns();
+    expect(initial).toBe(4);
+    fireEvent.wheel(frame, { deltaY: 1050 });
+    const [left, top] = shiftOf(transformOf(view));
+    const pointed = cells().find(cell => {
+      const [x, y] = center(cell);
+      return x + left > 400 && y + top > 145 && y + top < 240;
+    })!;
+    const [x, y] = center(pointed);
+    fireEvent.wheel(frame, { ctrlKey: true, deltaY: 100, clientX: x + left, clientY: y + top });
+    expect(columns()).toBe(initial);
+    await waitFor(() => expect(columns()).toBeGreaterThan(initial));
+    const current = transformOf(view);
+    expect(shiftOf(current)[1] + center(pointed)[1] * scaleOf(current)).toBeCloseTo(y + top, 0);
+    expect(pointed.querySelector(".cc-viz-card")).not.toBeNull();
+    fireEvent.click(view.getByTestId("workgraph-graph-zoom:reset"));
+    await waitFor(() => expect(columns()).toBe(initial));
+    expect(scaleOf(transformOf(view))).toBe(1);
+  });
+
   it("scrolls on a plain wheel and zooms with Ctrl held", () => {
     sizeTheCanvas();
     const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} />);

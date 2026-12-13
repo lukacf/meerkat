@@ -29,6 +29,8 @@ export interface GraphLayoutInput {
   positions?: ReadonlyMap<string, LayoutPoint>;
   /** Layered: wrap the cards that have no link in their block into a grid at `width`. */
   wrapLoose?: boolean;
+  /** Settled zoom for an independent card grid. Reserve room for readable labels. */
+  looseScale?: number;
   /** Layered: let adjacent small goal frames share a row on wide screens. */
   wrapSmallFrames?: boolean;
   /** When supplied, measure long item titles for a second line. */
@@ -112,6 +114,7 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
     height: input.height ?? 0,
     density,
     wrapLoose: input.wrapLoose,
+    looseScale: input.looseScale,
     wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows,
   };

@@ -3726,6 +3726,22 @@ async function runSidebarLongRosterOrderProof() {
     await list.evaluate((node) => { node.scrollTop = node.scrollHeight; });
     await eventually(() => inView("sidebar-agent:team-small"), "Small Planner is on screen", 5_000);
     assert.equal(await inView("sidebar-agent:team-big"), false, "Big Planner is off screen above");
+    // A pin moves the agent across the virtual window and changes its
+    // container. Both the narrow menu and the direct button follow it.
+    const action = page.getByTestId("sidebar-agent-menu:team-small");
+    const pin = page.getByTestId("sidebar-agent-pin:team-small");
+    const resize = page.getByTestId("resize:sidebar");
+    await resize.press("Home");
+    await action.press("Enter");
+    await page.getByRole("menuitem", { name: "Pin agent", exact: true }).press("Enter");
+    await eventually(async () => await inView("sidebar-agent:team-small")
+      && await action.evaluate(node => node === document.activeElement) && await scrollTop() < 100,
+    "the menu moves into Pinned with its agent", 5_000);
+    await resize.press("End");
+    await pin.press("Enter");
+    await eventually(async () => await inView("sidebar-agent:team-small")
+      && await pin.evaluate(node => node === document.activeElement) && await scrollTop() > 200,
+    "unpin returns focus to the same worker below the fold", 5_000);
     await page.getByTestId("sidebar-agent:team-small").focus();
     await page.keyboard.press("Alt+ArrowUp");
     await eventually(async () => (await announcement()) === "Moved Small Planner above Big Planner.", "the move is announced", 5_000);

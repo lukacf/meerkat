@@ -105876,6 +105876,7 @@ function sidebarVisibleRange(args) {
   return { start: start2, end };
 }
 function pendingOrderFocusMatchesRow(pending, row) {
+  if (pending.kind === "pin") return row.kind === "agent" && row.row.agent.member_id === pending.id;
   if (pending.kind === "section") {
     return row.kind === "section" && row.bucket === pending.id;
   }
@@ -105891,26 +105892,67 @@ function pendingOrderFocusMatchesElement(pending, element2) {
   if (pending.kind === "agent" && element2.dataset.sidebarOrderContainer !== pending.container) return false;
   return true;
 }
-function useMeasuredHeight(collapsed) {
+function useRosterSize(collapsed) {
   const ref = import_react121.default.useRef(null);
   const [height, setHeight] = import_react121.default.useState(0);
+  const [shortActions, setShortActions] = import_react121.default.useState(false);
   import_react121.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
-    const update = () => setHeight(element2.clientHeight);
+    const touch = window.matchMedia?.("(pointer: coarse)");
+    const measure = (width, height2) => {
+      setHeight(height2);
+      if (width > 0) setShortActions(width < (touch?.matches ? 272 : 206));
+    };
+    const update = () => measure(element2.clientWidth, element2.clientHeight);
     update();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", update);
-      return () => window.removeEventListener("resize", update);
-    }
-    const ro = new ResizeObserver((entries) => {
-      const box = entries[0]?.contentRect;
-      setHeight(box ? box.height : element2.clientHeight);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(([entry]) => {
+      if (entry?.contentRect) measure(entry.contentRect.width, entry.contentRect.height);
+      else update();
     });
-    ro.observe(element2);
-    return () => ro.disconnect();
+    if (observer) observer.observe(element2);
+    else window.addEventListener("resize", update);
+    touch?.addEventListener?.("change", update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+      touch?.removeEventListener?.("change", update);
+    };
   }, [collapsed]);
-  return [ref, height];
+  return [ref, height, shortActions];
+}
+function AgentActionsMenu({ id, title, identity, pinned, toggle }) {
+  const [result, setResult] = import_react121.default.useState(null);
+  import_react121.default.useEffect(() => {
+    if (result === null) return;
+    const timer3 = window.setTimeout(() => setResult(null), 1600);
+    return () => window.clearTimeout(timer3);
+  }, [result]);
+  return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(import_jsx_runtime142.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
+      OverflowMenu,
+      {
+        label: "Actions for ".concat(title),
+        glyph: result === null ? "ellipsis" : result ? "check" : "warning",
+        quiet: true,
+        triggerClassName: "agent__more",
+        triggerTestId: "sidebar-agent-menu:".concat(id),
+        items: [
+          toggle && { kind: "item", id: "pin", label: pinned ? "Unpin agent" : "Pin agent", onSelect: toggle },
+          {
+            kind: "item",
+            id: "copy",
+            label: "Copy identity",
+            glyph: "copy",
+            onSelect: () => {
+              void copyTextToClipboard(identity).then(setResult, () => setResult(false));
+            }
+          }
+        ]
+      }
+    ),
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "cc-visually-hidden", role: "status", children: result === null ? "" : result ? "Identity copied" : "Could not copy identity" })
+  ] });
 }
 function renderAgentRow({
   row,
@@ -105923,12 +105965,21 @@ function renderAgentRow({
   lastActivityMs,
   activity: activity2,
   openRun,
-  reorder
+  reorder,
+  shortActions
 }) {
   const { agent, childOfHost, depth } = row;
   const stateAttr = deriveStateAttr(agent);
   const identity = agent.identity || agent.member_id;
   const inbox = inboxCount(agent);
+  const recent = !shortActions && activity2.some((value) => value > 0);
+  const unread = inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { "aria-hidden": "true", children: inbox > 999 ? "999+" : inbox }),
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "cc-visually-hidden", children: [
+      inbox,
+      " unread"
+    ] })
+  ] }) : null;
   const badges = configuredAgentBadges(agent, grouping);
   const pinned = isAgentPinned2(agent, pinnedAgentIds);
   const status = agentRowStatus(agent, openRun);
@@ -105986,7 +106037,7 @@ function renderAgentRow({
               /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
               /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__body", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__title-line", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(NumberedName, { children: title }) }),
+                  /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__name", title, children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(NumberedName, { children: title }) }),
                   badges.length > 0 || agent.side_chat_of ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__badges", children: [
                     agent.side_chat_of ? (
                       // A chat glyph in a small pill; the words are its tooltip
@@ -106029,8 +106080,8 @@ function renderAgentRow({
                   ] })
                 ) : null
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__meta", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
+              !shortActions && (recent || unread || lastActivityMs !== void 0) ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__meta", children: [
+                recent ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
                   Sparkline,
                   {
                     values: activity2,
@@ -106040,16 +106091,28 @@ function renderAgentRow({
                     live: status.working,
                     label: activitySeriesLabel(activity2)
                   }
-                ) }),
-                /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__meta-line", children: [
-                  inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: inbox }) : null,
+                ) }) : null,
+                inbox > 0 || lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__meta-line", children: [
+                  unread,
                   lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(RelativeTime, { value: lastActivityMs, className: "agent__time" }) : null
-                ] })
-              ] })
+                ] }) : null
+              ] }) : null
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__actions", children: [
+        shortActions ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__actions agent__actions--menu", "data-pinned": pinned || void 0, children: [
+          unread,
+          /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
+            AgentActionsMenu,
+            {
+              id: agent.member_id,
+              title,
+              identity,
+              pinned,
+              toggle: onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : void 0
+            }
+          )
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__actions", children: [
           /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
             "span",
             {
@@ -106643,7 +106706,7 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
     return indents;
   }, [virtualRows]);
   const virtualOffsets = import_react121.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
-  const [listRef, listHeight] = useMeasuredHeight(collapsed);
+  const [listRef, listHeight, shortActions] = useRosterSize(collapsed);
   const [scrollTop, setScrollTop] = import_react121.default.useState(0);
   const wasCollapsed = import_react121.default.useRef(collapsed);
   import_react121.default.useLayoutEffect(() => {
@@ -106705,7 +106768,11 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
     const pending = pendingOrderFocusRef.current;
     const list5 = listRef.current;
     if (!pending || !list5) return;
-    const rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    let rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    if (rowIndex < 0 && pending.kind === "pin") {
+      const pinned = virtualRows.findIndex((row) => row.kind === "section" && row.pinned && row.collapsed);
+      rowIndex = pinned >= 0 ? pinned : Math.min(pending.index, virtualRows.length - 1);
+    }
     if (rowIndex < 0) {
       pendingOrderFocusRef.current = null;
       return;
@@ -106723,15 +106790,17 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
       }
     }
     const restoreFocus = () => {
-      const target = Array.from(list5.querySelectorAll("[data-sidebar-order-kind]")).find((element2) => pendingOrderFocusMatchesElement(pending, element2));
-      target?.focus();
+      if (pendingOrderFocusRef.current !== pending || !list5.isConnected) return;
+      const target = pending.kind === "pin" ? list5.querySelector('[data-roster-index="'.concat(rowIndex, '"] :is(.agent__pin, .agent__more)')) ?? list5.querySelector('[data-roster-index="'.concat(rowIndex, '"] :is(button[aria-expanded], .agent)')) : Array.from(list5.querySelectorAll("[data-sidebar-order-kind]")).find((element2) => pendingOrderFocusMatchesElement(pending, element2));
+      target?.focus({ preventScroll: true });
       pendingOrderFocusRef.current = null;
     };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(restoreFocus);
-    } else {
-      window.setTimeout(restoreFocus, 0);
+    if (typeof window.requestAnimationFrame === "function") {
+      const frame2 = window.requestAnimationFrame(restoreFocus);
+      return () => window.cancelAnimationFrame(frame2);
     }
+    const timer3 = window.setTimeout(restoreFocus, 0);
+    return () => window.clearTimeout(timer3);
   }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
   const dragPreviewRows = import_react121.default.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
@@ -107533,11 +107602,15 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
                   }
                 ) : renderAgentRow({
                   row: row.row,
+                  shortActions,
                   selectedMemberId,
                   grouping,
                   pinnedAgentIds,
                   onSelect: selectUnlessDropped,
-                  onTogglePinnedAgent,
+                  onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                    pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
+                    onTogglePinnedAgent(agent, familyIds);
+                  }),
                   familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
                   lastActivityMs: liveActivity.get(row.row.agent.member_id),
                   activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
@@ -113569,7 +113642,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f437805802e9".trim() : "";
+  const named = true ? "c28da19fd36f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

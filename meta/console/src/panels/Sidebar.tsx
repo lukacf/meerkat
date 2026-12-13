@@ -337,7 +337,7 @@ interface SidebarDragPreview {
   width: number;
 }
 
-type PendingOrderFocus = SidebarOrderItem;
+type PendingOrderFocus = SidebarOrderItem | { kind: "pin"; id: string; index: number };
 
 /**
  * How agents are ordered among their siblings: the stored manual order, by
@@ -1937,6 +1937,7 @@ function sidebarVisibleRange(args: {
 }
 
 function pendingOrderFocusMatchesRow(pending: PendingOrderFocus, row: SidebarVirtualRow): boolean {
+  if (pending.kind === "pin") return row.kind === "agent" && row.row.agent.member_id === pending.id;
   if (pending.kind === "section") {
     return row.kind === "section" && row.bucket === pending.id;
   }
@@ -1950,7 +1951,7 @@ function pendingOrderFocusMatchesRow(pending: PendingOrderFocus, row: SidebarVir
     && row.bucket === pending.bucket;
 }
 
-function pendingOrderFocusMatchesElement(pending: PendingOrderFocus, element: HTMLElement): boolean {
+function pendingOrderFocusMatchesElement(pending: SidebarOrderItem, element: HTMLElement): boolean {
   if (element.dataset.sidebarOrderKind !== pending.kind) return false;
   if (element.dataset.sidebarOrderId !== pending.id) return false;
   if (pending.kind === "subgroup" && element.dataset.sidebarOrderBucket !== pending.bucket) return false;
@@ -1958,26 +1959,36 @@ function pendingOrderFocusMatchesElement(pending: PendingOrderFocus, element: HT
   return true;
 }
 
-function useMeasuredHeight<T extends HTMLElement>(collapsed: boolean): [React.RefObject<T>, number] {
+function useRosterSize<T extends HTMLElement>(collapsed: boolean): [React.RefObject<T>, number, boolean] {
   const ref = React.useRef<T>(null);
   const [height, setHeight] = React.useState(0);
+  const [shortActions, setShortActions] = React.useState(false);
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return undefined;
-    const update = () => setHeight(element.clientHeight);
+    const touch = window.matchMedia?.("(pointer: coarse)");
+    // The usual touch buttons take two columns. Collapse them before
+    // they crowd out worker names, without rendering on each drag pixel.
+    const measure = (width: number, height: number) => {
+      setHeight(height);
+      if (width > 0) setShortActions(width < (touch?.matches ? 272 : 206));
+    };
+    const update = () => measure(element.clientWidth, element.clientHeight);
     update();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", update);
-      return () => window.removeEventListener("resize", update);
-    }
-    const ro = new ResizeObserver((entries) => {
-      const box = entries[0]?.contentRect;
-      setHeight(box ? box.height : element.clientHeight);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(([entry]) => {
+      if (entry?.contentRect) measure(entry.contentRect.width, entry.contentRect.height);
+      else update();
     });
-    ro.observe(element);
-    return () => ro.disconnect();
+    if (observer) observer.observe(element);
+    else window.addEventListener("resize", update);
+    touch?.addEventListener?.("change", update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+      touch?.removeEventListener?.("change", update);
+    };
   }, [collapsed]);
-  return [ref, height];
+  return [ref, height, shortActions];
 }
 
 /** An agent row's part in manual ordering: its container, and the handlers when it can move. */
@@ -2006,6 +2017,42 @@ interface AgentRowRender {
   /** The ledger saw a run of the agent start and not end. */
   openRun: boolean;
   reorder?: AgentRowReorder;
+  shortActions: boolean;
+}
+
+/** Keep Copy and Pin reachable in very narrow rosters. */
+function AgentActionsMenu({ id, title, identity, pinned, toggle }: {
+  id: string;
+  title: string;
+  identity: string;
+  pinned: boolean;
+  toggle?: () => void;
+}) {
+  const [result, setResult] = React.useState<boolean | null>(null);
+  React.useEffect(() => {
+    if (result === null) return;
+    const timer = window.setTimeout(() => setResult(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+  return (
+    <>
+      <OverflowMenu
+        label={`Actions for ${title}`}
+        glyph={result === null ? "ellipsis" : result ? "check" : "warning"}
+        quiet
+        triggerClassName="agent__more"
+        triggerTestId={`sidebar-agent-menu:${id}`}
+        items={[
+          toggle && { kind: "item", id: "pin", label: pinned ? "Unpin agent" : "Pin agent", onSelect: toggle },
+          { kind: "item", id: "copy", label: "Copy identity", glyph: "copy",
+            onSelect: () => { void copyTextToClipboard(identity).then(setResult, () => setResult(false)); } },
+        ]}
+      />
+      <span className="cc-visually-hidden" role="status">
+        {result === null ? "" : result ? "Identity copied" : "Could not copy identity"}
+      </span>
+    </>
+  );
 }
 
 function renderAgentRow({
@@ -2020,11 +2067,19 @@ function renderAgentRow({
   activity,
   openRun,
   reorder,
+  shortActions,
 }: AgentRowRender): React.JSX.Element {
   const { agent, childOfHost, depth } = row;
   const stateAttr = deriveStateAttr(agent);
   const identity = agent.identity || agent.member_id;
   const inbox = inboxCount(agent);
+  const recent = !shortActions && activity.some(value => value > 0);
+  const unread = inbox > 0 ? (
+    <span className="agent__inbox" title={`${inbox} unread`}>
+      <span aria-hidden="true">{inbox > 999 ? "999+" : inbox}</span>
+      <span className="cc-visually-hidden">{inbox} unread</span>
+    </span>
+  ) : null;
   const badges = configuredAgentBadges(agent, grouping);
   const pinned = isAgentPinned(agent, pinnedAgentIds);
   const status = agentRowStatus(agent, openRun);
@@ -2082,7 +2137,7 @@ function renderAgentRow({
         <StatusMark tone={status.tone} className="agent__mark" testId={`sidebar-agent-mark:${agent.member_id}`} />
         <span className="agent__body">
           <span className="agent__title-line">
-            <span className="agent__name"><NumberedName>{title}</NumberedName></span>
+            <span className="agent__name" title={title}><NumberedName>{title}</NumberedName></span>
             {badges.length > 0 || agent.side_chat_of ? (
               <span className="agent__badges">
                 {agent.side_chat_of ? (
@@ -2122,54 +2177,73 @@ function renderAgentRow({
             </span>
           ) : null}
         </span>
-        <span className="agent__meta">
-          <span className="agent__spark">
-            <Sparkline
-              values={activity}
-              kind="bars"
-              width={42}
-              height={12}
-              live={status.working}
-              label={activitySeriesLabel(activity)}
-            />
+        {!shortActions && (recent || unread || lastActivityMs !== undefined) ? (
+          <span className="agent__meta">
+            {recent ? (
+              <span className="agent__spark">
+                <Sparkline
+                  values={activity}
+                  kind="bars"
+                  width={42}
+                  height={12}
+                  live={status.working}
+                  label={activitySeriesLabel(activity)}
+                />
+              </span>
+            ) : null}
+            {inbox > 0 || lastActivityMs !== undefined ? (
+              <span className="agent__meta-line">
+                {unread}
+                {lastActivityMs !== undefined ? <RelativeTime value={lastActivityMs} className="agent__time" /> : null}
+              </span>
+            ) : null}
           </span>
-          <span className="agent__meta-line">
-            {inbox > 0 ? <span className="agent__inbox" title={`${inbox} unread`}>{inbox}</span> : null}
-            {lastActivityMs !== undefined ? <RelativeTime value={lastActivityMs} className="agent__time" /> : null}
-          </span>
-        </span>
+        ) : null}
       </div>
-      <span className="agent__actions">
-        <span
-          className="agent__copy"
-          data-testid={`sidebar-agent-copy-identity:${agent.member_id}`}
-          onClick={(event) => event.stopPropagation()}
-        >
-          <CopyButton
-            text={identity}
-            label={`Copy the identity of ${title}`}
-            copiedLabel="Identity copied"
+      {shortActions ? (
+        <span className="agent__actions agent__actions--menu" data-pinned={pinned || undefined}>
+          {unread}
+          <AgentActionsMenu
+            id={agent.member_id}
+            title={title}
+            identity={identity}
+            pinned={pinned}
+            toggle={onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : undefined}
           />
         </span>
-        {onTogglePinnedAgent ? (
-          <button
-            type="button"
-            className="agent__pin"
-            data-active={pinned ? "true" : undefined}
-            aria-label={pinned ? `Unpin ${title}` : `Pin ${title}`}
-            aria-pressed={pinned}
-            title={pinned ? "Unpin agent" : "Pin agent"}
-            data-testid={`sidebar-agent-pin:${agent.member_id}`}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onTogglePinnedAgent(agent, familyPinIds);
-            }}
+      ) : (
+        <span className="agent__actions">
+          <span
+            className="agent__copy"
+            data-testid={`sidebar-agent-copy-identity:${agent.member_id}`}
+            onClick={(event) => event.stopPropagation()}
           >
-            <Icon name="i-pin" className="agent__pin-icon" />
-          </button>
-        ) : null}
-      </span>
+            <CopyButton
+              text={identity}
+              label={`Copy the identity of ${title}`}
+              copiedLabel="Identity copied"
+            />
+          </span>
+          {onTogglePinnedAgent ? (
+            <button
+              type="button"
+              className="agent__pin"
+              data-active={pinned ? "true" : undefined}
+              aria-label={pinned ? `Unpin ${title}` : `Pin ${title}`}
+              aria-pressed={pinned}
+              title={pinned ? "Unpin agent" : "Pin agent"}
+              data-testid={`sidebar-agent-pin:${agent.member_id}`}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onTogglePinnedAgent(agent, familyPinIds);
+              }}
+            >
+              <Icon name="i-pin" className="agent__pin-icon" />
+            </button>
+          ) : null}
+        </span>
+      )}
     </div>
   );
 }
@@ -2861,7 +2935,7 @@ export const Sidebar = React.memo(function Sidebar({
     return indents;
   }, [virtualRows]);
   const virtualOffsets = React.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
-  const [listRef, listHeight] = useMeasuredHeight<HTMLDivElement>(collapsed);
+  const [listRef, listHeight, shortActions] = useRosterSize<HTMLDivElement>(collapsed);
   const [scrollTop, setScrollTop] = React.useState(0);
   // Collapsing unmounts the list but keeps the virtual window. Restore
   // its DOM offset before paint so the visible rows line up on reopening.
@@ -2930,7 +3004,13 @@ export const Sidebar = React.memo(function Sidebar({
     const pending = pendingOrderFocusRef.current;
     const list = listRef.current;
     if (!pending || !list) return;
-    const rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    let rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    // A pin can carry the whole family across the virtual window. If
+    // its destination is folded, keep a nearby keyboard target instead.
+    if (rowIndex < 0 && pending.kind === "pin") {
+      const pinned = virtualRows.findIndex(row => row.kind === "section" && row.pinned && row.collapsed);
+      rowIndex = pinned >= 0 ? pinned : Math.min(pending.index, virtualRows.length - 1);
+    }
     if (rowIndex < 0) {
       pendingOrderFocusRef.current = null;
       return;
@@ -2952,16 +3032,21 @@ export const Sidebar = React.memo(function Sidebar({
       }
     }
     const restoreFocus = () => {
-      const target = Array.from(list.querySelectorAll<HTMLElement>("[data-sidebar-order-kind]"))
-        .find((element) => pendingOrderFocusMatchesElement(pending, element));
-      target?.focus();
+      if (pendingOrderFocusRef.current !== pending || !list.isConnected) return;
+      const target = pending.kind === "pin"
+        ? list.querySelector<HTMLElement>(`[data-roster-index="${rowIndex}"] :is(.agent__pin, .agent__more)`)
+          ?? list.querySelector<HTMLElement>(`[data-roster-index="${rowIndex}"] :is(button[aria-expanded], .agent)`)
+        : Array.from(list.querySelectorAll<HTMLElement>("[data-sidebar-order-kind]"))
+            .find((element) => pendingOrderFocusMatchesElement(pending, element));
+      target?.focus({ preventScroll: true });
       pendingOrderFocusRef.current = null;
     };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(restoreFocus);
-    } else {
-      window.setTimeout(restoreFocus, 0);
+    if (typeof window.requestAnimationFrame === "function") {
+      const frame = window.requestAnimationFrame(restoreFocus);
+      return () => window.cancelAnimationFrame(frame);
     }
+    const timer = window.setTimeout(restoreFocus, 0);
+    return () => window.clearTimeout(timer);
   }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
   const dragPreviewRows = React.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
@@ -3797,11 +3882,15 @@ export const Sidebar = React.memo(function Sidebar({
                 ) : (
                   renderAgentRow({
                     row: row.row,
+                    shortActions,
                     selectedMemberId,
                     grouping,
                     pinnedAgentIds,
                     onSelect: selectUnlessDropped,
-                    onTogglePinnedAgent,
+                    onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                      pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
+                      onTogglePinnedAgent(agent, familyIds);
+                    }),
                     familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
                     lastActivityMs: liveActivity.get(row.row.agent.member_id),
                     activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),

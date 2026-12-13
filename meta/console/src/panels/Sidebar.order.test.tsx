@@ -202,6 +202,22 @@ describe("Roster manual order", () => {
     expect(rows(view.container)).toEqual(["c", "b", "a"]);
   });
 
+  it("keeps the pin button focused as a worker changes sections", async () => {
+    const onTogglePinnedAgent = vi.fn();
+    const roster = (ids: string[]) => <Sidebar {...props} pinnedAgentIds={new Set(ids)} onTogglePinnedAgent={onTogglePinnedAgent} />;
+    const view = render(roster([]));
+    const button = () => view.getByTestId("sidebar-agent-pin:b");
+    button().focus();
+    fireEvent.click(button());
+    view.rerender(roster(["b"]));
+    await waitFor(() => expect(document.activeElement).toBe(button()));
+    expect(rows(view.container)).toEqual(["b", "a", "c"]);
+    fireEvent.click(button());
+    view.rerender(roster([]));
+    await waitFor(() => expect(document.activeElement).toBe(button()));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
   it("lets the pin button take Enter without opening the agent", () => {
     const onSelect = vi.fn();
     const onTogglePinnedAgent = vi.fn();

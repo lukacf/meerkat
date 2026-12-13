@@ -699,9 +699,12 @@
   align-items: center;
   position: relative;
 }
-.agent-row--child { grid-template-columns: 30px 8px 1fr auto auto; }
-.agent-row--child[data-depth="2"] { grid-template-columns: 54px 8px 1fr auto auto; }
-.agent-row--child[data-depth="3"] { grid-template-columns: 78px 8px 1fr auto auto; }
+.agent-row--child {
+  --branch: 30px;
+  grid-template-columns: var(--branch) 8px minmax(0, 1fr) auto auto;
+}
+.agent-row--child[data-depth="2"] { --branch: 54px; }
+.agent-row--child[data-depth="3"] { --branch: 78px; }
 .agent-row > .agent__actions { grid-row: 1; grid-column: -3; }
 .agent {
   display: grid;
@@ -764,6 +767,7 @@
 [data-cc-variant="terminal"] .agent__dot { border-radius: 0; width: 6px; height: 6px; }
 
 .agent__body {
+  container: agent-body / inline-size;
   display: flex; flex-direction: column; min-width: 0;
   gap: 1px;
 }
@@ -794,9 +798,17 @@
   color: var(--_cc-foreground-meta);
   white-space: nowrap;
 }
-.agent__detail-kind { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent__detail-kind { flex: 0 12 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent__detail-separator { flex: none; white-space: pre; }
 .agent__detail-status { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+/* Drop a competing label before cutting both halves of the detail. */
+@container agent-body (max-width: 144px) {
+  .agent[data-live] .agent__detail-kind:has(~ .agent__detail-status),
+  .agent[data-live] .agent__detail-separator { display: none; }
+}
+@container agent-body (max-width: 108px) {
+  .agent__detail-kind:has(~ .agent__detail-status), .agent__detail-separator { display: none; }
+}
 /* Manual order: a grip on hover or focus, and a line where the row lands. */
 /* The 6-dot grip (A5): two columns of three dots in the row's left gutter,
    on a 12 x 24 hit area. */
@@ -922,6 +934,20 @@
   align-items: center;
   justify-content: flex-end;
 }
+.agent__actions--menu {
+  width: 36px;
+  justify-content: center;
+  height: 100%;
+}
+.agent__actions--menu .agent__more { width: 100%; height: 100%; }
+.agent__actions--menu[data-pinned] .agent__more { color: var(--_cc-member-accent); }
+.agent__actions--menu .agent__inbox {
+  position: absolute;
+  top: calc(50% - 15px);
+  pointer-events: none;
+  z-index: 1;
+}
+.agent__actions--menu:has(.agent__inbox) .agent__more { padding: 14px 0 0; }
 .agent__pin {
   width: 24px;
   height: 24px;
@@ -961,11 +987,13 @@
   fill: none;
   stroke-width: 1.8;
 }
-/* The copy action shows just left of the pin while the pointer is on the
-   row's actions (the pin, or the copy action itself) or the row has keyboard
-   focus. It sits over the end of the name, so it moves nothing and covers
-   neither the pin nor the pulse and inbox count, and a click on the row's
-   name, even in a narrow roster, never lands on it. */
+/* A keyboard or pointer over the row actions reveals Copy. Reserve its
+   width inside the text column so it never covers the worker number. */
+@media (pointer: fine) {
+  .agent-row:has(.agent__copy):has(.agent:focus-visible, .agent__actions:hover, .agent__copy:focus-within) .agent__body {
+    padding-inline-end: 22px;
+  }
+}
 .agent__copy {
   position: absolute;
   right: 100%;
@@ -1017,13 +1045,14 @@
   align-items: baseline;
   gap: 8px;
 }
-.sidebar[data-density="compact"] .agent__title-line { flex: 0 1 auto; }
+.sidebar[data-density="compact"] .agent__title-line { flex: none; max-width: 100%; }
 .sidebar[data-density="compact"] .agent__detail { flex: 1 1 0; }
 .sidebar[data-density="compact"] .agent__detail-kind,
 .sidebar[data-density="compact"] .agent__detail-separator { display: none; }
 .sidebar[data-density="compact"] .agent__detail-status { overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
 .sidebar[data-density="compact"] .agent__spark,
-.sidebar[data-density="compact"] .agent__badges { display: none; }
+.sidebar[data-density="compact"] .agent__badges,
+.sidebar[data-density="compact"] .agent__inbox + .agent__time { display: none; }
 [data-cc-variant="terminal"] .agent__inbox { border-radius: 0; }
 
 
@@ -1103,15 +1132,24 @@
   .shell[data-layout="phone"] .sidebar__navitem { gap: 6px; padding-inline: 10px 6px; }
   .shell[data-layout="phone"] .sidebar__navbadge { padding-inline: 4px; }
 }
-/* In a resized, narrow sidebar give names priority over the sparkline,
-   but keep the status, unread count and actions. */
+/* Align the elbow with the parent's mark as the indents tighten. The
+   activity column keeps one width even when unread counts reach 1,000. */
+@container cc-sidebar (max-width: 320px) {
+  .agent-row, .agent { column-gap: 5px; }
+  .agent { padding-inline-end: 8px; }
+  .agent-row--child[data-depth="2"] { --branch: 44px; }
+  .agent-row--child[data-depth="3"] { --branch: 58px; }
+  .agent--child[data-depth="2"]::before, .agent--child[data-depth="3"]::before { width: 5px; }
+  .agent__meta-line { flex-direction: column; align-items: flex-end; gap: 2px; }
+  .agent__meta:has(.agent__inbox) .agent__spark { display: none; }
+}
 @container cc-sidebar (max-width: 239px) {
   .agent-row, .agent { column-gap: 4px; }
-  .agent-row--child { grid-template-columns: 24px 8px minmax(0, 1fr) auto auto; }
-  .agent-row--child[data-depth] { grid-template-columns: 32px 8px minmax(0, 1fr) auto auto; }
+  .agent-row--child[data-depth="2"] { --branch: 38px; }
+  .agent-row--child[data-depth="3"] { --branch: 46px; }
+  .agent { padding-inline-end: 4px; }
   .agent--child[data-depth] { padding-inline-start: 10px; }
   .agent__meta { min-width: 0; }
   .agent__spark, .agent__time, .agent__meta:not(:has(.agent__inbox)) { display: none; }
-  .agent__detail-kind:has(~ .agent__detail-status), .agent__detail-separator { display: none; }
 }
 .sidebar__virtual-list { min-height: min(128px, 42dvh); }

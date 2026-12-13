@@ -671,6 +671,81 @@ describe("WorkGraph snapshot cursors", () => {
     expect(all.readyItemIds).toEqual(["task-0", "task-1", "task-2"]);
   });
 
+  const openPages = Array.from({ length: 5 }, (_, i) => ({
+    ...page, namespace: "issues", total_items: 5,
+    items: [item("task-" + i)], ready_item_ids: ["task-" + i],
+    edges: i ? [{ from_id: "task-0", to_id: "task-" + i, kind: "related" }] : [],
+    truncated: i < 4, next_cursor: i < 4 ? "position-" + (i + 1) : undefined,
+  }));
+  const openRead = { limit: 1, finished: false, counts: "changed", previous: null } as const;
+  const counts = [{ total_items: 15 }, { total_items: 2 }];
+
+  it("extends only the original open pages, with no replay, count reads or separately held rows", async () => {
+    const gateway = reader([...openPages.slice(0, 2), ...counts, ...openPages.slice(2)]);
+    const initial = await readWorkGraphPanel(gateway.read, {
+      ...openRead, keep: ["old"], readItem: async id => item(id, "completed"),
+    });
+    expect(initial.kept).toEqual(["old"]);
+    const next = await readWorkGraphPanel(gateway.read, {
+      ...openRead, extend: true, maxPages: 4, previous: initial.memory,
+    });
+    expect(next.ledger.items).toHaveLength(4);
+    expect(next.ledger.more).toBe(true);
+    const all = await readWorkGraphPanel(gateway.read, {
+      ...openRead, extend: true, maxPages: 6, previous: next.memory,
+    });
+    expect(gateway.calls).toEqual([
+      { limit: 1 }, { limit: 1, cursor: "position-1" }, ...COUNT_READS,
+      ...[2, 3, 4].map(position => ({ limit: 1, cursor: "position-" + position })),
+    ]);
+    expect(all.ledger.readyItemIds).toEqual(openPages.flatMap(row => row.ready_item_ids));
+    expect(all.ledger.edges).toEqual(openPages.flatMap(row => row.edges));
+    expect(all.memory.countedIds).toEqual(new Set(all.ledger.readyItemIds));
+    expect(all.memory.prefix).toBeUndefined();
+    expect(all.finishedCounts).toEqual({ total: 10, failed: 2 });
+  });
+
+  it("resumes a history without appending its separate open query twice", async () => {
+    const live = { ...page, items: [item("open")], total_items: 1, truncated: false };
+    const gateway = reader([page, live, { ...last, total_items: 1 }, last]);
+    const initial = await readWorkGraphPanel(gateway.read, { ...openRead, limit: 2, finished: true, maxPages: 1 });
+    const all = await readWorkGraphPanel(gateway.read, {
+      ...openRead, limit: 2, finished: true, extend: true, maxPages: 3, previous: initial.memory,
+    });
+    expect(gateway.calls.slice(3)).toEqual([{ include_terminal: true, limit: 2, cursor: "opaque position 1" }]);
+    expect(all.ledger.items.map(row => row.id)).toEqual(["open", "done", "failed"]);
+    expect(all.ledger.edges).toEqual([...page.edges!, ...last.edges!]);
+    expect(all.ledger.truncated).toBe(false);
+  });
+
+  it("starts over for a refresh, a different request, a moved cursor or a crossed clock gate", async () => {
+    const a = { ...openPages[0], items: [{
+      ...item("task-0", "in_progress"), claim: { lease_expires_at: "2026-11-18T09:00:10Z" },
+    }] };
+    const initial = await readWorkGraphPanel(reader([a, openPages[1], ...counts]).read, openRead);
+    const extend = { ...openRead, extend: true, maxPages: 4, previous: initial.memory };
+    const reset = { ...openPages[0], items: [item("fresh")], total_items: 1, truncated: false };
+    for (const change of [{ extend: false }, { limit: 2 }, { finished: true }, { counts: "always" as const }]) {
+      const gateway = reader([reset, ...counts]);
+      const result = await readWorkGraphPanel(gateway.read, { ...extend, ...change });
+      expect(gateway.calls[0].cursor).toBeUndefined();
+      expect(result.ledger.items).toEqual(reset.items);
+    }
+    for (const invalid of [
+      { changed_since_anchor: true }, { event_high_water_mark: 43 }, { event_high_water_mark: undefined },
+      { namespace: "another team" }, { total_items: 6 }, { next_cursor: "position-1" },
+      { captured_at: "2026-11-18T09:00:15Z", truncated: false },
+    ]) {
+      const gateway = reader([{ ...openPages[2], ...invalid }, reset, ...counts]);
+      const result = await readWorkGraphPanel(gateway.read, extend);
+      expect(gateway.calls.slice(0, 2)).toEqual([{ limit: 1, cursor: "position-2" }, { limit: 1 }]);
+      expect(result.ledger.items).toEqual(reset.items);
+    }
+    const denied = reader([new Error("refused")]);
+    await expect(readWorkGraphPanel(denied.read, extend)).rejects.toThrow("refused");
+    expect(denied.calls).toHaveLength(1);
+  });
+
   it("still asks for older open work if the mixed window remains incomplete", async () => {
     const { read, calls } = reader([
       { ...page, total_items: 6 },

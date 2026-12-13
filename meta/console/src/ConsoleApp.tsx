@@ -5165,8 +5165,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// an item joined or left it, and no activity. `ledgerSignal` says that an
   /// owed refresh answers a signal about the ledger itself: it then counts
   /// again as well when the last count is a minute old, for the item that
-  /// was created and finished between two reads.
-  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
+  /// was created and finished between two reads. Only Load more ("more")
+  /// may continue a snapshot from the current pane's last cursor.
+  const refreshWorkGraphData = React.useCallback((by: "person" | "owed" | "more" = "person", ledgerSignal = false) => panelRefreshFlight(`workgraph:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const isCurrent = workGraphRefreshSequencerRef.current.begin();
@@ -5194,7 +5195,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             maxPages: workGraphPages.current[finished ? "all" : "open"],
             finished,
             includeFailures,
-            counts: by === "owed" ? "changed" : "always",
+            extend: by === "more",
+            counts: by === "person" ? "always" : "changed",
             countsOlderThanMs: by === "owed" && ledgerSignal ? WORKGRAPH_COUNT_AGE_MS : null,
             previous: workGraphReadMemoryRef.current,
             keep: [...workGraphKeptItemsRef.current.values()],
@@ -5298,7 +5300,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
     pages[scope] += WORKGRAPH_INITIAL_PAGES;
     setWorkGraphData(current => ({ ...current, readingMore: true }));
-    void refreshWorkGraphData("owed").finally(() => {
+    void refreshWorkGraphData("more").finally(() => {
       if (workGraphPages.current !== pages) return;
       pages.reading = false;
       setWorkGraphData(current => ({ ...current, readingMore: false }));

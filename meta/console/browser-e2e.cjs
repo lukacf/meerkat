@@ -2586,9 +2586,12 @@ async function runLargeWorkGraphProof() {
     assert.ok(await notice.evaluate(el => el.scrollWidth <= el.clientWidth));
     // If the ledger changes between reads, a stale page must not be
     // mixed in. A refresh with a stable anchor recovers the full view.
+    const beforeExtension = cursors.length;
     moving = true;
     await more.tap();
     await notice.filter({ hasText: "changed while loading" }).waitFor();
+    // Try the next page first, then recheck the prefix after the move.
+    assert.deepEqual(cursors.slice(beforeExtension), ["from-2000", "from-1000"]);
     assert.equal(await more.count(), 0);
     assert.equal(await id("workgraph-overview-link").count(), 0);
     moving = false;

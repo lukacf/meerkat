@@ -80,10 +80,35 @@ function cutOf(snapshot: WorkGraphSnapshotResult | null, limit: number): boolean
  * a fresh first page because cursors belong to one ledger observation. */
 export const WORKGRAPH_INITIAL_PAGES = 2;
 
+interface SnapshotPrefix {
+  /** Raw window before mixing in an open drawer or a different status query. */
+  result: WorkGraphSnapshotResult;
+  visited: ReadonlySet<string>;
+}
+
 interface SnapshotWindow {
   result: WorkGraphSnapshotResult | null;
   more?: boolean;
   moved?: boolean;
+  prefix?: SnapshotPrefix;
+  extended?: boolean;
+}
+
+// A lease, due date or snooze can change readiness without a ledger
+// event. Compare server capture times, independent of the client clock.
+function sameReadinessWindow(before: WorkGraphSnapshotResult, after: WorkGraphSnapshotResult): boolean {
+  const start = Date.parse(before.captured_at ?? "");
+  const end = Date.parse(after.captured_at ?? "");
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return false;
+  if (start === end) return true;
+  const crossed = (value?: string) => {
+    if (!value) return false;
+    const at = Date.parse(value);
+    return start < at && at <= end;
+  };
+  return !before.items?.some(item =>
+    crossed(item.not_before) || crossed(item.snoozed_until) || crossed(item.due_at)
+    || crossed(item.claim?.lease_expires_at));
 }
 
 function sameScope(first: WorkGraphLedgerRead["scope"], page: WorkGraphSnapshotResult): boolean {
@@ -95,18 +120,20 @@ async function snapshotWindow(
   read: WorkGraphSnapshotReader,
   params: { limit: number; include_terminal?: boolean; statuses?: string[] },
   maxPages: number,
+  previous?: SnapshotPrefix,
 ): Promise<SnapshotWindow> {
-  const first = await read(params);
+  const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
+  const resume = previous && previous.visited.size + 1 < pageLimit ? previous : undefined;
+  const first = resume?.result ?? await read(params);
   if (!first?.next_cursor || first.truncated === false || !params.limit) return { result: first };
 
-  const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
   const pages = [first];
-  const visited = new Set<string>();
+  const visited = new Set(resume?.visited);
   const seen = new Set(first.items?.map(item => item.id));
   const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
   let cursor: string | undefined = first.next_cursor;
   let moved = false;
-  while (cursor && pages.length < pageLimit) {
+  while (cursor && visited.size + 1 < pageLimit) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
     // The cursor orders items by last update. A moved item could
@@ -114,6 +141,7 @@ async function snapshotWindow(
     // only the coherent prefix and label it until the next refresh.
     const ids = new Set(page?.items?.map(item => item.id));
     if (!page || page.changed_since_anchor
+      || (resume && (page.anchor_event_seq !== anchor || page.event_high_water_mark !== anchor))
       || (anchor !== undefined && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor)
       || (anchor !== undefined && page.event_high_water_mark !== undefined && page.event_high_water_mark !== anchor)
       || (first.total_items !== undefined && page.total_items !== first.total_items)
@@ -134,23 +162,32 @@ async function snapshotWindow(
     }
   }
   const last = pages[pages.length - 1];
+  // A continuation after an operator pause may be stale. Start over
+  // once, using the usual bounded walk. Refusals still propagate.
+  if (resume && (moved || !sameReadinessWindow(first, last))) {
+    return snapshotWindow(read, params, pageLimit);
+  }
   // Each continuation contributes edges to earlier pages as well as
   // its internal edges. Keep that evidence with the rows it describes.
+  const result = {
+    ...first,
+    captured_at: last.captured_at ?? first.captured_at,
+    event_high_water_mark: last.event_high_water_mark ?? first.event_high_water_mark,
+    items: pages.flatMap(page => page.items ?? []),
+    edges: pages.flatMap(page => page.edges ?? []),
+    attention: pages.flatMap(page => page.attention ?? []),
+    ready_item_ids: pages.every(page => Array.isArray(page.ready_item_ids))
+      ? pages.flatMap(page => page.ready_item_ids ?? []) : undefined,
+    truncated: moved || cutOf(last, params.limit) || (first.total_items !== undefined && seen.size < first.total_items),
+    next_cursor: cursor,
+  };
+  const reusable = cursor && !moved && !first.changed_since_anchor && anchor != null
+    && first.anchor_event_seq === anchor && first.event_high_water_mark === anchor
+    && first.total_items != null && first.total_items > seen.size && seen.size === result.items.length
+    && !seen.has(undefined) && !seen.has("") && result.captured_at;
   return {
-    result: {
-      ...first,
-      captured_at: last.captured_at ?? first.captured_at,
-      event_high_water_mark: last.event_high_water_mark ?? first.event_high_water_mark,
-      items: pages.flatMap(page => page.items ?? []),
-      edges: pages.flatMap(page => page.edges ?? []),
-      attention: pages.flatMap(page => page.attention ?? []),
-      ready_item_ids: pages.every(page => Array.isArray(page.ready_item_ids))
-        ? pages.flatMap(page => page.ready_item_ids ?? []) : undefined,
-      truncated: moved || cutOf(last, params.limit) || (first.total_items !== undefined && seen.size < first.total_items),
-      next_cursor: cursor,
-    },
-    more: Boolean(cursor),
-    moved,
+    result, more: Boolean(cursor), moved, extended: Boolean(resume),
+    prefix: reusable ? { result, visited } : undefined,
   };
 }
 
@@ -158,7 +195,10 @@ async function snapshotWindow(
 export async function readWorkGraphWorkingSet(
   read: WorkGraphSnapshotReader, limit: number, maxPages = WORKGRAPH_INITIAL_PAGES,
 ): Promise<WorkGraphLedgerRead> {
-  const { result: live, more, moved } = await snapshotWindow(read, { limit }, maxPages);
+  return workingSetFrom(await snapshotWindow(read, { limit }, maxPages), limit);
+}
+
+function workingSetFrom({ result: live, more, moved }: SnapshotWindow, limit: number): WorkGraphLedgerRead {
   const items = live?.items ?? [];
   const truncated = cutOf(live, limit);
   return {
@@ -181,7 +221,12 @@ export async function readWorkGraphWorkingSet(
 export async function readWorkGraphLedger(
   read: WorkGraphSnapshotReader, limit: number, maxPages = WORKGRAPH_INITIAL_PAGES,
 ): Promise<WorkGraphLedgerRead> {
-  const all = await snapshotWindow(read, { include_terminal: true, limit }, maxPages);
+  return ledgerFrom(await snapshotWindow(read, { include_terminal: true, limit }, maxPages), read, limit, maxPages);
+}
+
+async function ledgerFrom(
+  all: SnapshotWindow, read: WorkGraphSnapshotReader, limit: number, maxPages: number,
+): Promise<WorkGraphLedgerRead> {
   const first = all.result;
   const items = first?.items ?? [];
   const truncated = cutOf(first, limit);
@@ -281,6 +326,8 @@ export async function readWorkGraphFinishedCounts(
 /// finished items and the working set they were read beside, the items
 /// asked for by id that the runtime did not give, and the ones it gave.
 export interface WorkGraphPanelReadMemory {
+  /// Only the last unfinished cursor walk, scoped like the original request.
+  prefix?: SnapshotPrefix & { finished: boolean; limit: number };
   /// The ids of the working set when the counts were read; null when no
   /// count is held.
   countedIds: ReadonlySet<string> | null;
@@ -335,6 +382,8 @@ export function workGraphItemReadRefused(error: unknown): boolean {
 export interface WorkGraphPanelReadOptions {
   limit: number;
   maxPages?: number;
+  /// Only Load more can resume a cursor. All refreshes restart at page one.
+  extend?: boolean;
   /// A person asked for finished items: read their rows.
   finished: boolean;
   /// Include failed items outside the mixed window when the Failed filter is on.
@@ -491,21 +540,29 @@ export async function readWorkGraphPanel(
   read: WorkGraphSnapshotReader,
   options: WorkGraphPanelReadOptions,
 ): Promise<WorkGraphPanelRead> {
-  if (options.finished) {
-    const history = await readWorkGraphLedger(read, options.limit, options.maxPages);
+  const { finished, limit, maxPages = WORKGRAPH_INITIAL_PAGES } = options;
+  const saved = options.extend && options.counts === "changed" ? options.previous?.prefix : undefined;
+  const window = await snapshotWindow(
+    read, finished ? { include_terminal: true, limit } : { limit }, maxPages,
+    saved?.finished === finished && saved.limit === limit ? saved : undefined,
+  );
+  const prefix = window.prefix && { ...window.prefix, finished, limit };
+  if (finished) {
+    const history = await ledgerFrom(window, read, limit, maxPages);
     const { ledger, finishedCounts } = await readOlderFailures(read, history, options);
     const held = await keepItems(ledger, options);
     return {
       ledger: held.ledger,
       finishedCounts,
       memory: {
+        prefix: ledger.moved ? undefined : prefix,
         countedIds: null, finishedCounts, countedMark: ledger.eventHighWaterMark, countedAt: null,
         unreadable: held.unreadable, keptItems: held.keptItems,
       },
       kept: held.kept,
     };
   }
-  const workingSet = await readWorkGraphWorkingSet(read, options.limit, options.maxPages);
+  const workingSet = workingSetFrom(window, limit);
   const ids = idsOf(workingSet.items);
   const previous = options.previous;
   const now = (options.now ?? Date.now)();
@@ -517,16 +574,18 @@ export async function readWorkGraphPanel(
   const aged = typeof options.countsOlderThanMs === "number"
     && typeof previous?.countedAt === "number"
     && now - previous.countedAt >= options.countsOlderThanMs;
-  const due = options.counts === "always" || !previous?.finishedCounts || !sameIds(previous.countedIds, ids) || aged;
+  const extended = window.extended && previous?.countedMark === workingSet.eventHighWaterMark;
+  const due = options.counts === "always" || !previous?.finishedCounts || aged
+    || (!extended && !sameIds(previous.countedIds, ids));
   const finishedCounts = due ? await readWorkGraphFinishedCounts(read, workingSet.liveTotal) : previous.finishedCounts;
-  const countedIds = due ? (finishedCounts ? ids : null) : previous.countedIds;
+  const countedIds = finishedCounts ? ids : null;
   const countedAt = due ? (finishedCounts ? now : null) : previous.countedAt ?? null;
   const countedMark = due ? workingSet.eventHighWaterMark : previous.countedMark;
   const held = await keepItems(workingSet, options);
   return {
     ledger: held.ledger,
     finishedCounts,
-    memory: { countedIds, finishedCounts, countedMark, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
+    memory: { prefix, countedIds, finishedCounts, countedMark, countedAt, unreadable: held.unreadable, keptItems: held.keptItems },
     kept: held.kept,
   };
 }

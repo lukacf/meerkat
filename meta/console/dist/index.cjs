@@ -79246,29 +79246,6 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const rowSpace = Math.min(bodyHeight * 0.43, bodyHeight - 300);
   const laneLimit = bodyHeight ? Math.max(3, Math.min(12, Math.floor(rowSpace / laneHeight) - 1)) : 12;
   import_react75.default.useLayoutEffect(() => {
-    const target = storyRef.current?.closest(".cc-drawer-layout__main");
-    if (!target || typeof ResizeObserver === "undefined") return;
-    const moved = () => {
-      reposition.current = true;
-    };
-    target.addEventListener("scroll", moved, { passive: true });
-    const observer = new ResizeObserver(([entry]) => {
-      moved();
-      const height = Math.round(entry?.contentRect.height ?? 0);
-      if (!height) return;
-      const focus = target.ownerDocument.activeElement;
-      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
-        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
-      }
-      setBodyHeight(height);
-    });
-    observer.observe(target);
-    return () => {
-      observer.disconnect();
-      target.removeEventListener("scroll", moved);
-    };
-  }, []);
-  import_react75.default.useLayoutEffect(() => {
     if (!restoreFilter.current) return;
     restoreFilter.current = false;
     const main2 = storyRef.current?.parentElement;
@@ -79464,6 +79441,42 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const partial2 = Boolean(oldestLoaded && oldestLoaded > range.start + 5 * 6e4 && !loadHistory);
   const firstLoad = loading && !loadedOnce && entries.length === 0;
   const hasChart = lanes.lanes.length > 0 || firstLoad;
+  const hasLanes = hasChart || showPicker;
+  const storyInset = import_react75.default.useRef(null);
+  import_react75.default.useLayoutEffect(() => {
+    const story2 = storyRef.current;
+    const target = story2?.closest(".cc-drawer-layout__main");
+    const filters = story2?.previousElementSibling;
+    if (!target || !story2 || !filters || typeof ResizeObserver === "undefined") return;
+    const moved = () => {
+      reposition.current = true;
+    };
+    target.addEventListener("scroll", moved, { passive: true });
+    const observer = new ResizeObserver(() => {
+      const height = target.clientHeight;
+      if (!height) return;
+      moved();
+      const inset = getComputedStyle(filters).position === "sticky" ? filters.getBoundingClientRect().height : 0;
+      const before = storyInset.current;
+      const top = target.scrollTop;
+      const after = Math.round(story2.getBoundingClientRect().top - target.getBoundingClientRect().top + top - inset);
+      storyInset.current = after;
+      if (before !== null && before !== after && top > Math.max(before, after) + 1) target.scrollTop += after - before;
+      const focus = target.ownerDocument.activeElement;
+      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
+        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
+      }
+      setBodyHeight(height);
+    });
+    observer.observe(target);
+    for (let control = story2.previousElementSibling; control; control = control.previousElementSibling) {
+      observer.observe(control);
+    }
+    return () => {
+      observer.disconnect();
+      target.removeEventListener("scroll", moved);
+    };
+  }, [hasLanes, partial2]);
   const toggleOpen = (key) => setOpen((prev) => {
     const next = new Set(prev);
     if (next.has(key)) next.delete(key);
@@ -79588,7 +79601,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
     }
   ) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: cx("today__main", short && "is-short", short && !chartOpen && !partial2 && hasChart && "is-inline"), children: [
-    hasChart || showPicker ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("section", { className: "today__lanes", "aria-label": "Day lanes", children: [
+    hasLanes ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("section", { className: "today__lanes", "aria-label": "Day lanes", children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { className: cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline"), children: [
         hasChart ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(
           "button",
@@ -79713,7 +79726,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
         }
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { className: "today__story", ref: storyRef, role: items.length ? "list" : void 0, "aria-label": items.length ? "The day's events, newest first" : void 0, children: items.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef, listRef: storyRef, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { className: "today__story", ref: storyRef, role: items.length ? "list" : void 0, "aria-label": items.length ? "The day's events, newest first" : void 0, children: items.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef, listRef: storyRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { style: { height: padTop }, "aria-hidden": "true" }),
       items.slice(start2, end).map(
         (item) => item.kind === "hour" ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { ref: measureRef(item.key), className: "today__hour", role: "presentation", "data-testid": "timeline-hour:".concat(item.startMs), children: [
@@ -116517,7 +116530,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b7e3077cbfdb".trim() : "";
+  const named = true ? "3789ffab7ed6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

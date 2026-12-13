@@ -16,6 +16,7 @@
   padding-bottom: 0;
 }
 .today__body > .cc-drawer-layout { flex: 1 1 auto; min-height: 0; }
+.today__body .cc-drawer-layout__main { overflow-anchor: none; }
 .today__main {
   display: flex;
   flex-direction: column;
@@ -171,7 +172,6 @@
 }
 .today__event-type { flex: none; }
 .today__main.is-short .today__hour { padding-block: 4px; }
-.today__main.is-short .today__row { padding-block: 5px; }
 .today__main.is-inline {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);

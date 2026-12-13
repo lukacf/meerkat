@@ -333,30 +333,6 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   // Reserve one more lane for agents on the other pages.
   const rowSpace = Math.min(bodyHeight * 0.43, bodyHeight - 300);
   const laneLimit = bodyHeight ? Math.max(3, Math.min(12, Math.floor(rowSpace / laneHeight) - 1)) : 12;
-  // A large roster must leave space to reach the story and its filters.
-  // The drawer's main scrollport is independent of the chart height.
-  React.useLayoutEffect(() => {
-    const target = storyRef.current?.closest<HTMLElement>(".cc-drawer-layout__main");
-    if (!target || typeof ResizeObserver === "undefined") return;
-    const moved = () => { reposition.current = true; };
-    target.addEventListener("scroll", moved, { passive: true });
-    const observer = new ResizeObserver(([entry]) => {
-      moved();
-      const height = Math.round(entry?.contentRect.height ?? 0);
-      if (!height) return;
-      const focus = target.ownerDocument.activeElement;
-      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
-        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
-      }
-      setBodyHeight(height);
-    });
-    observer.observe(target);
-    return () => {
-      observer.disconnect();
-      target.removeEventListener("scroll", moved);
-    };
-  }, []);
-
   React.useLayoutEffect(() => {
     // When the chips and the native selector trade places, continue at the
     // currently applied filter unless the user has already moved elsewhere.
@@ -568,6 +544,45 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const partial = Boolean(oldestLoaded && oldestLoaded > range.start + 5 * 60_000 && !loadHistory);
   const firstLoad = loading && !loadedOnce && entries.length === 0;
   const hasChart = lanes.lanes.length > 0 || firstLoad;
+  const hasLanes = hasChart || showPicker;
+  const storyInset = React.useRef<number | null>(null);
+  // A large roster must leave space to reach the story and its filters.
+  // The drawer's main scrollport is independent of the chart height.
+  React.useLayoutEffect(() => {
+    const story = storyRef.current;
+    const target = story?.closest<HTMLElement>(".cc-drawer-layout__main");
+    const filters = story?.previousElementSibling;
+    if (!target || !story || !filters || typeof ResizeObserver === "undefined") return;
+    const moved = () => { reposition.current = true; };
+    target.addEventListener("scroll", moved, { passive: true });
+    const observer = new ResizeObserver(() => {
+      const height = target.clientHeight;
+      if (!height) return;
+      moved();
+      // VirtualRows covers changes inside the list. Keep the same reading
+      // position when controls above it change height, too. Sticky controls
+      // occupy the top of the viewport even after scrolling past the chart.
+      const inset = getComputedStyle(filters).position === "sticky" ? filters.getBoundingClientRect().height : 0;
+      const before = storyInset.current;
+      const top = target.scrollTop;
+      const after = Math.round(story.getBoundingClientRect().top - target.getBoundingClientRect().top + top - inset);
+      storyInset.current = after;
+      if (before !== null && before !== after && top > Math.max(before, after) + 1) target.scrollTop += after - before;
+      const focus = target.ownerDocument.activeElement;
+      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
+        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
+      }
+      setBodyHeight(height);
+    });
+    observer.observe(target);
+    for (let control = story.previousElementSibling; control; control = control.previousElementSibling) {
+      observer.observe(control);
+    }
+    return () => {
+      observer.disconnect();
+      target.removeEventListener("scroll", moved);
+    };
+  }, [hasLanes, partial]);
 
   const toggleOpen = (key: string) => setOpen((prev) => {
     const next = new Set(prev);
@@ -709,7 +724,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
 
   const main = (
     <div className={cx("today__main", short && "is-short", short && !chartOpen && !partial && hasChart && "is-inline")}>
-      {hasChart || showPicker ? (
+      {hasLanes ? (
       <section className="today__lanes" aria-label="Day lanes">
         <div className={cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
           {hasChart ? (
@@ -801,7 +816,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       />
       <div className="today__story" ref={storyRef} role={items.length ? "list" : undefined} aria-label={items.length ? "The day's events, newest first" : undefined}>
         {items.length ? (
-          <VirtualRows items={items} estimate={estimate} density={density} scrollRef={scrollRef} listRef={storyRef}>
+          <VirtualRows items={items} estimate={estimate} density={density} scrollRef={scrollRef} listRef={storyRef} preserveAnchor>
             {({ start, end, padTop, padBottom, measureRef }) => (
               <>
                 <div style={{ height: padTop }} aria-hidden="true" />

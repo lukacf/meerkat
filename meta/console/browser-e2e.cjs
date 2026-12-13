@@ -1767,7 +1767,7 @@ async function runActivityWindowProof() {
     }),
   ]));
   const wide = { width: 1440, height: 860 };
-  await withWorkbench(wide, { extraSidebarAgents, timelineFramesByIdentity: history }, async (page) => {
+  await withWorkbench(wide, { extraSidebarAgents, timelineFramesByIdentity: history, holdTimelineStream: true }, async (page, server) => {
     for (const panel of ["logs", "timeline"]) {
       await page.getByTestId("nav:" + panel).click();
       await page.getByTestId(panel + "-summary").getByText(/1,?200 events/).waitFor();
@@ -1846,6 +1846,37 @@ async function runActivityWindowProof() {
       await list.locator("[data-virtual-key]").first().waitFor();
       await page.setViewportSize(wide);
     }
+
+    // A burst larger than the virtual window must not unmount the event
+    // being read. Hold its offset below the filters as the chart folds.
+    const stream = page.locator(".today .cc-drawer-layout__main");
+    const reading = focus => stream.evaluate((node, focus) => {
+      const top = Math.max(node.getBoundingClientRect().top, node.querySelector(".today__filters").getBoundingClientRect().bottom);
+      const event = focus
+        ? [...node.querySelectorAll(".today__row")].find(row => row.getBoundingClientRect().top >= top + 8)
+        : document.activeElement?.closest(".today__row");
+      if (focus) event?.querySelector("button")?.focus({ preventScroll: true });
+      return event && { key: event.dataset.virtualKey, y: Math.round(event.getBoundingClientRect().top - top) };
+    }, focus);
+    await stream.evaluate(node => { node.scrollTop = 5300; });
+    await page.waitForFunction(() => {
+      const story = document.querySelector(".today__story");
+      return story?.firstElementChild?.offsetHeight > 3000 && story.querySelector(".today__row") !== null;
+    });
+    const anchor = await reading(true);
+    assert.ok(anchor?.key);
+    const arrivals = Array.from({ length: 105 }, (_, i) => ({
+      ...history[identity(i % 3)][0], id: "arrival-" + i, cursor: "console:" + (2000 + i),
+      interaction_id: "arrival-" + i, run_id: "arrival-" + i, timestamp_ms: time + 3000 + i,
+      payload: { content: "Update on shipment " + i },
+    }));
+    assert.ok(server.emitTimelineStreamFrames(arrivals) > 0);
+    await page.getByTestId("timeline-summary").getByText(/1,?305 events/).waitFor();
+    assert.deepEqual(await reading(false), anchor);
+    await page.setViewportSize({ width: wide.width, height: 385 });
+    await page.getByTestId("timeline-event-type").waitFor();
+    await stream.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await reading(false), anchor);
   }, { isMobile: true, hasTouch: true });
 }
 

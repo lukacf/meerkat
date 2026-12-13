@@ -23522,6 +23522,9 @@ button.agent-connections__peer:focus-visible {
   flex: 1 1 auto;
   min-height: 0;
 }
+.today__body .cc-drawer-layout__main {
+  overflow-anchor: none;
+}
 .today__main {
   display: flex;
   flex-direction: column;
@@ -23709,9 +23712,6 @@ button.agent-connections__peer:focus-visible {
 }
 .today__main.is-short .today__hour {
   padding-block: 4px;
-}
-.today__main.is-short .today__row {
-  padding-block: 5px;
 }
 .today__main.is-inline {
   display: grid;

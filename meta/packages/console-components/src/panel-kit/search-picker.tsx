@@ -16,7 +16,8 @@ interface Choice {
 }
 
 type Props = {
-  noun: "agent" | "group" | "gateway" | "holder" | "goal" | "label" | "linked item" | "tool";
+  noun: "agent" | "group" | "gateway" | "holder" | "goal" | "label" | "linked item" | "tool"
+    | "turn" | "message" | "problem" | "event";
   label: string;
   caption: string;
   /** Omit for a finder that opens a result without filtering. */
@@ -45,6 +46,7 @@ function findChoices(options: readonly Choice[], query: string, reset?: Choice) 
   const text = terms.join(" ");
   const exact: Choice[] = [];
   const ids: Choice[] = [];
+  const phrases: Choice[] = [];
   const prefixes: Choice[] = [];
   const words: Choice[] = [];
   const partial: Choice[] = [];
@@ -55,13 +57,16 @@ function findChoices(options: readonly Choice[], query: string, reset?: Choice) 
     if (!terms.every(term => search.includes(term))) continue;
     if (name === text) exact.push(option);
     else if (option.key.toLowerCase() === text) ids.push(option);
+    // An exact phrase such as "handoff 51" should outrank an earlier
+    // "handoff 510" and a message sent by worker 51 about another handoff.
+    else if (terms.length > 1 && ` ${name} `.includes(` ${text} `)) phrases.push(option);
     else if (name.startsWith(text)) prefixes.push(option);
     else if (terms.every(term => name.includes(term))) {
       const padded = " " + name + " ";
       (terms.every(term => padded.includes(" " + term + " ")) ? words : partial).push(option);
     } else details.push(option);
   }
-  return exact.concat(ids, prefixes, words, partial, details);
+  return exact.concat(ids, phrases, prefixes, words, partial, details);
 }
 
 /** A filter with enough options to need its own search. */

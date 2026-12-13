@@ -82,6 +82,8 @@
   border-block-end: 1px solid var(--_cc-border-soft);
 }
 .today__nearby .cc-pages { justify-content: space-between; }
+.today__nearby .cc-pages__range { min-width: 0; }
+.today__nearby .today__find-mark { max-width: 100%; }
 
 
 .today__filters {

@@ -2656,6 +2656,33 @@ async function runLargeColonyProof() {
     assert.equal(await stepper.locator("select").inputValue(), "1");
     await page.keyboard.press("Escape");
     await id("timeline-drawer").waitFor({ state: "hidden" });
+
+    // A synchronized handoff can put the entire colony on one mark.
+    // Search it from a phone without a 520-option native menu.
+    const handoffs = agents.map(({ identity }, i) => ({
+      ...timelineFramesByIdentity[identity][0],
+      id: "handoff-" + i, cursor: "console:" + (++ordinal), timestamp_ms: now - 30 * 60_000,
+      kind: "tool_call_requested", payload: {
+        name: "send_message", id: "send-" + i,
+        args: { to: agents[(i + 1) % agents.length].identity, body: "Manifest " + i + " ready for inspection" },
+      },
+    }));
+    assert.ok(server.emitTimelineStreamFrames(handoffs) > 0);
+    await page.getByRole("button", { name: /^520 messages\./ }).first().press("Enter");
+    const finder = id("timeline-nearby-picker");
+    await finder.press("Space");
+    const messages = page.getByRole("combobox", { name: "Search messages" });
+    await messages.press("End");
+    const lastMessage = page.locator('.cc-search-picker [role=option][aria-posinset="520"]');
+    await lastMessage.waitFor();
+    assert.ok(await lastMessage.evaluate(row => row.scrollWidth <= row.clientWidth));
+    assert.ok(await page.locator(".cc-search-picker [role=option]").count() < 50);
+    await messages.fill("manifest 51");
+    await messages.press("Enter");
+    await id("timeline-drawer").filter({ hasText: "Manifest 51 ready for inspection" }).waitFor();
+    assert.ok(await finder.evaluate(node => node === document.activeElement));
+    await page.keyboard.press("Escape");
+    await id("timeline-drawer").waitFor({ state: "hidden" });
     await page.setViewportSize({ width: 1400, height: 900 });
     await id("nav:logs").click();
     await history.filter({ hasText: "49/520" }).waitFor();

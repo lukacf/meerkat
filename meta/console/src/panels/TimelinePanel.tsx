@@ -1,5 +1,6 @@
 import React from "react";
 import { PageControls } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { classifyFrame } from "../lib/frame-classifier";
 import { agentHealth, isAgentWorking } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
@@ -139,6 +140,45 @@ function markerLabel(item: SwimlaneItem): string {
   if (item.kind === "span") return item.span.label;
   if (item.kind === "link") return item.link.label;
   return item.mark.label;
+}
+
+/** Multiple messages or turns can fall on a single mark at this zoom.
+ * Keep a native menu for short lists. A burst across a whole colony
+ * needs search and should only build its choices when opened. */
+function NearbyMarks({ group: { items, index }, onSelect }: {
+  group: NonNullable<Selection["group"]>;
+  onSelect: (item: SwimlaneItem, group: readonly SwimlaneItem[]) => void;
+}) {
+  const kind = items[0].kind;
+  const noun = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
+  const label = `Select ${noun} at this time`;
+  const caption = `${noun[0].toUpperCase() + noun.slice(1)} ${(index + 1).toLocaleString()} of ${items.length.toLocaleString()}`;
+  const move = (position: number) => onSelect(items[position], items);
+  const choices = React.useCallback(() => items.map((item, i) => ({
+    key: String(i + 1), label: `${i + 1}. ${markerLabel(item)}`,
+  })), [items]);
+
+  return (
+    <div className="today__nearby">
+      <PageControls index={index} total={items.length} label={noun} onChange={move}>
+        {items.length > 24 ? (
+          <SearchPicker
+            noun={noun} label={`${label}, ${caption}`} caption={caption} choices={choices} value={String(index + 1)}
+            onChange={key => move(Number(key) - 1)} searchIcon
+            className="today__find-mark" testId="timeline-nearby-picker"
+          />
+        ) : (
+          <label>
+            {caption}
+            <KitGlyph name="chevron" />
+            <select aria-label={label} value={index} onChange={event => move(Number(event.target.value))}>
+              {items.map((item, i) => <option key={item.id} value={i}>{i + 1}. {markerLabel(item)}</option>)}
+            </select>
+          </label>
+        )}
+      </PageControls>
+    </div>
+  );
 }
 
 function severityMarkTone(row: StoryRow): Tone {
@@ -619,31 +659,9 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     );
   };
 
-  const group = selection?.group;
-  let nearby: React.ReactNode;
-  if (group) {
-    const { items: marks, index } = group;
-    const kind = marks[0].kind;
-    const label = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
-    const move = (position: number) => onLaneSelect(marks[position], marks);
-    nearby = (
-      <div className="today__nearby">
-        <PageControls index={index} total={marks.length} label={label} onChange={move}>
-          <label>
-            {label[0].toUpperCase() + label.slice(1)} {index + 1} of {marks.length}
-            <KitGlyph name="chevron" />
-            <select aria-label={`Select ${label} at this time`} value={index} onChange={event => move(Number(event.target.value))}>
-              {marks.map((mark, i) => <option key={mark.id} value={i}>{i + 1}. {markerLabel(mark)}</option>)}
-            </select>
-          </label>
-        </PageControls>
-      </div>
-    );
-  }
-
   const drawer = selection ? (
     <TodayDrawer
-      nearby={nearby}
+      nearby={selection.group && <NearbyMarks group={selection.group} onSelect={onLaneSelect} />}
       row={selectedRow}
       span={selectedSpan}
       nameOf={nameOf}

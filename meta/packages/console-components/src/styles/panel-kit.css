@@ -3246,6 +3246,7 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
 
 /* Searchable filters share a virtual list. */
 .cc-search-picker.cc-popover {
+  white-space: normal;
   display: flex;
   flex-direction: column;
   gap: 6px;

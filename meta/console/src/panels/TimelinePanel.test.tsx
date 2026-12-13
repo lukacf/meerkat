@@ -179,6 +179,31 @@ describe("Today v2", () => {
     expect(view.getByTestId("timeline-span:run:identity:shipping:run-b")).toBeTruthy();
   });
 
+  it("finds a message in a burst without mounting every option and returns focus to its position", () => {
+    const burst: ConsoleFrame[] = Array.from({ length: 520 }, (_, i) => ({
+      id: `msg-${i}`, identity: `identity:worker-${i}`, timestampMs: at(1),
+      event: "tool_call_requested", interactionId: `turn-${i}`,
+      data: { id: `send-${i}`, name: "send_message", args: { to: `identity:worker-${(i + 1) % 520}`, body: `Handoff ${i} prepared` } },
+    }));
+    const view = render(<TimelinePanel frames={burst} />);
+    fireEvent.click(view.container.querySelector(".cc-lanes__volume")!);
+    const picker = view.getByTestId("timeline-nearby-picker");
+    expect(picker.textContent).toContain("of 520");
+    expect(view.container.querySelector(".today__nearby option")).toBeNull();
+    fireEvent.click(picker);
+    const input = view.getByRole("combobox", { name: "Search messages" });
+    expect(view.getAllByRole("option").length).toBeLessThan(50);
+    fireEvent.change(input, { target: { value: "Handoff 51" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByTestId("timeline-drawer").textContent).toContain("Handoff 51 prepared");
+    expect(picker).toHaveFocus();
+    fireEvent.click(picker);
+    fireEvent.change(view.getByRole("combobox"), { target: { value: "520" } });
+    fireEvent.keyDown(view.getByRole("combobox"), { key: "Enter" });
+    expect(picker.textContent).toContain("520 of 520");
+    expect(view.getByRole("button", { name: "Next message" }).getAttribute("aria-disabled")).toBe("true");
+  });
+
   it("opens the right agent even when two lanes reuse a run ID, including a one-event turn", () => {
     const shared = frames.map(item => item.runId === "run-b" ? { ...item, runId: "run-a" } : item);
     const ledger = createActivityLedger({ notifyMs: 0 });

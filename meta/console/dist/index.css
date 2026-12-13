@@ -13633,6 +13633,7 @@ button.cc-heat__label:focus-visible {
   }
 }
 .cc-search-picker.cc-popover {
+  white-space: normal;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -23398,6 +23399,12 @@ button.agent-connections__peer:focus-visible {
 }
 .today__nearby .cc-pages {
   justify-content: space-between;
+}
+.today__nearby .cc-pages__range {
+  min-width: 0;
+}
+.today__nearby .today__find-mark {
+  max-width: 100%;
 }
 .today__filters {
   position: sticky;

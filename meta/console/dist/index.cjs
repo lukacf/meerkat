@@ -54115,6 +54115,7 @@ function findChoices(options, query, reset) {
   const text18 = terms.join(" ");
   const exact = [];
   const ids = [];
+  const phrases = [];
   const prefixes = [];
   const words3 = [];
   const partial2 = [];
@@ -54125,13 +54126,14 @@ function findChoices(options, query, reset) {
     if (!terms.every((term) => search2.includes(term))) continue;
     if (name2 === text18) exact.push(option);
     else if (option.key.toLowerCase() === text18) ids.push(option);
+    else if (terms.length > 1 && " ".concat(name2, " ").includes(" ".concat(text18, " "))) phrases.push(option);
     else if (name2.startsWith(text18)) prefixes.push(option);
     else if (terms.every((term) => name2.includes(term))) {
       const padded = " " + name2 + " ";
       (terms.every((term) => padded.includes(" " + term + " ")) ? words3 : partial2).push(option);
     } else details.push(option);
   }
-  return exact.concat(ids, prefixes, words3, partial2, details);
+  return exact.concat(ids, phrases, prefixes, words3, partial2, details);
 }
 function SearchPicker(props) {
   const { caption, label: label2, value, reset, className, testId, searchIcon } = props;
@@ -78835,6 +78837,39 @@ function markerLabel(item) {
   if (item.kind === "link") return item.link.label;
   return item.mark.label;
 }
+function NearbyMarks({ group: { items, index: index3 }, onSelect }) {
+  const kind = items[0].kind;
+  const noun = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
+  const label2 = "Select ".concat(noun, " at this time");
+  const caption = "".concat(noun[0].toUpperCase() + noun.slice(1), " ").concat((index3 + 1).toLocaleString(), " of ").concat(items.length.toLocaleString());
+  const move = (position3) => onSelect(items[position3], items);
+  const choices = import_react75.default.useCallback(() => items.map((item, i2) => ({
+    key: String(i2 + 1),
+    label: "".concat(i2 + 1, ". ").concat(markerLabel(item))
+  })), [items]);
+  return /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("div", { className: "today__nearby", children: /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(PageControls, { index: index3, total: items.length, label: noun, onChange: move, children: items.length > 24 ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
+    SearchPicker,
+    {
+      noun,
+      label: "".concat(label2, ", ").concat(caption),
+      caption,
+      choices,
+      value: String(index3 + 1),
+      onChange: (key) => move(Number(key) - 1),
+      searchIcon: true,
+      className: "today__find-mark",
+      testId: "timeline-nearby-picker"
+    }
+  ) : /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("label", { children: [
+    caption,
+    /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(KitGlyph, { name: "chevron" }),
+    /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("select", { "aria-label": label2, value: index3, onChange: (event) => move(Number(event.target.value)), children: items.map((item, i2) => /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("option", { value: i2, children: [
+      i2 + 1,
+      ". ",
+      markerLabel(item)
+    ] }, item.id)) })
+  ] }) }) });
+}
 function severityMarkTone(row) {
   if (row.severity === "crit") return "crit";
   if (row.severity === "warn") return "warn";
@@ -79072,14 +79107,14 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const canOpenAgent = Boolean(navigation?.openAgent || onOpenAgent);
   const canOpenApproval = Boolean(navigation?.openApproval || onOpenApproval);
   const onLaneSelect = import_react75.default.useCallback((item, groupItems) => {
-    const group2 = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : void 0;
+    const group = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : void 0;
     if (item.kind === "span") {
       const span2 = lanes.spans.find((candidate) => candidate.id === item.id);
-      if (span2) setSelection({ kind: "span", id: span2.id, agent: span2.agent, interactionId: span2.interactionId, runId: span2.runId, group: group2 });
+      if (span2) setSelection({ kind: "span", id: span2.id, agent: span2.agent, interactionId: span2.interactionId, runId: span2.runId, group });
       return;
     }
     const key = item.kind === "link" ? lanes.links.find((link3) => link3.id === item.id)?.entryKey : [...lanes.marks, ...lanes.problems].find((mark2) => mark2.id === item.id)?.entryKey;
-    if (key) setSelection({ kind: "entry", key, group: group2 });
+    if (key) setSelection({ kind: "entry", key, group });
   }, [lanes]);
   const laneRows = import_react75.default.useMemo(() => lanes.lanes.map((lane) => ({
     id: lane.id,
@@ -79260,31 +79295,10 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       item.key
     );
   };
-  const group = selection?.group;
-  let nearby;
-  if (group) {
-    const { items: marks, index: index3 } = group;
-    const kind = marks[0].kind;
-    const label2 = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
-    const move = (position3) => onLaneSelect(marks[position3], marks);
-    nearby = /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("div", { className: "today__nearby", children: /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(PageControls, { index: index3, total: marks.length, label: label2, onChange: move, children: /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("label", { children: [
-      label2[0].toUpperCase() + label2.slice(1),
-      " ",
-      index3 + 1,
-      " of ",
-      marks.length,
-      /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(KitGlyph, { name: "chevron" }),
-      /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("select", { "aria-label": "Select ".concat(label2, " at this time"), value: index3, onChange: (event) => move(Number(event.target.value)), children: marks.map((mark2, i2) => /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("option", { value: i2, children: [
-        i2 + 1,
-        ". ",
-        markerLabel(mark2)
-      ] }, mark2.id)) })
-    ] }) }) });
-  }
   const drawer = selection ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
     TodayDrawer,
     {
-      nearby,
+      nearby: selection.group && /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(NearbyMarks, { group: selection.group, onSelect: onLaneSelect }),
       row: selectedRow,
       span: selectedSpan,
       nameOf,
@@ -116040,7 +116054,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ec692e9db6f9".trim() : "";
+  const named = true ? "926334cb7ae8".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

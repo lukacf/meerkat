@@ -51,6 +51,17 @@ describe("Search picker", () => {
     expect(onChange).toHaveBeenCalledWith("agent-2");
   });
 
+  it("opens a matching phrase before a partial number or two scattered words", () => {
+    const { key, search, onChange } = open([
+      { key: "1", label: "Handoff 510 from Accounts" },
+      { key: "2", label: "Transfer worker 51 sent Handoff 100" },
+      { key: "3", label: "Transfer worker 12 sent Handoff 51" },
+    ]);
+    search("handoff 51");
+    key("Enter");
+    expect(onChange).toHaveBeenCalledWith("3");
+  });
+
   it("keeps the active option mounted and follows a scroll before keyboard navigation", () => {
     const { key, input, onChange } = open(Array.from({ length: 520 }, (_, i) => ({
       key: String(i), label: "Worker " + i,

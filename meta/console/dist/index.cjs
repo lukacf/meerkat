@@ -115927,21 +115927,6 @@ function PaneView({
   const titleRef = import_react132.default.useRef(null);
   const menuId = "".concat(import_react132.default.useId(), "-pane-menu");
   const panel = viewState.panels.find((p2) => p2.id === panelId);
-  const bodyRef = import_react132.default.useRef(null);
-  const isChat = panel?.target?.kind === "agent-chat";
-  import_react132.default.useLayoutEffect(() => {
-    const body = bodyRef.current;
-    const Observer = body?.ownerDocument.defaultView?.ResizeObserver;
-    if (!body || !isChat || !Observer) return;
-    const observer = new Observer(([{ contentRect: { width, height } }]) => {
-      body.toggleAttribute("data-roomy-chat", width > 720 && height > 720);
-    });
-    observer.observe(body);
-    return () => {
-      observer.disconnect();
-      body.removeAttribute("data-roomy-chat");
-    };
-  }, [isChat]);
   if (!panel) return null;
   const isFocused = viewState.focusedPanelId === panelId;
   const title = panel.title || panel.target?.title || "untitled";
@@ -116077,7 +116062,7 @@ function PaneView({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane__body", ref: bodyRef, children: target ? renderPanelBody({ id: panelId, target }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "pane__body", children: target ? renderPanelBody({ id: panelId, target }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           EmptyState,
           {
             title: "Choose a view or agent",
@@ -117173,7 +117158,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3c5527a746ae".trim() : "";
+  const named = true ? "35bc9770b3ae".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -296,14 +296,6 @@
   background: var(--_cc-surface-card);
 }
 
-/* A size container shared by the composer and the transcript can turn a
-   keystroke into layout of every mounted message. Keep pane queries for
-   compact chats and for controls that need pane-relative height or sticky
-   positioning even when there is room. The header has its own container. */
-.pane__body[data-roomy-chat]:not(:has(.stack--console, .cc-context-chips, .record-pages)) {
-  container: none;
-}
-
 /* Toolbar space is already reserved. Make primary actions discoverable
    before the pointer enters the header, even in an unfocused split. */
 .pane__body .cc-panel-head__tools.cc-reveal,

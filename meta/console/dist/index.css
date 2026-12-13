@@ -18092,9 +18092,6 @@ svg[data-svg=fit],
   overflow: hidden;
   background: var(--_cc-surface-card);
 }
-.pane__body[data-roomy-chat]:not(:has(.stack--console, .cc-context-chips, .record-pages)) {
-  container: none;
-}
 .pane__body .cc-panel-head__tools.cc-reveal,
 .pane__body .cc-panel-head__tools > .cc-reveal {
   opacity: 1;
@@ -19994,11 +19991,8 @@ button.signal__event:hover .signal__event-label {
   .composer .cc-context-chips__destination {
     min-height: 28px;
   }
-  .composer:has(.cc-context-chips) .composer__footer:not(:has([role=alert])) {
+  .composer > .cc-context-chips ~ .composer__footer:not(:has([role=alert])) {
     display: none;
-  }
-  .conv:has(.cc-context-chips) .conv__body {
-    flex-basis: 54px;
   }
 }
 @container cc-pane (max-height: 292px) {

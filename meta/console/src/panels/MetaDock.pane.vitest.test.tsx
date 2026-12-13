@@ -212,42 +212,6 @@ describe("MetaDock pane menu (B16)", () => {
 });
 
 describe("MetaDock pane chrome (B16)", () => {
-  it("keeps roomy chat outside the pane size container until a split needs compact rules", () => {
-    const measurements = new Map<Element, (width: number, height: number) => void>();
-    vi.stubGlobal("ResizeObserver", class {
-      private readonly observed = new Set<Element>();
-      constructor(private readonly notify: ResizeObserverCallback) {}
-      observe(target: Element) {
-        this.observed.add(target);
-        measurements.set(target, (width, height) => this.notify(
-          [{ target, contentRect: { width, height } } as ResizeObserverEntry], this as unknown as ResizeObserver,
-        ));
-      }
-      disconnect() {
-        for (const target of this.observed) measurements.delete(target);
-      }
-    });
-    try {
-      const { view, chatPaneId } = renderDock([agent("one", "One")]);
-      const body = view.getByTestId(`pane:${chatPaneId}`).querySelector(".pane__body")!;
-      expect(body.hasAttribute("data-roomy-chat")).toBe(false);
-      const resize = measurements.get(body)!;
-      expect(resize).toBeDefined();
-      resize(800, 800);
-      expect(body.hasAttribute("data-roomy-chat")).toBe(true);
-      resize(800, 420);
-      expect(body.hasAttribute("data-roomy-chat")).toBe(false);
-      resize(420, 800);
-      expect(body.hasAttribute("data-roomy-chat")).toBe(false);
-      resize(800, 800);
-      expect(body.hasAttribute("data-roomy-chat")).toBe(true);
-      view.unmount();
-      expect(measurements.has(body)).toBe(false);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
   it("marks the focused pane quietly and names its controls", () => {
     const { view, focusedPanelId } = renderDock([agent("router", "Router")]);
     const pane = view.getByTestId(`pane:${focusedPanelId}`);

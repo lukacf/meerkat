@@ -132,6 +132,8 @@ async function runQuoteContextProof({ withWorkbench, openSidebarAgentChat }) {
       await quotes.last().filter({ hasText: text }).waitFor();
     }
     assert.equal(await quotes.count(), texts.length);
+    const footer = page.locator(".composer__footer");
+    await footer.waitFor({ state: "visible" });
     const fits = async locator => {
       await page.waitForFunction(element => {
         const box = element.getBoundingClientRect();
@@ -161,7 +163,17 @@ async function runQuoteContextProof({ withWorkbench, openSidebarAgentChat }) {
     await fits(page.locator(".composer__send"));
     await quotes.nth(1).getByRole("button", { name: /Remove quote/ }).click();
     assert.equal(await quotes.count(), texts.length - 1);
-    assert.equal(await composer.inputValue(), "Review these dates");
+    // In a short split the quotes already identify the destination. Keep
+    // the footer out of the way until the last quote is removed.
+    await footer.waitFor({ state: "hidden" });
+    await composer.press("End");
+    await composer.press("Period");
+    for (let remaining = texts.length - 1; remaining > 0; remaining -= 1) {
+      await quotes.first().getByRole("button", { name: /Remove quote/ }).click();
+    }
+    await footer.waitFor({ state: "visible" });
+    await fits(page.locator(".composer__send"));
+    assert.equal(await composer.inputValue(), "Review these dates.");
   }, { isMobile: true, hasTouch: true });
 }
 

@@ -353,6 +353,72 @@ describe("RosterPanel", () => {
     expect(detail.textContent?.includes("Coordinator")).toBe(true);
   });
 
+  it("filters long-lived agents, helpers and retired agents independently of working state", () => {
+    const spawned = agent({ member_id: "batch", label: "Batch", response_phase: "tool-executing" });
+    const side = agent({ member_id: "draft", label: "Draft", side_chat_of: analyst.identity });
+    const { view } = renderRoster([coordinator, analyst, spawned, side, monitor], {
+      lineage: { batch: "identity:coordinator" },
+    });
+    expect(view.getByTestId("roster-type:all").textContent).toContain("5");
+    expect(view.getByTestId("roster-type:retired").textContent).toContain("1");
+    fireEvent.click(view.getByTestId("roster-type:long-lived"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    expect(view.queryByTestId("roster-row:batch") === null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    expect(view.queryByTestId("roster-row:draft") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.queryByTestId("roster-row:batch") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:retired"));
+    expect(view.getByTestId("roster-glance:working").getAttribute("aria-pressed")).toBe("false");
+    expect(view.queryByTestId("roster-row:identity:monitor") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-type:all").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
+  });
+
+  it("combines a parent with helper search, unifying the parent's identity and member id", () => {
+    const lead = agent({ member_id: "alpha", identity: "identity:alpha", label: "Lead 1" });
+    const agents = [
+      lead, analyst,
+      agent({ member_id: "a", label: "East", labels: { spawned_by: "alpha" } }),
+      agent({ member_id: "b", label: "West", labels: { spawned_by: "identity:alpha" } }),
+      agent({ member_id: "c", label: "West", labels: { side_chat_of: "identity:analyst" } }),
+    ];
+    const { view } = renderRoster(agents);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    fireEvent.click(view.getByTestId("roster-parent-picker"));
+    const parent = view.getByRole("combobox", { name: "Search agents" });
+    fireEvent.change(parent, { target: { value: "lead 1" } });
+    fireEvent.keyDown(parent, { key: "Enter" });
+    expect(view.getByTestId("roster-parent-picker").textContent).toContain("Lead 1");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "west" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.queryByTestId("roster-row:b") !== null).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Clear" }));
+    expect(view.queryByTestId("roster-parent-picker") === null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
+  });
+
+  it("can lift a live filter after the last helper leaves", () => {
+    const helper = agent({ member_id: "a", label: "East", labels: { spawned_by: coordinator.member_id } });
+    const { view, ...handlers } = renderRoster([coordinator, helper]);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    view.rerender(
+      <AgentDirectoryProvider directory={createAgentDirectory([agentDirectoryEntry(coordinator)])}>
+        <RosterPanel agents={[coordinator]} canResetLifecycle {...handlers} />
+      </AgentDirectoryProvider>,
+    );
+    expect(view.getByTestId("roster-type:helpers").textContent).toContain("0");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
+    fireEvent.click(view.getByTestId("roster-type:all"));
+    expect(view.queryByTestId("roster-row:identity:coordinator") !== null).toBe(true);
+    expect(view.queryByTestId("roster-type:helpers") === null).toBe(true);
+  });
+
   it("renders only the rows in view for a very large team", () => {
     const many = Array.from({ length: 320 }, (_, index) => agent({ member_id: `identity:a${index}`, label: `Agent ${index}`, role: "specialist" }));
     const { view } = renderRoster(many);

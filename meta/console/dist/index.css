@@ -12578,7 +12578,12 @@ button.cc-heat__label:focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: 2px;
 }
-.cc-filter-chip.is-pressed {
+.cc-filterbar .cc-field--chip .cc-select__control {
+  height: 26px;
+  font-size: var(--_cc-fs-control);
+}
+.cc-filter-chip.is-pressed,
+.cc-filterbar .cc-field--chip.is-pressed .cc-select__control {
   border-color: color-mix(in oklch, var(--_cc-member-accent) 50%, transparent);
   background: var(--_cc-member-surface);
   color: var(--_cc-foreground);
@@ -20628,6 +20633,60 @@ button.agent-connections__peer:focus-visible {
   }
   .roster__groups .cc-seg__btn:is(:hover, [aria-pressed=true]) {
     background: var(--_cc-surface-soft);
+  }
+}
+.roster__refine {
+  display: none;
+}
+@container cc-pane (max-height: 460px) {
+  .roster__filters.cc-filterbar {
+    gap: 6px;
+    padding-block: 6px;
+  }
+  .roster__refine {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    color: var(--_cc-foreground-meta);
+    font-variant-numeric: tabular-nums;
+  }
+  .roster__refine .is-active {
+    background: var(--_cc-surface-soft);
+    border-color: var(--_cc-member-accent);
+  }
+  .roster__filters:has(.roster__refine) .cc-filterbar__search {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 340px;
+    padding-right: 0;
+  }
+  .roster__filters .cc-filterbar__search :is(.cc-search__box, .cc-search__input) {
+    width: 100%;
+  }
+  .roster__filters:not(.is-expanded):has(.roster__refine) > :not(.cc-filterbar__search, .roster__refine, .cc-filterbar__clear) {
+    display: none;
+  }
+  .roster__filters .cc-filterbar__search ~ .cc-filterbar__clear {
+    position: static;
+    flex: none;
+  }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search {
+    flex-basis: calc(100% - 200px);
+  }
+}
+@container cc-pane (max-height: 460px) and (max-width: 490px) {
+  .roster__refine > span,
+  .roster__filters .cc-search__key {
+    display: none;
+  }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search {
+    flex-basis: calc(100% - 106px);
+  }
+}
+@container cc-pane (max-height: 460px) and (max-width: 340px) {
+  .roster__filters:not(.is-expanded):has(.roster__refine) > .cc-filterbar__clear {
+    display: none;
   }
 }
 .roster__layout {

@@ -621,7 +621,7 @@ const LogEvents = React.memo(function LogEvents({
             label="Agent"
             showLabel={false}
             variant="chip"
-            className="logs__agent"
+            className={agent ? "logs__agent is-pressed" : "logs__agent"}
             value={agent}
             onChange={(value) => setAgent(value)}
             testId="logs-agent-filter"

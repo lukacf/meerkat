@@ -49,7 +49,7 @@ export function ActivityAgentPicker({ agents, counts, identities, nameOf, value,
       caption={value ? nameOf(value) : timeline ? "Find agent" : "All agents"}
       reset={{ key: "", label: timeline ? "Busiest first" : "All agents" }}
       choices={choices} value={value} onChange={onChange} searchIcon={timeline}
-      className={timeline ? "today__find-agent" : "logs__agent"}
+      className={timeline ? "today__find-agent" : `logs__agent cc-filter-chip${value ? " is-pressed" : ""}`}
       testId={timeline ? "timeline-agent-picker" : "logs-agent-filter"}
     />
   );

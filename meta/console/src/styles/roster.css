@@ -28,6 +28,38 @@
   }
   .roster__groups .cc-seg__btn:is(:hover, [aria-pressed="true"]) { background: var(--_cc-surface-soft); }
 }
+.roster__refine { display: none; }
+/* Keep a result in view in landscape and short dock splits. Search, the
+   count and the disclosure share a row even when several facets are on. */
+@container cc-pane (max-height: 460px) {
+  .roster__filters.cc-filterbar { gap: 6px; padding-block: 6px; }
+  .roster__refine {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    color: var(--_cc-foreground-meta);
+    font-variant-numeric: tabular-nums;
+  }
+  .roster__refine .is-active { background: var(--_cc-surface-soft); border-color: var(--_cc-member-accent); }
+  .roster__filters:has(.roster__refine) .cc-filterbar__search {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 340px;
+    padding-right: 0;
+  }
+  .roster__filters .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+  .roster__filters:not(.is-expanded):has(.roster__refine) > :not(.cc-filterbar__search, .roster__refine, .cc-filterbar__clear) { display: none; }
+  .roster__filters .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search { flex-basis: calc(100% - 200px); }
+}
+@container cc-pane (max-height: 460px) and (max-width: 490px) {
+  .roster__refine > span, .roster__filters .cc-search__key { display: none; }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search { flex-basis: calc(100% - 106px); }
+}
+@container cc-pane (max-height: 460px) and (max-width: 340px) {
+  .roster__filters:not(.is-expanded):has(.roster__refine) > .cc-filterbar__clear { display: none; }
+}
 .roster__layout { flex: 1 1 auto; min-height: 0; }
 .roster__main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .roster__main > .cc-panel-empty { margin: auto 0; }

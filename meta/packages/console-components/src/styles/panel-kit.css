@@ -2894,7 +2894,13 @@ button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); 
 }
 .cc-filter-chip:hover { color: var(--_cc-foreground); border-color: var(--_cc-border-strong); }
 .cc-filter-chip:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
-.cc-filter-chip.is-pressed {
+/* The native scope control also appears among the full-size filter chips. */
+.cc-filterbar .cc-field--chip .cc-select__control {
+  height: 26px;
+  font-size: var(--_cc-fs-control);
+}
+.cc-filter-chip.is-pressed,
+.cc-filterbar .cc-field--chip.is-pressed .cc-select__control {
   border-color: color-mix(in oklch, var(--_cc-member-accent) 50%, transparent);
   background: var(--_cc-member-surface);
   color: var(--_cc-foreground);

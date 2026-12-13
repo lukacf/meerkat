@@ -77427,7 +77427,7 @@ function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChan
       value,
       onChange,
       searchIcon: timeline,
-      className: timeline ? "today__find-agent" : "logs__agent",
+      className: timeline ? "today__find-agent" : "logs__agent cc-filter-chip".concat(value ? " is-pressed" : ""),
       testId: timeline ? "timeline-agent-picker" : "logs-agent-filter"
     }
   );
@@ -91583,6 +91583,8 @@ var AGENT_CHANGE_WORDS = {
   unarchive: "Unarchive",
   remove: "Remove"
 };
+var TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
+var parentOrder = new Intl.Collator(void 0, { numeric: true, sensitivity: "base" });
 var ROSTER_VIEW_CHOICES = ["auto", "cards", "list"];
 var ROSTER_CARDS_MIN_WIDTH = 720;
 function rosterActivity(agent) {
@@ -91645,10 +91647,9 @@ function peerKey2(peer) {
 function spawnedByOf(agent, lineage) {
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
-function isHelper(agent, lineage) {
-  return Boolean(agent.side_chat_of || agent.labels?.side_chat_of || spawnedByOf(agent, lineage));
-}
-function rosterEntry(agent, section, ledger, nowMs, lineage) {
+function rosterEntry(agent, section, ledger, nowMs, spawnedBy, byReference) {
+  const parent = (agent.side_chat_of || agent.labels?.side_chat_of || spawnedBy).trim();
+  const knownParent = parent && byReference.get(parent);
   const activity2 = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity2);
   const working = agentWorking(agent, activity2);
@@ -91661,11 +91662,11 @@ function rosterEntry(agent, section, ledger, nowMs, lineage) {
     health,
     working,
     retired: isAgentRetired(agent),
-    helper: isHelper(agent, lineage),
+    parent: knownParent ? agentKey(knownParent) : parent,
     status: rosterStatus(health, agent, working),
     now: agentNowLine(agent, activity2, nowMs),
     peers: [...new Set((agent.wired_to || []).map(peerKey2).filter(Boolean))],
-    spawnedBy: spawnedByOf(agent, lineage)
+    spawnedBy
   };
 }
 function matchesState(entry, filter) {
@@ -91707,7 +91708,10 @@ function RosterPanel({
   const [measureRef, width] = useMeasuredWidth2();
   const view = viewChoice === "auto" ? width >= ROSTER_CARDS_MIN_WIDTH ? "cards" : "list" : viewChoice;
   const [query, setQuery] = import_react101.default.useState("");
-  const [filter, setFilter] = import_react101.default.useState("all");
+  const [group, setGroup] = import_react101.default.useState("");
+  const [filtersOpen, setFiltersOpen] = import_react101.default.useState(false);
+  const [membership, setMembership] = import_react101.default.useState("all");
+  const [parent, setParent] = import_react101.default.useState("");
   const [stateFilter, setStateFilter] = import_react101.default.useState(null);
   const [sel, setSel] = import_react101.default.useState(defaultOpenMemberId || selectedMemberId || "");
   const [detailOpen, setDetailOpen] = import_react101.default.useState(Boolean(defaultOpenMemberId));
@@ -91726,10 +91730,10 @@ function RosterPanel({
     const byMember = new Map(agents.map((agent) => [agent.member_id, agent]));
     const parentOf = (memberId) => {
       const agent = byMember.get(memberId);
-      const parent = agent ? byReference.get(spawnedByOf(agent, lineage)) : void 0;
-      return parent && parent.member_id !== memberId ? parent : void 0;
+      const parent2 = agent ? byReference.get(spawnedByOf(agent, lineage)) : void 0;
+      return parent2 && parent2.member_id !== memberId ? parent2 : void 0;
     };
-    return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, lineage));
+    return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, spawnedByOf(agent, lineage), byReference));
   }, [agents, ledger.version, nowMs, lineage, sectionRule]);
   const buckets = import_react101.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
@@ -91739,14 +91743,17 @@ function RosterPanel({
   const rows2 = import_react101.default.useMemo(() => {
     const words3 = query.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter((entry) => {
-      if (filter !== "all" && entry.bucket !== filter) return false;
+      if (membership === "retired" && !entry.retired) return false;
+      if (membership === "long-lived" && (entry.retired || entry.parent)) return false;
+      if (membership === "helpers" && (entry.retired || !entry.parent || parent && parent !== entry.parent)) return false;
+      if (group && entry.bucket !== group) return false;
       if (!matchesState(entry, stateFilter)) return false;
       if (!words3.length) return true;
       const agent = entry.agent;
       const hay = "".concat(entry.name, " ").concat(agent.label, " ").concat(agent.role || "", " ").concat(agent.kind || "", " ").concat(agent.group || "", " ").concat(entry.bucket, " ").concat(agent.labels?.console_group || "", " ").concat(agent.labels?.group || "", " ").concat(agent.member_id, " ").concat(agent.identity || "").toLowerCase();
       return words3.every((word) => hay.includes(word));
     });
-  }, [entries, query, filter, stateFilter]);
+  }, [entries, query, group, stateFilter, membership, parent]);
   const members = entries.filter((entry) => !entry.retired);
   const working = members.filter((entry) => entry.working);
   const problems = members.filter((entry) => entry.health.problem);
@@ -91758,9 +91765,9 @@ function RosterPanel({
   const stalledCount = critical - brokenCount;
   const idle = members.filter((entry) => !entry.working && !entry.health.problem).length;
   const retiredCount = entries.length - members.length;
-  const helpers = members.filter((entry) => entry.helper).length;
+  const helpers = members.filter((entry) => entry.parent).length;
   const longLived = members.length - helpers;
-  const workingLongLived = working.filter((entry) => !entry.helper).length;
+  const workingLongLived = working.filter((entry) => !entry.parent).length;
   const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = import_react101.default.useMemo(
@@ -91787,21 +91794,57 @@ function RosterPanel({
   };
   const clearFilters = () => {
     setQuery("");
-    setFilter("all");
+    setGroup("");
+    setFiltersOpen(false);
+    setMembership("all");
+    setParent("");
     setStateFilter(null);
   };
-  const toggleState = (next) => setStateFilter((current) => current === next ? null : next);
-  const filters = [
-    { id: "all", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
+  const toggleState = (next) => {
+    if (membership === "retired") setMembership("all");
+    setStateFilter((current) => current === next ? null : next);
+  };
+  const changeMembership = (next) => {
+    if (next === "retired") setStateFilter(null);
+    if (next !== "helpers") setParent("");
+    setMembership(next);
+  };
+  const showTypes = helpers > 0 || retiredCount > 0 || membership !== "all";
+  const byType = { all: entries.length, "long-lived": longLived, helpers, retired: retiredCount };
+  const types = Object.keys(byType).filter((id) => byType[id] || membership === id).map((id) => ({
+    id,
+    label: TYPE_NAMES[id],
+    count: byType[id],
+    testId: "roster-type:".concat(id)
+  }));
+  const parentName = import_react101.default.useCallback((key) => {
+    const agent = key ? findPeer(key) : void 0;
+    return agent ? agentDisplayTitle(agent) : key;
+  }, [findPeer]);
+  const parentChoices = import_react101.default.useCallback(() => {
+    const counts = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      if (!entry.retired && entry.parent) counts.set(entry.parent, (counts.get(entry.parent) || 0) + 1);
+    }
+    return Array.from(counts, ([key, count3]) => {
+      const label2 = parentName(key);
+      const detail = label2 === key ? void 0 : key;
+      return { key, label: label2, detail, count: count3, search: "".concat(label2, " ").concat(key, " ").concat(findPeer(key)?.member_id || "").toLowerCase() };
+    }).sort((a2, b2) => parentOrder.compare(a2.label, b2.label));
+  }, [entries, findPeer, parentName]);
+  const groups = [
+    { id: "", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
     ...buckets.map(({ bucket, count: count3 }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count: count3, testId: "roster-group:".concat(bucket.toLowerCase()) }))
   ];
-  const groupPicker = filters.length > 8 || filters.some((option) => String(option.label).length > 24) || width > 0 && width < 660 && filters.length > 4;
+  const showGroups = buckets.length > 1 || group !== "";
+  const groupPicker = helpers > 0 || showTypes && groups.length > 4 || group && !buckets.some(({ bucket }) => bucket === group) || groups.length > 8 || buckets.some(({ bucket }) => bucket.length > 24) || width > 0 && width < 660 && groups.length > 4;
   const groupChoices = import_react101.default.useCallback(() => buckets.map(({ bucket, count: count3 }) => ({
     key: bucket,
     label: bucket,
     count: count3
   })), [buckets]);
-  const filtered = Boolean(query.trim() || filter !== "all" || stateFilter);
+  const filterCount = [group, stateFilter, membership !== "all", parent].filter(Boolean).length;
+  const filtered = Boolean(query.trim() || filterCount);
   const stateChips = stateFilter ? [{
     label: STATE_FILTER_WORDS[stateFilter].label,
     tone: STATE_FILTER_WORDS[stateFilter].tone,
@@ -91844,7 +91887,12 @@ function RosterPanel({
     {
       kind: "filtered",
       title: query.trim() ? 'No agents match "'.concat(query.trim(), '"') : "No agents match these filters",
-      body: joinMeta(filter !== "all" ? filter : "", stateFilter ? STATE_FILTER_WORDS[stateFilter].label : "") || void 0,
+      body: joinMeta(
+        membership !== "all" ? TYPE_NAMES[membership] : "",
+        parentName(parent),
+        group,
+        stateFilter ? STATE_FILTER_WORDS[stateFilter].label : ""
+      ) || void 0,
       action: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
     }
   ) : null;
@@ -91965,7 +92013,7 @@ function RosterPanel({
       buckets,
       rows: rows2,
       cards: view === "cards",
-      filterKey: JSON.stringify([query.trim(), filter, stateFilter]),
+      filterKey: JSON.stringify([query.trim(), group, stateFilter, membership, parent]),
       display: "".concat(density, "/").concat(showIds),
       selected: detailOpen ? active?.agent.member_id ?? null : null,
       drawer: Boolean(drawer),
@@ -92096,30 +92144,89 @@ function RosterPanel({
         }
       )
     ] }) : null,
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
       FilterBar,
       {
         ariaLabel: "Roster filters",
-        className: "roster__filters",
+        className: cx("roster__filters", filtersOpen && "is-expanded"),
+        afterSearch: showTypes || showGroups || stateFilter ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("div", { className: "roster__refine", children: [
+          filtered && /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { role: "status", children: plural(rows2.length, "match", "matches") }),
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(
+            Button,
+            {
+              size: "sm",
+              className: filterCount ? "is-active" : void 0,
+              "aria-expanded": filtersOpen,
+              "data-testid": "roster-refine",
+              onClick: () => setFiltersOpen((open) => !open),
+              children: [
+                /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(KitGlyph, { name: "filter" }),
+                "Filters",
+                filterCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "cc-count", children: filterCount })
+              ]
+            }
+          )
+        ] }) : void 0,
         search: { label: "Search agents", value: query, onChange: setQuery, placeholder: "Search agents", testId: "roster-search" },
         chips: stateChips,
         modified: filtered,
         onClear: clearFilters,
         testId: "roster-filters",
-        children: filters.length > 2 && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
-          SearchPicker,
-          {
-            noun: "group",
-            label: "Filter agents by group",
-            caption: filter === "all" ? "All groups" : filter,
-            reset: { key: "all", label: "All groups", count: entries.length },
-            choices: groupChoices,
-            value: filter,
-            onChange: setFilter,
-            className: "roster__group-picker",
-            testId: "roster-group-picker"
-          }
-        ) : filters.length > 2 ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: filter, onChange: setFilter, options: filters, className: "roster__groups" }) : null
+        children: [
+          showTypes && (width > 0 && width < 720 ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+            SelectField,
+            {
+              label: "Agent type",
+              testId: "roster-type",
+              variant: "chip",
+              showLabel: false,
+              className: membership === "all" ? void 0 : "is-pressed",
+              value: membership,
+              onChange: (value) => changeMembership(value),
+              options: types.map(({ id, label: label2, count: count3 }) => ({
+                value: id,
+                label: "".concat(label2, " (").concat(count3, ")")
+              }))
+            }
+          ) : /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+            SegmentedControl,
+            {
+              ariaLabel: "Agent type",
+              value: membership,
+              onChange: changeMembership,
+              options: types,
+              className: "roster__groups"
+            }
+          )),
+          membership === "helpers" && /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+            SearchPicker,
+            {
+              noun: "agent",
+              label: "Filter helpers by parent agent",
+              caption: parent ? parentName(parent) : "Parent agent",
+              reset: { key: "", label: "All parents", count: helpers },
+              choices: parentChoices,
+              value: parent,
+              onChange: setParent,
+              className: cx("cc-filter-chip", "roster__group-picker", parent && "is-pressed"),
+              testId: "roster-parent-picker"
+            }
+          ),
+          showGroups && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+            SearchPicker,
+            {
+              noun: "group",
+              label: "Filter agents by group",
+              caption: group || "All groups",
+              reset: { key: "", label: "All groups", count: entries.length },
+              choices: groupChoices,
+              value: group,
+              onChange: setGroup,
+              className: cx("cc-filter-chip", "roster__group-picker", group && "is-pressed"),
+              testId: "roster-group-picker"
+            }
+          ) : showGroups ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: group, onChange: setGroup, options: groups, className: "roster__groups" }) : null
+        ]
       }
     ) : null,
     /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
@@ -104201,7 +104308,7 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
             label: "Agent",
             showLabel: false,
             variant: "chip",
-            className: "logs__agent",
+            className: agent ? "logs__agent is-pressed" : "logs__agent",
             value: agent,
             onChange: (value) => setAgent(value),
             testId: "logs-agent-filter",
@@ -114107,7 +114214,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "edefacef5cc0".trim() : "";
+  const named = true ? "8a7e6898515c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

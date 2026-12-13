@@ -61,8 +61,10 @@ import {
   PanelShell,
   RelativeTime,
   SegmentedControl,
+  SelectField,
   StatusMark,
   StatusPill,
+  cx,
   humanizeEnum,
   joinMeta,
   plural,
@@ -137,7 +139,9 @@ const AGENT_CHANGE_WORDS: Record<OpenAgentChange, string> = {
 
 /** A roster section: the one section rule's answer (agent-buckets.ts). */
 type Bucket = string;
-type Filter = "all" | Bucket;
+type Membership = "all" | "long-lived" | "helpers" | "retired";
+const TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
+const parentOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 /** A glance figure's filter: who is working, idle, or needs attention. */
 type StateFilter = "working" | "idle" | "attention";
 export type RosterView = "cards" | "list";
@@ -242,11 +246,6 @@ function spawnedByOf(agent: ConsoleAgent, lineage?: Readonly<Record<string, stri
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
 
-/** A helper (spawned by another agent) or a side chat: drawn outlined. */
-function isHelper(agent: ConsoleAgent, lineage?: Readonly<Record<string, string>>): boolean {
-  return Boolean(agent.side_chat_of || agent.labels?.side_chat_of || spawnedByOf(agent, lineage));
-}
-
 /** Everything one card, row and drawer show about an agent. */
 interface RosterEntry {
   agent: ConsoleAgent;
@@ -257,7 +256,8 @@ interface RosterEntry {
   health: AgentHealth;
   working: boolean;
   retired: boolean;
-  helper: boolean;
+  /** Canonical parent key for helpers and side chats, empty on long-lived agents. */
+  parent: string;
   status: { word: string; tone: Tone };
   now: AgentNowLine;
   peers: string[];
@@ -270,8 +270,11 @@ function rosterEntry(
   section: Bucket,
   ledger: ActivityLedgerReader,
   nowMs: number,
-  lineage?: Readonly<Record<string, string>>,
+  spawnedBy: string,
+  byReference: ReadonlyMap<string, ConsoleAgent>,
 ): RosterEntry {
+  const parent = (agent.side_chat_of || agent.labels?.side_chat_of || spawnedBy).trim();
+  const knownParent = parent && byReference.get(parent);
   const activity = agentActivity(ledger, agent, nowMs);
   const health = agentHealthOf(agent, activity);
   const working = agentWorking(agent, activity);
@@ -284,11 +287,11 @@ function rosterEntry(
     health,
     working,
     retired: isRetired(agent),
-    helper: isHelper(agent, lineage),
+    parent: knownParent ? agentKey(knownParent) : parent,
     status: rosterStatus(health, agent, working),
     now: agentNowLine(agent, activity, nowMs),
     peers: [...new Set((agent.wired_to || []).map(peerKey).filter(Boolean))],
-    spawnedBy: spawnedByOf(agent, lineage),
+    spawnedBy,
   };
 }
 
@@ -333,7 +336,10 @@ export function RosterPanel({
   const [measureRef, width] = useMeasuredWidth<HTMLDivElement>();
   const view: RosterView = viewChoice === "auto" ? (width >= ROSTER_CARDS_MIN_WIDTH ? "cards" : "list") : viewChoice;
   const [query, setQuery] = React.useState("");
-  const [filter, setFilter] = React.useState<Filter>("all");
+  const [group, setGroup] = React.useState<Bucket>("");
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const [membership, setMembership] = React.useState<Membership>("all");
+  const [parent, setParent] = React.useState("");
   const [stateFilter, setStateFilter] = React.useState<StateFilter | null>(null);
   const [sel, setSel] = React.useState<string>(defaultOpenMemberId || selectedMemberId || "");
   const [detailOpen, setDetailOpen] = React.useState(Boolean(defaultOpenMemberId));
@@ -360,7 +366,7 @@ export function RosterPanel({
       return parent && parent.member_id !== memberId ? parent : undefined;
     };
     return agents.map((agent) =>
-      rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, lineage));
+      rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, spawnedByOf(agent, lineage), byReference));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agents, ledger.version, nowMs, lineage, sectionRule]);
 
@@ -373,14 +379,17 @@ export function RosterPanel({
   const rows = React.useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter((entry) => {
-      if (filter !== "all" && entry.bucket !== filter) return false;
+      if (membership === "retired" && !entry.retired) return false;
+      if (membership === "long-lived" && (entry.retired || entry.parent)) return false;
+      if (membership === "helpers" && (entry.retired || !entry.parent || (parent && parent !== entry.parent))) return false;
+      if (group && entry.bucket !== group) return false;
       if (!matchesState(entry, stateFilter)) return false;
       if (!words.length) return true;
       const agent = entry.agent;
       const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${entry.bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
       return words.every(word => hay.includes(word));
     });
-  }, [entries, query, filter, stateFilter]);
+  }, [entries, query, group, stateFilter, membership, parent]);
 
   const members = entries.filter((entry) => !entry.retired);
   const working = members.filter((entry) => entry.working);
@@ -393,9 +402,9 @@ export function RosterPanel({
   const stalledCount = critical - brokenCount;
   const idle = members.filter((entry) => !entry.working && !entry.health.problem).length;
   const retiredCount = entries.length - members.length;
-  const helpers = members.filter((entry) => entry.helper).length;
+  const helpers = members.filter((entry) => entry.parent).length;
   const longLived = members.length - helpers;
-  const workingLongLived = working.filter((entry) => !entry.helper).length;
+  const workingLongLived = working.filter((entry) => !entry.parent).length;
   const meterWidth = width > 0 && width < 480 ? 72 : width > 0 && width < ROSTER_CARDS_MIN_WIDTH ? 104 : 132;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = React.useMemo(
@@ -424,21 +433,59 @@ export function RosterPanel({
   };
   const clearFilters = () => {
     setQuery("");
-    setFilter("all");
+    setGroup("");
+    setFiltersOpen(false);
+    setMembership("all");
+    setParent("");
     setStateFilter(null);
   };
-  const toggleState = (next: StateFilter) => setStateFilter((current) => (current === next ? null : next));
+  const toggleState = (next: StateFilter) => {
+    if (membership === "retired") setMembership("all");
+    setStateFilter((current) => (current === next ? null : next));
+  };
+  const changeMembership = (next: Membership) => {
+    if (next === "retired") setStateFilter(null);
+    if (next !== "helpers") setParent("");
+    setMembership(next);
+  };
 
-  const filters: SegmentOption<Filter>[] = [
-    { id: "all", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
+  // A live roster can lose its last helper or even an entire group while
+  // filters are applied. Keep those controls available to lift the filter.
+  const showTypes = helpers > 0 || retiredCount > 0 || membership !== "all";
+  const byType: Record<Membership, number> = { all: entries.length, "long-lived": longLived, helpers, retired: retiredCount };
+  const types = (Object.keys(byType) as Membership[]).filter(id => byType[id] || membership === id).map(id => ({
+    id, label: TYPE_NAMES[id], count: byType[id], testId: `roster-type:${id}`,
+  }));
+  const parentName = React.useCallback((key: string) => {
+    const agent = key ? findPeer(key) : undefined;
+    return agent ? agentDisplayTitle(agent) : key;
+  }, [findPeer]);
+  const parentChoices = React.useCallback(() => {
+    const counts = new Map<string, number>();
+    for (const entry of entries) {
+      if (!entry.retired && entry.parent) counts.set(entry.parent, (counts.get(entry.parent) || 0) + 1);
+    }
+    return Array.from(counts, ([key, count]) => {
+      const label = parentName(key);
+      const detail = label === key ? undefined : key;
+      return { key, label, detail, count, search: `${label} ${key} ${findPeer(key)?.member_id || ""}`.toLowerCase() };
+    }).sort((a, b) => parentOrder.compare(a.label, b.label));
+  }, [entries, findPeer, parentName]);
+
+  const groups: SegmentOption<Bucket>[] = [
+    { id: "", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
     ...buckets.map(({ bucket, count }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count, testId: `roster-group:${bucket.toLowerCase()}` })),
   ];
-  const groupPicker = filters.length > 8 || filters.some(option => String(option.label).length > 24)
-    || (width > 0 && width < 660 && filters.length > 4);
+  const showGroups = buckets.length > 1 || group !== "";
+  const groupPicker = helpers > 0 || (showTypes && groups.length > 4)
+    || (group && !buckets.some(({ bucket }) => bucket === group))
+    || groups.length > 8 || buckets.some(({ bucket }) => bucket.length > 24)
+    || (width > 0 && width < 660 && groups.length > 4);
   const groupChoices = React.useCallback(() => buckets.map(({ bucket, count }) => ({
     key: bucket, label: bucket, count,
   })), [buckets]);
-  const filtered = Boolean(query.trim() || filter !== "all" || stateFilter);
+  const filterCount = [group, stateFilter, membership !== "all", parent].filter(Boolean).length;
+  const filtered = Boolean(query.trim() || filterCount);
   const stateChips: FilterChipProps[] = stateFilter
     ? [{
         label: STATE_FILTER_WORDS[stateFilter].label,
@@ -487,7 +534,10 @@ export function RosterPanel({
       <EmptyState
         kind="filtered"
         title={query.trim() ? `No agents match "${query.trim()}"` : "No agents match these filters"}
-        body={joinMeta(filter !== "all" ? filter : "", stateFilter ? STATE_FILTER_WORDS[stateFilter].label : "") || undefined}
+        body={joinMeta(
+          membership !== "all" ? TYPE_NAMES[membership] : "", parentName(parent),
+          group, stateFilter ? STATE_FILTER_WORDS[stateFilter].label : "",
+        ) || undefined}
         action={<Button size="sm" onClick={clearFilters}>Clear filters</Button>}
       />
     )
@@ -612,7 +662,7 @@ export function RosterPanel({
       buckets={buckets}
       rows={rows}
       cards={view === "cards"}
-      filterKey={JSON.stringify([query.trim(), filter, stateFilter])}
+      filterKey={JSON.stringify([query.trim(), group, stateFilter, membership, parent])}
       display={`${density}/${showIds}`}
       selected={detailOpen ? active?.agent.member_id ?? null : null}
       drawer={Boolean(drawer)}
@@ -715,27 +765,63 @@ export function RosterPanel({
       {entries.length ? (
         <FilterBar
           ariaLabel="Roster filters"
-          className="roster__filters"
+          className={cx("roster__filters", filtersOpen && "is-expanded")}
+          afterSearch={showTypes || showGroups || stateFilter ? (
+            <div className="roster__refine">
+              {filtered && <span role="status">{plural(rows.length, "match", "matches")}</span>}
+              <Button size="sm" className={filterCount ? "is-active" : undefined} aria-expanded={filtersOpen}
+                data-testid="roster-refine" onClick={() => setFiltersOpen(open => !open)}>
+                <KitGlyph name="filter" />
+                Filters
+                {filterCount > 0 && <span className="cc-count">{filterCount}</span>}
+              </Button>
+            </div>
+          ) : undefined}
           search={{ label: "Search agents", value: query, onChange: setQuery, placeholder: "Search agents", testId: "roster-search" }}
           chips={stateChips}
           modified={filtered}
           onClear={clearFilters}
           testId="roster-filters"
         >
-          {filters.length > 2 && groupPicker ? (
+          {showTypes && (width > 0 && width < 720 ? (
+            <SelectField label="Agent type" testId="roster-type" variant="chip" showLabel={false}
+              className={membership === "all" ? undefined : "is-pressed"}
+              value={membership} onChange={(value) => changeMembership(value as Membership)}
+              options={types.map(({ id, label, count }) => ({
+                value: id, label: `${label} (${count})`,
+              }))}
+            />
+          ) : (
+            <SegmentedControl ariaLabel="Agent type" value={membership} onChange={changeMembership}
+              options={types} className="roster__groups" />
+          ))}
+          {membership === "helpers" && (
+            <SearchPicker
+              noun="agent"
+              label="Filter helpers by parent agent"
+              caption={parent ? parentName(parent) : "Parent agent"}
+              reset={{ key: "", label: "All parents", count: helpers }}
+              choices={parentChoices}
+              value={parent}
+              onChange={setParent}
+              className={cx("cc-filter-chip", "roster__group-picker", parent && "is-pressed")}
+              testId="roster-parent-picker"
+            />
+          )}
+          {showGroups && groupPicker ? (
             <SearchPicker
               noun="group"
               label="Filter agents by group"
-              caption={filter === "all" ? "All groups" : filter}
-              reset={{ key: "all", label: "All groups", count: entries.length }}
+              caption={group || "All groups"}
+              reset={{ key: "", label: "All groups", count: entries.length }}
               choices={groupChoices}
-              value={filter}
-              onChange={setFilter}
-              className="roster__group-picker"
+              value={group}
+              onChange={setGroup}
+              className={cx("cc-filter-chip", "roster__group-picker", group && "is-pressed")}
               testId="roster-group-picker"
             />
-          ) : filters.length > 2 ? (
-            <SegmentedControl ariaLabel="Agent groups" value={filter} onChange={setFilter} options={filters} className="roster__groups" />
+          ) : showGroups ? (
+            <SegmentedControl ariaLabel="Agent groups" value={group} onChange={setGroup} options={groups} className="roster__groups" />
           ) : null}
         </FilterBar>
       ) : null}

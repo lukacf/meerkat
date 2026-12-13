@@ -2409,6 +2409,22 @@ async function runLargeColonyProof() {
     await page.setViewportSize({ width: 1620, height: 940 });
     await id("nav:roster").click();
     await id("roster-view:cards").click();
+    await id("roster-type:long-lived").click();
+    assert.equal(await id("roster-summary:matches").textContent(), "100 matches");
+    await id("roster-type:helpers").click();
+    assert.equal(await id("roster-summary:matches").textContent(), "420 matches");
+    await id("roster-parent-picker").click();
+    const parentAgent = page.getByRole("dialog", { name: "Filter helpers by parent agent" });
+    await parentAgent.getByRole("combobox").fill("reviewer 1");
+    // Reviewer 1 is distinct from Reviewer 10 through Reviewer 19.
+    await parentAgent.getByRole("combobox").press("Enter");
+    assert.equal(await id("roster-parent-picker").textContent(), "Quality reviewer 1");
+    assert.equal(await id("roster-summary:matches").textContent(), "21 matches");
+    await id("roster-search").fill("transfer 501");
+    await id("roster-card:operator-501").waitFor();
+    assert.equal(await id("roster-summary:matches").textContent(), "1 match");
+    await id("roster-filters").getByRole("button", { name: "Clear", exact: true }).click();
+    assert.equal(await id("roster-parent-picker").count(), 0);
     const cell = index => page.locator(`[data-roster-index="${index}"]`);
     const focusAt = index => page.waitForFunction(expected =>
       document.activeElement?.closest("[data-roster-index]")?.dataset.rosterIndex === String(expected), index);
@@ -2431,9 +2447,24 @@ async function runLargeColonyProof() {
       return status.bottom <= actions.top;
     }));
     await id("roster-view:list").click();
+    await id("roster-type").selectOption("helpers");
+    assert.equal(await id("roster-summary:matches").textContent(), "420 matches");
     await id("roster-search").fill("transfer 519");
     await id("roster-row:operator-519").waitFor();
     assert.equal(await id("roster-summary:matches").textContent(), "1 match");
+
+    await page.setViewportSize({ width: 550, height: 310 });
+    const refine = id("roster-refine");
+    await refine.waitFor();
+    assert.equal(await refine.getAttribute("aria-expanded"), "false");
+    assert.equal(await id("roster-type").isVisible(), false);
+    assert.ok(await id("roster-row:operator-519").evaluate(row =>
+      row.getBoundingClientRect().bottom <= row.closest(".pane__body").getBoundingClientRect().bottom));
+    await refine.click();
+    assert.equal(await id("roster-type").inputValue(), "helpers");
+    await id("roster-parent-picker").waitFor();
+    await refine.click();
+    assert.equal(await id("roster-search").inputValue(), "transfer 519");
 
     // Each of the 20 leads has 21 ephemeral helpers. The grouped overview
     // and Lanes must be distinct, with the same agents reachable in both.

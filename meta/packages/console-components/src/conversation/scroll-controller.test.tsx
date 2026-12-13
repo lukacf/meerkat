@@ -649,6 +649,24 @@ describe("conversation scroll intent", () => {
     expect(viewport.scrollTop).toBe(225);
   });
 
+  test("a scroll clamp during a history trim keeps the reader on the same row", () => {
+    const view = render(<Harness resizeEachCommit={false} />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 627);
+    const kept = baseRows.slice(4);
+    view.rerender(<Harness rows={kept} resizeEachCommit={false} />);
+    // The old position is outside the new range. Chromium delivers this
+    // scroll event before its first resize callback for the shorter list.
+    userScroll(viewport, 400);
+    act(deliverResize);
+    expect(viewport.scrollTop).toBe(227);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    view.rerender(<Harness rows={[...kept, { id: "stream", height: 900 }]} />);
+    expect(viewport.scrollTop).toBe(227);
+    userScroll(viewport, 1300);
+    expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
+  });
+
   test("a scroll that lands at the live edge keeps following without measuring rows", () => {
     // A clamp after the content shrinks emits a native scroll the controller
     // did not write. Following keeps no anchor, so reading every mounted row

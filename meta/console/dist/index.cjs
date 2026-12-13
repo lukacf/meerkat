@@ -36535,6 +36535,10 @@ function useConversationScrollController(options) {
       }
       session.expectedScrollTop = null;
       const end = conversationScrollEnd(viewport.scrollHeight, viewport.clientHeight);
+      if (session.anchor && previous3 !== null && previous3 > end + 0.5 && end - observed <= CONVERSATION_END_ROUNDING_PX) {
+        applyLayoutRef.current();
+        return;
+      }
       const settle = previous3 !== null && previous3 - observed <= CONVERSATION_END_ROUNDING_PX && (session.lastGesture === "down" || session.lastGesture === "content-press" && session.mode === "following-end" && end - observed <= CONVERSATION_END_ROUNDING_PX);
       const movedUp = previous3 !== null && observed < previous3 - 0.5 && end - observed > 0.5 && !settle;
       session.mode = !movedUp && (session.mode === "following-end" || conversationIsAtEnd(observed, viewport.scrollHeight, viewport.clientHeight)) ? "following-end" : "reading-history";
@@ -110126,11 +110130,15 @@ function TranscriptFindBar({
   const deferredQuery = import_react126.default.useDeferredValue(query);
   const matches = import_react126.default.useMemo(() => transcriptFindMatches(messages, deferredQuery), [messages, deferredQuery]);
   const [chosen, setChosen] = import_react126.default.useState(null);
+  const [visit2, revisit] = import_react126.default.useReducer((count3) => count3 + 1, 0);
   const chosenAt = chosen ? matches.indexOf(chosen) : -1;
-  const current = chosenAt < 0 ? matches.length - 1 : chosenAt;
+  const current = chosenAt >= 0 ? chosenAt : chosen && matches.length ? 0 : matches.length - 1;
   const target = matches[current] ?? null;
   import_react126.default.useEffect(() => {
-    if (!target) return;
+    if (target && deferredQuery === query) setChosen(target);
+  }, [target, deferredQuery, query]);
+  import_react126.default.useEffect(() => {
+    if (!target || deferredQuery !== query) return;
     onJump(target);
     let frames = 0;
     let handle2 = 0;
@@ -110146,10 +110154,11 @@ function TranscriptFindBar({
       window.cancelAnimationFrame(handle2);
       clear?.();
     };
-  }, [bodyRef, target, deferredQuery, onJump]);
+  }, [bodyRef, target, deferredQuery, query, onJump, visit2]);
   const step = (delta) => {
-    if (!matches.length) return;
-    setChosen(matches[(current + delta + matches.length) % matches.length]);
+    if (!matches.length || deferredQuery !== query) return;
+    if (matches.length === 1) revisit();
+    else setChosen(matches[(current + delta + matches.length) % matches.length]);
   };
   return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("div", { className: "conv__find", role: "search", "aria-label": "Find in transcript", children: [
     /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
@@ -113725,7 +113734,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c3f67595b554".trim() : "";
+  const named = true ? "be4589e63c19".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

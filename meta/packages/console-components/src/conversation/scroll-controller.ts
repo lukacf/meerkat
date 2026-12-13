@@ -425,6 +425,15 @@ export function useConversationScrollController(options: ConversationScrollContr
       // down. Staying in the band on the way up let the next streamed layout
       // pass snap the reader back to the end.
       const end = conversationScrollEnd(viewport.scrollHeight, viewport.clientHeight);
+      // Removing the oldest history can shorten the scroll range past a
+      // reader's position. The browser clamps to the new end before resize
+      // observers run. Keep the saved row in place, even though the clamp
+      // itself looks like a return to the live edge.
+      if (session.anchor && previous !== null && previous > end + 0.5
+        && end - observed <= CONVERSATION_END_ROUNDING_PX) {
+        applyLayoutRef.current();
+        return;
+      }
       // A settle is the browser snapping the end of its scroll range, which
       // can lie up to CONVERSATION_END_ROUNDING_PX above the computed end. It
       // follows a downward gesture, or a content press while following (a

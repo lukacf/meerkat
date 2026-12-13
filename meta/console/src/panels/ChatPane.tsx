@@ -590,13 +590,18 @@ function TranscriptFindBar({
   const [query, setQuery] = React.useState("");
   const deferredQuery = React.useDeferredValue(query);
   const matches = React.useMemo(() => transcriptFindMatches(messages, deferredQuery), [messages, deferredQuery]);
-  // Newest first. Keep a chosen match when older pages prepend rows.
+  // Start at the newest result, then stay on that message as older
+  // pages arrive or a new answer begins matching the same query.
   const [chosen, setChosen] = React.useState<string | null>(null);
+  const [visit, revisit] = React.useReducer((count: number) => count + 1, 0);
   const chosenAt = chosen ? matches.indexOf(chosen) : -1;
-  const current = chosenAt < 0 ? matches.length - 1 : chosenAt;
+  const current = chosenAt >= 0 ? chosenAt : chosen && matches.length ? 0 : matches.length - 1;
   const target = matches[current] ?? null;
   React.useEffect(() => {
-    if (!target) return;
+    if (target && deferredQuery === query) setChosen(target);
+  }, [target, deferredQuery, query]);
+  React.useEffect(() => {
+    if (!target || deferredQuery !== query) return;
     onJump(target);
     // The jump can mount (or reveal) the row a few frames later.
     let frames = 0;
@@ -613,10 +618,11 @@ function TranscriptFindBar({
       window.cancelAnimationFrame(handle);
       clear?.();
     };
-  }, [bodyRef, target, deferredQuery, onJump]);
+  }, [bodyRef, target, deferredQuery, query, onJump, visit]);
   const step = (delta: number) => {
-    if (!matches.length) return;
-    setChosen(matches[(current + delta + matches.length) % matches.length]);
+    if (!matches.length || deferredQuery !== query) return;
+    if (matches.length === 1) revisit();
+    else setChosen(matches[(current + delta + matches.length) % matches.length]);
   };
   return (
     <div className="conv__find" role="search" aria-label="Find in transcript">

@@ -2639,7 +2639,9 @@ async function runComposerInteractionProof() {
       ].join("\n\n") },
     })),
   };
-  await withWorkbench({ width: 1280, height: 810 }, { includeImageAgent: true, timelineFramesByIdentity }, async (page, server) => {
+  await withWorkbench({ width: 1280, height: 810 }, {
+    includeImageAgent: true, timelineFramesByIdentity, holdTimelineStream: true,
+  }, async (page, server) => {
     await openSidebarAgentChat(page, /Identity Example/);
     const composer = page.getByTestId(`chat-composer:${identity}`);
     const value = "編集中";
@@ -2681,6 +2683,23 @@ async function runComposerInteractionProof() {
         && rect.left >= frame.left && rect.right <= frame.right;
     }, null, { timeout: 5000 });
     await page.getByRole("button", { name: "Copy code" }).waitFor();
+    // Returning to a single match works even after manually scrolling away.
+    await page.locator(".conv__body").evaluate(node => { node.scrollTop = 0; });
+    await find.press("Enter");
+    await page.waitForFunction(() => {
+      const match = CSS.highlights.get("transcript-find")?.values().next().value;
+      const body = document.querySelector(".conv__body");
+      return match && match.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom;
+    });
+    // A later matching reply must not take over the reader's place.
+    assert.ok(server.emitTimelineStreamFrames([{
+      id: "step-3", cursor: "console:3", kind: "interaction_complete",
+      identity, interaction_id: "turn-3", timestamp_ms: Date.now(),
+      payload: { text: "NorthernLights receipt received." },
+    }]) > 0);
+    await count.filter({ hasText: /1 of 2/ }).waitFor({ timeout: 5000 });
+    await find.press("Enter");
+    await count.filter({ hasText: /2 of 2/ }).waitFor();
     await find.press("Escape");
     assert.equal(await trigger.evaluate(node => document.activeElement === node), true);
     assert.equal(rpcMethodsFromRequests(server.requests).includes("meta/console/send"), false);

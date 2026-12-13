@@ -17,6 +17,7 @@ import { CopyButton } from "../copy-button";
 import { Button, IconButton } from "./button";
 import { Popover } from "./popover";
 import { useOverflowStrip } from "./overflow-strip";
+import { StripSteps } from "./strip-steps";
 import { Count } from "./chip";
 import { cx } from "./cx";
 import { OverflowMenu, type MenuEntry } from "./menu";
@@ -490,40 +491,43 @@ export function PanelTabs<Id extends string>({
 }) {
   const strip = useTabStrip(active, tabs.length);
   return (
-    <div
-      {...strip}
-      role="tablist"
-      aria-label={ariaLabel}
-      className={cx("cc-tabs", className)}
-      data-testid={testId}
-    >
-      {tabs.map((tab) => {
-        const selected = tab.id === active;
-        const ids = idBase ? panelTabIds(idBase, tab.id) : null;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={ids?.tabId}
-            aria-controls={ids?.panelId}
-            aria-selected={selected}
-            aria-label={tab.ariaLabel}
-            tabIndex={selected ? 0 : -1}
-            className={cx("cc-tab", selected && "is-active", tabClassName, tab.className)}
-            data-testid={tab.testId}
-            onClick={() => onSelect(tab.id)}
-          >
-            {tab.label}
-            {tab.count !== null && tab.count !== undefined && tab.count !== "" ? (
-              <>
-                {" "}
-                <Count value={tab.count} />
-              </>
-            ) : null}
-          </button>
-        );
-      })}
+    <div className="cc-strip cc-strip--tabs">
+      <div
+        {...strip}
+        role="tablist"
+        aria-label={ariaLabel}
+        className={cx("cc-tabs", className)}
+        data-testid={testId}
+      >
+        {tabs.map((tab) => {
+          const selected = tab.id === active;
+          const ids = idBase ? panelTabIds(idBase, tab.id) : null;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              id={ids?.tabId}
+              aria-controls={ids?.panelId}
+              aria-selected={selected}
+              aria-label={tab.ariaLabel}
+              tabIndex={selected ? 0 : -1}
+              className={cx("cc-tab", selected && "is-active", tabClassName, tab.className)}
+              data-testid={tab.testId}
+              onClick={() => onSelect(tab.id)}
+            >
+              {tab.label}
+              {tab.count !== null && tab.count !== undefined && tab.count !== "" ? (
+                <>
+                  {" "}
+                  <Count value={tab.count} />
+                </>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <StripSteps strip={strip} kind="tabs" />
     </div>
   );
 }

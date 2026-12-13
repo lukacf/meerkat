@@ -163,10 +163,10 @@
     max-width: 340px;
   }
   .workgraph__filterbar .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
-  .workgraph__filterbar:not(.is-expanded) > :is(.cc-filterbar__chips, .workgraph__facet, .cc-filterbar__clear) { display: none; }
+  .workgraph__filterbar:not(.is-expanded) > :is(.cc-filterbar__strip, .workgraph__facet, .cc-filterbar__clear) { display: none; }
   .workgraph__filterbar.is-expanded { display: flex; }
   .workgraph__filterbar.is-expanded .cc-filterbar__search { flex: 1 1 calc(100% - 112px); }
-  .workgraph__filterbar .cc-filterbar__chips { flex-basis: 100%; }
+  .workgraph__filterbar .cc-filterbar__strip { flex-basis: 100%; }
   .workgraph__filterbar .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; }
   .workgraph__scope { gap: 2px 6px; justify-content: space-between; }
   .workgraph__scope .workgraph__pages { margin-right: 0; }

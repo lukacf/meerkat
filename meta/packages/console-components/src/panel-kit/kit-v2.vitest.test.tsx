@@ -540,7 +540,10 @@ function withTabLayout(view: number, run: () => void) {
   Object.defineProperty(Element.prototype, "scrollLeft", {
     configurable: true,
     get(this: Element) { return scrollLeft.get(this) ?? 0; },
-    set(this: Element, value: number) { scrollLeft.set(this, value); },
+    set(this: Element, value: number) {
+      // The browser stops at either edge even when a page is shorter.
+      scrollLeft.set(this, Math.max(0, Math.min(this.scrollWidth - this.clientWidth, value)));
+    },
   });
   proto.getBoundingClientRect = function rect(this: HTMLElement) {
     const box = (left: number, width: number) => ({ left, right: left + width, width, top: 0, bottom: 32, height: 32, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
@@ -591,6 +594,25 @@ describe("panel tabs", () => {
       expect(strip.scrollLeft).toBe(240);
       fireEvent.keyDown(view.getByTestId("tab:dreams"), { key: "Home" });
       expect(document.activeElement).toBe(first);
+      expect(strip.scrollLeft).toBe(0);
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+  });
+
+  it("pages from the first obscured tab without changing selection or adding keyboard stops", () => {
+    withTabLayout(260, () => {
+      const onSelect = vi.fn();
+      const view = render(<PanelTabs tabs={FIVE_TABS} active="holdings" onSelect={onSelect} ariaLabel="Memory sections" testId="tabs" />);
+      const strip = view.getByTestId("tabs");
+      const next = view.getByRole("button", { name: "Show next tabs" });
+      expect(next.tabIndex).toBe(-1);
+      expect(strip.contains(next)).toBe(false);
+      expect(view.queryByRole("button", { name: "Show previous tabs" })).toBeNull();
+      fireEvent.click(next);
+      // Knowledge starts at 200px and now clears the 24px leading button.
+      expect(strip.scrollLeft).toBe(176);
+      fireEvent.scroll(strip);
+      fireEvent.click(view.getByRole("button", { name: "Show previous tabs" }));
       expect(strip.scrollLeft).toBe(0);
       expect(onSelect).not.toHaveBeenCalled();
     });

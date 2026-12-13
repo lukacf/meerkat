@@ -564,7 +564,7 @@
   .routing .routing__filters { flex-wrap: nowrap; gap: 4px; padding: 5px 8px; }
   .routing__filters .cc-filterbar__search { flex: 1 1 120px; min-width: 0; max-width: 240px; padding-right: 0; }
   .routing__filters .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; padding-inline: 5px; }
-  .routing__filters .cc-filterbar__chips { flex: none; }
+  .routing__filters .cc-filterbar__strip { flex: none; }
   .routing__filters .cc-search__key, .routing__pages > span { display: none; }
   .routing__filters .cc-search__input:placeholder-shown { padding-right: 3px; }
 }

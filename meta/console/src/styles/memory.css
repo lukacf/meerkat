@@ -542,8 +542,8 @@
 .memory-refine .cc-filterbar__search { flex: 0 1 300px; min-width: 200px; }
 .memory-refine .cc-filterbar__search .cc-search__box,
 .memory-refine .cc-filterbar__search .cc-search__input { width: 100%; }
+.memory-refine .cc-filterbar__strip { flex: 1 1 380px; }
 .memory-refine .cc-filterbar__chips {
-  flex: 1 1 380px;
   min-width: 0;
   gap: 4px;
   flex-wrap: nowrap;
@@ -1483,7 +1483,7 @@ button.memory-flow__hit:focus-visible { outline: 2px solid var(--_cc-focus-ring)
   .memory-flow__lane { grid-template-columns: minmax(0, 1fr); row-gap: 6px; padding: 10px 14px; }
   /* The search takes the row; the chips keep one scrolling line under it. */
   .memory-refine .cc-filterbar__search { flex: 1 1 100%; }
-  .memory-refine .cc-filterbar__chips { flex: 1 1 100%; }
+  .memory-refine .cc-filterbar__strip { flex: 1 1 100%; }
 }
 @container memory-main (max-width: 599px) {
   .memory-checks { grid-template-columns: repeat(2, minmax(0, 1fr)); }

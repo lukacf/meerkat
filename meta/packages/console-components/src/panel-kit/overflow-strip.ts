@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-const STRIP_FADE = 24;
+export const STRIP_FADE = 24;
 
 /** Show an edge fade only while there are more controls beyond it. Keep
  * keyboard focus and the selected control visible across width changes. */

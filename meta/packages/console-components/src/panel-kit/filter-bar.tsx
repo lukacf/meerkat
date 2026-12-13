@@ -3,6 +3,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 import { useOverflowStrip } from "./overflow-strip";
+import { StripSteps } from "./strip-steps";
 import { StatusMark } from "./status-mark";
 import { SearchField } from "./toolbar";
 import type { Tone } from "./tone";
@@ -155,10 +156,13 @@ export function FilterBar({
       ) : null}
       {afterSearch}
       {chips?.length ? (
-        <span className="cc-filterbar__chips" {...chipStrip}>
-          {chips.map(({ key, ...chip }, index) => (
-            <FilterChip key={key ?? chip.testId ?? index} {...chip} />
-          ))}
+        <span className="cc-strip cc-filterbar__strip">
+          <span className="cc-filterbar__chips" {...chipStrip}>
+            {chips.map(({ key, ...chip }, index) => (
+              <FilterChip key={key ?? chip.testId ?? index} {...chip} />
+            ))}
+          </span>
+          <StripSteps strip={chipStrip} kind="filters" />
         </span>
       ) : null}
       {children}

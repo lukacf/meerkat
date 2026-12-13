@@ -1799,6 +1799,30 @@ async function runActivityWindowProof() {
       if (panel === "logs") {
         const chips = page.locator(".logs__toolbar .cc-filterbar__chips");
         assert.ok(await chips.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      } else {
+        const filters = page.locator(".today__filters");
+        const chips = filters.locator(".cc-filterbar__chips");
+        const next = filters.getByRole("button", { name: "Show next filters" });
+        await next.waitFor();
+        const all = filters.locator(".cc-filter-chip").first();
+        const seen = new Set();
+        for (let i = 0; i < 6; i++) {
+          const visible = await chips.evaluate(strip => {
+            const box = strip.getBoundingClientRect();
+            const left = box.left + (strip.hasAttribute("data-fade-start") ? 24 : 0);
+            const right = box.right - (strip.hasAttribute("data-fade-end") ? 24 : 0);
+            return Array.from(strip.children).flatMap((node, index) => {
+              const chip = node.getBoundingClientRect();
+              return chip.left >= left - 1 && chip.right <= right + 1 ? [index] : [];
+            });
+          });
+          visible.forEach(index => seen.add(index));
+          if (!await next.isVisible()) break;
+          await next.click();
+          await chips.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        }
+        assert.equal(seen.size, await filters.locator(".cc-filter-chip").count());
+        assert.equal(await all.getAttribute("aria-pressed"), "true");
       }
       await scroller.evaluate(node => { node.scrollTop = node.scrollHeight; });
       await list.getByText(/Oslo shipment 0 /).first().waitFor();

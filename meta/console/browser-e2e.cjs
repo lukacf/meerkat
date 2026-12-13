@@ -2067,6 +2067,8 @@ async function runLargeWorkGraphProof() {
     owner: { key: { kind: "identity", id: agent.identity }, display_name: agent.label },
     revision: 1, created_at: new Date(now - i * 60000).toISOString(),
   }));
+  for (const index of [0, 13]) items[index].title =
+    "Audit release dates for deliveries with missing departure times in multiple time zones · #" + (100 + index);
   items[517].title = "Check the overnight transfer manifest with the new carrier, confirm the warehouse address, and attach the updated departure dates for shipment 518";
   const edges = items.flatMap((item, i) => i % 13 === 0 ? [] : [
     { kind: "parent", from_id: item.id, to_id: items[i - i % 13].id },
@@ -2085,6 +2087,21 @@ async function runLargeWorkGraphProof() {
     await id("nav:workgraph").click();
     await id("workgraph-overview").waitFor();
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
+    // Long goals can differ only at the end. Use the extra lines, keep
+    // the number and align the status bars, even next to a short title.
+    const goalsInView = id("workgraph-overview").locator('[data-section="goals"] [data-group]');
+    assert.equal(await goalsInView.count(), 12);
+    assert.deepEqual(await goalsInView.evaluateAll(nodes => nodes.slice(0, 2).map(node => {
+      const row = node.querySelector(".work-map__title");
+      const suffix = row.querySelector(".cc-numbered-name > :last-child");
+      const box = row.getBoundingClientRect();
+      return box.height > 24 && suffix && suffix.getBoundingClientRect().right <= box.right + 1
+        ? suffix.textContent : null;
+    })), [" · #100", " · #113"]);
+    assert.ok(await goalsInView.evaluateAll(nodes => {
+      const top = node => node.querySelector(".work-map__bar").getBoundingClientRect().top;
+      return Math.abs(top(nodes[0]) - top(nodes[2])) < 1;
+    }));
     // Opening on the default Graph is enough. A narrower split should not
     // switch to Outline and discard the page or the open item's return point.
     const outside = page.getByLabel("Select range of items outside these links");

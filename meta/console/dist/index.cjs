@@ -30655,8 +30655,8 @@ function agentInitial(label2) {
 var import_jsx_runtime10 = require("react/jsx-runtime");
 function NumberedName({ children }) {
   if (typeof children !== "string" || children.length < 9) return /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(import_jsx_runtime10.Fragment, { children });
-  const code4 = /[ #_-][a-z0-9]{6}$/iu.exec(children);
-  const suffix = code4 && /\d/u.test(code4[0]) ? code4 : /[ #_-]?\d{1,6}$/u.exec(children);
+  const code4 = /(?: [·•])?(?: [#_-]?|[#_-])[a-z0-9]{6}$/iu.exec(children);
+  const suffix = code4 && /\d/u.test(code4[0]) ? code4 : /(?: [·•])? ?[#_-]?\d{1,6}$/u.exec(children);
   if (!suffix || suffix.index < 3) return /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(import_jsx_runtime10.Fragment, { children });
   return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("span", { className: "cc-numbered-name", children: [
     /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { children: children.slice(0, suffix.index) }),
@@ -115865,7 +115865,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3283a0583204".trim() : "";
+  const named = true ? "f428052964b5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

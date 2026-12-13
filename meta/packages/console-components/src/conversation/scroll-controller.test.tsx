@@ -76,12 +76,13 @@ class DeliveredResizeObserver {
   disconnect() { resizeCallbacks.delete(this.callback); }
 }
 function deliverResize() { for (const callback of [...resizeCallbacks]) callback(); }
-function Harness({ rows = baseRows, conversation = "test", viewportKey, submittedRowId, revealAnchor, revealTimeoutMs, height = 200, resizeEachCommit = true, header = 0 }: {
+function Harness({ rows = baseRows, conversation = "test", viewportKey, submittedRowId, revealAnchor, revealTimeoutMs, height = 200, resizeEachCommit = true, header = 0, firstRowId }: {
   rows?: Row[]; conversation?: string; viewportKey?: ConversationViewportKey; submittedRowId?: string | null; revealAnchor?: ConversationScrollControllerOptions["revealAnchor"]; revealTimeoutMs?: number; height?: number;
   /** Deliver a resize after every commit, as rows and the viewport change size here. */
   resizeEachCommit?: boolean;
   /** Height of a non-row element above the rows, absent when 0. */
   header?: number;
+  firstRowId?: string;
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -104,7 +105,7 @@ function Harness({ rows = baseRows, conversation = "test", viewportKey, submitte
       top += advance(row);
     }
   });
-  const scroll = useConversationScrollController({ viewportRef, viewportKey, conversationId: conversation, contentVersion: rows, submittedRowId, revealAnchor, revealTimeoutMs });
+  const scroll = useConversationScrollController({ viewportRef, viewportKey, conversationId: conversation, contentVersion: rows, firstRowId, submittedRowId, revealAnchor, revealTimeoutMs });
   useLayoutEffect(() => { if (resizeEachCommit) deliverResize(); });
   return <>
     <div data-testid="viewport" tabIndex={0} ref={viewportRef}>{header ? <button>Load older</button> : null}{rows.map((row) => "parked" in row
@@ -647,6 +648,29 @@ describe("conversation scroll intent", () => {
     expect(writes.length).toBeGreaterThan(0);
     for (const write of writes) expect(write).toMatchObject({ snap: "none", anchor: "none" });
     expect(viewport.scrollTop).toBe(225);
+  });
+
+  test("a jump into a virtual gap anchors the newly visible rows when they mount", () => {
+    const view = render(<Harness header={700} rows={baseRows.slice(7)} />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 235);
+    // The spacer above row 7 gives way to the rows in the new window.
+    view.rerender(<Harness rows={baseRows} />);
+    expect(viewport.scrollTop).toBe(235);
+    // A trim shifts row 2 up 100px and the old window is no longer mounted.
+    view.rerender(<Harness rows={baseRows.slice(1, 7)} />);
+    expect(viewport.scrollTop).toBe(135);
+    expect(screen.queryByText("Earlier position is unavailable")).toBeNull();
+  });
+
+  test("a changed transcript start restores the visible row before a resize or scroll event", () => {
+    const view = render(<Harness resizeEachCommit={false} firstRowId="row-0" />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 627);
+    view.rerender(<Harness rows={baseRows.slice(4)} resizeEachCommit={false} firstRowId="row-4" />);
+    expect(viewport.scrollTop).toBe(227);
+    view.rerender(<Harness rows={baseRows} resizeEachCommit={false} firstRowId="row-0" />);
+    expect(viewport.scrollTop).toBe(627);
   });
 
   test("a scroll clamp during a history trim keeps the reader on the same row", () => {

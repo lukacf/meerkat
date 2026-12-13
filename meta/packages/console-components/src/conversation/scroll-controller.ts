@@ -31,6 +31,9 @@ export type ConversationScrollControllerOptions = {
   conversationId: string;
   /** Change when content changes. DOM resize/load observers also cover late layout. */
   contentVersion?: unknown;
+  /** First row of the retained transcript, independent of virtualization.
+   * Change it on prepends and trims to restore a reader before paint. */
+  firstRowId?: string;
   /** Canonical accepted row only. A queued draft is not a submitted row. */
   submittedRowId?: string | null;
   /** Resolve an accepted source ID to its current DOM row without changing
@@ -123,6 +126,16 @@ function rowGeometry(viewport: HTMLElement): ConversationRowGeometry[] {
   return rows;
 }
 
+/** A large scrollbar jump can land entirely in a virtual spacer. Wait for
+ * the newly visible rows to mount before anchoring, or a distant, parked
+ * row can steal the position when the transcript next changes. */
+function readingAnchor(viewport: HTMLElement): ConversationScrollAnchor | null {
+  const rows = rowGeometry(viewport);
+  const height = viewport.clientHeight;
+  if (!rows.some(row => row.bottom > 0 && row.top < height)) return null;
+  return captureConversationAnchor(rows);
+}
+
 /** Geometry of just these rows (absent or collapsed rows are omitted), with
  * the same coordinates as `rowGeometry`. A row in a parked turn is found:
  * its own box lies where it will be once unparked, so an anchor or jump
@@ -161,6 +174,7 @@ export function useConversationScrollController(options: ConversationScrollContr
   /// callbacks run after the frame's layout, so geometry read there is
   /// already computed instead of forcing a layout from script.
   const observingResizeRef = useRef(false);
+  const firstRow = useRef(options.firstRowId);
   const [state, setState] = useState({ mode: "following-end" as ConversationScrollMode, awayFromEnd: false, missingAnchor: false, revealingAnchor: false });
   const key = options.viewportKey
     ? JSON.stringify([options.viewportKey.authority, options.viewportKey.identity, options.viewportKey.conversation, options.viewportKey.pane])
@@ -298,9 +312,9 @@ export function useConversationScrollController(options: ConversationScrollContr
       if (restored) writeScroll(restored.scrollTop);
       // An unavailable row falls back to its nearest retained neighbor. Once
       // chosen it becomes the new anchor, instead of repeating reveal requests.
-      if (!found) session.anchor = captureConversationAnchor(rowGeometry(viewport));
+      if (!found) session.anchor = readingAnchor(viewport);
     } else {
-      session.anchor = captureConversationAnchor(rowGeometry(viewport));
+      session.anchor = readingAnchor(viewport);
     }
     publish(missing);
   }, [publish, writeScroll]);
@@ -323,7 +337,7 @@ export function useConversationScrollController(options: ConversationScrollContr
     session.requestedAnchor = null;
     cancelReveal(session);
     session.missingAnchor = false;
-    session.anchor = captureConversationAnchor(rowGeometry(viewport));
+    session.anchor = readingAnchor(viewport);
     publish();
   }, [publish]);
 
@@ -388,7 +402,12 @@ export function useConversationScrollController(options: ConversationScrollContr
     // moves when a row or the viewport changes size, which the resize
     // observer reports after layout. Applying it here on every commit read
     // geometry with layout dirty: one forced layout per streamed token.
-    if (sessionChanged || !observingResizeRef.current || !steadySession(session)) applyLayout();
+    // A changed start can move the entire window without resizing a row.
+    // Restore it before the virtualizer measures the old scroll position.
+    const shifted = firstRow.current !== options.firstRowId;
+    firstRow.current = options.firstRowId;
+    if (sessionChanged || !observingResizeRef.current || !steadySession(session)
+      || (shifted && session.mode !== "following-end")) applyLayout();
   });
 
   useLayoutEffect(() => {
@@ -460,7 +479,7 @@ export function useConversationScrollController(options: ConversationScrollContr
       // Following keeps no anchor (see applyLayout), so a scroll that lands
       // at the live edge, such as a clamp after the content shrinks, need not
       // measure every mounted row.
-      session.anchor = session.mode === "following-end" ? null : captureConversationAnchor(rowGeometry(viewport));
+      session.anchor = session.mode === "following-end" ? null : readingAnchor(viewport);
       publish();
     };
     const canLeaveLiveEdge = (delta: number) => sessionRef.current?.mode !== "following-end"

@@ -215,10 +215,12 @@ export function useTurnWindow<T extends { id: string }>(
   }, [enabled, indexById]);
   const keysRef = React.useRef(keys);
   keysRef.current = keys;
-  const pins = React.useRef({ selection: new Set<number>(), focus: new Set<number>(), jump: new Set<number>() });
+  // A prepend or a log trim shifts the indexes of all surviving turns.
+  // Keep selection, focus and jumps attached to the same turn.
+  const pins = React.useRef({ selection: new Set<string>(), focus: new Set<string>(), jump: new Set<string>() });
   const actionableRef = React.useRef(actionable);
   actionableRef.current = actionable;
-  const [plan, setPlan] = React.useState<TurnWindowPlan | null>(null);
+  const [plan, setPlan] = React.useState<(TurnWindowPlan & { positions: Map<string, number> }) | null>(null);
   const planRef = React.useRef(plan);
   planRef.current = plan;
 
@@ -226,30 +228,35 @@ export function useTurnWindow<T extends { id: string }>(
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
-    const pinned = new Set<number>([...pins.current.selection, ...pins.current.focus, ...pins.current.jump]);
-    if (actionableRef.current.size > 0) {
-      current.forEach((turn, index) => { if (actionableRef.current.has(turn.id)) pinned.add(index); });
+    const positions = indexes.current;
+    const pinned = new Set<number>();
+    for (const ids of [pins.current.selection, pins.current.focus, pins.current.jump, actionableRef.current]) {
+      for (const id of ids) {
+        const index = positions.get(id);
+        if (index !== undefined) pinned.add(index);
+      }
     }
+    const previous = planRef.current;
     const next = planTurnWindow({
       turns: current,
       measurements: measurements.current,
       keys: keysRef.current,
       ...geometry.current,
       scrollTop: body.scrollTop,
-      current: planRef.current?.range ?? null,
+      current: previous?.positions === positions ? previous.range : null,
       pinned,
     });
-    const previous = planRef.current;
-    if (previous && previous.mounted.length === next.mounted.length
+    if (previous?.positions === positions && previous.mounted.length === next.mounted.length
       && previous.mounted.every((index, i) => index === next.mounted[i])
       && previous.parked.length === next.parked.length
       && previous.parked.every((index, i) => index === next.parked[i])
       && previous.range.from === next.range.from && previous.range.to === next.range.to) return;
-    planRef.current = next;
+    const indexed = { ...next, positions };
+    planRef.current = indexed;
     // Test-only accounting on the render-count sink (console render-counts).
     const sink = (globalThis as { __consoleRenderCounts?: Record<string, number> }).__consoleRenderCounts;
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
-    setPlan(next);
+    setPlan(indexed);
   }, [bodyRef, enabled]);
 
   // Measure after layout: a ResizeObserver callback reads geometry the frame
@@ -323,14 +330,14 @@ export function useTurnWindow<T extends { id: string }>(
       // is the only one a browser fires for that.
       if (pins.current.selection.size === 0 && selectionChangeIsInTextField(event)) return;
       const selection = body.ownerDocument.getSelection();
-      const next = new Set<number>();
+      const next = new Set<string>();
       if (selection && !selection.isCollapsed) {
         const a = turnIndex(selection.anchorNode);
         const b = turnIndex(selection.focusNode);
         if (a >= 0 || b >= 0) {
           const from = Math.min(a >= 0 ? a : b, b >= 0 ? b : a);
           const to = Math.max(a, b);
-          for (let i = from; i <= to; i += 1) next.add(i);
+          for (let i = from; i <= to; i += 1) next.add(turnsRef.current[i].id);
         }
       }
       const same = next.size === pins.current.selection.size && [...next].every((i) => pins.current.selection.has(i));
@@ -340,14 +347,14 @@ export function useTurnWindow<T extends { id: string }>(
     };
     const onFocus = () => {
       const index = turnIndex(body.ownerDocument.activeElement);
-      pins.current.focus = index >= 0 ? new Set([index]) : new Set();
+      pins.current.focus = index >= 0 ? new Set([turnsRef.current[index].id]) : new Set();
       replan();
     };
     // Find-in-page reveals a parked turn: keep it mounted where the match is.
     const onBeforeMatch = (event: Event) => {
       const index = turnIndex(event.target as Node);
       if (index < 0) return;
-      pins.current.jump = new Set([index]);
+      pins.current.jump = new Set([turnsRef.current[index].id]);
       replan();
     };
     // One release listener per gesture for the life of the pane. Repeated
@@ -408,7 +415,7 @@ export function useTurnWindow<T extends { id: string }>(
   const mount = React.useCallback((index: number) => {
     if (index < 0 || index >= turnsRef.current.length) return false;
     // Pinned until the reader scrolls: the window then forms around it.
-    pins.current.jump = new Set([index]);
+    pins.current.jump = new Set([turnsRef.current[index].id]);
     replan();
     return true;
   }, [replan]);
@@ -419,7 +426,7 @@ export function useTurnWindow<T extends { id: string }>(
     pendingFocus.current = id;
     const index = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index >= 0) {
-      pins.current.focus = new Set([index]);
+      pins.current.focus = new Set([id]);
       mount(index);
     }
     // Already mounted: focus now; otherwise the layout effect below does.
@@ -447,14 +454,20 @@ export function useTurnWindow<T extends { id: string }>(
         && keys.every((key, index) => index === tail || key === previous.keys[index])) {
       return previous.slots;
     }
-    // Indexes from a plan for an older turn list are re-derived next replan;
-    // anything new is mounted until then.
-    const mounted = new Set(plan.mounted.filter((index) => index < turns.length));
+    // Before the next measurement pass, carry the mounted window across
+    // the edit by ID. Reusing the old indexes would park the visible rows
+    // for a frame, or remove them along with their focus and selection.
+    const oldIds = plan.positions === indexById ? null : Array.from(plan.positions.keys());
+    const remap = (indexes: number[]) => oldIds ? indexes.flatMap(index => {
+      const current = indexById.get(oldIds[index]);
+      return current === undefined ? [] : [current];
+    }) : indexes;
+    const mounted = new Set(remap(plan.mounted));
     for (let i = 0; i < turns.length; i += 1) {
       const measurement = measurements.current.get(turns[i].id);
       if (!measurement || measurement.key !== keys[i] || measurement.width !== geometry.current.width) mounted.add(i);
     }
-    const parked = plan.parked.filter((index) => index < turns.length && !mounted.has(index));
+    const parked = remap(plan.parked).filter((index) => !mounted.has(index));
     return turnSlots(turns, [...mounted].sort((a, b) => a - b), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys, indexById]);
 

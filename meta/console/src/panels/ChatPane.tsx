@@ -2287,6 +2287,7 @@ export function ChatPane({
   const revealScrollAnchorRef = React.useRef<(rowId: string) => boolean>(() => false);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef, viewportKey, conversationId: identity, contentVersion: entries,
+    firstRowId: revealedTurns[0]?.messages[0]?.scrollRowId ?? revealedTurns[0]?.id,
     submittedRowId,
     resolveSubmittedRowId: sourceId => {
       const message = messages.find(message => message.sourceEntryId === sourceId

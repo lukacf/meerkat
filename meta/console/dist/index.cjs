@@ -36301,6 +36301,12 @@ function rowGeometry(viewport) {
   }
   return rows2;
 }
+function readingAnchor(viewport) {
+  const rows2 = rowGeometry(viewport);
+  const height = viewport.clientHeight;
+  if (!rows2.some((row) => row.bottom > 0 && row.top < height)) return null;
+  return captureConversationAnchor(rows2);
+}
 function rowGeometryOf(viewport, ids) {
   const top = viewport.getBoundingClientRect().top + viewport.clientTop;
   const rows2 = [];
@@ -36324,6 +36330,7 @@ function useConversationScrollController(options) {
   const applyLayoutRef = (0, import_react31.useRef)(() => {
   });
   const observingResizeRef = (0, import_react31.useRef)(false);
+  const firstRow = (0, import_react31.useRef)(options.firstRowId);
   const [state, setState] = (0, import_react31.useState)({ mode: "following-end", awayFromEnd: false, missingAnchor: false, revealingAnchor: false });
   const key = options.viewportKey ? JSON.stringify([options.viewportKey.authority, options.viewportKey.identity, options.viewportKey.conversation, options.viewportKey.pane]) : options.conversationId;
   const authority = options.viewportKey?.authority;
@@ -36430,9 +36437,9 @@ function useConversationScrollController(options) {
       const restored = restoreConversationAnchor(anchor, rows2, viewport.scrollTop, conversationScrollEnd(viewport.scrollHeight, viewport.clientHeight));
       if (!found) missing = true;
       if (restored) writeScroll(restored.scrollTop);
-      if (!found) session.anchor = captureConversationAnchor(rowGeometry(viewport));
+      if (!found) session.anchor = readingAnchor(viewport);
     } else {
-      session.anchor = captureConversationAnchor(rowGeometry(viewport));
+      session.anchor = readingAnchor(viewport);
     }
     publish(missing);
   }, [publish, writeScroll]);
@@ -36453,7 +36460,7 @@ function useConversationScrollController(options) {
     session.requestedAnchor = null;
     cancelReveal(session);
     session.missingAnchor = false;
-    session.anchor = captureConversationAnchor(rowGeometry(viewport));
+    session.anchor = readingAnchor(viewport);
     publish();
   }, [publish]);
   const jumpToLatest = (0, import_react31.useCallback)(() => {
@@ -36509,7 +36516,9 @@ function useConversationScrollController(options) {
       session.lastSubmittedRow = options.submittedRowId;
       session.pendingSubmittedRow = options.submittedRowId;
     }
-    if (sessionChanged || !observingResizeRef.current || !steadySession(session)) applyLayout();
+    const shifted = firstRow.current !== options.firstRowId;
+    firstRow.current = options.firstRowId;
+    if (sessionChanged || !observingResizeRef.current || !steadySession(session) || shifted && session.mode !== "following-end") applyLayout();
   });
   (0, import_react31.useLayoutEffect)(() => {
     const viewport = options.viewportRef.current;
@@ -36546,7 +36555,7 @@ function useConversationScrollController(options) {
       session.requestedAnchor = null;
       cancelReveal(session);
       session.missingAnchor = false;
-      session.anchor = session.mode === "following-end" ? null : captureConversationAnchor(rowGeometry(viewport));
+      session.anchor = session.mode === "following-end" ? null : readingAnchor(viewport);
       publish();
     };
     const canLeaveLiveEdge = (delta) => sessionRef.current?.mode !== "following-end" || (delta < 0 ? viewport.scrollTop > 0 : !conversationIsAtEnd(viewport.scrollTop, viewport.scrollHeight, viewport.clientHeight));
@@ -109232,27 +109241,30 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
-    const pinned = /* @__PURE__ */ new Set([...pins.current.selection, ...pins.current.focus, ...pins.current.jump]);
-    if (actionableRef.current.size > 0) {
-      current.forEach((turn, index3) => {
-        if (actionableRef.current.has(turn.id)) pinned.add(index3);
-      });
+    const positions = indexes.current;
+    const pinned = /* @__PURE__ */ new Set();
+    for (const ids of [pins.current.selection, pins.current.focus, pins.current.jump, actionableRef.current]) {
+      for (const id of ids) {
+        const index3 = positions.get(id);
+        if (index3 !== void 0) pinned.add(index3);
+      }
     }
+    const previous3 = planRef.current;
     const next = planTurnWindow({
       turns: current,
       measurements: measurements.current,
       keys: keysRef.current,
       ...geometry.current,
       scrollTop: body.scrollTop,
-      current: planRef.current?.range ?? null,
+      current: previous3?.positions === positions ? previous3.range : null,
       pinned
     });
-    const previous3 = planRef.current;
-    if (previous3 && previous3.mounted.length === next.mounted.length && previous3.mounted.every((index3, i2) => index3 === next.mounted[i2]) && previous3.parked.length === next.parked.length && previous3.parked.every((index3, i2) => index3 === next.parked[i2]) && previous3.range.from === next.range.from && previous3.range.to === next.range.to) return;
-    planRef.current = next;
+    if (previous3?.positions === positions && previous3.mounted.length === next.mounted.length && previous3.mounted.every((index3, i2) => index3 === next.mounted[i2]) && previous3.parked.length === next.parked.length && previous3.parked.every((index3, i2) => index3 === next.parked[i2]) && previous3.range.from === next.range.from && previous3.range.to === next.range.to) return;
+    const indexed = { ...next, positions };
+    planRef.current = indexed;
     const sink = globalThis.__consoleRenderCounts;
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
-    setPlan(next);
+    setPlan(indexed);
   }, [bodyRef, enabled]);
   React80.useLayoutEffect(() => {
     const body = bodyRef.current;
@@ -109320,7 +109332,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
         if (a2 >= 0 || b2 >= 0) {
           const from = Math.min(a2 >= 0 ? a2 : b2, b2 >= 0 ? b2 : a2);
           const to = Math.max(a2, b2);
-          for (let i2 = from; i2 <= to; i2 += 1) next.add(i2);
+          for (let i2 = from; i2 <= to; i2 += 1) next.add(turnsRef.current[i2].id);
         }
       }
       const same = next.size === pins.current.selection.size && [...next].every((i2) => pins.current.selection.has(i2));
@@ -109330,13 +109342,13 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     };
     const onFocus = () => {
       const index3 = turnIndex(body.ownerDocument.activeElement);
-      pins.current.focus = index3 >= 0 ? /* @__PURE__ */ new Set([index3]) : /* @__PURE__ */ new Set();
+      pins.current.focus = index3 >= 0 ? /* @__PURE__ */ new Set([turnsRef.current[index3].id]) : /* @__PURE__ */ new Set();
       replan();
     };
     const onBeforeMatch = (event) => {
       const index3 = turnIndex(event.target);
       if (index3 < 0) return;
-      pins.current.jump = /* @__PURE__ */ new Set([index3]);
+      pins.current.jump = /* @__PURE__ */ new Set([turnsRef.current[index3].id]);
       replan();
     };
     const releaseJump = () => pins.current.jump.clear();
@@ -109383,7 +109395,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
   }, [actionableKey, replan]);
   const mount = React80.useCallback((index3) => {
     if (index3 < 0 || index3 >= turnsRef.current.length) return false;
-    pins.current.jump = /* @__PURE__ */ new Set([index3]);
+    pins.current.jump = /* @__PURE__ */ new Set([turnsRef.current[index3].id]);
     replan();
     return true;
   }, [replan]);
@@ -109392,7 +109404,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     pendingFocus.current = id;
     const index3 = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index3 >= 0) {
-      pins.current.focus = /* @__PURE__ */ new Set([index3]);
+      pins.current.focus = /* @__PURE__ */ new Set([id]);
       mount(index3);
     }
     const element2 = bodyRef.current?.querySelector(':scope > [data-conversation-turn-id="'.concat(CSS.escape(id), '"]:not([hidden])'));
@@ -109409,12 +109421,17 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (previous3 && previous3.plan === plan && previous3.positions === indexById && previous3.width === geometry.current.width && previous3.gap === geometry.current.gap && plan.mounted.at(-1) === tail && keys2.every((key, index3) => index3 === tail || key === previous3.keys[index3])) {
       return previous3.slots;
     }
-    const mounted = new Set(plan.mounted.filter((index3) => index3 < turns.length));
+    const oldIds = plan.positions === indexById ? null : Array.from(plan.positions.keys());
+    const remap = (indexes2) => oldIds ? indexes2.flatMap((index3) => {
+      const current = indexById.get(oldIds[index3]);
+      return current === void 0 ? [] : [current];
+    }) : indexes2;
+    const mounted = new Set(remap(plan.mounted));
     for (let i2 = 0; i2 < turns.length; i2 += 1) {
       const measurement = measurements.current.get(turns[i2].id);
       if (!measurement || measurement.key !== keys2[i2] || measurement.width !== geometry.current.width) mounted.add(i2);
     }
-    const parked = plan.parked.filter((index3) => index3 < turns.length && !mounted.has(index3));
+    const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
   React80.useLayoutEffect(() => {
@@ -111381,6 +111398,7 @@ function ChatPane({
     viewportKey,
     conversationId: identity,
     contentVersion: entries,
+    firstRowId: revealedTurns[0]?.messages[0]?.scrollRowId ?? revealedTurns[0]?.id,
     submittedRowId,
     resolveSubmittedRowId: (sourceId) => {
       const message = messages.find((message2) => message2.sourceEntryId === sourceId || message2.id === sourceId || message2.scrollRowId === sourceId);
@@ -113734,7 +113752,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "be4589e63c19".trim() : "";
+  const named = true ? "1135b6f61b79".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

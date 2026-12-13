@@ -1,5 +1,5 @@
 import * as React from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useTurnWindow } from "./transcript-window";
@@ -88,5 +88,57 @@ describe("the turn window and the document's selection", () => {
 
     caretMoves(composer);
     expect(read).toHaveBeenCalledTimes(3);
+  });
+});
+
+function MeasuredTurns({ turns }: { turns: { id: string }[] }) {
+  const ref = React.useRef<HTMLDivElement>(null);
+  const { slots } = useTurnWindow(ref, turns, true, renderKey);
+  return (
+    <div ref={ref} data-testid="body" style={{ padding: 0 }}>
+      {slots.map(slot => slot.kind === "spacer"
+        ? <div data-conversation-spacer="" key={`space:${slot.from}`} style={{ height: slot.height }} />
+        : <button key={turns[slot.index].id} data-conversation-turn-id={turns[slot.index].id} hidden={slot.kind === "parked"}>
+            {turns[slot.index].id}
+          </button>)}
+    </div>
+  );
+}
+
+describe("a shifted turn window", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps the visible window and focused turn on the same IDs while history trims", () => {
+    let measure!: () => void;
+    vi.stubGlobal("ResizeObserver", class extends QuietResizeObserver {
+      constructor(deliver: (entries: { target: Element; borderBoxSize: { blockSize: number }[] }[]) => void) {
+        super();
+        measure = () => deliver(Array.from(document.querySelectorAll("[data-conversation-turn-id]"), target => ({
+          target, borderBoxSize: [{ blockSize: 100 }],
+        })));
+      }
+    });
+    const turns = Array.from({ length: 140 }, (_, i) => ({ id: "turn-" + i }));
+    const view = render(<MeasuredTurns turns={turns} />);
+    const body = screen.getByTestId("body");
+    Object.defineProperties(body, { clientWidth: { value: 500 }, clientHeight: { value: 300 } });
+    body.scrollTop = 5000;
+    act(measure);
+    const target = screen.getByText("turn-51");
+    expect(target).toBeVisible();
+    act(() => target.focus());
+    body.scrollTop = 10000;
+    act(measure);
+    const visible = screen.getByText("turn-101");
+    expect(visible).toBeVisible();
+    expect(target).toHaveFocus();
+    view.rerender(<MeasuredTurns turns={turns.slice(30)} />);
+    expect(visible).toBeVisible();
+    expect(target).toHaveFocus();
+    body.scrollTop = 7000;
+    act(measure);
+    expect(visible).toBeVisible();
+    expect(target).toHaveFocus();
+    expect(screen.queryByText("turn-81")).not.toBeVisible();
   });
 });

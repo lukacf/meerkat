@@ -61,8 +61,8 @@ use crate::register::{
     WorkResponsibilityId, WorkResponsibilityState, WorkRuling, WorkRulingId,
 };
 use crate::register_store::{
-    WorkRegisterCommitHold, WorkRegisterHeldStepOutcome, WorkRegisterStepCommit,
-    WorkRegisterStepOutcome, WorkRegisterStore,
+    WorkProposalCommitment, WorkRegisterCommitHold, WorkRegisterHeldStepOutcome,
+    WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
 };
 use crate::store::{SqliteWorkGraphStore, row_json, select_item};
 use crate::types::{WorkAdmissionKey, WorkItemId, WorkNamespace};
@@ -757,6 +757,50 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
     ) -> Result<Option<WorkRegisterReceipt>, WorkGraphError> {
         self.read_register(None, |conn| {
             select_register_input(conn, realm_id, namespace, caller, key)
+        })
+    }
+
+    async fn proposal_commitment(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        proposer: &WorkOrderParty,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<Option<WorkProposalCommitment>, WorkGraphError> {
+        self.read_register(None, |conn| {
+            // Only the existing admission carries the input digest. Two hits
+            // suffice to reject ambiguity; never prefer one key over another.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT receipt_json FROM workgraph_register_keys
+                  WHERE realm_id = ?1 AND namespace = ?2 AND caller_key = ?3
+                    AND responsibility_id = ?4 AND step = ?5
+                    AND json_extract(receipt_json, '$.proposal_id') = ?6 LIMIT 2",
+                )
+                .map_err(store_error)?;
+            let mut rows = stmt
+                .query_map(
+                    params![
+                        realm_id,
+                        namespace.as_str(),
+                        proposer.canonical(),
+                        responsibility.as_str(),
+                        crate::WorkRegisterStep::Propose.as_str(),
+                        proposal.as_str()
+                    ],
+                    |row| row_json::<WorkRegisterReceipt>(row, 0),
+                )
+                .map_err(store_error)?;
+            let Some(receipt) = rows.next().transpose().map_err(store_error)? else {
+                return Ok(None);
+            };
+            if rows.next().transpose().map_err(store_error)?.is_some() {
+                return Err(WorkProposalCommitment::ambiguous());
+            }
+            WorkProposalCommitment::from_receipt(&receipt, responsibility, proposal)
+                .map(Some)
+                .ok_or_else(|| store_error("proposal admission disagrees with its stored subject"))
         })
     }
 

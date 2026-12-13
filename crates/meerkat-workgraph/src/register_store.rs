@@ -165,6 +165,40 @@ pub enum WorkRegisterHeldStepOutcome {
     CouldNotHold,
 }
 
+/// The part of a proposal's original admission needed to verify its source.
+/// This is a read of the existing keyed input, not a second stored record.
+/// Neither the key nor any other part of the receipt is a citation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkProposalCommitment {
+    /// The responsibility version immediately after the proposal committed.
+    pub responsibility_version: u64,
+    /// The digest of the input as admitted, not of a later answer or ruling.
+    pub request_digest: String,
+}
+
+impl WorkProposalCommitment {
+    /// Project only a matching proposal step. The store must also match the
+    /// realm, namespace and caller under which the receipt was committed.
+    pub fn from_receipt(
+        receipt: &WorkRegisterReceipt,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Option<Self> {
+        (receipt.step == crate::WorkRegisterStep::Propose
+            && &receipt.responsibility_id == responsibility
+            && receipt.proposal_id.as_ref() == Some(proposal))
+        .then(|| Self {
+            responsibility_version: receipt.responsibility_version,
+            request_digest: receipt.identity.request_digest.clone(),
+        })
+    }
+
+    pub(crate) fn ambiguous() -> WorkGraphError {
+        WorkGraphError::Store("multiple admissions for one proposal".to_string())
+    }
+}
+
 /// The storage of the responsibility register.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -255,6 +289,23 @@ pub trait WorkRegisterStore: Send + Sync {
         caller: &WorkOrderParty,
         key: &WorkAdmissionKey,
     ) -> Result<Option<WorkRegisterReceipt>, WorkGraphError>;
+
+    /// Read the original `Propose` admission for this caller, responsibility
+    /// and proposal, without returning its retry key. Return `None` for no
+    /// match, an error for more than one. A backend without this lookup
+    /// cannot verify a citation from the proposal's words alone.
+    async fn proposal_commitment(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _proposer: &WorkOrderParty,
+        _responsibility: &WorkResponsibilityId,
+        _proposal: &WorkProposalId,
+    ) -> Result<Option<WorkProposalCommitment>, WorkGraphError> {
+        Err(WorkGraphError::UnsupportedBackend(
+            "register proposal commitment lookup".to_string(),
+        ))
+    }
 
     /// The ledger of one realm and namespace, in commit order.
     async fn register_events(
@@ -583,6 +634,31 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
                 key.clone(),
             ))
             .cloned())
+    }
+
+    async fn proposal_commitment(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        proposer: &WorkOrderParty,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<Option<WorkProposalCommitment>, WorkGraphError> {
+        let scope = scope_of(realm_id, namespace);
+        let caller = proposer.canonical();
+        let state = self.state();
+        let mut matches = state
+            .keys
+            .iter()
+            .filter(|((stored_scope, party, _), _)| stored_scope == &scope && party == &caller)
+            .filter_map(|(_, receipt)| {
+                WorkProposalCommitment::from_receipt(receipt, responsibility, proposal)
+            });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(WorkProposalCommitment::ambiguous());
+        }
+        Ok(first)
     }
 
     async fn register_events(

@@ -100,7 +100,7 @@ function openLabel(target: SignalTarget): string {
  * activity count must not remount or reconcile the list of signals. */
 function SignalPulse({ list, latest }: {
   latest: () => void;
-  list: React.RefObject<HTMLOListElement | null>;
+  list: React.RefObject<HTMLDivElement | null>;
 }) {
   const ledger = useActivityLedger({ tickMs: 60_000 });
   const [away, setAway] = React.useState(false);
@@ -180,7 +180,7 @@ export const SignalsRail = React.memo(function SignalsRail({
 }: SignalsRailProps): React.JSX.Element {
   countRender("SignalsRail");
   const navigation = useConsoleNavigation();
-  const list = React.useRef<HTMLOListElement>(null);
+  const list = React.useRef<HTMLDivElement>(null);
   const presets = React.useMemo(() => {
     const configured = (filterPresets || []).filter((preset) => preset.id && preset.label);
     return configured.length > 0 ? configured : DEFAULT_FILTER_PRESETS;
@@ -253,7 +253,7 @@ export const SignalsRail = React.memo(function SignalsRail({
       api.current?.scrollToIndex(index, index === 0 ? "start" : "center");
     }
   }
-  function moveBetweenSignals(event: React.KeyboardEvent<HTMLOListElement>) {
+  function moveBetweenSignals(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !shown.length) return;
     const row = (event.target as Element).closest<HTMLElement>(".signal");
     const index = Number(row?.getAttribute("aria-posinset") ?? 0) - 1;
@@ -374,26 +374,26 @@ export const SignalsRail = React.memo(function SignalsRail({
           }}
         />
       ) : null}
-      <ol className="rail__list" ref={list} tabIndex={-1} role="list" aria-label="Recent signals" onKeyDown={moveBetweenSignals}>
-        {shown.length === 0 && (
-          <li className="rail__empty">
-            <EmptyIllustration name={groups.length ? "search" : "timeline"} size="inline" className="rail__empty-art" />
-            <span>{query && !matches.length ? "No signals match this search."
-              : groups.length ? `No signals match “${activePreset.label}”.` : emptyText || "No meaningful signals yet."}</span>
-            {query && !matches.length ? (
-              <Button size="sm" onClick={() => setQuery("")}>Clear search</Button>
-            ) : groups.length > 0 && fallback && (
-              <Button size="sm" onClick={() => selectPreset(fallback.id)}>{query ? "Show matches in all signals" : "Show all signals"}</Button>
-            )}
-          </li>
-        )}
+      <div className="rail__list" ref={list} tabIndex={-1} onKeyDown={moveBetweenSignals}>
         <VirtualRows
           key={JSON.stringify([activePreset.id, query])}
           items={shown} estimate={estimateSignalHeight} density="signals"
           scrollRef={list} apiRef={api} initialRows={14} overscanPx={340} preserveAnchor
         >
-          {({ start, end, padTop, padBottom, measureRef }) => (
-            <>
+          {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+            <ol role="list" aria-label="Recent signals" style={{ minHeight }}>
+              {shown.length === 0 && (
+                <li className="rail__empty">
+                  <EmptyIllustration name={groups.length ? "search" : "timeline"} size="inline" className="rail__empty-art" />
+                  <span>{query && !matches.length ? "No signals match this search."
+                    : groups.length ? `No signals match “${activePreset.label}”.` : emptyText || "No meaningful signals yet."}</span>
+                  {query && !matches.length ? (
+                    <Button size="sm" onClick={() => setQuery("")}>Clear search</Button>
+                  ) : groups.length > 0 && fallback && (
+                    <Button size="sm" onClick={() => selectPreset(fallback.id)}>{query ? "Show matches in all signals" : "Show all signals"}</Button>
+                  )}
+                </li>
+              )}
               <li aria-hidden="true" style={{ height: padTop }} />
               {shown.slice(start, end).map(({ key, group: s }, offset) => {
                 const index = start + offset;
@@ -545,10 +545,10 @@ export const SignalsRail = React.memo(function SignalsRail({
               })}
               <li aria-hidden="true" style={{ height: padBottom }} />
               <SignalFocus restore={focusMounted} />
-            </>
+            </ol>
           )}
         </VirtualRows>
-      </ol>
+      </div>
     </aside>
   );
 });

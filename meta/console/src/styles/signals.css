@@ -155,10 +155,9 @@
   margin: 0 12px 9px;
 }
 .rail__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+.rail__list > ol { margin: 0; padding: 0; list-style: none; }
 .rail__list {
   flex: 1;
-  list-style: none;
-  margin: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   overflow-anchor: none;

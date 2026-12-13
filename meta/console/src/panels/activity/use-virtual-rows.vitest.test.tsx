@@ -108,9 +108,9 @@ describe("VirtualRows", () => {
     fireEvent.scroll(scrollRef.current, { target: { scrollTop: 100 } });
     expect(window).not.toHaveBeenCalled();
     fireEvent.scroll(scrollRef.current, { target: { scrollTop: 10_000 } });
-    expect(window).toHaveBeenLastCalledWith(expect.objectContaining({ start: 235, padTop: 9_400, end: 271 }));
+    expect(window).toHaveBeenLastCalledWith(expect.objectContaining({ start: 235, padTop: 9_400, end: 271, minHeight: 40_000 }));
     fireEvent.scroll(scrollRef.current, { target: { scrollTop: 39_800 } });
-    expect(window).toHaveBeenLastCalledWith(expect.objectContaining({ end: 1_000, padBottom: 0 }));
+    expect(window).toHaveBeenLastCalledWith(expect.objectContaining({ end: 1_000, padBottom: 0, minHeight: 40_000 }));
     expect(estimate).not.toHaveBeenCalled();
   });
 });

@@ -818,11 +818,11 @@ export const TimelinePanel = React.memo(function TimelinePanel({
           setQuery("");
         }}
       />
-      <div className="today__story" ref={storyRef} role={items.length ? "list" : undefined} aria-label={items.length ? "The day's events, newest first" : undefined}>
+      <div className="today__story" ref={storyRef}>
         {items.length ? (
           <VirtualRows items={items} estimate={estimate} density={density} scrollRef={scrollRef} listRef={storyRef} preserveAnchor>
-            {({ start, end, padTop, padBottom, measureRef }) => (
-              <>
+            {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+              <div role="list" aria-label="The day's events, newest first" style={{ minHeight }}>
                 <div style={{ height: padTop }} aria-hidden="true" />
                 {items.slice(start, end).map((item) =>
                   item.kind === "hour" ? (
@@ -833,7 +833,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
                   ) : renderStoryRow(item, measureRef(item.key)),
                 )}
                 <div style={{ height: padBottom }} aria-hidden="true" />
-              </>
+              </div>
             )}
           </VirtualRows>
         ) : firstLoad ? (

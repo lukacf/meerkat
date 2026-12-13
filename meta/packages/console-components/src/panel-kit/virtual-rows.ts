@@ -36,6 +36,10 @@ interface RowWindow {
   end: number;
   padTop: number;
   padBottom: number;
+  /** Reserve the full list height while replacing one window of rows
+   * with another. WebKit can otherwise clamp scrollTop between removing
+   * the old rows and growing the spacers, losing the intended position. */
+  minHeight: number;
   measureRef: (key: string) => React.RefCallback<HTMLElement>;
 }
 
@@ -254,5 +258,5 @@ export function VirtualRows<T extends { key: string }>({
   const end = viewport.height > 0
     ? Math.min(count, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1)
     : Math.min(count, initialRows);
-  return children({ start, end, padTop: offsets[start], padBottom: Math.max(0, total - offsets[end]), measureRef });
+  return children({ start, end, padTop: offsets[start], padBottom: Math.max(0, total - offsets[end]), minHeight: total, measureRef });
 }

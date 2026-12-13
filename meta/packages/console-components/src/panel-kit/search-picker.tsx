@@ -182,8 +182,8 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
       />
       <div className="cc-search-picker__choices" id={listId} ref={scroll} onScroll={followScroll} role="listbox" aria-multiselectable={multiple || undefined} aria-label={`${noun[0].toUpperCase()}${noun.slice(1)}s`}>
         <VirtualRows items={matches} estimate={estimate} density="picker" scrollRef={scroll} apiRef={api} overscanPx={180}>
-          {({ start, end, padTop, padBottom, measureRef }) => (
-            <>
+          {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+            <div style={{ minHeight }}>
               <div aria-hidden="true" style={{ height: padTop }} />
               {matches.slice(start, end).map(({ label, key, detail, count }, i) => (
                 <div
@@ -199,7 +199,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
                 </div>
               ))}
               <div aria-hidden="true" style={{ height: padBottom }} />
-            </>
+            </div>
           )}
         </VirtualRows>
       </div>

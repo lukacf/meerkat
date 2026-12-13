@@ -267,94 +267,92 @@ export function GraphList(props: GraphListProps): React.JSX.Element {
             {header("degree", "cc-viz-list__connections")}
           </tr>
         </thead>
-        <tbody ref={bodyRef} onKeyDown={navigate}>
-          <VirtualRows
-            items={items} scrollRef={scrollRef} listRef={bodyRef} apiRef={api}
-            estimate={estimate} density={String(rowHeight)} overscanPx={windowed ? rowHeight * 8 : Infinity}
-            initialRows={windowed ? 28 : rows.length}
-          >
-            {({ start, end, padTop, padBottom, measureRef }) => (
-              <>
-                {padTop > 0 && <tr className="cc-viz-list__spacer" style={{ height: padTop }} aria-hidden="true" />}
-                {items.slice(start, end).map(({ row }, offset) => {
-                  const index = start + offset;
-                  const { node } = row;
-                  return (
-                    <tr
-                      key={node.id}
-                      ref={measureRef(node.id)}
-                      className={cx("cc-viz-list__row", props.onSelect && !props.renderRow && "is-interactive", row.selected && "is-selected", (node.live || node.tone === "live") && "is-live", node.retired && "is-retired")}
-                      aria-rowindex={index + 2}
-                      aria-selected={row.selected}
-                      data-testid={rowTestId(node)}
-                      data-node-id={node.id}
-                      style={windowed ? { height: rowHeight } : undefined}
-                      onClick={event => {
-                        if (!props.onSelect || props.renderRow || (event.target as Element).closest("button, a")) return;
-                        if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed !== false) props.onSelect(row.selected ? [] : [node.id]);
-                      }}
-                      onDoubleClick={() => {
-                        if (props.canOpen?.(node.id) !== false) props.onOpen?.(node.id);
-                      }}
-                    >
-                      {props.renderRow ? (
-                        <td colSpan={4}>{props.renderRow(row)}</td>
-                      ) : (
-                        <>
-                          <td className="cc-viz-list__name">
-                            <div className="cc-viz-list__cell">
-                              <RowMark node={node} />
-                              <span className="cc-viz-list__titles">
-                                <button
-                                  type="button"
-                                  className="cc-viz-list__select"
-                                  ref={button => {
-                                    if (button && pending.current === node.id) {
-                                      pending.current = null;
-                                      focusRow(button);
-                                    }
-                                  }}
-                                  title={node.label}
-                                  aria-pressed={row.selected}
-                                  onClick={() => props.onSelect?.(row.selected ? [] : [node.id])}
-                                >
-                                  <NumberedName>{node.label}</NumberedName>
-                                </button>
-                                <span className="cc-viz-list__sub">
-                                  {node.sublabel && <span className="cc-viz-list__context">{node.sublabel}</span>}
-                                  {/* A narrow list folds the status and connection columns into this line. */}
-                                  <span className="cc-viz-list__fold">
-                                    {node.sublabel ? " · " : ""}
-                                    {[nodeStatusWord(node), connectionCount(row.degree)].filter(Boolean).join(" · ")}
-                                  </span>
+        <VirtualRows
+          items={items} scrollRef={scrollRef} listRef={bodyRef} apiRef={api}
+          estimate={estimate} density={String(rowHeight)} overscanPx={windowed ? rowHeight * 8 : Infinity}
+          initialRows={windowed ? 28 : rows.length}
+        >
+          {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+            <tbody ref={bodyRef} onKeyDown={navigate} style={windowed ? { height: minHeight } : undefined}>
+              {padTop > 0 && <tr className="cc-viz-list__spacer" style={{ height: padTop }} aria-hidden="true" />}
+              {items.slice(start, end).map(({ row }, offset) => {
+                const index = start + offset;
+                const { node } = row;
+                return (
+                  <tr
+                    key={node.id}
+                    ref={measureRef(node.id)}
+                    className={cx("cc-viz-list__row", props.onSelect && !props.renderRow && "is-interactive", row.selected && "is-selected", (node.live || node.tone === "live") && "is-live", node.retired && "is-retired")}
+                    aria-rowindex={index + 2}
+                    aria-selected={row.selected}
+                    data-testid={rowTestId(node)}
+                    data-node-id={node.id}
+                    style={windowed ? { height: rowHeight } : undefined}
+                    onClick={event => {
+                      if (!props.onSelect || props.renderRow || (event.target as Element).closest("button, a")) return;
+                      if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed !== false) props.onSelect(row.selected ? [] : [node.id]);
+                    }}
+                    onDoubleClick={() => {
+                      if (props.canOpen?.(node.id) !== false) props.onOpen?.(node.id);
+                    }}
+                  >
+                    {props.renderRow ? (
+                      <td colSpan={4}>{props.renderRow(row)}</td>
+                    ) : (
+                      <>
+                        <td className="cc-viz-list__name">
+                          <div className="cc-viz-list__cell">
+                            <RowMark node={node} />
+                            <span className="cc-viz-list__titles">
+                              <button
+                                type="button"
+                                className="cc-viz-list__select"
+                                ref={button => {
+                                  if (button && pending.current === node.id) {
+                                    pending.current = null;
+                                    focusRow(button);
+                                  }
+                                }}
+                                title={node.label}
+                                aria-pressed={row.selected}
+                                onClick={() => props.onSelect?.(row.selected ? [] : [node.id])}
+                              >
+                                <NumberedName>{node.label}</NumberedName>
+                              </button>
+                              <span className="cc-viz-list__sub">
+                                {node.sublabel && <span className="cc-viz-list__context">{node.sublabel}</span>}
+                                {/* A narrow list folds the status and connection columns into this line. */}
+                                <span className="cc-viz-list__fold">
+                                  {node.sublabel ? " · " : ""}
+                                  {[nodeStatusWord(node), connectionCount(row.degree)].filter(Boolean).join(" · ")}
                                 </span>
                               </span>
-                              {props.onOpen && props.canOpen?.(node.id) !== false ? (
-                                <button type="button" className="cc-viz-list__open" aria-label={`Open ${node.label}`} onClick={() => props.onOpen?.(node.id)}>
-                                  Open
-                                </button>
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="cc-viz-list__group">{row.laneLabel ?? ""}</td>
-                          <td className="cc-viz-list__status">
-                            {nodeStatusWord(node) ? <span className="cc-viz-tone" data-tone={node.live ? "live" : node.tone ?? "neutral"} aria-hidden="true" /> : null}
-                            {nodeStatusWord(node)}
-                          </td>
-                          <td className="cc-viz-list__connections">
-                            <span className="cc-viz-list__count">{row.degree.toLocaleString()}</span>
-                            <span className="cc-viz-list__peers">{connectionsSummary(row)}</span>
-                          </td>
-                        </>
-                      )}
-                    </tr>
-                  );
-                })}
-                {padBottom > 0 && <tr className="cc-viz-list__spacer" style={{ height: padBottom }} aria-hidden="true" />}
-              </>
-            )}
-          </VirtualRows>
-        </tbody>
+                            </span>
+                            {props.onOpen && props.canOpen?.(node.id) !== false ? (
+                              <button type="button" className="cc-viz-list__open" aria-label={`Open ${node.label}`} onClick={() => props.onOpen?.(node.id)}>
+                                Open
+                              </button>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="cc-viz-list__group">{row.laneLabel ?? ""}</td>
+                        <td className="cc-viz-list__status">
+                          {nodeStatusWord(node) ? <span className="cc-viz-tone" data-tone={node.live ? "live" : node.tone ?? "neutral"} aria-hidden="true" /> : null}
+                          {nodeStatusWord(node)}
+                        </td>
+                        <td className="cc-viz-list__connections">
+                          <span className="cc-viz-list__count">{row.degree.toLocaleString()}</span>
+                          <span className="cc-viz-list__peers">{connectionsSummary(row)}</span>
+                        </td>
+                      </>
+                    )}
+                  </tr>
+                );
+              })}
+              {padBottom > 0 && <tr className="cc-viz-list__spacer" style={{ height: padBottom }} aria-hidden="true" />}
+            </tbody>
+          )}
+        </VirtualRows>
       </table>
     </div>
   );

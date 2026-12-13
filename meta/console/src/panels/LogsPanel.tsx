@@ -656,21 +656,19 @@ const LogEvents = React.memo(function LogEvents({
           setReading(away ? rows : null);
         }}>
           {items.length > 0 ? (
-            <div className="logs__list" role="list" aria-label="Events, newest first">
-              <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef} preserveAnchor>
-                {({ start, end, padTop, padBottom, measureRef }) => (
-                  <>
-                    <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />
-                    {items.slice(start, end).map((item, index) => (
-                      <div role="listitem" key={item.key} ref={measureRef(item.key)} className="logs__item" aria-posinset={start + index + 1} aria-setsize={items.length}>
-                        {item.kind === "row" ? renderRow(item) : renderGroup(item)}
-                      </div>
-                    ))}
-                    <div className="logs__pad" style={{ height: padBottom }} aria-hidden="true" />
-                  </>
-                )}
-              </VirtualRows>
-            </div>
+            <VirtualRows items={items} estimate={estimate} density={density} scrollRef={streamRef} apiRef={apiRef} preserveAnchor>
+              {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+                <div className="logs__list" role="list" aria-label="Events, newest first" style={{ minHeight }}>
+                  <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />
+                  {items.slice(start, end).map((item, index) => (
+                    <div role="listitem" key={item.key} ref={measureRef(item.key)} className="logs__item" aria-posinset={start + index + 1} aria-setsize={items.length}>
+                      {item.kind === "row" ? renderRow(item) : renderGroup(item)}
+                    </div>
+                  ))}
+                  <div className="logs__pad" style={{ height: padBottom }} aria-hidden="true" />
+                </div>
+              )}
+            </VirtualRows>
           ) : filtered ? (
             <EmptyState
               kind="filtered"

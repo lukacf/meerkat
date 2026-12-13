@@ -54236,7 +54236,7 @@ function VirtualRows({
   const top = Math.min(viewport.top + shift, Math.max(0, total - viewport.height));
   const start2 = viewport.height > 0 ? firstAfter(offsets, Math.max(0, top - overscanPx)) : 0;
   const end = viewport.height > 0 ? Math.min(count3, firstAfter(offsets, Math.max(0, top + viewport.height + overscanPx)) + 1) : Math.min(count3, initialRows);
-  return children({ start: start2, end, padTop: offsets[start2], padBottom: Math.max(0, total - offsets[end]), measureRef });
+  return children({ start: start2, end, padTop: offsets[start2], padBottom: Math.max(0, total - offsets[end]), minHeight: total, measureRef });
 }
 
 // ../packages/console-components/src/panel-kit/search-picker.tsx
@@ -54409,7 +54409,7 @@ function Choices({ choices, reset, noun, value, onChange, onClear, onDone, searc
         onKeyDown: keyDown
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, onScroll: followScroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(import_jsx_runtime80.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { className: "cc-search-picker__choices", id: listId, ref: scroll, onScroll: followScroll, role: "listbox", "aria-multiselectable": multiple || void 0, "aria-label": "".concat(noun[0].toUpperCase()).concat(noun.slice(1), "s"), children: /* @__PURE__ */ (0, import_jsx_runtime80.jsx)(VirtualRows, { items: matches, estimate, density: "picker", scrollRef: scroll, apiRef: api, overscanPx: 180, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)("div", { style: { minHeight }, children: [
       /* @__PURE__ */ (0, import_jsx_runtime80.jsx)("div", { "aria-hidden": "true", style: { height: padTop } }),
       matches.slice(start2, end).map(({ label: label2, key, detail, count: count3 }, i2) => /* @__PURE__ */ (0, import_jsx_runtime80.jsxs)(
         "div",
@@ -60304,7 +60304,7 @@ function GraphList(props) {
       /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("th", { scope: "col", className: "cc-viz-list__status", children: "Status" }),
       header("degree", "cc-viz-list__connections")
     ] }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("tbody", { ref: bodyRef, onKeyDown: navigate, children: /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime86.jsx)(
       VirtualRows,
       {
         items,
@@ -60315,7 +60315,7 @@ function GraphList(props) {
         density: String(rowHeight),
         overscanPx: windowed ? rowHeight * 8 : Infinity,
         initialRows: windowed ? 28 : rows2.length,
-        children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)(import_jsx_runtime86.Fragment, { children: [
+        children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime86.jsxs)("tbody", { ref: bodyRef, onKeyDown: navigate, style: windowed ? { height: minHeight } : void 0, children: [
           padTop > 0 && /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padTop }, "aria-hidden": "true" }),
           items.slice(start2, end).map(({ row }, offset) => {
             const index3 = start2 + offset;
@@ -60385,7 +60385,7 @@ function GraphList(props) {
           padBottom > 0 && /* @__PURE__ */ (0, import_jsx_runtime86.jsx)("tr", { className: "cc-viz-list__spacer", style: { height: padBottom }, "aria-hidden": "true" })
         ] })
       }
-    ) })
+    )
   ] }) });
 }
 
@@ -79946,7 +79946,7 @@ var TimelinePanel = import_react76.default.memo(function TimelinePanel2({
         }
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { className: "today__story", ref: storyRef, role: items.length ? "list" : void 0, "aria-label": items.length ? "The day's events, newest first" : void 0, children: items.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef, listRef: storyRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { className: "today__story", ref: storyRef, children: items.length ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef, listRef: storyRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { role: "list", "aria-label": "The day's events, newest first", style: { minHeight }, children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { style: { height: padTop }, "aria-hidden": "true" }),
       items.slice(start2, end).map(
         (item) => item.kind === "hour" ? /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("div", { ref: measureRef(item.key), className: "today__hour", role: "presentation", "data-testid": "timeline-hour:".concat(item.startMs), children: [
@@ -89502,7 +89502,7 @@ function RosterWindow({
           estimate: cards ? estimateBand : estimateList,
           initialRows: cards ? 8 : 24,
           overscanPx: cards ? 320 : 420,
-          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)(import_jsx_runtime125.Fragment, { children: [
+          children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { role: "presentation", style: { minHeight }, children: [
             /* @__PURE__ */ (0, import_jsx_runtime125.jsx)("div", { style: { height: padTop }, "aria-hidden": "true" }),
             bands.slice(start2, end).map((band) => /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { ref: measureRef(band.key), role: "presentation", className: "roster__band", children: [
               band.heading && /* @__PURE__ */ (0, import_jsx_runtime125.jsxs)("div", { className: "roster__group-head", role: "heading", "aria-level": 3, children: [
@@ -107010,11 +107010,11 @@ var LogEvents = import_react121.default.memo(function LogEvents2({
       if (away === scrolled.current) return;
       scrolled.current = away;
       setReading(away ? rows2 : null);
-    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", children: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
+    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", style: { minHeight }, children: [
       /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
       items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
       /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
-    ] }) }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    ] }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
       EmptyState,
       {
         kind: "filtered",
@@ -111612,171 +111612,169 @@ var SignalsRail = import_react125.default.memo(function SignalsRail2({
         }
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("ol", { className: "rail__list", ref: list5, tabIndex: -1, role: "list", "aria-label": "Recent signals", onKeyDown: moveBetweenSignals, children: [
-      shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("li", { className: "rail__empty", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
-        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
-        query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-        VirtualRows,
-        {
-          items: shown,
-          estimate: estimateSignalHeight,
-          density: "signals",
-          scrollRef: list5,
-          apiRef: api,
-          initialRows: 14,
-          overscanPx: 340,
-          preserveAnchor: true,
-          children: ({ start: start2, end, padTop, padBottom, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
-            shown.slice(start2, end).map(({ key, group: s }, offset) => {
-              const index3 = start2 + offset;
-              const expanded = expandedGroups.has(s.id);
-              const detailId = "".concat(detailIdPrefix, "detail-").concat(index3);
-              const grouped = s.items.length > 1;
-              const agentKey2 = s.agent && s.agent !== "_system" ? s.agent : "";
-              const single = grouped ? void 0 : s.items[0];
-              const approval = single?.approval;
-              const risk = riskTierWord(approval?.riskTier);
-              const target = s.target;
-              const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && openMemory);
-              const actionable = grouped || canOpen(target) || Boolean(onSelect);
-              const Label = actionable ? "button" : "span";
-              const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
-              const tone = signalTone(s);
-              return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(
-                "li",
-                {
-                  ref: measureRef(key),
-                  "aria-setsize": shown.length,
-                  "aria-posinset": index3 + 1,
-                  className: "signal cc-reveal-host",
-                  "data-sev": s.severity,
-                  "data-tone": tone,
-                  "data-testid": "signal:".concat(s.id),
-                  "data-expanded": expanded ? "true" : "false",
-                  "data-static": !actionable || void 0,
-                  onClick: (event) => {
-                    if (!actionable) return;
-                    const clicked = event.target;
-                    if (clicked?.closest?.("a, button, input, select, textarea, summary")) return;
-                    toggleGroup(s);
-                  },
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__bar" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__body", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__head", children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone, className: "signal__mark" }),
-                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-                          Label,
-                          {
-                            type: actionable ? "button" : void 0,
-                            className: "signal__hit",
-                            tabIndex: actionable ? void 0 : -1,
-                            "aria-expanded": grouped ? expanded : void 0,
-                            "aria-describedby": detailId,
-                            onClick: actionable ? () => toggleGroup(s) : void 0,
-                            children: /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__label", children: [
-                              grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
-                              s.title,
-                              grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__count", children: s.items.length })
-                            ] })
-                          }
-                        ),
-                        s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
-                      ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
-                        risk && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
-                        s.detail,
-                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
-                      ] }),
-                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__foot", children: [
-                        agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
-                        /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__actions", children: [
-                          approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-                            Button,
-                            {
-                              size: "sm",
-                              className: "signal__review",
-                              "aria-describedby": detailId,
-                              "data-testid": "signal-review:".concat(approval.pendingId),
-                              onClick: (event) => {
-                                event.stopPropagation();
-                                open(target);
-                              },
-                              children: "Review"
-                            }
-                          ) : null,
-                          memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-                            "button",
-                            {
-                              type: "button",
-                              className: "signal__memory-pivot",
-                              "data-testid": "signal-memory-pivot",
-                              onClick: (event) => {
-                                event.stopPropagation();
-                                onNavigate?.();
-                                openMemory?.(s.items[0].raw);
-                              },
-                              children: "Open in Memory"
-                            }
-                          ) : null,
-                          showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-                            IconButton,
-                            {
-                              reveal: true,
-                              quiet: true,
-                              size: "sm",
-                              glyph: "arrow-right",
-                              label: openLabel(target),
-                              className: "signal__open",
-                              "data-testid": "signal-open:".concat(s.id),
-                              onClick: (event) => {
-                                event.stopPropagation();
-                                open(target);
-                              }
-                            }
-                          ) : null
-                        ] })
-                      ] }),
-                      s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
-                        const content3 = /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-label", children: item.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-detail", children: item.detail })
-                        ] });
-                        if (!canOpen(item.target) && !onSelect) {
-                          return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event", children: content3 }, item.id);
+    /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("div", { className: "rail__list", ref: list5, tabIndex: -1, onKeyDown: moveBetweenSignals, children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+      VirtualRows,
+      {
+        items: shown,
+        estimate: estimateSignalHeight,
+        density: "signals",
+        scrollRef: list5,
+        apiRef: api,
+        initialRows: 14,
+        overscanPx: 340,
+        preserveAnchor: true,
+        children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("ol", { role: "list", "aria-label": "Recent signals", style: { minHeight }, children: [
+          shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("li", { className: "rail__empty", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
+            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
+            query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
+          shown.slice(start2, end).map(({ key, group: s }, offset) => {
+            const index3 = start2 + offset;
+            const expanded = expandedGroups.has(s.id);
+            const detailId = "".concat(detailIdPrefix, "detail-").concat(index3);
+            const grouped = s.items.length > 1;
+            const agentKey2 = s.agent && s.agent !== "_system" ? s.agent : "";
+            const single = grouped ? void 0 : s.items[0];
+            const approval = single?.approval;
+            const risk = riskTierWord(approval?.riskTier);
+            const target = s.target;
+            const memoryPivot = Boolean(single && single.raw.event.startsWith("memory.") && openMemory);
+            const actionable = grouped || canOpen(target) || Boolean(onSelect);
+            const Label = actionable ? "button" : "span";
+            const showOpen = canOpen(target) && target?.kind !== "memory" && !approval;
+            const tone = signalTone(s);
+            return /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(
+              "li",
+              {
+                ref: measureRef(key),
+                "aria-setsize": shown.length,
+                "aria-posinset": index3 + 1,
+                className: "signal cc-reveal-host",
+                "data-sev": s.severity,
+                "data-tone": tone,
+                "data-testid": "signal:".concat(s.id),
+                "data-expanded": expanded ? "true" : "false",
+                "data-static": !actionable || void 0,
+                onClick: (event) => {
+                  if (!actionable) return;
+                  const clicked = event.target;
+                  if (clicked?.closest?.("a, button, input, select, textarea, summary")) return;
+                  toggleGroup(s);
+                },
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__bar" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__body", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__head", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(StatusMark, { tone, className: "signal__mark" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+                        Label,
+                        {
+                          type: actionable ? "button" : void 0,
+                          className: "signal__hit",
+                          tabIndex: actionable ? void 0 : -1,
+                          "aria-expanded": grouped ? expanded : void 0,
+                          "aria-describedby": detailId,
+                          onClick: actionable ? () => toggleGroup(s) : void 0,
+                          children: /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__label", children: [
+                            grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
+                            s.title,
+                            grouped && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__count", children: s.items.length })
+                          ] })
                         }
-                        return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
-                          "button",
+                      ),
+                      s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
+                    ] }),
+                    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
+                      risk && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
+                      s.detail,
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
+                    ] }),
+                    /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__foot", children: [
+                      agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
+                      /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("span", { className: "signal__actions", children: [
+                        approval && canOpen(target) ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+                          Button,
                           {
-                            className: "signal__event",
-                            type: "button",
+                            size: "sm",
+                            className: "signal__review",
+                            "aria-describedby": detailId,
+                            "data-testid": "signal-review:".concat(approval.pendingId),
                             onClick: (event) => {
                               event.stopPropagation();
-                              if (canOpen(item.target)) open(item.target);
-                              else onSelect?.(item.raw);
+                              open(target);
                             },
-                            children: content3
+                            children: "Review"
+                          }
+                        ) : null,
+                        memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+                          "button",
+                          {
+                            type: "button",
+                            className: "signal__memory-pivot",
+                            "data-testid": "signal-memory-pivot",
+                            onClick: (event) => {
+                              event.stopPropagation();
+                              onNavigate?.();
+                              openMemory?.(s.items[0].raw);
+                            },
+                            children: "Open in Memory"
+                          }
+                        ) : null,
+                        showOpen && target ? /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+                          IconButton,
+                          {
+                            reveal: true,
+                            quiet: true,
+                            size: "sm",
+                            glyph: "arrow-right",
+                            label: openLabel(target),
+                            className: "signal__open",
+                            "data-testid": "signal-open:".concat(s.id),
+                            onClick: (event) => {
+                              event.stopPropagation();
+                              open(target);
+                            }
+                          }
+                        ) : null
+                      ] })
+                    ] }),
+                    s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
+                      const content3 = /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-label", children: item.label }),
+                        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event-detail", children: item.detail })
+                      ] });
+                      if (!canOpen(item.target) && !onSelect) {
+                        return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("span", { className: "signal__event", children: content3 }, item.id);
+                      }
+                      return /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(
+                        "button",
+                        {
+                          className: "signal__event",
+                          type: "button",
+                          onClick: (event) => {
+                            event.stopPropagation();
+                            if (canOpen(item.target)) open(item.target);
+                            else onSelect?.(item.raw);
                           },
-                          item.id
-                        );
-                      }) })
-                    ] })
-                  ]
-                },
-                key
-              );
-            }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
-            /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(SignalFocus, { restore: focusMounted })
-          ] })
-        },
-        JSON.stringify([activePreset.id, query])
-      )
-    ] })
+                          children: content3
+                        },
+                        item.id
+                      );
+                    }) })
+                  ] })
+                ]
+              },
+              key
+            );
+          }),
+          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
+          /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(SignalFocus, { restore: focusMounted })
+        ] })
+      },
+      JSON.stringify([activePreset.id, query])
+    ) })
   ] });
 });
 
@@ -117141,7 +117139,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "f5995a19db87".trim() : "";
+  const named = true ? "3d04bf449abe".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

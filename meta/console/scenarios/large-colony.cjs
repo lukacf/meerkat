@@ -184,7 +184,17 @@ async function runLargeColonyProof({ withWorkbench }) {
     await messages.press("End");
     const lastMessage = page.locator('.cc-search-picker [role=option][aria-posinset="520"]');
     await lastMessage.waitFor();
-    assert.ok(await lastMessage.evaluate(row => row.scrollWidth <= row.clientWidth));
+    // Let the scroll and virtual window settle. A transient match can
+    // disappear again if the browser clamps the list during replacement.
+    await lastMessage.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok(await lastMessage.evaluate(row => {
+      const field = row.closest(".cc-search-picker").querySelector('[role="combobox"]');
+      const list = row.closest('[role="listbox"]');
+      const bounds = row.getBoundingClientRect();
+      return field.getAttribute("aria-activedescendant") === row.id &&
+        bounds.top >= list.getBoundingClientRect().top - 1 && bounds.bottom <= list.getBoundingClientRect().bottom + 1 &&
+        row.scrollWidth <= row.clientWidth;
+    }));
     assert.ok(await page.locator(".cc-search-picker [role=option]").count() < 50);
     await messages.fill("manifest 51");
     await messages.press("Enter");
@@ -646,7 +656,8 @@ async function runActivityWindowProof({ withWorkbench }) {
     await stream.evaluate(node => { node.scrollTop = 5300; });
     await page.waitForFunction(() => {
       const story = document.querySelector(".today__story");
-      return story?.firstElementChild?.offsetHeight > 3000 && story.querySelector(".today__row") !== null;
+      return story?.querySelector('[role="list"] > [aria-hidden="true"]')?.offsetHeight > 3000 &&
+        story.querySelector(".today__row") !== null;
     });
     const anchor = await reading(true);
     assert.ok(anchor?.key);

@@ -200,8 +200,8 @@ export function RosterWindow<T extends Member>({
         estimate={cards ? estimateBand : estimateList}
         initialRows={cards ? 8 : 24} overscanPx={cards ? 320 : 420}
       >
-        {({ start, end, padTop, padBottom, measureRef }) => (
-          <>
+        {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+          <div role="presentation" style={{ minHeight }}>
             <div style={{ height: padTop }} aria-hidden="true" />
             {bands.slice(start, end).map(band => (
               <div key={band.key} ref={measureRef(band.key)} role="presentation" className="roster__band">
@@ -235,7 +235,7 @@ export function RosterWindow<T extends Member>({
               </div>
             ))}
             <div style={{ height: padBottom }} aria-hidden="true" />
-          </>
+          </div>
         )}
       </VirtualRows>
     </div>

@@ -141,6 +141,36 @@ describe("span pairing", () => {
     expect(quiet.active).toBe(520);
   });
 
+  it("keeps handoffs to quiet recipients visible without inflating the active count", () => {
+    const frames = Array.from({ length: 519 }, (_, i) =>
+      frame("intake", "tool_call_requested", 8, {
+        name: "send_message", id: `c-${i}`, args: { to: `worker-${i}`, body: `Ticket ${i}` },
+      }),
+    );
+    const input = {
+      entries: buildActivityEntries(frames), runs: [], tools: [], window: todayWindow("1h", NOW),
+      nameOf, maxLanes: 9, page: 0,
+    };
+    const project = createLaneProjection();
+    const model = project(input);
+    expect(model.active).toBe(1);
+    expect(model.ranked).toHaveLength(520);
+    expect(model.lanes[0].id).toBe("intake");
+    expect(model.links).toHaveLength(519);
+    expect(model.links.filter(link => link.to === QUIETER_LANE)).toHaveLength(511);
+    expect(project({ ...input, summaryOnly: true })).toEqual({ ...model, links: [] });
+    const replied = buildActivityEntries([frame("worker-55", "member_ready", 7), ...frames]);
+    expect(project({ ...input, entries: replied }).active).toBe(2);
+
+    const sent = input.entries[0];
+    const skipped = [
+      { ...sent, refused: true },
+      { ...sent, target: "intake" },
+      { ...sent, target: undefined },
+    ];
+    expect(project({ ...input, entries: skipped })).toMatchObject({ ranked: ["intake"], active: 1, links: [] });
+  });
+
   it("connects a message's sender and recipient lanes", () => {
     const frames = [
       frame("intake", "tool_call_requested", 8, { name: "send_message", id: "c-1", args: { to: "billing", body: "Ticket 1" } }, { interactionId: "t-1" }),

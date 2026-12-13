@@ -76805,6 +76805,27 @@ var import_react71 = require("react");
 // ../packages/console-components/src/viz/charts/swimlane-layout.ts
 var MESSAGES = "__messages";
 var MIN_BAR = 4;
+var routeColumn = (x3) => Math.round(x3 / 4);
+function needsMessageLane(links, lanes, scale) {
+  if (!links.length) return false;
+  if (links.length > Math.max(8, (scale.x1 - scale.x0) / 34)) return true;
+  const rows2 = new Map(lanes.map((lane, i2) => [lane.id, i2]));
+  const routes = [];
+  for (const link3 of links) {
+    const from = rows2.get(link3.from);
+    const to = rows2.get(link3.to);
+    if (from === void 0 || to === void 0) continue;
+    if (from === to) return true;
+    const x3 = scale.x(link3.at);
+    for (const route of routes) {
+      if (Math.abs(x3 - route.x) >= 12) continue;
+      if (from === route.from && to === route.to && routeColumn(x3) === routeColumn(route.x)) continue;
+      if (Math.min(from, to) <= Math.max(route.from, route.to) && Math.max(from, to) >= Math.min(route.from, route.to)) return true;
+    }
+    routes.push({ x: x3, from, to });
+  }
+  return false;
+}
 function groupLaneMarks(placed, byLane, folded, scale, now3, combineTurns = false) {
   const width = Math.max(1, scale.x1 - scale.x0);
   const cellWidth = width / Math.max(1, Math.floor(width / 10));
@@ -76836,7 +76857,7 @@ function groupLaneMarks(placed, byLane, folded, scale, now3, combineTurns = fals
         key = "m/".concat(column);
         cell = { x: left + 1, width: right - left - 2 };
       } else {
-        key = JSON.stringify([item.link.from, item.link.to, Math.round(x3 / 4)]);
+        key = JSON.stringify([item.link.from, item.link.to, routeColumn(x3)]);
       }
     } else {
       key = "".concat(item.kind, "/").concat(y4, "/").concat(Math.round(x3 / 8), "/").concat(item.mark.shape, "/").concat(item.mark.tone);
@@ -76935,7 +76956,8 @@ function Swimlanes({
   const tid = (part2, id) => testIdPrefix ? "".concat(testIdPrefix, "-").concat(part2).concat(id === void 0 ? "" : ":".concat(id)) : void 0;
   const labelWidth = preferredWidth === "auto" ? Math.min(196, Math.max(104, Math.floor(measured2 * 0.26)), Math.max(124, 38 + 7 * Math.max(0, ...lanes.map((lane) => typeof lane.label === "string" ? lane.label.length : 16)))) : preferredWidth;
   const plotW = Math.max(100, measured2 - labelWidth);
-  const messageRow = links.length > Math.max(8, plotW / 34) || links.some((link3) => link3.from === link3.to);
+  const scale = (0, import_react71.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
+  const messageRow = (0, import_react71.useMemo)(() => needsMessageLane(links, lanes, scale), [links, lanes, scale]);
   const showProblems = Boolean(problems && problems.length > 0);
   const rows2 = (0, import_react71.useMemo)(() => {
     const list5 = [];
@@ -76956,7 +76978,6 @@ function Swimlanes({
   }, [rows2, laneHeight, problemsH]);
   const height = AXIS_H + rows2.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
-  const scale = (0, import_react71.useMemo)(() => createTimeScale({ start: start2, end, range: [8, plotW - 8] }), [start2, end, plotW]);
   const nowMs = now3 ?? end;
   const marker = nowMarker(scale, nowMs);
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 19 && tick.x < plotW - 19 && (!marker || Math.abs(marker.x - tick.x) > 46));
@@ -78252,18 +78273,51 @@ function laneData(input, previous3, current) {
   const bump = (agent, by = 1) => {
     if (agent) activity2.set(agent, (activity2.get(agent) ?? 0) + by);
   };
-  const entries = [];
+  const recipients = /* @__PURE__ */ new Set();
+  const links = [];
+  const marks = [];
+  const problems = [];
   for (const entry of input.entries) {
     if (!inWindow(entry.atMs, window2)) continue;
     bump(entry.actor);
+    if (entry.family === "message" && entry.actor && entry.target && !entry.refused && entry.actor !== entry.target) {
+      const from = entry.actor;
+      const to = entry.target;
+      recipients.add(to);
+      if (!input.summaryOnly) {
+        links.push({
+          id: "link:".concat(entry.key),
+          from,
+          to,
+          at: entry.atMs,
+          label: "".concat(nameOf(from), " to ").concat(nameOf(to), ", ").concat(clock2(entry.atMs)).concat(entry.snippet ? ": ".concat(entry.snippet) : ""),
+          entryKey: entry.key
+        });
+      }
+    }
     if (input.summaryOnly) continue;
-    if (entry.family === "message" || entry.family === "approval" || entry.family === "lifecycle" || isProblem(entry)) {
-      entries.push(entry);
+    const lane = entry.actor;
+    if (lane && entry.family === "approval") {
+      marks.push({ id: "mark:".concat(entry.key), lane, at: entry.atMs, shape: "hollow-diamond", tone: entry.tone === "crit" ? "crit" : entry.tone, label: "".concat(entry.title, ", ").concat(clock2(entry.atMs)), entryKey: entry.key });
+    } else if (lane && entry.family === "lifecycle") {
+      marks.push({ id: "mark:".concat(entry.key), lane, at: entry.atMs, shape: "square", tone: entry.tone, label: "".concat(nameOf(entry.actor ?? ""), ": ").concat(entry.title.toLowerCase(), ", ").concat(clock2(entry.atMs)), entryKey: entry.key });
+    }
+    if (isProblem(entry)) {
+      problems.push({
+        id: "problem:".concat(entry.key),
+        lane: PROBLEMS_LANE,
+        at: entry.atMs,
+        shape: entry.severity === "crit" ? "diamond" : "triangle",
+        tone: severityTone(entry.severity),
+        label: "".concat(entry.title).concat(entry.actor ? ", ".concat(nameOf(entry.actor)) : "", ", ").concat(clock2(entry.atMs)),
+        entryKey: entry.key
+      });
     }
   }
   for (const run of runs) bump(run.identity, 2);
   for (const agent of input.workingAgents ?? []) bump(agent, 0);
   const active = activity2.size;
+  for (const recipient of recipients) bump(recipient, 0);
   for (const agent of input.pinned ?? []) if (!activity2.has(agent)) activity2.set(agent, 0);
   const ranked = [...activity2.entries()].sort(([a2, x3], [b2, y4]) => y4 - x3 || compareDisplayNames(nameOf(a2), nameOf(b2))).map(([agent]) => agent);
   const pinned = new Set(input.pinned ?? []);
@@ -78277,7 +78331,7 @@ function laneData(input, previous3, current) {
     ...input.isLive?.(agent) ? { live: true } : {}
   }));
   const working = lanes.reduce((count3, lane) => count3 + Number(Boolean(lane.live)), 0);
-  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links: [], marks: [], problems: [] };
+  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links, marks, problems };
   const toolsByAgent = /* @__PURE__ */ new Map();
   for (const tool of input.tools) {
     const at = tool.startMs ?? tool.endMs;
@@ -78320,42 +78374,6 @@ function laneData(input, previous3, current) {
     };
     spans.push(span2);
     current?.set(run.key, { name: name2, rawStart: run.startMs, span: span2 });
-  }
-  const links = [];
-  const marks = [];
-  const problems = [];
-  for (const entry of entries) {
-    if (entry.family === "message" && entry.actor && entry.target && !entry.refused) {
-      const from = entry.actor;
-      const to = entry.target;
-      if (activity2.has(from) && activity2.has(to) && from !== to) {
-        links.push({
-          id: "link:".concat(entry.key),
-          from,
-          to,
-          at: entry.atMs,
-          label: "".concat(nameOf(entry.actor), " to ").concat(nameOf(entry.target), ", ").concat(clock2(entry.atMs)).concat(entry.snippet ? ": ".concat(entry.snippet) : ""),
-          entryKey: entry.key
-        });
-      }
-    }
-    const lane = entry.actor;
-    if (lane && entry.family === "approval") {
-      marks.push({ id: "mark:".concat(entry.key), lane, at: entry.atMs, shape: "hollow-diamond", tone: entry.tone === "crit" ? "crit" : entry.tone, label: "".concat(entry.title, ", ").concat(clock2(entry.atMs)), entryKey: entry.key });
-    } else if (lane && entry.family === "lifecycle") {
-      marks.push({ id: "mark:".concat(entry.key), lane, at: entry.atMs, shape: "square", tone: entry.tone, label: "".concat(nameOf(entry.actor ?? ""), ": ").concat(entry.title.toLowerCase(), ", ").concat(clock2(entry.atMs)), entryKey: entry.key });
-    }
-    if (isProblem(entry)) {
-      problems.push({
-        id: "problem:".concat(entry.key),
-        lane: PROBLEMS_LANE,
-        at: entry.atMs,
-        shape: entry.severity === "crit" ? "diamond" : "triangle",
-        tone: severityTone(entry.severity),
-        label: "".concat(entry.title).concat(entry.actor ? ", ".concat(nameOf(entry.actor)) : "", ", ").concat(clock2(entry.atMs)),
-        entryKey: entry.key
-      });
-    }
   }
   return { lanes, spans, links, marks, problems, ranked, active, working };
 }
@@ -116054,7 +116072,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "926334cb7ae8".trim() : "";
+  const named = true ? "794992d6e6d7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

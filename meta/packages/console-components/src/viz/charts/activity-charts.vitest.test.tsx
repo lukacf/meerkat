@@ -167,6 +167,23 @@ describe("Swimlanes", () => {
     expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
   });
 
+  it("isolates a local burst even on an otherwise empty axis, but keeps disjoint routes direct", () => {
+    const lanes = [...LANES, { id: "accounts", label: "Accounts" }];
+    const shared = { ...LINKS[0], id: "cross", to: "quiet", at: at(403) };
+    const chart = (second: SwimlaneLink) => (
+      <Swimlanes lanes={lanes} spans={[]} links={[LINKS[0], second]} start={T0} end={T1}
+        defaultWidth={856} label="Handoffs" testIdPrefix="routes" />
+    );
+    const view = render(chart(shared));
+    expect(view.getByTestId("routes-lane:messages")).toBeTruthy();
+    expect(view.container.querySelector(".cc-lanes__link")).toBeNull();
+    view.rerender(chart({ ...shared, from: "accounts" }));
+    expect(view.queryByTestId("routes-lane:messages")).toBeNull();
+    expect(view.container.querySelectorAll(".cc-lanes__link")).toHaveLength(2);
+    view.rerender(chart({ ...shared, at: at(424) }));
+    expect(view.queryByTestId("routes-lane:messages")).toBeNull();
+  });
+
   it("shows no problems lane without problems", () => {
     const view = lanes(undefined, []);
     expect(view.queryByTestId("t-lane:problems")).toBeNull();

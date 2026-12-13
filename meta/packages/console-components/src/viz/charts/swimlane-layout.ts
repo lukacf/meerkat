@@ -1,5 +1,5 @@
 import type { TimeScale } from "./time-axis";
-import type { SwimlaneItem } from "./swimlanes";
+import type { SwimlaneItem, SwimlaneLane, SwimlaneLink } from "./swimlanes";
 
 export const MESSAGES = "__messages";
 export const MIN_BAR = 4;
@@ -19,6 +19,38 @@ export interface MarkGroup {
   live: number;
   /** A time bucket when the lane is too busy to separate its turns. */
   cell?: { x: number; width: number };
+}
+
+const routeColumn = (x: number) => Math.round(x / 4);
+
+/** A few handoffs in the last minute can collide even on an otherwise
+ * empty day. Only check individual paths when the total fits the plot.
+ * Separate parts of the roster can use the same time column. */
+export function needsMessageLane(
+  links: readonly SwimlaneLink[],
+  lanes: readonly SwimlaneLane[],
+  scale: TimeScale,
+) {
+  if (!links.length) return false;
+  if (links.length > Math.max(8, (scale.x1 - scale.x0) / 34)) return true;
+  const rows = new Map(lanes.map((lane, i) => [lane.id, i]));
+  const routes: { x: number; from: number; to: number }[] = [];
+  for (const link of links) {
+    const from = rows.get(link.from);
+    const to = rows.get(link.to);
+    if (from === undefined || to === undefined) continue;
+    if (from === to) return true; // both agents are in the folded lane
+    const x = scale.x(link.at);
+    for (const route of routes) {
+      if (Math.abs(x - route.x) >= 12) continue;
+      // The renderer combines repeats of the same arrow into one count.
+      if (from === route.from && to === route.to && routeColumn(x) === routeColumn(route.x)) continue;
+      if (Math.min(from, to) <= Math.max(route.from, route.to)
+        && Math.max(from, to) >= Math.min(route.from, route.to)) return true;
+    }
+    routes.push({ x, from, to });
+  }
+  return false;
 }
 
 /** Keep the full ordered list for navigation. Paint a single mark where
@@ -65,7 +97,7 @@ export function groupLaneMarks(
         key = `m/${column}`;
         cell = { x: left + 1, width: right - left - 2 };
       } else {
-        key = JSON.stringify([item.link.from, item.link.to, Math.round(x / 4)]);
+        key = JSON.stringify([item.link.from, item.link.to, routeColumn(x)]);
       }
     } else {
       key = `${item.kind}/${y}/${Math.round(x / 8)}/${item.mark.shape}/${item.mark.tone}`;

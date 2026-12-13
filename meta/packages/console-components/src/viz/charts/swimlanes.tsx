@@ -17,7 +17,7 @@ import { cx } from "../../panel-kit/cx";
 import { StatusMark } from "../../panel-kit/status-mark";
 import type { Tone } from "../../panel-kit/tone";
 import { createTimeScale, nowMarker } from "./time-axis";
-import { groupLaneMarks, MESSAGES, MIN_BAR, toolTickXs, type Placed } from "./swimlane-layout";
+import { groupLaneMarks, MESSAGES, MIN_BAR, needsMessageLane, toolTickXs, type Placed } from "./swimlane-layout";
 
 // Day swimlanes (console v2 spec B4): one lane per agent on a shared time
 // axis. Turns are span bars (ink when done, the accent while open, the
@@ -190,7 +190,8 @@ export function Swimlanes({
   const plotW = Math.max(100, measured - labelWidth);
   // Dense routes obscure the turns and each other. Keep their volume
   // on the same axis and trace one exact handoff on hover or focus.
-  const messageRow = links.length > Math.max(8, plotW / 34) || links.some(link => link.from === link.to);
+  const scale = useMemo(() => createTimeScale({ start, end, range: [8, plotW - 8] }), [start, end, plotW]);
+  const messageRow = useMemo(() => needsMessageLane(links, lanes, scale), [links, lanes, scale]);
   const showProblems = Boolean(problems && problems.length > 0);
   const rows = useMemo(() => {
     const list: Array<{ id: string; lane: SwimlaneLane | null }> = [];
@@ -211,7 +212,6 @@ export function Swimlanes({
   }, [rows, laneHeight, problemsH]);
   const height = AXIS_H + rows.reduce((sum, row) => sum + (row.id === PROBLEMS ? problemsH : laneHeight), 0) + 2;
   const rowCenter = (id: string) => (rowTop.get(id) ?? AXIS_H) + (id === PROBLEMS ? problemsH : laneHeight) / 2;
-  const scale = useMemo(() => createTimeScale({ start, end, range: [8, plotW - 8] }), [start, end, plotW]);
   const nowMs = now ?? end;
   const marker = nowMarker(scale, nowMs);
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(plotW / 96)) }).filter((tick) => tick.x > 19 && tick.x < plotW - 19 && (!marker || Math.abs(marker.x - tick.x) > 46));

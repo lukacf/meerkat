@@ -634,9 +634,9 @@ export interface LaneModel {
   marks: MarkSpec[];
   /** The PROBLEMS lane's marks. */
   problems: MarkSpec[];
-  /** A located agent can have no activity in this window. */
+  /** A recipient or located agent may have no activity of its own. */
   active: number;
-  /** All agents with activity, as well as a direct selection. */
+  /** All agents with activity, message recipients and a direct selection. */
   ranked: string[];
   working: number;
   page: number;
@@ -767,18 +767,53 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
   const bump = (agent: string | null | undefined, by = 1) => {
     if (agent) activity.set(agent, (activity.get(agent) ?? 0) + by);
   };
-  const entries: ActivityEntry[] = [];
+  const recipients = new Set<string>();
+  const links: LinkSpec[] = [];
+  const marks: MarkSpec[] = [];
+  const problems: MarkSpec[] = [];
   for (const entry of input.entries) {
     if (!inWindow(entry.atMs, window)) continue;
     bump(entry.actor);
+    if (entry.family === "message" && entry.actor && entry.target && !entry.refused && entry.actor !== entry.target) {
+      const from = entry.actor;
+      const to = entry.target;
+      recipients.add(to);
+      if (!input.summaryOnly) {
+        links.push({
+          id: `link:${entry.key}`,
+          from,
+          to,
+          at: entry.atMs,
+          label: `${nameOf(from)} to ${nameOf(to)}, ${clock(entry.atMs)}${entry.snippet ? `: ${entry.snippet}` : ""}`,
+          entryKey: entry.key,
+        });
+      }
+    }
     if (input.summaryOnly) continue;
-    if (entry.family === "message" || entry.family === "approval" || entry.family === "lifecycle" || isProblem(entry)) {
-      entries.push(entry);
+    const lane = entry.actor;
+    if (lane && entry.family === "approval") {
+      marks.push({ id: `mark:${entry.key}`, lane, at: entry.atMs, shape: "hollow-diamond", tone: entry.tone === "crit" ? "crit" : entry.tone, label: `${entry.title}, ${clock(entry.atMs)}`, entryKey: entry.key });
+    } else if (lane && entry.family === "lifecycle") {
+      marks.push({ id: `mark:${entry.key}`, lane, at: entry.atMs, shape: "square", tone: entry.tone, label: `${nameOf(entry.actor ?? "")}: ${entry.title.toLowerCase()}, ${clock(entry.atMs)}`, entryKey: entry.key });
+    }
+    if (isProblem(entry)) {
+      problems.push({
+        id: `problem:${entry.key}`,
+        lane: PROBLEMS_LANE,
+        at: entry.atMs,
+        shape: entry.severity === "crit" ? "diamond" : "triangle",
+        tone: severityTone(entry.severity),
+        label: `${entry.title}${entry.actor ? `, ${nameOf(entry.actor)}` : ""}, ${clock(entry.atMs)}`,
+        entryKey: entry.key,
+      });
     }
   }
   for (const run of runs) bump(run.identity, 2);
   for (const agent of input.workingAgents ?? []) bump(agent, 0);
   const active = activity.size;
+  // A handoff can precede the recipient's first frame. Keep the route
+  // visible without counting a quiet recipient as another active agent.
+  for (const recipient of recipients) bump(recipient, 0);
   for (const agent of input.pinned ?? []) if (!activity.has(agent)) activity.set(agent, 0);
   const ranked = [...activity.entries()]
     .sort(([a, x], [b, y]) => y - x || compareDisplayNames(nameOf(a), nameOf(b)))
@@ -793,7 +828,7 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
     id: agent, agent, label: nameOf(agent), ...(input.isLive?.(agent) ? { live: true } : {}),
   }));
   const working = lanes.reduce((count, lane) => count + Number(Boolean(lane.live)), 0);
-  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links: [], marks: [], problems: [] };
+  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links, marks, problems };
   const toolsByAgent = new Map<string, number[]>();
   for (const tool of input.tools) {
     const at = tool.startMs ?? tool.endMs;
@@ -840,44 +875,6 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
     current?.set(run.key, { name, rawStart: run.startMs, span });
   }
 
-  const links: LinkSpec[] = [];
-  const marks: MarkSpec[] = [];
-  const problems: MarkSpec[] = [];
-  for (const entry of entries) {
-    if (entry.family === "message" && entry.actor && entry.target && !entry.refused) {
-      const from = entry.actor;
-      const to = entry.target;
-      // Two different agents can both be represented by the folded
-      // lane. Their messages still belong to the time overview.
-      if (activity.has(from) && activity.has(to) && from !== to) {
-        links.push({
-          id: `link:${entry.key}`,
-          from,
-          to,
-          at: entry.atMs,
-          label: `${nameOf(entry.actor)} to ${nameOf(entry.target)}, ${clock(entry.atMs)}${entry.snippet ? `: ${entry.snippet}` : ""}`,
-          entryKey: entry.key,
-        });
-      }
-    }
-    const lane = entry.actor;
-    if (lane && entry.family === "approval") {
-      marks.push({ id: `mark:${entry.key}`, lane, at: entry.atMs, shape: "hollow-diamond", tone: entry.tone === "crit" ? "crit" : entry.tone, label: `${entry.title}, ${clock(entry.atMs)}`, entryKey: entry.key });
-    } else if (lane && entry.family === "lifecycle") {
-      marks.push({ id: `mark:${entry.key}`, lane, at: entry.atMs, shape: "square", tone: entry.tone, label: `${nameOf(entry.actor ?? "")}: ${entry.title.toLowerCase()}, ${clock(entry.atMs)}`, entryKey: entry.key });
-    }
-    if (isProblem(entry)) {
-      problems.push({
-        id: `problem:${entry.key}`,
-        lane: PROBLEMS_LANE,
-        at: entry.atMs,
-        shape: entry.severity === "crit" ? "diamond" : "triangle",
-        tone: severityTone(entry.severity),
-        label: `${entry.title}${entry.actor ? `, ${nameOf(entry.actor)}` : ""}, ${clock(entry.atMs)}`,
-        entryKey: entry.key,
-      });
-    }
-  }
   return { lanes, spans, links, marks, problems, ranked, active, working };
 }
 

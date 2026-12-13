@@ -19991,11 +19991,8 @@ button.signal__event:hover .signal__event-label {
   .composer .cc-context-chips__destination {
     min-height: 28px;
   }
-  .composer:has(.cc-context-chips) .composer__footer:not(:has([role=alert])) {
+  .composer > .cc-context-chips ~ .composer__footer:not(:has([role=alert])) {
     display: none;
-  }
-  .conv:has(.cc-context-chips) .conv__body {
-    flex-basis: 54px;
   }
 }
 @container cc-pane (max-height: 292px) {

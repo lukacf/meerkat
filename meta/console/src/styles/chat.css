@@ -1035,8 +1035,9 @@
   .composer .cc-context-chips ul { max-height: 48px; }
   .composer .cc-context-chips { padding-bottom: 3px; }
   .composer .cc-context-chips__destination { min-height: 28px; }
-  .composer:has(.cc-context-chips) .composer__footer:not(:has([role="alert"])) { display: none; }
-  .conv:has(.cc-context-chips) .conv__body { flex-basis: 54px; }
+  /* Match the footer from its sibling. Looking for chips anywhere in
+     the conversation invalidates the transcript on every draft change. */
+  .composer > .cc-context-chips ~ .composer__footer:not(:has([role="alert"])) { display: none; }
 }
 @container cc-pane (max-height: 292px) {
   .composer .cc-context-chips { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }

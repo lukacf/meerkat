@@ -431,6 +431,9 @@ describe("console typing lag benchmark", () => {
     const view = render(<ConsoleApp baseUrl="" transport={transport} />);
     await settle(() => view.container.querySelectorAll(".conv-turn").length >= 5, "transcript render");
     await flush();
+    // A terminal event also schedules a history read after 200 ms. Drive
+    // both clocks so a busy runner cannot fit that read inside three frames.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const scheduled = new Map<number, FrameRequestCallback>();
     const raf = window.requestAnimationFrame;
     const caf = window.cancelAnimationFrame;
@@ -441,7 +444,7 @@ describe("console typing lag benchmark", () => {
       const callbacks = [...scheduled.values()];
       scheduled.clear();
       callbacks.forEach((callback) => callback(performance.now()));
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await vi.advanceTimersByTimeAsync(16);
     });
     let seq = 0;
     const live = (event: string, data?: unknown) => act(async () => {
@@ -455,7 +458,7 @@ describe("console typing lag benchmark", () => {
       for (let attempt = 0; attempt < 30; attempt += 1) {
         resetRenderCounts();
         for (let frame = 0; frame < 3; frame += 1) await animationFrame();
-        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(100); });
         if (flushes() === 0 && scheduled.size === 0) break;
       }
       resetRenderCounts();
@@ -479,12 +482,20 @@ describe("console typing lag benchmark", () => {
       await live("interaction_complete", { result: "done" });
       expect(flushes()).toBe(3);
       // It also replaced the paced text render that was waiting.
+      const readsBefore = transport.timelineQueries;
       for (let frame = 0; frame < 3; frame += 1) await animationFrame();
       expect(flushes()).toBe(3);
+      expect(transport.timelineQueries).toBe(readsBefore);
+      // The eventual reconciliation still renders the saved transcript.
+      await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+      expect(transport.timelineQueries).toBe(readsBefore + 1);
+      await animationFrame();
+      expect(flushes()).toBe(4);
     } finally {
       window.requestAnimationFrame = raf;
       window.cancelAnimationFrame = caf;
       view.unmount();
+      vi.useRealTimers();
     }
   }, 30_000);
 

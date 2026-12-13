@@ -167,6 +167,20 @@ describe("Swimlanes", () => {
     expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
   });
 
+  it("traces a handoff for a mouse that only emits compatibility events", () => {
+    const links = Array.from({ length: 100 }, (_, i) => ({
+      ...LINKS[0], id: `msg-${i}`, at: at(200) + i, label: `Handoff ${i}`,
+    }));
+    const view = render(<Swimlanes lanes={LANES} links={links} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} />);
+    const mark = view.container.querySelector(".cc-lanes__volume")!;
+    expect(mark).toBeTruthy();
+    fireEvent.mouseMove(mark);
+    expect(view.container.querySelectorAll(".cc-lanes__trace")).toHaveLength(1);
+    fireEvent.mouseLeave(mark.closest("svg")!);
+    expect(view.container.querySelector(".cc-lanes__trace")).toBeNull();
+  });
+
   it("isolates a local burst even on an otherwise empty axis, but keeps disjoint routes direct", () => {
     const lanes = [...LANES, { id: "accounts", label: "Accounts" }];
     const shared = { ...LINKS[0], id: "cross", to: "quiet", at: at(403) };

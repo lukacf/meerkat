@@ -5,7 +5,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
-  type PointerEvent,
+  type MouseEvent,
   type ReactNode,
 } from "react";
 
@@ -367,6 +367,11 @@ export function Swimlanes({
     }
   };
 
+  // A mouse on a touch-enabled browser can emit mouse events alone.
+  // Leave the pointer path to touch and pen to avoid testing every move twice.
+  const hover = (event: MouseEvent<SVGSVGElement>) =>
+    setActive(hitTest(event.target, event.clientX, event.clientY));
+
   const common = (item: SwimlaneItem, testKind: string) => ({
     "data-item": item.id,
     "data-kind": item.kind,
@@ -472,8 +477,10 @@ export function Swimlanes({
         viewBox={`0 0 ${plotW} ${height}`}
         role="group"
         aria-label={label}
-        onPointerMove={(event: PointerEvent<SVGSVGElement>) => setActive(hitTest(event.target, event.clientX, event.clientY))}
-        onPointerLeave={() => setActive(null)}
+        onMouseMove={hover}
+        onMouseLeave={() => setActive(null)}
+        onPointerMove={event => { if (event.pointerType !== "mouse") hover(event); }}
+        onPointerLeave={event => { if (event.pointerType !== "mouse") setActive(null); }}
         onClick={(event) => {
           if (!onSelect) return;
           const id = hitTest(event.target, event.clientX, event.clientY);

@@ -77578,6 +77578,7 @@ function Swimlanes({
       setActive(next.item.id);
     }
   };
+  const hover = (event) => setActive(hitTest(event.target, event.clientX, event.clientY));
   const common = (item, testKind) => ({
     "data-item": item.id,
     "data-kind": item.kind,
@@ -77668,8 +77669,14 @@ function Swimlanes({
             viewBox: "0 0 ".concat(plotW, " ").concat(height),
             role: "group",
             "aria-label": label2,
-            onPointerMove: (event) => setActive(hitTest(event.target, event.clientX, event.clientY)),
-            onPointerLeave: () => setActive(null),
+            onMouseMove: hover,
+            onMouseLeave: () => setActive(null),
+            onPointerMove: (event) => {
+              if (event.pointerType !== "mouse") hover(event);
+            },
+            onPointerLeave: (event) => {
+              if (event.pointerType !== "mouse") setActive(null);
+            },
             onClick: (event) => {
               if (!onSelect) return;
               const id = hitTest(event.target, event.clientX, event.clientY);
@@ -117134,7 +117141,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c92bc16f10a0".trim() : "";
+  const named = true ? "f5995a19db87".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

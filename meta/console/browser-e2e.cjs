@@ -2413,6 +2413,14 @@ async function runLargeColonyProof() {
     assert.equal(await id("roster-summary:matches").textContent(), "100 matches");
     await id("roster-type:helpers").click();
     assert.equal(await id("roster-summary:matches").textContent(), "420 matches");
+    // Keep the complete worker names at the four-column breakpoint, even
+    // next to a live badge. A shortened prefix keeps its suffix separately.
+    await page.locator(".roster__card .cc-numbered-name").first().waitFor();
+    assert.deepEqual(await page.locator(".roster__card").evaluateAll(nodes => nodes.filter(card => {
+      const name = card.querySelector(".cc-entity__title");
+      const prefix = name?.querySelector(".cc-numbered-name > :first-child");
+      return !prefix || prefix.scrollWidth > prefix.clientWidth + 1 || card.scrollWidth > card.clientWidth + 1;
+    }).map(card => card.dataset.testid)), []);
     await id("roster-parent-picker").click();
     const parentAgent = page.getByRole("dialog", { name: "Filter helpers by parent agent" });
     await parentAgent.getByRole("combobox").fill("reviewer 1");
@@ -2465,6 +2473,17 @@ async function runLargeColonyProof() {
     await id("roster-parent-picker").waitFor();
     await refine.click();
     assert.equal(await id("roster-search").inputValue(), "transfer 519");
+
+    await page.setViewportSize({ width: 320, height: 645 });
+    await id("roster-menu").click();
+    await id("roster-menu:technical-ids").click();
+    await page.keyboard.press("Escape");
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: server.baseUrl });
+    const helperRow = id("roster-row:operator-519");
+    await helperRow.getByRole("button", { name: "Copy identity of Transfer worker 519" }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "operator-519");
+    assert.equal(await id("roster-detail:operator-519").count(), 0);
+    assert.ok(await helperRow.evaluate(row => row.scrollWidth <= row.clientWidth + 1));
 
     // Each of the 20 leads has 21 ephemeral helpers. The grouped overview
     // and Lanes must be distinct, with the same agents reachable in both.

@@ -91931,7 +91931,18 @@ function RosterPanel({
           live: entry.working,
           kind: "bars"
         },
-        figures: showIds ? [/* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "roster__id", children: identity }, "id")] : void 0,
+        figures: showIds ? [
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+            TechnicalId,
+            {
+              className: "roster__id",
+              value: identity,
+              tail: identity.includes("/") ? Math.min(14, identity.length - identity.lastIndexOf("/")) : void 0,
+              copyLabel: "Copy identity of ".concat(entry.name)
+            },
+            "id"
+          )
+        ] : void 0,
         status: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
         time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
         selected: detailOpen && active?.agent.member_id === agent.member_id,
@@ -92266,16 +92277,23 @@ function RosterPanel({
     )
   ] });
 }
-function PeerNames({ peers, findPeer, max = 3 }) {
-  if (!peers.length) return null;
-  const shown = peers.slice(0, max);
+function PeerNames({ peers, findPeer, parent }) {
+  const limit = 2;
+  const candidates = peers.slice(0, limit + 1).map((key) => ({ key, agent: findPeer(key) }));
+  if (parent) candidates.sort((a2, b2) => Number(a2.agent === parent) - Number(b2.agent === parent));
+  const shown = candidates.slice(0, limit);
   return /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "roster__relations", "aria-label": "Connected to ".concat(plural(peers.length, "agent")), children: [
     /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(KitConnections, {}),
-    shown.map((peer) => {
-      const target = findPeer(peer);
-      return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(AgentName, { id: target?.identity || target?.member_id || peer, link: true, className: "roster__relation" }, peer);
-    }),
-    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "roster__relation-more", children: [
+    shown.map(({ key, agent }) => /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
+      AgentName,
+      {
+        id: agent?.identity || agent?.member_id || key,
+        link: true,
+        className: cx("roster__relation", parent && agent === parent && "is-parent")
+      },
+      key
+    )),
+    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "roster__relation-more", title: "Open the card for all connections", children: [
       "+",
       peers.length - shown.length
     ] }) : null
@@ -92299,6 +92317,10 @@ function RosterCard({
   const identity = agent.identity || agent.member_id;
   const turns = activity2.today.turnsStarted;
   const sideChatOf = agent.side_chat_of || agent.labels?.side_chat_of;
+  const role = roleAndGroup(agent, entry.bucket);
+  const parent = entry.parent ? findPeer(entry.parent) : void 0;
+  const relation = sideChatOf ? "Side chat" : "Helper";
+  const parentName = parent && agentDisplayTitle(parent);
   return /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(
     EntityCard,
     {
@@ -92309,7 +92331,13 @@ function RosterCard({
       mark: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(AgentAvatar, { name: entry.name, size: 28, live: entry.working }),
       title: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(NumberedName, { children: entry.name }) }),
       activateLabel: entry.name,
-      subtitle: joinMeta(roleAndGroup(agent, entry.bucket), sideChatOf ? "side chat" : entry.spawnedBy ? "helper" : "") || void 0,
+      subtitle: entry.parent ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)("span", { className: "roster__parent", title: joinMeta(role, parentName ? "".concat(relation, " ").concat(sideChatOf ? "of" : "for", " ").concat(parentName) : relation), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(KitGlyph, { name: sideChatOf ? "chat" : "tree" }),
+        parentName ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "cc-visually-hidden", children: sideChatOf ? "Side chat of " : "Helper for " }),
+          /* @__PURE__ */ (0, import_jsx_runtime127.jsx)("span", { className: "roster__parent-name", children: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(NumberedName, { children: parentName }) })
+        ] }) : relation
+      ] }) : role || void 0,
       status: /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
       now: { text: entry.now.text, live: entry.now.live },
       trend: {
@@ -92319,7 +92347,7 @@ function RosterCard({
         kind: "bars"
       },
       figures: [countWords2(turns, "turn") + " today"],
-      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(PeerNames, { peers: entry.peers, findPeer }) : void 0,
+      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(PeerNames, { peers: entry.peers, findPeer, parent }) : void 0,
       technical: showIds ? [{ label: "Identity", value: identity }] : void 0,
       actions: onChat || onDetails ? /* @__PURE__ */ (0, import_jsx_runtime127.jsxs)(import_jsx_runtime127.Fragment, { children: [
         onChat ? /* @__PURE__ */ (0, import_jsx_runtime127.jsx)(IconButton, { glyph: "chat", size: "sm", label: "".concat(chatLabel, ": ").concat(entry.name), onClick: onChat, "data-testid": "roster-card-chat:".concat(agent.member_id) }) : null,
@@ -114214,7 +114242,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8a7e6898515c".trim() : "";
+  const named = true ? "d4136aaff131".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

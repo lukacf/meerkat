@@ -403,6 +403,28 @@ describe("RosterPanel", () => {
     expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
   });
 
+  it("names a helper’s parent and makes room for its other peers in the card preview", () => {
+    const helper = agent({
+      member_id: "identity:batch", label: "Transfer worker 104", role: "specialist",
+      labels: { spawned_by: coordinator.member_id },
+      wired_to: [coordinator.member_id, analyst.member_id, idler.member_id],
+    });
+    const { view } = renderRoster([coordinator, analyst, idler, helper]);
+    fireEvent.click(view.getByTestId("roster-view:cards"));
+    const card = view.getByTestId("roster-card:identity:batch");
+    expect(card.querySelector(".cc-entity__sub")?.textContent).toBe("Helper for Coordinator");
+    expect(card.querySelector(".roster__parent")?.getAttribute("title")).toContain("Specialist");
+    const peers = card.querySelector(".roster__relations");
+    expect(peers?.getAttribute("aria-label")).toBe("Connected to 3 agents");
+    expect(Array.from(card.querySelectorAll(".roster__relation"), link => link.textContent)).toEqual(["Research Analyst", "Idle Ivy"]);
+    expect(peers?.querySelector(".roster__relation-more")?.textContent).toBe("+1");
+    fireEvent.click(hit(card));
+    const drawer = view.getByTestId("roster-detail:identity:batch");
+    expect(drawer.textContent).toContain("Specialist");
+    expect(drawer.textContent).toContain("Started by");
+    expect(drawer.textContent).toContain("Coordinator");
+  });
+
   it("can lift a live filter after the last helper leaves", () => {
     const helper = agent({ member_id: "a", label: "East", labels: { spawned_by: coordinator.member_id } });
     const { view, ...handlers } = renderRoster([coordinator, helper]);

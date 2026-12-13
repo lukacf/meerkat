@@ -60,6 +60,10 @@
 @container cc-pane (max-height: 460px) and (max-width: 340px) {
   .roster__filters:not(.is-expanded):has(.roster__refine) > .cc-filterbar__clear { display: none; }
 }
+@container cc-pane (max-width: 600px) and (max-height: 600px) {
+  .roster .cc-glance-toggle { display: flex; }
+  .roster .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .roster__layout { flex: 1 1 auto; min-height: 0; }
 .roster__main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .roster__main > .cc-panel-empty { margin: auto 0; }
@@ -99,6 +103,23 @@
 }
 .roster__cell { display: flex; min-width: 0; }
 .roster__cell > .cc-entity { flex: 1 1 auto; }
+/* Give repeated worker names and their numbers the entire title line.
+   The smaller status pill shares the baseline of the secondary label. */
+.roster__card.cc-entity { gap: 9px; }
+.roster__card .cc-entity__head {
+  display: grid;
+  grid-template: "avatar title title" auto "avatar role status" auto / 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+}
+.roster__card .cc-entity__main { display: contents; }
+.roster__card .cc-entity__mark { grid-area: avatar; }
+.roster__card .cc-entity__hit { grid-area: title; }
+.roster__card .cc-entity__sub { grid-area: role; }
+.roster__card .cc-entity__status { grid-area: status; }
+.roster__parent { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.roster__parent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.roster__parent .cc-glyph { width: 12px; height: 12px; flex: none; }
 .roster__card .cc-entity__now { min-height: 1.4em; }
 .roster__card .cc-entity__now-text {
   display: -webkit-box;
@@ -111,9 +132,17 @@
 .roster__card.is-retired:hover,
 .roster__card.is-retired:focus-within { opacity: 1; }
 /* Wired peers on a card: names that open the agent, then "+N". */
-.roster__relations { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.roster__relations { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.roster__relations > svg, .roster__relation-more { flex: none; }
+.roster__relation + .roster__relation::before {
+  content: "";
+  flex: none;
+  height: 10px;
+  border-left: 1px solid var(--_cc-border-soft);
+}
 .roster__relations-mark { width: 12px; height: 12px; color: var(--_cc-foreground-meta); }
 .roster__relation { font-size: var(--_cc-panel-fs-meta); }
+.roster__relation.is-parent { flex-shrink: 4; }
 .roster__relation .cc-agent__name { color: var(--_cc-foreground-muted); }
 .roster__relation-more { color: var(--_cc-foreground-meta); font-variant-numeric: tabular-nums; }
 
@@ -123,10 +152,37 @@
 
 /* ── List (under 720 px, or chosen) ────────────────────────── */
 .roster__row { min-height: 48px; }
-.roster__id {
-  font-family: var(--_cc-font-mono);
-  font-size: var(--_cc-panel-fs-mono);
-  color: var(--_cc-foreground-meta);
+/* Show a copyable tail for long or nested identities without pushing
+   the agent name and status offscreen. Use the space left by the drawer. */
+.roster__list { container: roster-list / inline-size; }
+.roster__row .cc-entity__figures { display: flex; max-width: 32%; min-width: 0; }
+.roster__row .cc-entity__figure { min-width: 0; max-width: 100%; }
+@container roster-list (max-width: 720px) {
+  .roster__row .cc-entity__trend { display: none; }
+  .roster__row:where(:has(.roster__id)) {
+    display: grid;
+    grid-template: "mark main status time" auto ". meta meta meta" auto / 22px minmax(0, 1fr) auto auto;
+    row-gap: 2px;
+  }
+  .roster__row .cc-entity__mark { grid-area: mark; }
+  .roster__row .cc-entity__main { grid-area: main; }
+  .roster__row .cc-entity__status { grid-area: status; }
+  .roster__row .cc-entity__time { grid-area: time; }
+  .roster__row .cc-entity__figures { grid-area: meta; max-width: 100%; }
+}
+
+/* Small lists put recency and status in one column so the headline can
+   use the width occupied by the second badge on larger screens. */
+@container roster-list (max-width: 420px) {
+  .roster__row.cc-entity--row {
+    display: grid;
+    grid-template: "mark name time" auto "mark role status" auto ". meta meta" auto / 22px minmax(0, 1fr) auto;
+    gap: 1px 8px;
+  }
+  .roster__row .cc-entity__main { display: contents; }
+  .roster__row .cc-entity__hit { grid-area: name; }
+  .roster__row .cc-entity__sub { grid-area: role; }
+  .roster__row .cc-entity__status { justify-self: end; }
 }
 
 /* ── Drawer ─────────────────────────────────────────────────── */

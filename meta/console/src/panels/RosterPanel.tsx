@@ -64,6 +64,7 @@ import {
   SelectField,
   StatusMark,
   StatusPill,
+  TechnicalId,
   cx,
   humanizeEnum,
   joinMeta,
@@ -578,7 +579,11 @@ export function RosterPanel({
           live: entry.working,
           kind: "bars",
         }}
-        figures={showIds ? [<span className="roster__id" key="id">{identity}</span>] : undefined}
+        figures={showIds ? [
+          <TechnicalId className="roster__id" key="id" value={identity}
+            tail={identity.includes("/") ? Math.min(14, identity.length - identity.lastIndexOf("/")) : undefined}
+            copyLabel={`Copy identity of ${entry.name}`} />,
+        ] : undefined}
         status={<StatusPill tone={entry.status.tone} variant="quiet">{entry.status.word}</StatusPill>}
         time={activity.lastActivityMs ? <RelativeTime value={activity.lastActivityMs} /> : undefined}
         selected={detailOpen && active?.agent.member_id === agent.member_id}
@@ -859,18 +864,27 @@ export function RosterPanel({
   );
 }
 
-/** Wired peers by name, the first few, then "+N". */
-function PeerNames({ peers, findPeer, max = 3 }: { peers: string[]; findPeer: FindPeer; max?: number }) {
-  if (!peers.length) return null;
-  const shown = peers.slice(0, max);
+/** Show the other connections first when the header already names the
+ * parent. Resolve at most three names even on a densely wired team. */
+function PeerNames({ peers, findPeer, parent }: {
+  peers: string[];
+  findPeer: FindPeer;
+  parent?: ConsoleAgent;
+}) {
+  const limit = 2;
+  const candidates = peers.slice(0, limit + 1).map(key => ({ key, agent: findPeer(key) }));
+  if (parent) candidates.sort((a, b) => Number(a.agent === parent) - Number(b.agent === parent));
+  const shown = candidates.slice(0, limit);
   return (
     <span className="roster__relations" aria-label={`Connected to ${plural(peers.length, "agent")}`}>
       <KitConnections />
-      {shown.map((peer) => {
-        const target = findPeer(peer);
-        return <AgentName key={peer} id={target?.identity || target?.member_id || peer} link className="roster__relation" />;
-      })}
-      {peers.length > shown.length ? <span className="roster__relation-more">+{peers.length - shown.length}</span> : null}
+      {shown.map(({ key, agent }) => (
+        <AgentName key={key} id={agent?.identity || agent?.member_id || key} link
+          className={cx("roster__relation", parent && agent === parent && "is-parent")} />
+      ))}
+      {peers.length > shown.length ? (
+        <span className="roster__relation-more" title="Open the card for all connections">+{peers.length - shown.length}</span>
+      ) : null}
     </span>
   );
 }
@@ -904,6 +918,10 @@ function RosterCard({
   const identity = agent.identity || agent.member_id;
   const turns = activity.today.turnsStarted;
   const sideChatOf = agent.side_chat_of || agent.labels?.side_chat_of;
+  const role = roleAndGroup(agent, entry.bucket);
+  const parent = entry.parent ? findPeer(entry.parent) : undefined;
+  const relation = sideChatOf ? "Side chat" : "Helper";
+  const parentName = parent && agentDisplayTitle(parent);
   return (
     <EntityCard
       kind="agent"
@@ -913,7 +931,17 @@ function RosterCard({
       mark={<AgentAvatar name={entry.name} size={28} live={entry.working} />}
       title={<span title={identity}><NumberedName>{entry.name}</NumberedName></span>}
       activateLabel={entry.name}
-      subtitle={joinMeta(roleAndGroup(agent, entry.bucket), sideChatOf ? "side chat" : entry.spawnedBy ? "helper" : "") || undefined}
+      subtitle={entry.parent ? (
+        <span className="roster__parent" title={joinMeta(role, parentName ? `${relation} ${sideChatOf ? "of" : "for"} ${parentName}` : relation)}>
+          <KitGlyph name={sideChatOf ? "chat" : "tree"} />
+          {parentName ? (
+            <>
+              <span className="cc-visually-hidden">{sideChatOf ? "Side chat of " : "Helper for "}</span>
+              <span className="roster__parent-name"><NumberedName>{parentName}</NumberedName></span>
+            </>
+          ) : relation}
+        </span>
+      ) : role || undefined}
       status={<StatusPill tone={entry.status.tone}>{entry.status.word}</StatusPill>}
       now={{ text: entry.now.text, live: entry.now.live }}
       trend={{
@@ -924,7 +952,7 @@ function RosterCard({
       }}
       figures={[countWords(turns, "turn") + " today"]}
       // The live line already says since when; no second time on the card.
-      relations={entry.peers.length ? <PeerNames peers={entry.peers} findPeer={findPeer} /> : undefined}
+      relations={entry.peers.length ? <PeerNames peers={entry.peers} findPeer={findPeer} parent={parent} /> : undefined}
       technical={showIds ? [{ label: "Identity", value: identity }] : undefined}
       actions={
         onChat || onDetails ? (

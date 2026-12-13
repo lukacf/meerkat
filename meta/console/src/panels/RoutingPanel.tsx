@@ -910,7 +910,7 @@ export function RoutingPanel({
         summaryTestId="routing-summary"
         freshness={updatedAtMs && !denied ? { at: updatedAtMs, updating: loading && hasData } : undefined}
         refreshing={loading && hasData}
-        tools={onRefresh ? <IconButton label="Refresh routing" glyph="refresh" data-testid="routing-refresh" onClick={onRefresh} /> : undefined}
+        tools={onRefresh ? <IconButton label="Refresh routing" glyph="refresh" busy={loading} data-testid="routing-refresh" onClick={onRefresh} /> : undefined}
         menu={{
           label: "More actions for Routing",
           triggerTestId: "routing-menu",
@@ -921,6 +921,7 @@ export function RoutingPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ routes: data.routes, deliveries: data.deliveries }),
             onRefresh,
+            refreshing: loading,
             testIdPrefix: "routing",
           }),
         }}

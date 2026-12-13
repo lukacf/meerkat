@@ -62542,6 +62542,7 @@ function TopologyPanel({
     onShowTechnicalIdsChange: setShowTechnicalIds,
     getCopyData: copyData,
     onRefresh,
+    refreshing,
     testIdPrefix: "topology"
   });
   const mobChoiceItems = mobChoice && mobChoice.mobs.length > 1 ? [
@@ -62830,7 +62831,7 @@ function TopologyPanel({
                       testId: "topology-find"
                     }
                   ),
-                  onRefresh && /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" })
+                  onRefresh && /* @__PURE__ */ (0, import_jsx_runtime91.jsx)(IconButton, { label: "Refresh topology", glyph: "refresh", busy: refreshing, reveal: true, onClick: onRefresh, "data-testid": "topology-refresh" })
                 ] }),
                 menu: { label: "More actions for Topology", items: [...mobChoiceItems, ...menuItems], triggerTestId: "topology-menu" }
               }
@@ -79352,6 +79353,7 @@ var TimelinePanel = import_react76.default.memo(function TimelinePanel2({
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
+  const refreshing = loading && !loadedOnce;
   const project = import_react76.default.useMemo(() => createActivityProjection({ directory }), [directory]);
   const activity2 = import_react76.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
   const expiredThrough = (approvals ?? []).reduce((last, approval) => {
@@ -79597,6 +79599,7 @@ var TimelinePanel = import_react76.default.memo(function TimelinePanel2({
       interaction_id: entry.interactionId ?? null
     })),
     onRefresh: loadHistory ? history.refresh : void 0,
+    refreshing,
     testIdPrefix: "timeline"
   });
   const windowWords = view === "day" ? "today" : view === "3h" ? "in the last 3 hours" : "in the last hour";
@@ -79946,7 +79949,7 @@ var TimelinePanel = import_react76.default.memo(function TimelinePanel2({
           setFitTime(false);
           setLanePage(0);
         }, testId: "timeline-view" },
-        tools: loadHistory ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(IconButton, { label: "Refresh today", glyph: "refresh", onClick: history.refresh, "data-testid": "timeline-refresh" }) : void 0,
+        tools: loadHistory ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(IconButton, { label: "Refresh today", glyph: "refresh", busy: refreshing, onClick: history.refresh, "data-testid": "timeline-refresh" }) : void 0,
         menu: { label: "More actions for Today", items: menuItems, triggerTestId: "timeline-menu" }
       }
     ),
@@ -83132,7 +83135,7 @@ function AccessPanel({
       if (version2 === previewVersion.current) setPreviewPending(false);
     }
   }
-  const refreshButton = /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(IconButton, { label: "Refresh access", glyph: "refresh", onClick: () => void onRefresh(), "data-testid": "access-refresh" });
+  const refreshButton = /* @__PURE__ */ (0, import_jsx_runtime110.jsx)(IconButton, { label: "Refresh access", glyph: "refresh", busy: loading, onClick: () => void onRefresh(), "data-testid": "access-refresh" });
   const menu = {
     label: "More actions for Console access",
     triggerTestId: "access-menu",
@@ -83143,6 +83146,7 @@ function AccessPanel({
       onShowTechnicalIdsChange: setShowTechnicalIds,
       getCopyData: mayView ? () => ({ status, config: config2 }) : void 0,
       onRefresh: () => void onRefresh(),
+      refreshing: loading,
       testIdPrefix: "access"
     })
   };
@@ -89174,6 +89178,7 @@ function MemoryPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ records, realms, overview, quarantineRecords, pendingPromotions, dreams, dreamRuns, proposals, injections, harvests, auditVerdicts, detail }),
             onRefresh: refresh,
+            refreshing,
             testIdPrefix: "memory"
           })
         }
@@ -98090,7 +98095,7 @@ function SchedulesPanel({
       }, testId: "schedules-view" } : void 0,
       tools: offer.list ? /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(import_jsx_runtime135.Fragment, { children: [
         canCreate ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(IconButton, { label: "New schedule", glyph: "plus", onClick: () => openNew(), "data-testid": "schedules-new-tool" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(IconButton, { label: "Refresh schedules", glyph: "refresh", onClick: refresh, "data-testid": "schedules-refresh" })
+        /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(IconButton, { label: "Refresh schedules", glyph: "refresh", busy: inFlight > 0, onClick: refresh, "data-testid": "schedules-refresh" })
       ] }) : void 0,
       menu: {
         label: "More actions for Schedules",
@@ -98103,6 +98108,7 @@ function SchedulesPanel({
           onShowTechnicalIdsChange: setShowIds,
           getCopyData: () => ({ schedules: schedules.map((schedule) => ({ ...schedule })) }),
           onRefresh: offer.list ? refresh : void 0,
+          refreshing: inFlight > 0,
           testIdPrefix: "schedules"
         })
       }
@@ -100101,7 +100107,7 @@ function WorkOrdersPanel({
       freshness: anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : void 0,
       refreshing: refreshing && !firstLoad,
       actions: teamControl,
-      tools: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", onClick: reread, "data-testid": "work-orders-reread" }),
+      tools: /* @__PURE__ */ (0, import_jsx_runtime136.jsx)(IconButton, { label: "Read the work orders again", glyph: "refresh", busy: refreshing, onClick: reread, "data-testid": "work-orders-reread" }),
       menu: {
         label: "More actions for Work orders",
         triggerTestId: "work-orders-menu",
@@ -100112,6 +100118,7 @@ function WorkOrdersPanel({
           onShowTechnicalIdsChange: setShowTechnicalIds,
           getCopyData: () => ({ orders: orders.map((listed2) => ({ ...listed2.order, sides: listed2.sides })) }),
           onRefresh: reread,
+          refreshing,
           testIdPrefix: "work-orders"
         })
       }
@@ -104659,6 +104666,7 @@ function WorkGraphPanel({
               events: data.events
             }),
             onRefresh,
+            refreshing: data.refreshing,
             testIdPrefix: "workgraph"
           })
         }
@@ -105949,7 +105957,7 @@ function RoutingPanel({
         summaryTestId: "routing-summary",
         freshness: updatedAtMs && !denied ? { at: updatedAtMs, updating: loading && hasData } : void 0,
         refreshing: loading && hasData,
-        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
+        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", busy: loading, "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
         menu: {
           label: "More actions for Routing",
           triggerTestId: "routing-menu",
@@ -105960,6 +105968,7 @@ function RoutingPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ routes: data.routes, deliveries: data.deliveries }),
             onRefresh,
+            refreshing: loading,
             testIdPrefix: "routing"
           })
         }
@@ -117049,7 +117058,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "bf14496e7a4a".trim() : "";
+  const named = true ? "f7875f73b06f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -119346,7 +119355,6 @@ function emptyMemoryPanelData() {
     dreams: [],
     detail: null,
     detailLoading: false,
-    refreshing: false,
     unavailable: false,
     error: null,
     loaded: false,
@@ -122320,6 +122328,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
   }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  const manualMemory = useManualPanelRefresh(panelRuntimeKey, () => refreshMemoryData());
   const queueWorkGraphRead = import_react138.default.useMemo(
     () => createWorkGraphReadQueue(panelRefreshFlight, panelRuntimeKey),
     [panelRefreshFlight, panelRuntimeKey]
@@ -122664,7 +122673,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
   const [topologyRelations, setTopologyRelations] = import_react138.default.useState(EMPTY_TOPOLOGY_RELATIONS);
-  const [topologyRefreshing, setTopologyRefreshing] = import_react138.default.useState(false);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   const topologyBackfilledLedgerRef = import_react138.default.useRef(null);
   const refreshTopologyData = import_react138.default.useCallback((signal) => panelRefreshFlight("topology", async () => {
@@ -122708,6 +122716,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {
+  }));
   const auditScope = import_react138.default.useMemo(() => createConsoleId("gating-audit"), [accessScope, experience?.access?.can_administer]);
   const auditScopeRef = import_react138.default.useRef(auditScope);
   auditScopeRef.current = auditScope;
@@ -124835,14 +124845,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           },
           onOpenMemory: visibleControls.includes("memory") ? () => dock.openTarget(buildControlTarget2("memory"), "split_right") : void 0,
           updatedAtMs: topologyRelations.updatedAtMs,
-          refreshing: topologyRefreshing,
+          refreshing: manualTopology.refreshing,
           loading: topologyRelations.updatedAtMs === null && agents.length === 0,
           error: topologyRelations.error,
-          onRefresh: () => {
-            setTopologyRefreshing(true);
-            void refreshTopologyData().catch(() => {
-            }).finally(() => setTopologyRefreshing(false));
-          },
+          onRefresh: () => void manualTopology.refresh(),
           canWireMembers: experience?.runtime_capabilities?.can_wire_members === true,
           teamName: shownTeamName,
           teamKey: chosenMob?.mobId ?? teamKey,
@@ -124982,7 +124988,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dreams: memoryData.dreams,
             detail: memoryData.detail,
             detailLoading: memoryData.detailLoading,
-            refreshing: memoryData.refreshing,
+            refreshing: manualMemory.refreshing,
             canReviewQuarantine: canReviewMemory,
             unavailable: memoryData.unavailable,
             error: memoryData.error,
@@ -125010,13 +125016,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             onRefresh: (record15) => {
               if (record15) {
                 if (!memoryData.detailLoading) void loadMemoryRecordDetail(record15.realm, record15.memoryId, true);
-              } else if (!memoryData.refreshing) {
-                setMemoryData((current) => ({ ...current, refreshing: true }));
-                void refreshMemoryData().finally(() => {
-                  if (panelRuntimeKeyRef.current === panelRuntimeKey) {
-                    setMemoryData((current) => ({ ...current, refreshing: false }));
-                  }
-                });
+              } else {
+                void manualMemory.refresh();
               }
             },
             onSelectRecord: (realm, memoryId) => void loadMemoryRecordDetail(realm, memoryId),

@@ -422,7 +422,6 @@ type MemoryPanelData = {
   dreams: MemoryDreamRun[];
   detail: MemoryRecordDetail | null;
   detailLoading: boolean;
-  refreshing: boolean;
   unavailable: boolean;
   error: string | null;
   /// A records listing has landed. Until then the records and realms are an
@@ -1003,7 +1002,6 @@ function emptyMemoryPanelData(): MemoryPanelData {
     dreams: [],
     detail: null,
     detailLoading: false,
-    refreshing: false,
     unavailable: false,
     error: null,
     loaded: false,
@@ -5114,6 +5112,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  const manualMemory = useManualPanelRefresh(panelRuntimeKey, () => refreshMemoryData());
 
   // Overlapping refreshes (signals, a person's refresh, the read after their
   // own change) can resolve out of order: sequence them so a stale snapshot
@@ -5570,9 +5569,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // advertised or fails leaves only its own relation out.
   const [topologyRelations, setTopologyRelations] =
     React.useState<ConsoleTopologyRelationsState>(EMPTY_TOPOLOGY_RELATIONS);
-  // Only a refresh someone asked for shows "Updating"; the background
-  // refreshes keep the map still.
-  const [topologyRefreshing, setTopologyRefreshing] = React.useState(false);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   // The map counts messages from the activity ledger, which holds what the
   // console saw since it opened. The first map read of a timeline scope
@@ -5624,6 +5620,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // The timeline scope's ledger is a ref, read when the refresh runs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {}));
 
   // Access is read when its panel opens or its scope changes, on Refresh and
   // after a save, and when the owner signals a newer access revision
@@ -8460,15 +8457,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             ? () => dock.openTarget(buildControlTarget("memory"), "split_right")
             : undefined}
           updatedAtMs={topologyRelations.updatedAtMs}
-          refreshing={topologyRefreshing}
+          refreshing={manualTopology.refreshing}
           loading={topologyRelations.updatedAtMs === null && agents.length === 0}
           error={topologyRelations.error}
-          onRefresh={() => {
-            setTopologyRefreshing(true);
-            void refreshTopologyData()
-              .catch(() => {})
-              .finally(() => setTopologyRefreshing(false));
-          }}
+          onRefresh={() => void manualTopology.refresh()}
           canWireMembers={experience?.runtime_capabilities?.can_wire_members === true}
           teamName={shownTeamName}
           teamKey={chosenMob?.mobId ?? teamKey}
@@ -8616,7 +8608,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           dreams={memoryData.dreams}
           detail={memoryData.detail}
           detailLoading={memoryData.detailLoading}
-          refreshing={memoryData.refreshing}
+          refreshing={manualMemory.refreshing}
           canReviewQuarantine={canReviewMemory}
           unavailable={memoryData.unavailable}
           error={memoryData.error}
@@ -8644,13 +8636,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onRefresh={(record) => {
             if (record) {
               if (!memoryData.detailLoading) void loadMemoryRecordDetail(record.realm, record.memoryId, true);
-            } else if (!memoryData.refreshing) {
-              setMemoryData(current => ({ ...current, refreshing: true }));
-              void refreshMemoryData().finally(() => {
-                if (panelRuntimeKeyRef.current === panelRuntimeKey) {
-                  setMemoryData(current => ({ ...current, refreshing: false }));
-                }
-              });
+            } else {
+              void manualMemory.refresh();
             }
           }}
           onSelectRecord={(realm, memoryId) => void loadMemoryRecordDetail(realm, memoryId)}

@@ -936,7 +936,7 @@ export function WorkOrdersPanel({
       freshness={anyPage ? { at: readAtMs, updating: refreshing, testId: "work-orders-freshness" } : undefined}
       refreshing={refreshing && !firstLoad}
       actions={teamControl}
-      tools={<IconButton label="Read the work orders again" glyph="refresh" onClick={reread} data-testid="work-orders-reread" />}
+      tools={<IconButton label="Read the work orders again" glyph="refresh" busy={refreshing} onClick={reread} data-testid="work-orders-reread" />}
       menu={{
         label: "More actions for Work orders",
         triggerTestId: "work-orders-menu",
@@ -947,6 +947,7 @@ export function WorkOrdersPanel({
           onShowTechnicalIdsChange: setShowTechnicalIds,
           getCopyData: () => ({ orders: orders.map((listed) => ({ ...listed.order, sides: listed.sides })) }),
           onRefresh: reread,
+          refreshing,
           testIdPrefix: "work-orders",
         }),
       }}

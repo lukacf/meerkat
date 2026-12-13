@@ -695,6 +695,7 @@ export function TopologyPanel({
     onShowTechnicalIdsChange: setShowTechnicalIds,
     getCopyData: copyData,
     onRefresh,
+    refreshing,
     testIdPrefix: "topology",
   });
   // With several mobs the menu starts with the mob choice: All mobs, then
@@ -994,7 +995,7 @@ export function TopologyPanel({
                   testId="topology-find"
                 />
               )}
-              {onRefresh && <IconButton label="Refresh topology" glyph="refresh" reveal onClick={onRefresh} data-testid="topology-refresh" />}
+              {onRefresh && <IconButton label="Refresh topology" glyph="refresh" busy={refreshing} reveal onClick={onRefresh} data-testid="topology-refresh" />}
             </>
           )}
           menu={{ label: "More actions for Topology", items: [...mobChoiceItems, ...menuItems], triggerTestId: "topology-menu" }}

@@ -1259,7 +1259,7 @@ export function AccessPanel({
   }
 
   const refreshButton = (
-    <IconButton label="Refresh access" glyph="refresh" onClick={() => void onRefresh()} data-testid="access-refresh" />
+    <IconButton label="Refresh access" glyph="refresh" busy={loading} onClick={() => void onRefresh()} data-testid="access-refresh" />
   );
   const menu = {
     label: "More actions for Console access",
@@ -1271,6 +1271,7 @@ export function AccessPanel({
       onShowTechnicalIdsChange: setShowTechnicalIds,
       getCopyData: mayView ? () => ({ status, config }) : undefined,
       onRefresh: () => void onRefresh(),
+      refreshing: loading,
       testIdPrefix: "access",
     }),
   };

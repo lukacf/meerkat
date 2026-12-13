@@ -850,6 +850,7 @@ export function MemoryPanel({
             onShowTechnicalIdsChange: setShowTechnicalIds,
             getCopyData: () => ({ records, realms, overview, quarantineRecords, pendingPromotions, dreams, dreamRuns, proposals, injections, harvests, auditVerdicts, detail }),
             onRefresh: refresh,
+            refreshing,
             testIdPrefix: "memory",
           }),
         }}

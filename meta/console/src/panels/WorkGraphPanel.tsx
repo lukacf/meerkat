@@ -1962,6 +1962,7 @@ export function WorkGraphPanel({
               events: data.events,
             }),
             onRefresh,
+            refreshing: data.refreshing,
             testIdPrefix: "workgraph",
           }),
         }}

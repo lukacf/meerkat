@@ -259,6 +259,9 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
+  // Refresh rereads the recent agents. Loading an older batch in the
+  // background should leave this action available.
+  const refreshing = loading && !loadedOnce;
 
   const project = React.useMemo(() => createActivityProjection({ directory }), [directory]);
   const activity = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
@@ -527,6 +530,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
       interaction_id: entry.interactionId ?? null,
     })),
     onRefresh: loadHistory ? history.refresh : undefined,
+    refreshing,
     testIdPrefix: "timeline",
   });
 
@@ -871,7 +875,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         refreshing={loading}
         view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: next => { setView(next); setFitTime(false); setLanePage(0); }, testId: "timeline-view" }}
         tools={loadHistory ? (
-          <IconButton label="Refresh today" glyph="refresh" onClick={history.refresh} data-testid="timeline-refresh" />
+          <IconButton label="Refresh today" glyph="refresh" busy={refreshing} onClick={history.refresh} data-testid="timeline-refresh" />
         ) : undefined}
         menu={{ label: "More actions for Today", items: menuItems, triggerTestId: "timeline-menu" }}
       />

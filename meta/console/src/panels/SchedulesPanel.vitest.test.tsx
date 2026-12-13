@@ -105,6 +105,35 @@ describe("SchedulesPanel", () => {
     expect(run.mock.calls.every((call) => call[1] === "listSchedules")).toBe(true);
   });
 
+  it("keeps both refresh controls from repeating a partial colony read", async () => {
+    const agents = Array.from({ length: 120 }, (_, index) => ({
+      ...DEMO_SCHEDULE_AGENTS[0], identity: `agent-${index}`, member_id: `agent-${index}`,
+    }));
+    let finish!: () => void;
+    const slow = new Promise<void>(resolve => { finish = resolve; });
+    const run = vi.fn(async (identity: string) => {
+      if (identity === "agent-119") await slow;
+      return { identity, schedules: [] };
+    });
+    const view = render(panel({ run }, agents));
+    await waitFor(() => expect(run.mock.calls.length).toBe(agents.length));
+    const refresh = view.getByTestId("schedules-refresh");
+    refresh.focus();
+    await act(async () => { fireEvent.click(refresh); });
+    expect(run.mock.calls.length).toBe(agents.length);
+    expect(document.activeElement === refresh).toBe(true);
+    expect(refresh.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(view.getByTestId("schedules-menu"));
+    const action = view.getByTestId("schedules-menu:refresh");
+    expect(action.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(action);
+    await act(async () => { finish(); });
+    expect(run.mock.calls.length).toBe(agents.length);
+    expect(refresh.hasAttribute("aria-busy")).toBe(false);
+    fireEvent.click(view.getByTestId("schedules-menu:refresh"));
+    await waitFor(() => expect(run.mock.calls.length).toBe(2 * agents.length));
+  });
+
   it("shares the four read slots across roster changes and skips queued workers that leave", async () => {
     const agents = Array.from({ length: 10 }, (_, index) => ({
       ...DEMO_SCHEDULE_AGENTS[0], identity: `worker-${index}`, label: `Worker ${index}`,

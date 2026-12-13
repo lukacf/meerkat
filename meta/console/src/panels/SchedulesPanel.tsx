@@ -704,7 +704,7 @@ export function SchedulesPanel({
         offer.list ? (
           <>
             {canCreate ? <IconButton label="New schedule" glyph="plus" onClick={() => openNew()} data-testid="schedules-new-tool" /> : null}
-            <IconButton label="Refresh schedules" glyph="refresh" onClick={refresh} data-testid="schedules-refresh" />
+            <IconButton label="Refresh schedules" glyph="refresh" busy={inFlight > 0} onClick={refresh} data-testid="schedules-refresh" />
           </>
         ) : undefined
       }
@@ -719,6 +719,7 @@ export function SchedulesPanel({
           onShowTechnicalIdsChange: setShowIds,
           getCopyData: () => ({ schedules: schedules.map((schedule) => ({ ...schedule })) }),
           onRefresh: offer.list ? refresh : undefined,
+          refreshing: inFlight > 0,
           testIdPrefix: "schedules",
         }),
       }}

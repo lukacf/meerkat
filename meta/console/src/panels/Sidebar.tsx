@@ -1908,6 +1908,31 @@ function renderSidebarDragPreviewRows(rows: SidebarVirtualRow[]): React.JSX.Elem
   });
 }
 
+// Mark only the vertical runs that reach another visible child. The
+// three bits correspond to the three indentation guides. Work from the
+// complete displayed order so a clipped virtual window keeps its lines.
+function sidebarBranches(rows: SidebarVirtualRow[]): Uint8Array {
+  const lines = new Uint8Array(rows.length);
+  const lastChild = new Map<string, number>();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const entry = rows[i]!;
+    if (entry.kind !== "agent") {
+      lastChild.clear();
+      continue;
+    }
+    const { agent, depth, parentMemberId } = entry.row;
+    const end = lastChild.get(agent.member_id);
+    if (end !== undefined && depth < 3) {
+      // The siblings and their descendants are contiguous. Each row
+      // belongs to at most three such runs, including its own children.
+      for (let j = i; j < end; j++) lines[j] = lines[j]! | (1 << depth);
+      lastChild.delete(agent.member_id);
+    }
+    if (parentMemberId && depth <= 3 && !lastChild.has(parentMemberId)) lastChild.set(parentMemberId, i);
+  }
+  return lines;
+}
+
 function sidebarVirtualOffsets(
   rows: SidebarVirtualRow[],
   density: SidebarDensity = "comfortable",
@@ -2018,6 +2043,7 @@ interface AgentRowRender {
   openRun: boolean;
   reorder?: AgentRowReorder;
   shortActions: boolean;
+  branches: number;
 }
 
 /** Keep Copy and Pin reachable in very narrow rosters. */
@@ -2068,6 +2094,7 @@ function renderAgentRow({
   openRun,
   reorder,
   shortActions,
+  branches,
 }: AgentRowRender): React.JSX.Element {
   const { agent, childOfHost, depth } = row;
   const stateAttr = deriveStateAttr(agent);
@@ -2134,6 +2161,10 @@ function renderAgentRow({
         ) : null}
         {reorder?.dragOver ? <span className="agent__drop-line" data-where={reorder.dragOver} aria-hidden="true" /> : null}
         {/* Tone and shape; the words are the detail line's. */}
+        {branches ? [0, 1, 2].map(level => branches & (1 << level) ? (
+          <span key={level} className="agent__branch" aria-hidden="true"
+            data-level={level} data-start={level === depth || undefined} />
+        ) : null) : null}
         <StatusMark tone={status.tone} className="agent__mark" testId={`sidebar-agent-mark:${agent.member_id}`} />
         <span className="agent__body">
           <span className="agent__title-line">
@@ -2919,6 +2950,7 @@ export const Sidebar = React.memo(function Sidebar({
     [sidebarNavigationModel],
   );
   virtualRowsRef.current = virtualRows;
+  const branches = React.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
   const agentSiblingCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
     for (const row of virtualRows) {
@@ -3883,6 +3915,7 @@ export const Sidebar = React.memo(function Sidebar({
                   renderAgentRow({
                     row: row.row,
                     shortActions,
+                    branches: branches[rowIndex]!,
                     selectedMemberId,
                     grouping,
                     pinnedAgentIds,

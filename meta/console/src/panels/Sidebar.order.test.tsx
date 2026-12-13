@@ -292,6 +292,26 @@ describe("Roster pointer drag", () => {
     expect(rows(view.container)).toEqual(["a", "c", "b"]);
   });
 
+  it("continues a worker branch through its descendants and stops before the next family", () => {
+    const agents = [
+      agent("p", "Planner"),
+      agent("w1", "Worker one", { labels: { spawned_by: "agent:p" } }),
+      agent("w2", "Worker two", { labels: { spawned_by: "agent:p" } }),
+      agent("g", "Grandchild", { labels: { spawned_by: "agent:w1" } }),
+      agent("q", "Queue"),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const lines = (id: string) => Array.from(view.getByTestId("sidebar-agent:" + id).querySelectorAll(".agent__branch"))
+      .map(line => [line.getAttribute("data-level"), line.hasAttribute("data-start")]);
+    expect(lines("p")).toEqual([["0", true]]);
+    expect(lines("w1")).toEqual([["0", false], ["1", true]]);
+    expect(lines("g")).toEqual([["0", false]]);
+    expect(lines("w2")).toEqual([]);
+    expect(lines("q")).toEqual([]);
+    fireEvent.change(view.getByTestId("sidebar-search"), { target: { value: "Grandchild" } });
+    expect(lines("g")).toEqual([]);
+  });
+
   it("shows no drop line over a row of another container and drops nothing there", () => {
     const agents = [
       agent("p", "Planner"),

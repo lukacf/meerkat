@@ -105858,6 +105858,25 @@ function renderSidebarDragPreviewRows(rows2) {
     );
   });
 }
+function sidebarBranches(rows2) {
+  const lines = new Uint8Array(rows2.length);
+  const lastChild = /* @__PURE__ */ new Map();
+  for (let i2 = rows2.length - 1; i2 >= 0; i2--) {
+    const entry = rows2[i2];
+    if (entry.kind !== "agent") {
+      lastChild.clear();
+      continue;
+    }
+    const { agent, depth, parentMemberId } = entry.row;
+    const end = lastChild.get(agent.member_id);
+    if (end !== void 0 && depth < 3) {
+      for (let j2 = i2; j2 < end; j2++) lines[j2] = lines[j2] | 1 << depth;
+      lastChild.delete(agent.member_id);
+    }
+    if (parentMemberId && depth <= 3 && !lastChild.has(parentMemberId)) lastChild.set(parentMemberId, i2);
+  }
+  return lines;
+}
 function sidebarVirtualOffsets(rows2, density = "comfortable") {
   const offsets = [];
   let total = 0;
@@ -105966,7 +105985,8 @@ function renderAgentRow({
   activity: activity2,
   openRun,
   reorder,
-  shortActions
+  shortActions,
+  branches
 }) {
   const { agent, childOfHost, depth } = row;
   const stateAttr = deriveStateAttr(agent);
@@ -106034,6 +106054,16 @@ function renderAgentRow({
                 }
               ) : null,
               reorder?.dragOver ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { className: "agent__drop-line", "data-where": reorder.dragOver, "aria-hidden": "true" }) : null,
+              branches ? [0, 1, 2].map((level) => branches & 1 << level ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
+                "span",
+                {
+                  className: "agent__branch",
+                  "aria-hidden": "true",
+                  "data-level": level,
+                  "data-start": level === depth || void 0
+                },
+                level
+              ) : null) : null,
               /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
               /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__body", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "agent__title-line", children: [
@@ -106691,6 +106721,7 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
     [sidebarNavigationModel]
   );
   virtualRowsRef.current = virtualRows;
+  const branches = import_react121.default.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
   const agentSiblingCounts = import_react121.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const row of virtualRows) {
@@ -107603,6 +107634,7 @@ var Sidebar = import_react121.default.memo(function Sidebar2({
                 ) : renderAgentRow({
                   row: row.row,
                   shortActions,
+                  branches: branches[rowIndex],
                   selectedMemberId,
                   grouping,
                   pinnedAgentIds,
@@ -113642,7 +113674,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c28da19fd36f".trim() : "";
+  const named = true ? "91acd59640e1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

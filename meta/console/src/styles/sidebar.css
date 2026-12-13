@@ -693,18 +693,30 @@
    own column without sitting inside the button. The first column includes
    the button's left padding. */
 .agent-row {
+  --row-gap-x: 9px;
+  --indent-step: 24px;
+  --root-mark: 20px;
+  --child-mark: calc(30px + var(--row-gap-x) + 4px);
+  --grandchild-mark: calc(var(--child-mark) + var(--indent-step));
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr) auto auto;
-  column-gap: 9px;
+  column-gap: var(--row-gap-x);
   align-items: center;
   position: relative;
 }
 .agent-row--child {
   --branch: 30px;
+  --parent-mark: var(--root-mark);
   grid-template-columns: var(--branch) 8px minmax(0, 1fr) auto auto;
 }
-.agent-row--child[data-depth="2"] { --branch: 54px; }
-.agent-row--child[data-depth="3"] { --branch: 78px; }
+.agent-row--child[data-depth="2"] {
+  --branch: calc(30px + var(--indent-step));
+  --parent-mark: var(--child-mark);
+}
+.agent-row--child[data-depth="3"] {
+  --branch: calc(30px + 2 * var(--indent-step));
+  --parent-mark: var(--grandchild-mark);
+}
 .agent-row > .agent__actions { grid-row: 1; grid-column: -3; }
 .agent {
   display: grid;
@@ -712,7 +724,7 @@
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
   align-items: center;
-  column-gap: 9px;
+  column-gap: var(--row-gap-x);
   box-sizing: border-box;
   padding: 0 12px 0 12px;
   cursor: pointer;
@@ -741,7 +753,7 @@
 /* A spawned helper or side chat hangs from its parent by a hairline. */
 .agent--child::before {
   content: "";
-  width: 10px;
+  width: calc(var(--branch) - var(--parent-mark));
   height: 50%;
   border-left: 1px solid var(--_cc-border-strong);
   border-bottom: 1px solid var(--_cc-border-strong);
@@ -749,10 +761,17 @@
   justify-self: end;
   align-self: start;
 }
-.agent--child[data-depth="2"]::before,
-.agent--child[data-depth="3"]::before {
-  width: 24px;
+.agent__branch {
+  position: absolute;
+  pointer-events: none;
+  inset-block: 0;
+  left: var(--root-mark);
+  width: 1px;
+  background: var(--_cc-border-strong);
 }
+.agent__branch[data-level="1"] { left: var(--child-mark); }
+.agent__branch[data-level="2"] { left: var(--grandchild-mark); }
+.agent__branch[data-start] { top: calc(50% + 9px); }
 .agent--child .agent__mark,
 .agent--child .agent__dot { grid-column: 2; }
 .agent--child .agent__body { grid-column: 3; }
@@ -1135,18 +1154,13 @@
 /* Align the elbow with the parent's mark as the indents tighten. The
    activity column keeps one width even when unread counts reach 1,000. */
 @container cc-sidebar (max-width: 320px) {
-  .agent-row, .agent { column-gap: 5px; }
+  .agent-row { --row-gap-x: 5px; --indent-step: 14px; }
   .agent { padding-inline-end: 8px; }
-  .agent-row--child[data-depth="2"] { --branch: 44px; }
-  .agent-row--child[data-depth="3"] { --branch: 58px; }
-  .agent--child[data-depth="2"]::before, .agent--child[data-depth="3"]::before { width: 5px; }
   .agent__meta-line { flex-direction: column; align-items: flex-end; gap: 2px; }
   .agent__meta:has(.agent__inbox) .agent__spark { display: none; }
 }
 @container cc-sidebar (max-width: 239px) {
-  .agent-row, .agent { column-gap: 4px; }
-  .agent-row--child[data-depth="2"] { --branch: 38px; }
-  .agent-row--child[data-depth="3"] { --branch: 46px; }
+  .agent-row { --row-gap-x: 4px; --indent-step: 12px; }
   .agent { padding-inline-end: 4px; }
   .agent--child[data-depth] { padding-inline-start: 10px; }
   .agent__meta { min-width: 0; }

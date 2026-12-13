@@ -16202,21 +16202,29 @@ svg[data-svg=fit],
   border-radius: var(--_cc-radius-xs);
 }
 .agent-row {
+  --row-gap-x: 9px;
+  --indent-step: 24px;
+  --root-mark: 20px;
+  --child-mark: calc(30px + var(--row-gap-x) + 4px);
+  --grandchild-mark: calc(var(--child-mark) + var(--indent-step));
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr) auto auto;
-  column-gap: 9px;
+  column-gap: var(--row-gap-x);
   align-items: center;
   position: relative;
 }
 .agent-row--child {
   --branch: 30px;
+  --parent-mark: var(--root-mark);
   grid-template-columns: var(--branch) 8px minmax(0, 1fr) auto auto;
 }
 .agent-row--child[data-depth="2"] {
-  --branch: 54px;
+  --branch: calc(30px + var(--indent-step));
+  --parent-mark: var(--child-mark);
 }
 .agent-row--child[data-depth="3"] {
-  --branch: 78px;
+  --branch: calc(30px + 2 * var(--indent-step));
+  --parent-mark: var(--grandchild-mark);
 }
 .agent-row > .agent__actions {
   grid-row: 1;
@@ -16228,7 +16236,7 @@ svg[data-svg=fit],
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
   align-items: center;
-  column-gap: 9px;
+  column-gap: var(--row-gap-x);
   box-sizing: border-box;
   padding: 0 12px 0 12px;
   cursor: pointer;
@@ -16264,7 +16272,7 @@ svg[data-svg=fit],
 }
 .agent--child::before {
   content: "";
-  width: 10px;
+  width: calc(var(--branch) - var(--parent-mark));
   height: 50%;
   border-left: 1px solid var(--_cc-border-strong);
   border-bottom: 1px solid var(--_cc-border-strong);
@@ -16272,9 +16280,22 @@ svg[data-svg=fit],
   justify-self: end;
   align-self: start;
 }
-.agent--child[data-depth="2"]::before,
-.agent--child[data-depth="3"]::before {
-  width: 24px;
+.agent__branch {
+  position: absolute;
+  pointer-events: none;
+  inset-block: 0;
+  left: var(--root-mark);
+  width: 1px;
+  background: var(--_cc-border-strong);
+}
+.agent__branch[data-level="1"] {
+  left: var(--child-mark);
+}
+.agent__branch[data-level="2"] {
+  left: var(--grandchild-mark);
+}
+.agent__branch[data-start] {
+  top: calc(50% + 9px);
 }
 .agent--child .agent__mark,
 .agent--child .agent__dot {
@@ -16745,22 +16766,12 @@ svg[data-svg=fit],
   }
 }
 @container cc-sidebar (max-width: 320px) {
-  .agent-row,
-  .agent {
-    column-gap: 5px;
+  .agent-row {
+    --row-gap-x: 5px;
+    --indent-step: 14px;
   }
   .agent {
     padding-inline-end: 8px;
-  }
-  .agent-row--child[data-depth="2"] {
-    --branch: 44px;
-  }
-  .agent-row--child[data-depth="3"] {
-    --branch: 58px;
-  }
-  .agent--child[data-depth="2"]::before,
-  .agent--child[data-depth="3"]::before {
-    width: 5px;
   }
   .agent__meta-line {
     flex-direction: column;
@@ -16772,15 +16783,9 @@ svg[data-svg=fit],
   }
 }
 @container cc-sidebar (max-width: 239px) {
-  .agent-row,
-  .agent {
-    column-gap: 4px;
-  }
-  .agent-row--child[data-depth="2"] {
-    --branch: 38px;
-  }
-  .agent-row--child[data-depth="3"] {
-    --branch: 46px;
+  .agent-row {
+    --row-gap-x: 4px;
+    --indent-step: 12px;
   }
   .agent {
     padding-inline-end: 4px;
@@ -29164,9 +29169,10 @@ button.workgraph-drawer__link-title:focus-visible {
     background: transparent;
     box-shadow: none;
   }
-  .meta-shell .agent-row,
-  .meta-shell .agent {
-    column-gap: 5px;
+  @container cc-sidebar (min-width: 321px) {
+    .agent-row {
+      --row-gap-x: 5px;
+    }
   }
   @container cc-sidebar (max-width: 300px) {
     .agent__spark,

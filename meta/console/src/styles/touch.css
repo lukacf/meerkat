@@ -42,7 +42,9 @@
     background: transparent;
     box-shadow: none;
   }
-  .meta-shell .agent-row, .meta-shell .agent { column-gap: 5px; }
+  @container cc-sidebar (min-width: 321px) {
+    .agent-row { --row-gap-x: 5px; }
+  }
   @container cc-sidebar (max-width: 300px) {
     .agent__spark, .agent__time, .agent__meta:not(:has(.agent__inbox)) { display: none; }
     .agent__meta { min-width: 0; }

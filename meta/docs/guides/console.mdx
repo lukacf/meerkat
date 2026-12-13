@@ -338,28 +338,24 @@ the design.
 
 ## Layout
 
-The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:
+Choose an agent in the left sidebar to open a chat in the dock. **Workbench**
+in the same sidebar opens other views as tabs. The **Signals** rail on the
+right follows activity across agents. On a small screen, use the buttons at
+the ends of the top bar to open either side.
 
-```
-┌─────────────┬──────────────────────────┬────────────────┐
-│  Sidebar    │  Dock (chat panels)      │  Activity Rail │
-│  (agents)   │  ┌────┐ ┌────┐          │  (events)      │
-│             │  │tab1│ │tab2│  +        │                │
-│  + Spawn    │  ├────┴─┴────┴──────────┤│  Events        │
-│  ↻ Reconcile│  │                      ││  • text_delta  │
-│             │  │   Conversation        ││  • run_started │
-│  Agents + ≡ │  │                      ││  • ...         │
-│  ┌ Domain 3 │  │   [Message Billing]  ││                │
-│  │ Billing  │  │   ↑                  ││                │
-│  │ Delivery │  │                      ││                │
-│  │ Support  │  │  To: Billing  lead   ││                │
-│  ├ Internal │  └──────────────────────┘│                │
-│  │ Gate     │                          │                │
-│  └ Coord. 2 │                          │                │
-│    Router   │                          │                │
-│    Triage   │                          │                │
-└─────────────┴──────────────────────────┴────────────────┘
-```
+| What you want to do | Where to start |
+| --- | --- |
+| Answer a request | Open **Needs you** for the [Approvals inbox](#approvals). Choose **Review** on a signal to jump straight to that request. |
+| Find a temporary worker | In **Roster**, select **Helpers** and choose the parent agent. Use **Topology** to follow the worker’s connections. |
+| Find what’s holding up other work | In **WorkGraph**, open [Graph](#graph) and choose **Impact**. Select a bar to trace the dependencies. |
+| Investigate a burst of activity | Select a mark in [Today](#today-and-logs-in-a-large-colony) for the events behind it. Use **Logs** to search the loaded events. |
+| Check delivery failures | Open [Routing](#routing-in-a-large-colony) and choose **Failing** to see routes with recent failures. |
+| Inspect overlapping jobs | Open [Schedules](#schedules) and select an hour in **Week** to see the jobs behind the count. |
+
+When the gateway supplies a shared list of teams, **WorkGraph**, **Memory**
+and **Work orders** follow the same **Team** selection. Open the picker to
+read a full team name. If only **Work orders** lists hosted teams, switching
+teams there affects just that panel.
 
 ### Sidebar - controls and roster
 
@@ -609,6 +605,11 @@ Search approval requests by agent, action, risk level or request ID.
 **Review** in Signals opens the page containing that request and highlights
 its card, even after a search. **Audit** and **Auto** each search the records
 already loaded for that tab.
+
+The update time and **Refresh approvals** button refer to the current tab.
+On **Pending**, refresh checks for outstanding requests. On **Auto** and
+**Audit**, it reads the decision history. If the read fails, the console
+keeps any records it already has. Use **Retry** to check again.
 
 When a chat turn has more than three approval requests, the chat shows a
 searchable list with the earliest deadlines first. Select **Review** to see

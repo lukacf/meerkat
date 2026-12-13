@@ -1160,10 +1160,19 @@
   .agent__meta:has(.agent__inbox) .agent__spark { display: none; }
 }
 @container cc-sidebar (max-width: 239px) {
-  .agent-row { --row-gap-x: 4px; --indent-step: 12px; }
+  .agent-row { --row-gap-x: 4px; --indent-step: 11px; }
   .agent { padding-inline-end: 4px; }
+  .agent__actions--menu { width: 32px; }
+  .agent__actions--menu .agent__inbox { padding-inline: 4px; }
   .agent--child[data-depth] { padding-inline-start: 10px; }
   .agent__meta { min-width: 0; }
   .agent__spark, .agent__time, .agent__meta:not(:has(.agent__inbox)) { display: none; }
+}
+/* Reserve room for the six-character identity even when both the
+   group and the worker are three levels deep. */
+@container cc-sidebar (max-width: 260px) {
+  .sidebar__virtual-row--agent .agent-row {
+    padding-left: min(var(--sidebar-mob-indent, 0px), max(0px, 100cqi - 180px));
+  }
 }
 .sidebar__virtual-list { min-height: min(128px, 42dvh); }

@@ -4,7 +4,10 @@ import type { ReactNode } from "react";
  * shrink before the suffix. Keep the original text for search and copy. */
 export function NumberedName({ children }: { children: ReactNode }) {
   if (typeof children !== "string" || children.length < 9) return <>{children}</>;
-  const suffix = /(?:[ #_-]?\d{1,6})$/u.exec(children);
+  // agentDisplayTitle shortens generated identities to e.g. "Reviewer
+  // 4e5f60". Keep the whole code, including letters before a final digit.
+  const code = /[ #_-][a-z0-9]{6}$/iu.exec(children);
+  const suffix = code && /\d/u.test(code[0]) ? code : /[ #_-]?\d{1,6}$/u.exec(children);
   if (!suffix || suffix.index < 3) return <>{children}</>;
   return (
     <span className="cc-numbered-name">

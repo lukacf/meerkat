@@ -292,6 +292,23 @@ describe("Roster pointer drag", () => {
     expect(rows(view.container)).toEqual(["a", "c", "b"]);
   });
 
+  it("preserves generated identity codes and serial numbers as the row narrows", () => {
+    const agents = [
+      agent("a", "Long-running reviewer 4e5f60"),
+      agent("b", "Quality assurance agent 1c276f"),
+      agent("c", "Overnight transfer worker #372112"),
+      agent("d", "Billing review"),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const suffix = (id: string) => view.getByTestId("sidebar-agent:" + id)
+      .querySelector(".cc-numbered-name > :last-child")?.textContent?.trim();
+    expect(suffix("a")).toBe("4e5f60");
+    expect(suffix("b")).toBe("1c276f");
+    expect(suffix("c")).toBe("#372112");
+    expect(suffix("d")).toBeUndefined();
+    expect(view.getByTestId("sidebar-agent:a").querySelector(".agent__name")?.textContent).toBe(agents[0]!.label);
+  });
+
   it("continues a worker branch through its descendants and stops before the next family", () => {
     const agents = [
       agent("p", "Planner"),

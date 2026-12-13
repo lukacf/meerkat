@@ -10564,8 +10564,11 @@ textarea.cc-input {
 }
 .cc-numbered-name {
   display: flex;
+  width: fit-content;
   min-width: 0;
   max-width: 100%;
+  justify-content: flex-end;
+  overflow: hidden;
   white-space: pre;
 }
 .cc-numbered-name > :first-child {
@@ -16785,10 +16788,16 @@ svg[data-svg=fit],
 @container cc-sidebar (max-width: 239px) {
   .agent-row {
     --row-gap-x: 4px;
-    --indent-step: 12px;
+    --indent-step: 11px;
   }
   .agent {
     padding-inline-end: 4px;
+  }
+  .agent__actions--menu {
+    width: 32px;
+  }
+  .agent__actions--menu .agent__inbox {
+    padding-inline: 4px;
   }
   .agent--child[data-depth] {
     padding-inline-start: 10px;
@@ -16800,6 +16809,11 @@ svg[data-svg=fit],
   .agent__time,
   .agent__meta:not(:has(.agent__inbox)) {
     display: none;
+  }
+}
+@container cc-sidebar (max-width: 260px) {
+  .sidebar__virtual-row--agent .agent-row {
+    padding-left: min(var(--sidebar-mob-indent, 0px), max(0px, 100cqi - 180px));
   }
 }
 .sidebar__virtual-list {

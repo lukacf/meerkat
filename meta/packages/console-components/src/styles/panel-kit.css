@@ -1322,8 +1322,12 @@ textarea.cc-input {
 }
 .cc-numbered-name {
   display: flex;
+  width: fit-content;
   min-width: 0;
   max-width: 100%;
+  /* Even when the prefix has shrunk to zero, preserve the final digits. */
+  justify-content: flex-end;
+  overflow: hidden;
   white-space: pre;
 }
 .cc-numbered-name > :first-child { overflow: hidden; text-overflow: ellipsis; }

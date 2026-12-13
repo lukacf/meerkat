@@ -65,6 +65,9 @@ describe("chat header status", () => {
     expect(chatAgentStatus(agent({ progress: { health: "degraded" } as never }), "generating", false))
       .toEqual({ tone: "warn", word: "Degraded", working: true });
     expect(chatAgentStatus(agent({ state: "broken" }), null, false)).toMatchObject({ tone: "crit", word: "Broken", working: false });
+    expect(chatAgentStatus(agent({ state: "broken" }), "waiting", true)).toMatchObject({ word: "Broken", working: false });
+    expect(chatAgentStatus(agent({ progress: { health: "wedged" } as never }), "tool-executing", true))
+      .toMatchObject({ word: "Stalled", working: false });
     expect(chatAgentStatus(agent({ state: "retired" }), "generating", false)).toMatchObject({ word: "Retired", working: false });
     expect(chatAgentStatus(agent(), null, false)).toEqual({ tone: "neutral", word: "Idle", working: false });
     expect(chatAgentStatus(agent({ unobserved: true } as never), null, false)?.word).toBe("Not observed");

@@ -511,6 +511,7 @@ test("side_chat_header_names_its_audience", () => {
 });
 
 function renderChat(args: {
+  agent?: Partial<NonNullable<React.ComponentProps<typeof ChatPane>["agent"]>>;
   readOnly?: boolean;
   entries: ConversationTimelineEntry[];
   phase: "waiting" | "tool-executing" | "generating" | null;
@@ -530,6 +531,7 @@ function renderChat(args: {
         role: "worker",
         state: "active",
         model_capabilities: { image_input: true },
+        ...args.agent,
       },
       agentLabel: "Agent",
       identity: "agent",
@@ -698,6 +700,32 @@ test("chat pane shows a loading indicator while an empty session history is fetc
   assert.match(locked, /No messages yet/);
   assert.doesNotMatch(locked, /Send a message to Agent/);
   assert.doesNotMatch(renderChat({ entries: [], phase: "generating" }), /No messages yet/);
+});
+
+test("an agent being up is not an activity in the composer", () => {
+  for (const state of ["running", "active"]) {
+    const html = renderChat({ entries: [], phase: null, agent: { state } });
+    assert.match(html, />Idle</);
+    const footer = /<div class="composer__footer">([\s\S]*?)<\/div>/.exec(html)?.[1] ?? "";
+    assert.match(footer, /To:/);
+    assert.doesNotMatch(footer, />running<|>active</);
+  }
+  const repair = renderChat({ entries: [], phase: null, agent: { state: "needs_repair" } });
+  assert.match(repair, /Needs repair/);
+  assert.doesNotMatch(repair, /needs_repair|Send a message to Agent/);
+});
+
+test("a stale phase cannot make a stuck or retired agent look busy", () => {
+  const progress = { run_state: "run_open", health: "wedged", in_flight_work: 1, last_progress_at_ms: 0, last_progress_event: "unchanged" };
+  for (const agent of [{ state: "broken" }, { state: "stopped" }, { state: "retiring" }, { state: "retired" }, { progress }]) {
+    const html = renderChat({ entries: [], phase: "tool-executing", agent });
+    assert.doesNotMatch(html, /data-working="true"|running a tool|msg__typing|Send a message to Agent/i);
+    assert.match(html, /No messages yet/);
+  }
+  const busy = renderChat({ entries: [], phase: "tool-executing", agent: { progress: { ...progress, health: "degraded" } } });
+  assert.match(busy, /Degraded/);
+  assert.match(busy, /running a tool/);
+  assert.match(busy, /msg__typing/);
 });
 
 // ── WorkGraph inline card ───────────────────────────────────────────────────

@@ -49,6 +49,7 @@ import {
 } from "@console-components";
 import type { ConsoleAgent } from "../types";
 import { responsePhaseWords } from "../lib/agents";
+import { agentHealth, agentStateWord } from "../lib/agent-status";
 import { sideChatAudienceText } from "../lib/side-chat";
 import type { LiveSpeechItem } from "../lib/voice-session";
 import { VoiceButton, VoiceUnavailable } from "./VoiceBar";
@@ -67,7 +68,7 @@ import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
 import { useVisibleTurns } from "./visible-turns";
 import { turnRailRange } from "./turn-rail-range";
-import { ChatHeader, runningToolOf } from "./chat-header";
+import { ChatHeader, runningToolOf, visibleChatPhase } from "./chat-header";
 import { transcriptSearchText } from "../lib/transcript-find";
 import { TranscriptFindBar, type FindJump } from "./TranscriptFindBar";
 import { EarlierHistoryDialog, type EarlierHistory } from "./EarlierHistoryDialog";
@@ -1621,10 +1622,23 @@ const EarlierMessages = React.memo(function EarlierMessages({ entries, identity,
   );
 });
 
+/** Avoid inviting a first message when the member has left or cannot make progress. */
+function conversationHold(agent: ConsoleAgent | null): string | null {
+  if (!agent) return null;
+  switch (agentHealth(agent).kind) {
+    case "retired": return "This agent is no longer active.";
+    case "retiring": return "This agent is retiring.";
+    case "stalled": return "The current run has stalled.";
+    case "broken": return "This agent cannot respond right now.";
+    case "needs_repair": return "This agent’s session needs repair.";
+    default: return null;
+  }
+}
+
 const TranscriptView = React.memo(function TranscriptView({
   identity,
   agentLabel,
-  canSend,
+  emptyState,
   turns,
   messages,
   phase,
@@ -1653,7 +1667,7 @@ const TranscriptView = React.memo(function TranscriptView({
 }: {
   identity: string;
   agentLabel: string;
-  canSend: boolean;
+  emptyState: React.ReactNode;
   turns: ChatTurn[];
   messages: Msg[];
   phase: ChatPaneProps["phase"];
@@ -1778,14 +1792,7 @@ const TranscriptView = React.memo(function TranscriptView({
           </div>
         </div>
       )}
-      {messages.length === 0 && !isLoadingHistory && !phase && !liveSpeech?.length && !hasOlderHistory && (
-        <EmptyState
-          illustration="conversation"
-          className="conv__empty"
-          title="No messages yet"
-          body={canSend ? `Send a message to ${agentLabel} to start the conversation.` : "New messages will appear here."}
-        />
-      )}
+      {emptyState}
       {turnWindow.slots.map((slot) => slot.kind === "spacer" ? (
         // Stands for unmounted turns at their measured height (see transcript-window).
         <div
@@ -2103,7 +2110,7 @@ export function ChatPane({
   entries,
   liveSpeech,
   activeVoiceScope,
-  phase,
+  phase: reportedPhase,
   draft,
   sending,
   readOnly = false,
@@ -2150,6 +2157,7 @@ export function ChatPane({
   peerLabels = null,
 }: ChatPaneProps): React.JSX.Element {
   countRender("ChatPane");
+  const phase = visibleChatPhase(agent, reportedPhase);
   const [quoteError, setQuoteError] = React.useState<string | null>(null);
   const quoteErrorRef = React.useRef(quoteError);
   quoteErrorRef.current = quoteError;
@@ -2453,7 +2461,9 @@ export function ChatPane({
     },
     [requestOlderHistory],
   );
-  const state = (agent?.state || "").trim().toLowerCase();
+  const state = agent && agentStateWord(agent);
+  const empty = messages.length === 0 && !isLoadingHistory && !phase && !visibleLiveSpeech?.length && !hasOlderHistory;
+  const hold = empty ? conversationHold(agent) : null;
   // The tool the header names while the agent runs one.
   const runningTool = React.useMemo(
     () => (phase === "tool-executing" ? runningToolOf(entries) : null),
@@ -2797,7 +2807,15 @@ export function ChatPane({
         />
       ) : null}
       <TranscriptView
-        canSend={!readOnly && !sendWithheld}
+        emptyState={empty ? (
+          <EmptyState
+            illustration="conversation"
+            className="conv__empty"
+            title="No messages yet"
+            body={hold ?? (readOnly || sendWithheld ? "New messages will appear here." : `Send a message to ${agentLabel} to start the conversation.`)}
+            action={hold && onInspect ? <Button size="sm" onClick={onInspect}>{inspectLabel}</Button> : undefined}
+          />
+        ) : null}
         identity={identity}
         agentLabel={agentLabel}
         turns={turns}
@@ -2945,8 +2963,11 @@ export function ChatPane({
           {agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && (
             <FooterFact><span className="composer__role" title={humanizeEnum(agent.role)}>{humanizeEnum(agent.role)}</span></FooterFact>
           )}
-          {/* The member's state: a running member is up (ok), not "working now". */}
-          {state && <FooterFact tone={state === "running" ? "ok" : statusTone(state)}>{state}</FooterFact>}
+          {/* “Running” and “active” describe membership even when the agent is idle.
+              Reserve the activity mark and wording for the actual reply. */}
+          {state && state !== "running" && state !== "active" && (
+            <FooterFact tone={statusTone(state)}>{humanizeEnum(state)}</FooterFact>
+          )}
           {/* What the agent is doing: its mark is the accent (happening now),
               its words stay in the footer's meta ink. */}
           {phase && <FooterFact tone="live">{responsePhaseWords(phase)}</FooterFact>}

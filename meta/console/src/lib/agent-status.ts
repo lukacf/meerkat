@@ -74,7 +74,7 @@ export function responsePhaseActivity(agent: Pick<AgentStatusFields, "response_p
 }
 
 /** Stuck: broken, or stalled (its run is open but nothing moves). Stuck is not working. */
-function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
+export function isAgentStuck(agent: Pick<AgentStatusFields, "state" | "progress">): boolean {
   return agentStateWord(agent) === "broken" || agent.progress?.health === "wedged";
 }
 

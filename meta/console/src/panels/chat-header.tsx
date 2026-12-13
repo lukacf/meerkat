@@ -22,7 +22,7 @@ import {
 } from "@console-components";
 import type { ConsoleAgent } from "../types";
 import { responsePhaseWords } from "../lib/agents";
-import { agentHealth, distinctAgentGroup, isAgentWorking } from "../lib/agent-status";
+import { agentHealth, distinctAgentGroup, isAgentRetired, isAgentStuck, isAgentWorking } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
 import { Icon } from "../icon";
 
@@ -119,6 +119,12 @@ export interface ChatAgentStatus {
   working: boolean;
 }
 
+/** The last phase can outlive a worker or a stalled run in the event stream.
+ * Keep showing progress on a degraded member that is still answering. */
+export function visibleChatPhase(agent: ConsoleAgent | null, phase: ChatPhase): ChatPhase {
+  return phase && agent && (isAgentRetired(agent) || isAgentStuck(agent)) ? null : phase;
+}
+
 /**
  * The status pill and the live ring, from the shared status rules: a
  * problem (broken, stalled, needs repair, degraded) or a retirement names
@@ -130,7 +136,7 @@ export function chatAgentStatus(agent: ConsoleAgent | null, phase: ChatPhase, op
   if (!agent) return phase ? { tone: "live", word: "Working", working: true } : null;
   const health = agentHealth(agent, { openRun });
   const retired = health.kind === "retired" || health.kind === "retiring";
-  const working = !retired && (phase !== null || isAgentWorking(agent, { openRun }));
+  const working = visibleChatPhase(agent, phase) !== null || isAgentWorking(agent, { openRun });
   if (health.problem || retired) return { tone: health.tone, word: health.word, working };
   if (working) return { tone: "live", word: "Working", working };
   if (health.kind === "unobserved") return { tone: health.tone, word: health.word, working };

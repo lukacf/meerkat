@@ -112164,11 +112164,14 @@ function chatLiveActivity(input) {
   if (working) return { text: "Working", sinceMs: input.runStartMs };
   return null;
 }
+function visibleChatPhase(agent, phase2) {
+  return phase2 && agent && (isAgentRetired(agent) || isAgentStuck(agent)) ? null : phase2;
+}
 function chatAgentStatus(agent, phase2, openRun) {
   if (!agent) return phase2 ? { tone: "live", word: "Working", working: true } : null;
   const health = agentHealth(agent, { openRun });
   const retired = health.kind === "retired" || health.kind === "retiring";
-  const working = !retired && (phase2 !== null || isAgentWorking(agent, { openRun }));
+  const working = visibleChatPhase(agent, phase2) !== null || isAgentWorking(agent, { openRun });
   if (health.problem || retired) return { tone: health.tone, word: health.word, working };
   if (working) return { tone: "live", word: "Working", working };
   if (health.kind === "unobserved") return { tone: health.tone, word: health.word, working };
@@ -113799,10 +113802,27 @@ var EarlierMessages = import_react129.default.memo(function EarlierMessages2({ e
     turn.id
   )) });
 });
+function conversationHold(agent) {
+  if (!agent) return null;
+  switch (agentHealth(agent).kind) {
+    case "retired":
+      return "This agent is no longer active.";
+    case "retiring":
+      return "This agent is retiring.";
+    case "stalled":
+      return "The current run has stalled.";
+    case "broken":
+      return "This agent cannot respond right now.";
+    case "needs_repair":
+      return "This agent\u2019s session needs repair.";
+    default:
+      return null;
+  }
+}
 var TranscriptView = import_react129.default.memo(function TranscriptView2({
   identity,
   agentLabel,
-  canSend,
+  emptyState,
   turns,
   messages,
   phase: phase2,
@@ -113918,15 +113938,7 @@ var TranscriptView = import_react129.default.memo(function TranscriptView2({
             ] }) })
           }
         ),
-        messages.length === 0 && !isLoadingHistory && !phase2 && !liveSpeech?.length && !hasOlderHistory && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
-          EmptyState,
-          {
-            illustration: "conversation",
-            className: "conv__empty",
-            title: "No messages yet",
-            body: canSend ? "Send a message to ".concat(agentLabel, " to start the conversation.") : "New messages will appear here."
-          }
-        ),
+        emptyState,
         turnWindow.slots.map((slot) => slot.kind === "spacer" ? (
           // Stands for unmounted turns at their measured height (see transcript-window).
           /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
@@ -114174,7 +114186,7 @@ function ChatPane({
   entries,
   liveSpeech,
   activeVoiceScope,
-  phase: phase2,
+  phase: reportedPhase,
   draft,
   sending,
   readOnly = false,
@@ -114221,6 +114233,7 @@ function ChatPane({
   peerLabels = null
 }) {
   countRender("ChatPane");
+  const phase2 = visibleChatPhase(agent, reportedPhase);
   const [quoteError, setQuoteError] = import_react129.default.useState(null);
   const quoteErrorRef = import_react129.default.useRef(quoteError);
   quoteErrorRef.current = quoteError;
@@ -114483,7 +114496,9 @@ function ChatPane({
     },
     [requestOlderHistory]
   );
-  const state = (agent?.state || "").trim().toLowerCase();
+  const state = agent && agentStateWord(agent);
+  const empty4 = messages.length === 0 && !isLoadingHistory && !phase2 && !visibleLiveSpeech?.length && !hasOlderHistory;
+  const hold = empty4 ? conversationHold(agent) : null;
   const runningTool = import_react129.default.useMemo(
     () => phase2 === "tool-executing" ? runningToolOf(entries) : null,
     [phase2, entries]
@@ -114798,7 +114813,16 @@ function ChatPane({
           /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
             TranscriptView,
             {
-              canSend: !readOnly && !sendWithheld,
+              emptyState: empty4 ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+                EmptyState,
+                {
+                  illustration: "conversation",
+                  className: "conv__empty",
+                  title: "No messages yet",
+                  body: hold ?? (readOnly || sendWithheld ? "New messages will appear here." : "Send a message to ".concat(agentLabel, " to start the conversation.")),
+                  action: hold && onInspect ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: onInspect, children: inspectLabel }) : void 0
+                }
+              ) : null,
               identity,
               agentLabel,
               turns,
@@ -114947,7 +114971,7 @@ function ChatPane({
               ] }),
               voiceActive && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { children: "text to background agent" }),
               agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
-              state && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { tone: state === "running" ? "ok" : statusTone(state), children: state }),
+              state && state !== "running" && state !== "active" && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { tone: statusTone(state), children: humanizeEnum(state) }),
               phase2 && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
               readOnly && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { tone: "locked", children: "view only" }),
               !readOnly && sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(FooterFact, { tone: "locked", children: "send not permitted" }),
@@ -116584,7 +116608,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3acced0c86c5".trim() : "";
+  const named = true ? "6878daa05012".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

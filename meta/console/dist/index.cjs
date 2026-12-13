@@ -114626,7 +114626,8 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
       canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         IconButton,
         {
-          label: "Attach images",
+          label: stagedCount ? "Attach images (".concat(stagedCount, " of ").concat(MAX_ATTACHMENTS, " attached)") : "Attach images",
+          "data-count": stagedCount || void 0,
           title: "Attach up to ".concat(MAX_ATTACHMENTS, " images \xB7 PNG, JPEG, WebP or GIF \xB7 25 MiB each"),
           icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-image" }),
           className: "composer__attach",
@@ -115136,7 +115137,13 @@ function ChatPane({
     });
     setAttachmentError(error48);
   }
-  function removeAttachment(id) {
+  function removeAttachment(id, button) {
+    if (button.ownerDocument.activeElement === button) {
+      const tile = button.parentElement;
+      const neighbor = tile?.nextElementSibling ?? tile?.previousElementSibling;
+      const target = neighbor?.querySelector("button") ?? button.closest(".composer__shell")?.querySelector(".composer__attach");
+      target?.focus({ preventScroll: true });
+    }
     setAttachmentError(null);
     onStagedChange((current) => {
       const removed = current.find((item) => item.id === id);
@@ -115431,9 +115438,18 @@ function ChatPane({
                   }
                 },
                 children: [
-                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__attachments", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__attachment", children: [
+                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__attachments", role: "list", "aria-label": "Attached images", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__attachment", role: "listitem", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("button", { "aria-label": "Remove attachment", title: "Remove ".concat(item.file.name), onClick: () => removeAttachment(item.id), type: "button", children: "\xD7" })
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+                      "button",
+                      {
+                        "aria-label": "Remove attachment",
+                        title: "Remove ".concat(item.file.name),
+                        onClick: (event) => removeAttachment(item.id, event.currentTarget),
+                        type: "button",
+                        children: "\xD7"
+                      }
+                    )
                   ] }, item.id)) }),
                   /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
                     ComposerTextarea,
@@ -117146,7 +117162,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e3ec278e1029".trim() : "";
+  const named = true ? "e2eb171e7ee2".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

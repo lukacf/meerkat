@@ -76052,7 +76052,6 @@ var MAX_MESSAGES = 2e4;
 var MAX_LIFECYCLE_ENDS = 32;
 var MESSAGE_FALLBACK_MS = 6e4;
 var DEFAULT_NOTIFY_MS = 250;
-var METRICS = ["turnsStarted", "turnsFinished", "failures", "toolCalls", "messagesSent", "events"];
 function emptyCounts() {
   return { turnsStarted: 0, turnsFinished: 0, failures: 0, toolCalls: 0, messagesSent: 0, events: 0 };
 }
@@ -76064,6 +76063,20 @@ function textValue2(value) {
 }
 function minuteOf(ms) {
   return Math.floor(ms / LEDGER_BUCKET_MS);
+}
+function visitMinutes(buckets, first, end, visit2, bounds) {
+  if (!buckets.size || end <= first) return;
+  if (bounds && (minuteOf(bounds.lastMs) < first || minuteOf(bounds.oldestMs) >= end)) return;
+  if (end - first < buckets.size && Number.isSafeInteger(first) && Number.isSafeInteger(end)) {
+    for (let minute = first; minute < end; minute++) {
+      const bucket = buckets.get(minute);
+      if (bucket !== void 0) visit2(bucket, minute);
+    }
+    return;
+  }
+  for (const [minute, value] of buckets) {
+    if (minute >= first && minute < end) visit2(value, minute);
+  }
 }
 function lastPathSegment(value) {
   return value.split("/").filter(Boolean).pop() || value;
@@ -76908,17 +76921,17 @@ var Ledger = class {
     const out = new Array(bins).fill(0);
     if (bins === 0) return out;
     const startMs = endMs - bins * binMs;
-    const add2 = (minute, n2) => {
+    const first = Math.ceil(startMs / LEDGER_BUCKET_MS);
+    const end = Math.ceil(endMs / LEDGER_BUCKET_MS);
+    const add2 = (n2, minute) => {
       const atMs = minute * LEDGER_BUCKET_MS;
-      if (atMs < startMs || atMs >= endMs) return;
       out[Math.min(bins - 1, Math.floor((atMs - startMs) / binMs))] += n2;
     };
     if (metric === "messagesSent") {
-      for (const byMinute of this.sentFor(identity)) for (const [minute, n2] of byMinute) add2(minute, n2);
-      return out;
-    }
-    for (const record15 of this.recordsFor(identity)) {
-      for (const [minute, counts] of record15.buckets) add2(minute, counts[metric]);
+      for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, add2);
+    } else {
+      const count3 = (counts, minute) => add2(counts[metric], minute);
+      for (const record15 of this.recordsFor(identity)) visitMinutes(record15.buckets, first, end, count3, record15);
     }
     return out;
   }
@@ -76934,19 +76947,20 @@ var Ledger = class {
     const sinceMs = window2.sinceMs ?? Number.NEGATIVE_INFINITY;
     const untilMs = window2.untilMs ?? Number.POSITIVE_INFINITY;
     const out = emptyCounts();
-    const inWindow2 = (minute) => {
-      const atMs = minute * LEDGER_BUCKET_MS;
-      return atMs >= minuteOf(sinceMs) * LEDGER_BUCKET_MS && atMs <= untilMs;
+    const first = minuteOf(sinceMs);
+    const end = minuteOf(untilMs) + 1;
+    const add2 = (counts) => {
+      out.turnsStarted += counts.turnsStarted;
+      out.turnsFinished += counts.turnsFinished;
+      out.failures += counts.failures;
+      out.toolCalls += counts.toolCalls;
+      out.events += counts.events;
     };
-    for (const record15 of this.recordsFor(identity)) {
-      for (const [minute, counts] of record15.buckets) {
-        if (!inWindow2(minute)) continue;
-        for (const metric of METRICS) if (metric !== "messagesSent") out[metric] += counts[metric];
-      }
-    }
-    for (const byMinute of this.sentFor(identity)) {
-      for (const [minute, n2] of byMinute) if (inWindow2(minute)) out.messagesSent += n2;
-    }
+    for (const record15 of this.recordsFor(identity)) visitMinutes(record15.buckets, first, end, add2, record15);
+    const sent = (n2) => {
+      out.messagesSent += n2;
+    };
+    for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, sent);
     return out;
   }
   liveState(identity) {
@@ -116614,7 +116628,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "319bf087c52b".trim() : "";
+  const named = true ? "85e4c14621c4".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

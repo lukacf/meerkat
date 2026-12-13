@@ -37,8 +37,6 @@ export type LedgerMetric = "turnsStarted" | "turnsFinished" | "failures" | "tool
 
 export type LedgerCounts = Record<LedgerMetric, number>;
 
-const METRICS: readonly LedgerMetric[] = ["turnsStarted", "turnsFinished", "failures", "toolCalls", "messagesSent", "events"];
-
 function emptyCounts(): LedgerCounts {
   return { turnsStarted: 0, turnsFinished: 0, failures: 0, toolCalls: 0, messagesSent: 0, events: 0 };
 }
@@ -216,6 +214,27 @@ function textValue(value: unknown): string {
 
 function minuteOf(ms: number): number {
   return Math.floor(ms / LEDGER_BUCKET_MS);
+}
+
+/** Minute keys in [first, end). A 15-minute chart should not walk a
+ * whole day for each agent. For sparse or unbounded reads it is cheaper
+ * to visit the recorded minutes, which can arrive out of order. */
+function visitMinutes<T>(
+  buckets: ReadonlyMap<number, T>, first: number, end: number,
+  visit: (value: T, minute: number) => void, bounds?: IdentityRecord,
+): void {
+  if (!buckets.size || end <= first) return;
+  if (bounds && (minuteOf(bounds.lastMs) < first || minuteOf(bounds.oldestMs) >= end)) return;
+  if (end - first < buckets.size && Number.isSafeInteger(first) && Number.isSafeInteger(end)) {
+    for (let minute = first; minute < end; minute++) {
+      const bucket = buckets.get(minute);
+      if (bucket !== undefined) visit(bucket, minute);
+    }
+    return;
+  }
+  for (const [minute, value] of buckets) {
+    if (minute >= first && minute < end) visit(value, minute);
+  }
 }
 
 function lastPathSegment(value: string): string {
@@ -1152,17 +1171,19 @@ class Ledger implements ActivityLedger {
     const out = new Array<number>(bins).fill(0);
     if (bins === 0) return out;
     const startMs = endMs - bins * binMs;
-    const add = (minute: number, n: number) => {
+    // Series place each minute by its starting timestamp, exclusive of
+    // the right edge. A partial first minute belongs to the previous bin.
+    const first = Math.ceil(startMs / LEDGER_BUCKET_MS);
+    const end = Math.ceil(endMs / LEDGER_BUCKET_MS);
+    const add = (n: number, minute: number) => {
       const atMs = minute * LEDGER_BUCKET_MS;
-      if (atMs < startMs || atMs >= endMs) return;
       out[Math.min(bins - 1, Math.floor((atMs - startMs) / binMs))] += n;
     };
     if (metric === "messagesSent") {
-      for (const byMinute of this.sentFor(identity)) for (const [minute, n] of byMinute) add(minute, n);
-      return out;
-    }
-    for (const record of this.recordsFor(identity)) {
-      for (const [minute, counts] of record.buckets) add(minute, counts[metric]);
+      for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, add);
+    } else {
+      const count = (counts: LedgerCounts, minute: number) => add(counts[metric], minute);
+      for (const record of this.recordsFor(identity)) visitMinutes(record.buckets, first, end, count, record);
     }
     return out;
   }
@@ -1180,19 +1201,19 @@ class Ledger implements ActivityLedger {
     const sinceMs = window.sinceMs ?? Number.NEGATIVE_INFINITY;
     const untilMs = window.untilMs ?? Number.POSITIVE_INFINITY;
     const out = emptyCounts();
-    const inWindow = (minute: number) => {
-      const atMs = minute * LEDGER_BUCKET_MS;
-      return atMs >= minuteOf(sinceMs) * LEDGER_BUCKET_MS && atMs <= untilMs;
+    // Totals include the minute containing each endpoint.
+    const first = minuteOf(sinceMs);
+    const end = minuteOf(untilMs) + 1;
+    const add = (counts: LedgerCounts) => {
+      out.turnsStarted += counts.turnsStarted;
+      out.turnsFinished += counts.turnsFinished;
+      out.failures += counts.failures;
+      out.toolCalls += counts.toolCalls;
+      out.events += counts.events;
     };
-    for (const record of this.recordsFor(identity)) {
-      for (const [minute, counts] of record.buckets) {
-        if (!inWindow(minute)) continue;
-        for (const metric of METRICS) if (metric !== "messagesSent") out[metric] += counts[metric];
-      }
-    }
-    for (const byMinute of this.sentFor(identity)) {
-      for (const [minute, n] of byMinute) if (inWindow(minute)) out.messagesSent += n;
-    }
+    for (const record of this.recordsFor(identity)) visitMinutes(record.buckets, first, end, add, record);
+    const sent = (n: number) => { out.messagesSent += n; };
+    for (const byMinute of this.sentFor(identity)) visitMinutes(byMinute, first, end, sent);
     return out;
   }
 

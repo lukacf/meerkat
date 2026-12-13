@@ -194,6 +194,27 @@ describe("per agent per minute", () => {
     expect(ledger.totals(null).turnsStarted).toBe(2);
   });
 
+  it("keeps the edges of a short series and inclusive totals when scanning a full day out of order", () => {
+    const ledger = ledgerAt();
+    for (let i = 0; i < 180; i++) {
+      const t = NOW - ((i * 13) % 180) * MIN;
+      ledger.ingest(frame("tool_call_requested", t, { id: `m${i}`, name: "send_message", args: { to: "team/support" } }));
+    }
+    const short = { bins: 2, endMs: NOW };
+    for (const who of [null, "domain:billing"]) {
+      for (const metric of ["toolCalls", "messagesSent"] as const) {
+        expect(ledger.series(who, metric, short)).toEqual([1, 1]);
+        expect(ledger.series(who, metric, { ...short, endMs: NOW + 1 })).toEqual([1, 1]);
+        expect(ledger.series(who, metric, { ...short, endMs: NOW + MIN + 1 })).toEqual([1, 0]);
+        expect(ledger.series(who, metric, { ...short, binMs: 1.5 * MIN })).toEqual([2, 1]);
+        expect(ledger.totals(who, { sinceMs: NOW - 2 * MIN + 1, untilMs: NOW })[metric]).toBe(3);
+        expect(ledger.totals(who, { sinceMs: NOW + MIN, untilMs: NOW })[metric]).toBe(0);
+        expect(ledger.totals(who, { untilMs: NOW - 2 * MIN })[metric]).toBe(178);
+        expect(ledger.totals(who)[metric]).toBe(180);
+      }
+    }
+  });
+
   it("counts one event once: a second delivery and a saved history copy", () => {
     const ledger = ledgerAt();
     const live = frame("tool_call_requested", NOW - MIN, { id: "t9", name: "web_search" }, { sourceKind: "console_event" });

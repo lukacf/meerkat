@@ -34032,7 +34032,7 @@ function GlanceStrip({
   const id = (0, import_react25.useId)();
   const [expanded, setExpanded] = (0, import_react25.useState)(false);
   return /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(import_jsx_runtime43.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime43.jsx)(
       "button",
       {
         type: "button",
@@ -34040,10 +34040,10 @@ function GlanceStrip({
         "aria-controls": id,
         "aria-expanded": expanded,
         onClick: () => setExpanded((value) => !value),
-        children: [
-          expanded ? "Hide " : "Show ",
+        children: /* @__PURE__ */ (0, import_jsx_runtime43.jsxs)("span", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("span", { className: "cc-glance-toggle__verb", children: expanded ? "Hide " : "Show " }),
           disclosureLabel
-        ]
+        ] })
       }
     ),
     /* @__PURE__ */ (0, import_jsx_runtime43.jsx)("div", { id, className: cx("cc-glance", className), role: ariaLabel ? "group" : void 0, "aria-label": ariaLabel, "data-testid": testId, children })
@@ -97078,11 +97078,20 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
     return { chart, slots, peak: peak2, total: total2, at, last: rows2.at(-1)?.label };
   }, [plans, project]);
   const [picked, setPicked] = import_react108.default.useState(null);
-  const [page, setPage] = import_react108.default.useState(0);
+  const [position3, setPosition] = import_react108.default.useState({ page: 0, filter });
+  const hourRef = import_react108.default.useRef(null);
+  const setPage = (page) => {
+    setPosition({ page, filter });
+    const list5 = hourRef.current;
+    const controls = list5?.firstElementChild;
+    if (list5 && controls && list5.getBoundingClientRect().top + 1 < controls.getBoundingClientRect().top) {
+      list5.scrollIntoView?.({ block: "start", inline: "nearest" });
+    }
+  };
   const { peak, total } = week;
   const slot = week.slots.find((cell) => cell.start === picked?.start && cell.hour === picked.hour && (picked.filter === filter || cell.count > 0)) ?? peak;
   const matches = import_react108.default.useMemo(() => week.at(slot.start, slot.hour), [week, slot]);
-  const range = pageRange(matches.length, 8, page);
+  const range = pageRange(matches.length, 8, position3.filter === filter ? position3.page : 0);
   if (!total) return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "schedules__week", "data-testid": "schedules-week-view", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
     EmptyState,
     {
@@ -97122,7 +97131,7 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
       summary,
       ". Paused schedules are not counted."
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { className: "schedules__hour", "aria-label": "Schedules by hour", "data-testid": "schedules-hour", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { ref: hourRef, className: "schedules__hour", "aria-label": "Schedules by hour", "data-testid": "schedules-hour", children: [
       /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "schedules__hour-head", children: [
         /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PageControls, { label: "scheduled hour", index: index3, total: choices.length, onChange: jump, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { children: [
           slot.label,
@@ -97135,8 +97144,10 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
         ] }) }),
         /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "schedules__hour-count", role: "status", children: [
           plural(slot.count, "run"),
-          " \xB7 ",
-          plural(matches.length, "schedule")
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
+            " \xB7 ",
+            plural(matches.length, "schedule")
+          ] })
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           Button,
@@ -97168,6 +97179,13 @@ var ScheduleWeek = import_react108.default.memo(function ScheduleWeek2({
             "aria-label": "Open ".concat(name2, " for ").concat(nameOf(schedule.identity), ", ").concat(plural(count3, "run")),
             "aria-current": selectedKey === key || void 0,
             title: "".concat(name2, " \xB7 ").concat(nameOf(schedule.identity)),
+            onFocus: (event) => {
+              const job = event.currentTarget;
+              const controls = hourRef.current?.firstElementChild;
+              if (!controls || !job.matches(":focus-visible")) return;
+              const gap = job.getBoundingClientRect().top - controls.getBoundingClientRect().bottom;
+              if (gap < 0) job.closest(".cc-drawer-layout__main")?.scrollBy?.(0, Math.floor(gap));
+            },
             onClick: () => onOpen(schedule),
             children: [
               /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "schedules__hour-name", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: name2 }) }),
@@ -116878,7 +116896,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "59f8391fb5b6".trim() : "";
+  const named = true ? "1cdfcdc346da".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

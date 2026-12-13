@@ -94,7 +94,9 @@ async function runConsoleRecoveryProof({ withWorkbench, openSidebarAgentChat }) 
 
 async function runCompactSchedulesProof({ withWorkbench }) {
   const schedules = Array.from({ length: 14 }, (_, i) => {
-    const due = new Date(Date.now() + (i + 1) * 3_600_000).toISOString();
+    // Twelve coincide, two have an hour of their own.
+    const hours = i === 1 ? 2 : i === 13 ? 3 : 1;
+    const due = new Date(Date.now() + hours * 3_600_000).toISOString();
     return {
       schedule_id: `schedule-${i}`, identity: "identity:luka", name: `Weekly review ${i + 1}`,
       content: "Review the outstanding tickets", phase: "active", revision: 1,
@@ -108,7 +110,20 @@ async function runCompactSchedulesProof({ withWorkbench }) {
     const list = layout.locator(".cc-drawer-layout__main");
     const week = page.getByTestId("schedules-view:week");
     const fits = () => list.evaluate(node => node.scrollWidth <= node.clientWidth + 1);
+    // The menu should fit beside the view switch, even while the
+    // full-width editor replaces the list and its summary toggle.
+    const oneRow = () => week.evaluate(button => {
+      const menu = button.closest(".cc-panel-head").querySelector('[data-testid="schedules-menu"]');
+      const row = button.getBoundingClientRect();
+      const more = menu.getBoundingClientRect();
+      return more.top < row.bottom && more.bottom > row.top && more.right <= innerWidth;
+    });
     await layout.locator(".cc-agenda__row").first().waitFor();
+    assert.ok(await oneRow(), "the touch toolbar fits in portrait");
+    const summary = page.getByRole("button", { name: "Show summary" });
+    await summary.tap();
+    await page.getByTestId("schedules-glance").waitFor();
+    await page.getByRole("button", { name: "Hide summary" }).tap();
     assert.ok(await fits());
     await week.click();
     const chart = layout.locator(".cc-heat__svg");
@@ -131,7 +146,7 @@ async function runCompactSchedulesProof({ withWorkbench }) {
     await firstJob.waitFor();
     await chart.press("Enter");
     await hour.getByText("No runs planned for this hour.").waitFor();
-    await layout.locator('.cc-heat__cell:not([data-level="0"])').first().click();
+    await layout.locator('.cc-heat__cell:not([data-level="0"])').first().tap();
     await firstJob.waitFor();
     await hour.getByLabel("Next scheduled hour").click();
     const nextJob = page.getByTestId("schedules-hour-job:schedule-1");
@@ -144,6 +159,29 @@ async function runCompactSchedulesProof({ withWorkbench }) {
     await peak.press("Enter");
     await firstJob.waitFor();
     assert.equal(await peak.evaluate(node => document.activeElement === node), true);
+    const jobs = hour.locator(".schedules__hour-job");
+    const visibleJob = () => hour.evaluate(section => {
+      const job = document.activeElement;
+      const list = section.closest(".cc-drawer-layout__main");
+      const head = section.querySelector(".schedules__hour-head");
+      const bounds = job.getBoundingClientRect();
+      return job.matches(".schedules__hour-job")
+        && bounds.top >= head.getBoundingClientRect().bottom - 1
+        && bounds.bottom <= list.getBoundingClientRect().bottom + 1;
+    });
+    assert.equal(await jobs.count(), 8);
+    await jobs.last().focus();
+    for (let i = 0; i < 7; i++) {
+      await page.keyboard.press("Shift+Tab");
+      assert.ok(await visibleJob(), "focus clears the sticky hour controls");
+    }
+    await jobs.last().focus();
+    await hour.getByLabel("Next schedules in this hour").tap();
+    assert.equal(await jobs.count(), 4);
+    assert.ok(await hour.evaluate(section =>
+      section.querySelector(".schedules__hour-job").getBoundingClientRect().top
+        >= section.querySelector(".schedules__hour-head").getBoundingClientRect().bottom - 1
+    ), "the next page starts with its first schedule");
     assert.ok(await fits());
 
     await page.getByTestId("schedules-view:list").click();
@@ -164,14 +202,6 @@ async function runCompactSchedulesProof({ withWorkbench }) {
       assert.equal(await list.evaluate(node => node.scrollTop), top);
     }
 
-    // The menu should fit beside the view switch, even while the
-    // full-width editor replaces the list and its summary toggle.
-    const oneRow = () => week.evaluate(button => {
-      const menu = button.closest(".cc-panel-head").querySelector('[data-testid="schedules-menu"]');
-      const row = button.getBoundingClientRect();
-      const more = menu.getBoundingClientRect();
-      return more.top < row.bottom && more.bottom > row.top && more.right <= innerWidth;
-    });
     await page.setViewportSize({ width: 320, height: 550 });
     await page.getByRole("button", { name: "Show summary" }).waitFor();
     assert.ok(await oneRow(), "compact schedule actions fit on a single row");
@@ -197,7 +227,7 @@ async function runCompactSchedulesProof({ withWorkbench }) {
       new Set(inputs.map(input => Math.round(input.getBoundingClientRect().top))).size === 1));
     await page.setViewportSize({ width: 320, height: 812 });
     assert.ok(await oneRow(), "the drawer keeps its tools in a row in portrait");
-  });
+  }, { hasTouch: true, timezoneId: "UTC" });
 }
 
 async function runCompactWorkbenchProof({ withWorkbench }) {

@@ -40,13 +40,24 @@ export const ScheduleWeek = React.memo(function ScheduleWeek({
   }, [plans, project]);
 
   const [picked, setPicked] = React.useState<{ start: number; hour: number; filter: string } | null>(null);
-  const [page, setPage] = React.useState(0);
+  const [position, setPosition] = React.useState({ page: 0, filter });
+  const hourRef = React.useRef<HTMLElement>(null);
+  const setPage = (page: number) => {
+    setPosition({ page, filter });
+    // While the controls are pinned, the start of the list can be several
+    // jobs above the viewport. Keep the controls in place and reveal job one.
+    const list = hourRef.current;
+    const controls = list?.firstElementChild;
+    if (list && controls && list.getBoundingClientRect().top + 1 < controls.getBoundingClientRect().top) {
+      list.scrollIntoView?.({ block: "start", inline: "nearest" });
+    }
+  };
   const { peak, total } = week;
   // A new search should reveal a match even if we were looking at an empty hour.
   const slot = week.slots.find(cell => cell.start === picked?.start && cell.hour === picked.hour
     && (picked.filter === filter || cell.count > 0)) ?? peak;
   const matches = React.useMemo(() => week.at(slot.start, slot.hour), [week, slot]);
-  const range = pageRange(matches.length, 8, page);
+  const range = pageRange(matches.length, 8, position.filter === filter ? position.page : 0);
   if (!total) return (
     <div className="schedules__week" data-testid="schedules-week-view">
       <EmptyState inline illustration="timeline"
@@ -85,7 +96,7 @@ export const ScheduleWeek = React.memo(function ScheduleWeek({
         testId="schedules-week"
       />
       <p className="schedules__caption">{summary}. Paused schedules are not counted.</p>
-      <section className="schedules__hour" aria-label="Schedules by hour" data-testid="schedules-hour">
+      <section ref={hourRef} className="schedules__hour" aria-label="Schedules by hour" data-testid="schedules-hour">
         <div className="schedules__hour-head">
           <PageControls label="scheduled hour" index={index} total={choices.length} onChange={jump}>
             <label>
@@ -98,7 +109,7 @@ export const ScheduleWeek = React.memo(function ScheduleWeek({
               </select>
             </label>
           </PageControls>
-          <span className="schedules__hour-count" role="status">{plural(slot.count, "run")} · {plural(matches.length, "schedule")}</span>
+          <span className="schedules__hour-count" role="status">{plural(slot.count, "run")}<span> · {plural(matches.length, "schedule")}</span></span>
           <Button size="sm" variant="ghost" className="schedules__peak"
             aria-disabled={slot === peak}
             onClick={() => { if (slot !== peak) { setPicked(null); setPage(0); } }}
@@ -119,6 +130,15 @@ export const ScheduleWeek = React.memo(function ScheduleWeek({
               aria-label={`Open ${name} for ${nameOf(schedule.identity)}, ${plural(count, "run")}`}
               aria-current={selectedKey === key || undefined}
               title={`${name} · ${nameOf(schedule.identity)}`}
+              onFocus={event => {
+                // In reverse tab order a job already inside the scrollport
+                // can still be hidden behind its sticky controls.
+                const job = event.currentTarget;
+                const controls = hourRef.current?.firstElementChild;
+                if (!controls || !job.matches(":focus-visible")) return;
+                const gap = job.getBoundingClientRect().top - controls.getBoundingClientRect().bottom;
+                if (gap < 0) job.closest(".cc-drawer-layout__main")?.scrollBy?.(0, Math.floor(gap));
+              }}
               onClick={() => onOpen(schedule)}
             >
               <span className="schedules__hour-name"><NumberedName>{name}</NumberedName></span>

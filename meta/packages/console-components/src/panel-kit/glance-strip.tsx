@@ -34,7 +34,7 @@ export function GlanceStrip({
         aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}
       >
-        {expanded ? "Hide " : "Show "}{disclosureLabel}
+        <span><span className="cc-glance-toggle__verb">{expanded ? "Hide " : "Show "}</span>{disclosureLabel}</span>
       </button>
       <div id={id} className={cx("cc-glance", className)} role={ariaLabel ? "group" : undefined} aria-label={ariaLabel} data-testid={testId}>
         {children}

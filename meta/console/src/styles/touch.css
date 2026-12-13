@@ -17,6 +17,13 @@
   }
   .meta-shell .cc-btn--sm.cc-btn--icon { min-width: 32px; }
   .meta-shell .cc-btn--sm { font-size: 12px; }
+  /* Leave the full touch targets side by side, including New and More. */
+  @container cc-panel (max-width: 332px) {
+    .schedules .cc-panel-head--v2:has(.cc-panel-head__view) {
+      padding-inline: 8px;
+      & .cc-panel-head__actions { max-width: calc(100cqw - 96px); }
+    }
+  }
   .meta-shell :is(.cc-menu__item, .sidebar__navitem, .sidebar__nav-head) { min-height: 36px; }
   .meta-shell :is(.cc-menu__item, .sidebar__navitem) { font-size: 13px; }
   .meta-shell .pane__bar { min-height: 36px; }

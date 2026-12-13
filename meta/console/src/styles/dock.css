@@ -449,9 +449,17 @@
 .pane-switcher button:first-child svg { transform: rotate(90deg); }
 .pane-switcher button:last-child svg { transform: rotate(-90deg); }
 /* Make room for all three tools beside a narrow view switch. */
-@container cc-pane (max-height: 460px) and (max-width: 332px) {
+@container cc-pane (max-height: 460px) and (max-width: 359px) {
   :is(.workgraph, .today, .schedules, .roster) {
-    --_cc-glance-width: 94px;
+    --_cc-glance-width: 74px;
+    & .cc-glance-toggle__verb {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    & .cc-glance-toggle { text-transform: capitalize; }
     & > :is(.cc-panel-head, .cc-glance-toggle) { --_cc-panel-pad-x: 7px; }
   }
 }

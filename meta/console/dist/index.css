@@ -18244,9 +18244,19 @@ svg[data-svg=fit],
 .pane-switcher button:last-child svg {
   transform: rotate(-90deg);
 }
-@container cc-pane (max-height: 460px) and (max-width: 332px) {
+@container cc-pane (max-height: 460px) and (max-width: 359px) {
   :is(.workgraph, .today, .schedules, .roster) {
-    --_cc-glance-width: 94px;
+    --_cc-glance-width: 74px;
+    & .cc-glance-toggle__verb {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    & .cc-glance-toggle {
+      text-transform: capitalize;
+    }
     & > :is(.cc-panel-head, .cc-glance-toggle) {
       --_cc-panel-pad-x: 7px;
     }
@@ -21163,6 +21173,17 @@ button.agent-connections__peer:focus-visible {
     flex-basis: 100%;
   }
 }
+@container cc-pane (max-width: 420px) {
+  .schedules .cc-glance-toggle {
+    display: flex;
+  }
+  .schedules .cc-glance-toggle[aria-expanded=false] + .cc-glance {
+    display: none;
+  }
+}
+.schedules .cc-drawer-layout__main {
+  container: schedule-viewport / size;
+}
 .schedules__main {
   display: flex;
   flex-direction: column;
@@ -21285,6 +21306,18 @@ button.agent-connections__peer:focus-visible {
   gap: 4px 12px;
   padding: 8px 0;
 }
+@container schedule-viewport (min-height: 280px) {
+  .schedules__hour-head {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--_cc-surface-card);
+    box-shadow: 0 1px var(--_cc-border-soft);
+  }
+  .schedules__hour-job {
+    scroll-margin-top: 114px;
+  }
+}
 .schedules__hour-head .cc-pages:first-child .cc-pages__range {
   font-size: var(--_cc-panel-fs-body);
   font-weight: 600;
@@ -21354,7 +21387,8 @@ button.agent-connections__peer:focus-visible {
   }
   .schedules__hour-count {
     order: 1;
-    flex: 1 1 114px;
+    flex: 1 1 max(72px, 100% - 186px);
+    padding-left: 6px;
   }
   .schedules__hour-head .cc-pages:last-child {
     order: 2;
@@ -21383,12 +21417,16 @@ button.agent-connections__peer:focus-visible {
   }
 }
 @container schedules-week (max-width: 370px) {
-  .schedules__hour-count {
-    flex-basis: 100%;
-    padding-left: 6px;
+  .schedules__hour-head {
+    column-gap: 2px;
   }
-  .schedules__hour-head .cc-pages:last-child {
-    margin-left: 0;
+  .schedules__hour-head > .schedules__peak {
+    padding-inline: 4px;
+  }
+}
+@container schedules-week (max-width: 332px) {
+  .schedules__hour-count:has(~ .cc-pages) > span {
+    display: none;
   }
 }
 .schedules__caption {
@@ -31254,6 +31292,14 @@ button.workgraph-drawer__link-title:focus-visible {
   }
   .meta-shell .cc-btn--sm {
     font-size: 12px;
+  }
+  @container cc-panel (max-width: 332px) {
+    .schedules .cc-panel-head--v2:has(.cc-panel-head__view) {
+      padding-inline: 8px;
+      & .cc-panel-head__actions {
+        max-width: calc(100cqw - 96px);
+      }
+    }
   }
   .meta-shell :is(.cc-menu__item, .sidebar__navitem, .sidebar__nav-head) {
     min-height: 36px;

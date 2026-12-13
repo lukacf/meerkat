@@ -175,6 +175,12 @@
 @container cc-panel (min-width: 720px) {
   .memory-glance.cc-glance { grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr)); }
 }
+/* A two-row summary can otherwise leave less than one record visible
+   below the filters on a phone or in a short split. */
+@container cc-pane (max-width: 470px) or ((max-height: 640px) and (max-width: 720px)) {
+  .memory-panel .cc-glance-toggle { display: flex; }
+  .memory-panel .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .memory-glance__marks { display: inline-flex; align-items: center; gap: 5px; align-self: center; }
 /* A chart as wide as its slot (FluidSparkline): the slot sets the width. */
 .memory-fluid { display: block; width: 100%; min-width: 0; overflow: hidden; }

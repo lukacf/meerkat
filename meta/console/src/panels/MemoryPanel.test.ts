@@ -1406,6 +1406,40 @@ test("dream run detail degrades to raw text when the stored JSON did not parse",
   assert.deepEqual(partial.phases, [["solo", ""]]);
 });
 
+test("a replacement filter owns the next cursor even while pending or after a failure", async () => {
+  const calls: unknown[] = [];
+  const problems: Array<string | null> = [];
+  let reject!: (reason: Error) => void;
+  const pager = createMemoryRecordsPager({
+    query: params => {
+      calls.push(params);
+      if (params.cursor) return Promise.resolve(null);
+      return new Promise((_, fail) => { reject = fail; });
+    },
+    setLoading: () => undefined,
+    setPaged: () => undefined,
+    setProblem: problem => problems.push(problem?.message ?? null),
+  });
+  const filter = { status: "active" } as const;
+  const previous = { filter, paged: null, baseRecords: [], baseCursor: "previous" };
+  const page = pager.applyFilter(filter);
+  await pager.loadMore(previous);
+  assert.deepEqual(calls, [{ status: "active" }]);
+  reject(new Error("try later"));
+  await page;
+  assert.equal(problems.at(-1), "try later");
+  await pager.loadMore(previous);
+  assert.equal(calls.length, 1);
+  const retry = pager.applyFilter(filter);
+  await pager.applyFilter({});
+  reject(new Error("superseded"));
+  await retry;
+  assert.equal(problems.at(-1), null);
+  // A changed but unsubmitted name must not carry the base cursor.
+  await pager.loadMore({ ...previous, filter: { key: "ops" } });
+  assert.equal(calls.length, 2);
+});
+
 test("a non-denial query error keeps the prior page instead of clobbering it", async () => {
   const state: {
     paged: { records: MemoryPanelRecord[]; nextCursor: string | null; denied?: boolean } | null;

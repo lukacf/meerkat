@@ -33,6 +33,7 @@ import {
   hasActiveFilter,
   realmOfRecord,
   sortRecordsByUtility,
+  type MemoryPageProblem,
   type MemoryRecordDetail,
   type MemoryRecordsFilter,
   type RecordsListView,
@@ -105,6 +106,7 @@ export interface RecordsTabProps {
   onRefinement: (next: RecordsRefinement) => void;
   realms: string[];
   loaded: boolean;
+  pageProblem: MemoryPageProblem | null;
   pageLoading: boolean;
   appending: boolean;
   readComplete: boolean;
@@ -126,6 +128,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
     refinement,
     realms,
     loaded,
+    pageProblem,
     pageLoading,
     appending,
     readComplete,
@@ -147,6 +150,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
   const toolbar = React.useRef<HTMLDivElement>(null);
   const advanceAfter = React.useRef<{ count: number; keyboard: boolean } | null>(null);
   const focusNext = React.useRef(false);
+  const retryFocus = React.useRef<"replace" | "append" | null>(null);
   // One pass over matching text. Each facet counts what would match if its
   // own selection was cleared, and Clusters compares all matching kinds.
   const corpus = recordsDenied ? NO_RECORDS : filtered ? listView.records : readRecords;
@@ -212,6 +216,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
     const hit = row?.matches("button") ? row : row?.querySelector<HTMLButtonElement>("button");
     hit?.focus({ preventScroll: true });
     hit?.scrollIntoView?.({ block: "nearest" });
+    return Boolean(hit);
   }
   React.useLayoutEffect(() => {
     if (focusNext.current) {
@@ -232,13 +237,34 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
       changePage(count / pageSize);
     } else if (keyboard) focusRecord(flatRecords[count]?.id);
   }, [appending, flatRecords, pageSize, changePage]);
+  // Both actions can temporarily leave the tab order. After a keyboard
+  // retry, land on its result or the next available retry without taking
+  // focus back from a reader who moved on during the request.
+  React.useLayoutEffect(() => {
+    if (!retryFocus.current || appending || pageLoading) return;
+    const action = retryFocus.current;
+    retryFocus.current = null;
+    if (document.activeElement !== document.body) return;
+    if (action === "replace" && !pageProblem && focusRecord()) return;
+    if (action === "append" && !pageProblem) return;
+    const target = root.current?.querySelector<HTMLElement>(
+      pageProblem
+        ? action === "replace" ? '[data-testid="memory-retry-filter"]' : '[data-testid="memory-load-more"]'
+        : ".memory-refine input",
+    );
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [pageLoading, appending, pageProblem]);
   function loadMore(event: React.MouseEvent): void {
+    retryFocus.current = event.detail === 0 ? "append" : null;
     if (range.end === flatRecords.length && view !== "clusters") {
       advanceAfter.current = { count: range.end, keyboard: event.detail === 0 };
     }
     props.onLoadMore();
   }
   const openId = detail?.record.id;
+  const filterFailed = pageProblem?.operation === "replace";
+  const appendFailed = pageProblem?.operation === "append";
   const empty = loaded && !pageLoading && flatRecords.length === 0;
 
   // The view switch rides at the end of the filter row (it wraps with it
@@ -404,7 +430,23 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
         </Notice>
       ) : null}
       {!loaded || pageLoading ? <LoadingState label="Loading records" rows={4} /> : null}
-      {empty ? (
+      {filterFailed ? (
+        <Notice
+          tone="warn"
+          role="status"
+          testId="memory-records-error"
+          action={
+            <Button size="sm" data-testid="memory-retry-filter" onClick={event => {
+              retryFocus.current = event.detail === 0 ? "replace" : null;
+              props.onFilterApply(filter);
+            }}>Retry</Button>
+          }
+        >
+          Couldn’t load matching records. {listView.records.length > 0 ? "Showing previous results. " : ""}
+          {pageProblem.message}
+        </Notice>
+      ) : null}
+      {empty && !pageProblem ? (
         recordsDenied || listView.denied ? (
           <EmptyState
             kind="no-access"
@@ -436,7 +478,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
           />
         )
       ) : null}
-      {loaded && !pageLoading && listView.denied && listView.records.length > 0 ? (
+      {loaded && !pageLoading && !filterFailed && listView.denied && listView.records.length > 0 ? (
         <Notice tone="locked" testId="memory-records-denied-note">
           Further pages: no access. Loading more of this list was denied for your access.
         </Notice>
@@ -464,7 +506,7 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
         ) : refined || listView.mode === "flat" ? (
           <section className="cc-section memory-record-group">
             <SectionHeader
-              label={sortMode === "utility" && !filtered && !refined ? "Least useful first" : "Matching records"}
+              label={filterFailed ? "Previous results" : sortMode === "utility" && !filtered && !refined ? "Least useful first" : "Matching records"}
               count={flatRecords.length}
             />
             <RowList>
@@ -528,11 +570,16 @@ export function RecordsTab(props: RecordsTabProps): React.JSX.Element {
           <span className="memory-load-more__note">{`${range.end} of ${range.count.toLocaleString()}`}</span>
         </div>
       ) : null}
-      {listView.cursor && canQuery && !recordsDenied && !(refined && !filtered && readComplete)
+      {appendFailed ? (
+        <Notice tone="warn" role="status" testId="memory-records-error">
+          Couldn’t load more records. {pageProblem.message}
+        </Notice>
+      ) : null}
+      {listView.cursor && canQuery && !recordsDenied && !filterFailed && !(refined && !filtered && readComplete)
         && (refined || view === "clusters" || range.end === range.count) ? (
         <div className="memory-load-more" aria-busy={appending}>
           <Button data-testid="memory-load-more" disabled={pageLoading || appending} onClick={loadMore}>
-            {appending ? "Loading records…" : refined ? "Search more records" : "Load more records"}
+            {appending ? "Loading records…" : appendFailed ? "Retry loading more" : refined ? "Search more records" : "Load more records"}
           </Button>
           <span className="memory-load-more__note">
             {refined

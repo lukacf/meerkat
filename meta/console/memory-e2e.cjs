@@ -673,6 +673,17 @@ const openAccessFlows = [
       // between its own label and description even with the wider font.
       const desktop = page.viewportSize();
       await page.setViewportSize({ width: 320, height: 640 });
+      const figures = page.getByTestId("memory-glance");
+      const summaryToggle = page.getByTestId(T.PANEL).locator(".cc-glance-toggle");
+      await summaryToggle.waitFor();
+      assert.equal(await figures.isVisible(), false);
+      const space = () => page.getByTestId(T.VERDICT_STRIP).evaluate(strip => strip.closest(".cc-panel__body").clientHeight);
+      const collapsed = await space();
+      await summaryToggle.press("Enter");
+      await figures.waitFor();
+      assert(collapsed > (await space()) + 60, "the summary leaves more room for records and checks when collapsed");
+      await summaryToggle.press("Enter");
+      await figures.waitFor({ state: "hidden" });
       await page.getByTestId("display-options").click();
       await page.getByTestId("display-style:terminal").click();
       await page.keyboard.press("Escape");

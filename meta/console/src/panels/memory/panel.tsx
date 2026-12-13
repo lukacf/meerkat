@@ -6,6 +6,7 @@
 import React from "react";
 
 import type { ConversationTimelineEntry } from "@console-core";
+import { errorMessage } from "../../lib/errors";
 import type {
   ConsoleFrame,
   MemoryAuditVerdictEntry,
@@ -75,6 +76,7 @@ import {
   visibleOverviewScopes,
   quarantinedCount,
   type LatticeWalkResult,
+  type MemoryPageProblem,
   type MemoryPagedState,
   type MemoryRecordDetail,
   type MemoryRecordsFilter,
@@ -344,6 +346,7 @@ export function MemoryPanel({
   const [recordsView, setRecordsView] = React.useState<RecordsView>("list");
   const [refinement, setRefinement] = React.useState<RecordsRefinement>(NO_REFINEMENT);
   const [paged, setPaged] = React.useState<MemoryPagedState | null>(null);
+  const [pageProblem, setPageProblem] = React.useState<MemoryPageProblem | null>(null);
   const [pageRequest, setPageRequest] = React.useState<"replace" | "append" | null>(null);
   const queryRecordsRef = React.useRef(onQueryRecords);
   queryRecordsRef.current = onQueryRecords;
@@ -373,12 +376,14 @@ export function MemoryPanel({
     pagerRef.current = createMemoryRecordsPager({
       query: (params) => (queryRecordsRef.current ? queryRecordsRef.current(params) : Promise.resolve(null)),
       setPaged,
+      setProblem: setPageProblem,
       setLoading: (loading, appending) => setPageRequest(loading ? (appending ? "append" : "replace") : null),
       resolveKey: (text) => resolveRecordsSearchKey(text, searchCandidatesRef.current),
     });
   }
   const pager = pagerRef.current;
   const [lattice, setLattice] = React.useState<LatticeWalkResult | null>(null);
+  const [latticeError, setLatticeError] = React.useState<string | null>(null);
   const [latticeRunning, setLatticeRunning] = React.useState(false);
   const [knowledgeIdentity, setKnowledgeIdentity] = React.useState<string>("");
 
@@ -399,6 +404,7 @@ export function MemoryPanel({
     if (latticeRanForRef.current === fingerprint) return;
     latticeRanForRef.current = fingerprint;
     setLatticeRunning(true);
+    setLatticeError(null);
     let cancelled = false;
     let covered = false;
     void runLatticeWalk((params) => onQueryRecords(params), {
@@ -414,8 +420,10 @@ export function MemoryPanel({
         covered = result !== null;
         setLattice(result);
       })
-      .catch(() => {
-        if (!cancelled) setLattice(null);
+      .catch(error => {
+        if (cancelled) return;
+        setLattice(null);
+        setLatticeError(errorMessage(error));
       })
       .finally(() => {
         if (!cancelled) setLatticeRunning(false);
@@ -734,6 +742,7 @@ export function MemoryPanel({
           onRefinement={setRefinement}
           realms={realms}
           loaded={loaded}
+          pageProblem={recordsDenied ? null : pageProblem}
           pageLoading={pageRequest === "replace"}
           appending={pageRequest === "append"}
           readComplete={Boolean(lattice?.complete)}
@@ -869,7 +878,13 @@ export function MemoryPanel({
       </button>
       {/* The status toast overlays the body: a refresh error or its recovery
           never moves the tabs or the body under a click. */}
-      <StatusRow mode="toast" error={error} errorTestId="memory-error" updatedAt={updatedAt ?? undefined} onRetry={refresh} />
+      <StatusRow
+        mode="toast"
+        error={error ?? (tab === "holdings" && !recordsDenied ? latticeError : null)}
+        errorTestId="memory-error"
+        updatedAt={updatedAt ?? undefined}
+        onRetry={refresh}
+      />
       <DrawerLayout
         className="memory-stage"
         main={main}

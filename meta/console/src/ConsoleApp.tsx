@@ -5356,8 +5356,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   /// Filtered/paged panel/records query for the Records filter bar, the
   /// keyset load-more, and the lattice page-walk. Resolves null STRICTLY on
   /// -32030 (denied: consumers render "no access", never an empty store);
-  /// other failures surface via the panel error banner and rethrow so the
-  /// pager keeps the prior page instead of clobbering it.
+  /// each reader owns its other errors, so a superseded query cannot
+  /// overwrite a more recent result or a successful overview clear it.
   const queryMemoryRecords = React.useCallback(
     async (params: Record<string, unknown>): Promise<MemoryPanelRecordsResult | null> => {
       try {
@@ -5368,7 +5368,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         )) as MemoryPanelRecordsResult | null;
       } catch (err) {
         if (memorySectionOutcome(err) === "denied") return null;
-        if (panelRuntimeKeyRef.current === panelRuntimeKey) setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
         throw err;
       }
     },

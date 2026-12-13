@@ -84132,9 +84132,14 @@ function buildRecordsListView(args) {
     denied: args.paged?.denied === true
   };
 }
+function pageError(error48) {
+  const message = error48?.rpcError?.message;
+  return typeof message === "string" && message.trim() ? message.trim() : errorMessage(error48);
+}
 function createMemoryRecordsPager(deps) {
   let seqCounter = 0;
   let applied = {};
+  let canAppend = true;
   const pager = {
     appliedFilter() {
       return applied;
@@ -84142,11 +84147,14 @@ function createMemoryRecordsPager(deps) {
     async applyFilter(next) {
       applied = next;
       const seq = ++seqCounter;
+      deps.setProblem?.(null);
       if (!hasActiveFilter(next)) {
+        canAppend = true;
         deps.setPaged(null);
         deps.setLoading(false);
         return;
       }
+      canAppend = false;
       deps.setLoading(true);
       try {
         const first = await deps.query(buildRecordsQueryParams(next, { resolveKey: deps.resolveKey }));
@@ -84166,7 +84174,9 @@ function createMemoryRecordsPager(deps) {
             nextCursor: result.next_cursor ?? null
           });
         }
-      } catch {
+        canAppend = true;
+      } catch (error48) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "replace", message: pageError(error48) });
       } finally {
         if (seq === seqCounter) deps.setLoading(false);
       }
@@ -84180,8 +84190,10 @@ function createMemoryRecordsPager(deps) {
     },
     async loadMore(current) {
       const cursor = current.paged ? current.paged.nextCursor : current.baseCursor;
-      if (!cursor) return;
+      if (!cursor || !canAppend || !filtersEquivalent(current.filter, applied)) return;
       const seq = ++seqCounter;
+      canAppend = false;
+      deps.setProblem?.(null);
       deps.setLoading(true, true);
       try {
         const first = await deps.query(
@@ -84204,9 +84216,13 @@ function createMemoryRecordsPager(deps) {
             nextCursor: result.next_cursor ?? null
           });
         }
-      } catch {
+      } catch (error48) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "append", message: pageError(error48) });
       } finally {
-        if (seq === seqCounter) deps.setLoading(false);
+        if (seq === seqCounter) {
+          canAppend = true;
+          deps.setLoading(false);
+        }
       }
     }
   };
@@ -88172,6 +88188,7 @@ function RecordsTab(props) {
     refinement,
     realms,
     loaded: loaded2,
+    pageProblem,
     pageLoading,
     appending,
     readComplete,
@@ -88193,6 +88210,7 @@ function RecordsTab(props) {
   const toolbar = import_react95.default.useRef(null);
   const advanceAfter = import_react95.default.useRef(null);
   const focusNext = import_react95.default.useRef(false);
+  const retryFocus = import_react95.default.useRef(null);
   const corpus = recordsDenied ? NO_RECORDS : filtered ? listView.records : readRecords;
   const { kindCounts, trustCounts, clusterRecords, refinedRecords } = import_react95.default.useMemo(() => {
     const kindCounts2 = /* @__PURE__ */ new Map();
@@ -88244,6 +88262,7 @@ function RecordsTab(props) {
     const hit = row?.matches("button") ? row : row?.querySelector("button");
     hit?.focus({ preventScroll: true });
     hit?.scrollIntoView?.({ block: "nearest" });
+    return Boolean(hit);
   }
   import_react95.default.useLayoutEffect(() => {
     if (focusNext.current) {
@@ -88263,13 +88282,29 @@ function RecordsTab(props) {
       changePage(count3 / pageSize);
     } else if (keyboard) focusRecord(flatRecords[count3]?.id);
   }, [appending, flatRecords, pageSize, changePage]);
+  import_react95.default.useLayoutEffect(() => {
+    if (!retryFocus.current || appending || pageLoading) return;
+    const action = retryFocus.current;
+    retryFocus.current = null;
+    if (document.activeElement !== document.body) return;
+    if (action === "replace" && !pageProblem && focusRecord()) return;
+    if (action === "append" && !pageProblem) return;
+    const target = root4.current?.querySelector(
+      pageProblem ? action === "replace" ? '[data-testid="memory-retry-filter"]' : '[data-testid="memory-load-more"]' : ".memory-refine input"
+    );
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest" });
+  }, [pageLoading, appending, pageProblem]);
   function loadMore(event) {
+    retryFocus.current = event.detail === 0 ? "append" : null;
     if (range.end === flatRecords.length && view !== "clusters") {
       advanceAfter.current = { count: range.end, keyboard: event.detail === 0 };
     }
     props.onLoadMore();
   }
   const openId = detail?.record.id;
+  const filterFailed = pageProblem?.operation === "replace";
+  const appendFailed = pageProblem?.operation === "append";
   const empty4 = loaded2 && !pageLoading && flatRecords.length === 0;
   const viewWord = (word) => /* @__PURE__ */ (0, import_jsx_runtime122.jsx)("span", { className: "memory-records__view-word", children: word });
   const viewSwitch = /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(
@@ -88431,7 +88466,24 @@ function RecordsTab(props) {
     ] }) : null,
     sortMode === "utility" ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Notice, { testId: "memory-utility-note", children: "Least useful first: records given to agents at least ".concat(DEAD_INJECTION_THRESHOLD, " times and never judged useful lead, marked Never useful. Space spent is estimated from how often each was given and its size.") }) : null,
     !loaded2 || pageLoading ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(LoadingState, { label: "Loading records", rows: 4 }) : null,
-    empty4 ? recordsDenied || listView.denied ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(
+    filterFailed ? /* @__PURE__ */ (0, import_jsx_runtime122.jsxs)(
+      Notice,
+      {
+        tone: "warn",
+        role: "status",
+        testId: "memory-records-error",
+        action: /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Button, { size: "sm", "data-testid": "memory-retry-filter", onClick: (event) => {
+          retryFocus.current = event.detail === 0 ? "replace" : null;
+          props.onFilterApply(filter);
+        }, children: "Retry" }),
+        children: [
+          "Couldn\u2019t load matching records. ",
+          listView.records.length > 0 ? "Showing previous results. " : "",
+          pageProblem.message
+        ]
+      }
+    ) : null,
+    empty4 && !pageProblem ? recordsDenied || listView.denied ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(
       EmptyState,
       {
         kind: "no-access",
@@ -88464,7 +88516,7 @@ function RecordsTab(props) {
         body: "Agents and the memory steward add facts, preferences and procedures here as they work."
       }
     ) : null,
-    loaded2 && !pageLoading && listView.denied && listView.records.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Notice, { tone: "locked", testId: "memory-records-denied-note", children: "Further pages: no access. Loading more of this list was denied for your access." }) : null,
+    loaded2 && !pageLoading && !filterFailed && listView.denied && listView.records.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Notice, { tone: "locked", testId: "memory-records-denied-note", children: "Further pages: no access. Loading more of this list was denied for your access." }) : null,
     loaded2 && !pageLoading && !empty4 ? view === "clusters" ? /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(
       RecordsClusters,
       {
@@ -88489,7 +88541,7 @@ function RecordsTab(props) {
       /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(
         SectionHeader,
         {
-          label: sortMode === "utility" && !filtered && !refined ? "Least useful first" : "Matching records",
+          label: filterFailed ? "Previous results" : sortMode === "utility" && !filtered && !refined ? "Least useful first" : "Matching records",
           count: flatRecords.length
         }
       ),
@@ -88534,8 +88586,12 @@ function RecordsTab(props) {
       }, children: "Next ".concat(plural(Math.min(range.count - range.end, pageSize), "record")) }),
       /* @__PURE__ */ (0, import_jsx_runtime122.jsx)("span", { className: "memory-load-more__note", children: "".concat(range.end, " of ").concat(range.count.toLocaleString()) })
     ] }) : null,
-    listView.cursor && canQuery && !recordsDenied && !(refined && !filtered && readComplete) && (refined || view === "clusters" || range.end === range.count) ? /* @__PURE__ */ (0, import_jsx_runtime122.jsxs)("div", { className: "memory-load-more", "aria-busy": appending, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Button, { "data-testid": "memory-load-more", disabled: pageLoading || appending, onClick: loadMore, children: appending ? "Loading records\u2026" : refined ? "Search more records" : "Load more records" }),
+    appendFailed ? /* @__PURE__ */ (0, import_jsx_runtime122.jsxs)(Notice, { tone: "warn", role: "status", testId: "memory-records-error", children: [
+      "Couldn\u2019t load more records. ",
+      pageProblem.message
+    ] }) : null,
+    listView.cursor && canQuery && !recordsDenied && !filterFailed && !(refined && !filtered && readComplete) && (refined || view === "clusters" || range.end === range.count) ? /* @__PURE__ */ (0, import_jsx_runtime122.jsxs)("div", { className: "memory-load-more", "aria-busy": appending, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime122.jsx)(Button, { "data-testid": "memory-load-more", disabled: pageLoading || appending, onClick: loadMore, children: appending ? "Loading records\u2026" : appendFailed ? "Retry loading more" : refined ? "Search more records" : "Load more records" }),
       /* @__PURE__ */ (0, import_jsx_runtime122.jsx)("span", { className: "memory-load-more__note", children: refined ? "Searching ".concat(plural(corpus.length, "loaded record"), ".") : "".concat(plural(listView.records.length, "record"), " loaded.") })
     ] }) : null
   ] });
@@ -88680,6 +88736,7 @@ function MemoryPanel({
   const [recordsView, setRecordsView] = import_react96.default.useState("list");
   const [refinement, setRefinement] = import_react96.default.useState(NO_REFINEMENT);
   const [paged, setPaged] = import_react96.default.useState(null);
+  const [pageProblem, setPageProblem] = import_react96.default.useState(null);
   const [pageRequest, setPageRequest] = import_react96.default.useState(null);
   const queryRecordsRef = import_react96.default.useRef(onQueryRecords);
   queryRecordsRef.current = onQueryRecords;
@@ -88706,12 +88763,14 @@ function MemoryPanel({
     pagerRef.current = createMemoryRecordsPager({
       query: (params) => queryRecordsRef.current ? queryRecordsRef.current(params) : Promise.resolve(null),
       setPaged,
+      setProblem: setPageProblem,
       setLoading: (loading, appending) => setPageRequest(loading ? appending ? "append" : "replace" : null),
       resolveKey: (text18) => resolveRecordsSearchKey(text18, searchCandidatesRef.current)
     });
   }
   const pager = pagerRef.current;
   const [lattice, setLattice] = import_react96.default.useState(null);
+  const [latticeError, setLatticeError] = import_react96.default.useState(null);
   const [latticeRunning, setLatticeRunning] = import_react96.default.useState(false);
   const [knowledgeIdentity, setKnowledgeIdentity] = import_react96.default.useState("");
   const latticeRanForRef = import_react96.default.useRef(null);
@@ -88721,6 +88780,7 @@ function MemoryPanel({
     if (latticeRanForRef.current === fingerprint) return;
     latticeRanForRef.current = fingerprint;
     setLatticeRunning(true);
+    setLatticeError(null);
     let cancelled = false;
     let covered = false;
     void runLatticeWalk((params) => onQueryRecords(params), {
@@ -88730,8 +88790,10 @@ function MemoryPanel({
       if (cancelled) return;
       covered = result !== null;
       setLattice(result);
-    }).catch(() => {
-      if (!cancelled) setLattice(null);
+    }).catch((error49) => {
+      if (cancelled) return;
+      setLattice(null);
+      setLatticeError(errorMessage(error49));
     }).finally(() => {
       if (!cancelled) setLatticeRunning(false);
     });
@@ -88981,6 +89043,7 @@ function MemoryPanel({
         onRefinement: setRefinement,
         realms,
         loaded: loaded2,
+        pageProblem: recordsDenied ? null : pageProblem,
         pageLoading: pageRequest === "replace",
         appending: pageRequest === "append",
         readComplete: Boolean(lattice?.complete),
@@ -89114,7 +89177,16 @@ function MemoryPanel({
         children: "Quarantine"
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime123.jsx)(StatusRow, { mode: "toast", error: error48, errorTestId: "memory-error", updatedAt: updatedAt ?? void 0, onRetry: refresh }),
+    /* @__PURE__ */ (0, import_jsx_runtime123.jsx)(
+      StatusRow,
+      {
+        mode: "toast",
+        error: error48 ?? (tab2 === "holdings" && !recordsDenied ? latticeError : null),
+        errorTestId: "memory-error",
+        updatedAt: updatedAt ?? void 0,
+        onRetry: refresh
+      }
+    ),
     /* @__PURE__ */ (0, import_jsx_runtime123.jsx)(
       DrawerLayout,
       {
@@ -116930,7 +117002,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "25cdf75048d2".trim() : "";
+  const named = true ? "8f045b013c6b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -122401,7 +122473,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         );
       } catch (err) {
         if (memorySectionOutcome(err) === "denied") return null;
-        if (panelRuntimeKeyRef.current === panelRuntimeKey) setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
         throw err;
       }
     },

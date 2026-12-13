@@ -25924,6 +25924,14 @@ button.agent-connections__peer:focus-visible {
     grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
   }
 }
+@container cc-pane (max-width: 470px) or ((max-height: 640px) and (max-width: 720px)) {
+  .memory-panel .cc-glance-toggle {
+    display: flex;
+  }
+  .memory-panel .cc-glance-toggle[aria-expanded=false] + .cc-glance {
+    display: none;
+  }
+}
 .memory-glance__marks {
   display: inline-flex;
   align-items: center;

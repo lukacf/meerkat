@@ -5,7 +5,7 @@
 
 import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import type { ConversationTimelineEntry } from "@console-core";
-import { jsonRpcErrorCode } from "../../lib/errors";
+import { errorMessage, jsonRpcErrorCode } from "../../lib/errors";
 import {
   formatRelativeTime,
   joinMeta,
@@ -303,10 +303,22 @@ export function buildRecordsListView(args: {
   };
 }
 
+export interface MemoryPageProblem {
+  operation: "replace" | "append";
+  message: string;
+}
+
+/** The transport prefixes Error.message with the method and code. Use
+ * the gateway's own explanation where available. */
+function pageError(error: unknown): string {
+  const message = (error as { rpcError?: { message?: unknown } } | null)?.rpcError?.message;
+  return typeof message === "string" && message.trim() ? message.trim() : errorMessage(error);
+}
+
 export interface MemoryRecordsPagerDeps {
+  setProblem?: (problem: MemoryPageProblem | null) => void;
   /// Resolves the page, or null when the query was DENIED (-32030). Other
-  /// failures must throw: the pager keeps the prior page for those (the
-  /// caller surfaces them via its own error banner).
+  /// failures must throw. Only the current request can report an error.
   query: (params: Record<string, unknown>) => Promise<MemoryPanelRecordsResult | null>;
   setPaged: (paged: MemoryPagedState | null) => void;
   setLoading: (loading: boolean, appending?: boolean) => void;
@@ -322,6 +334,9 @@ export interface MemoryRecordsPagerDeps {
 export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
   let seqCounter = 0;
   let applied: MemoryRecordsFilter = {};
+  // The old rows can stay on screen after a failed filter, but their cursor
+  // belongs to the old query. A failed append can retry its own cursor.
+  let canAppend = true;
   const pager = {
     appliedFilter(): MemoryRecordsFilter {
       return applied;
@@ -330,11 +345,14 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
       applied = next;
       // Whatever an in-flight fetch was for, it is stale now.
       const seq = ++seqCounter;
+      deps.setProblem?.(null);
       if (!hasActiveFilter(next)) {
+        canAppend = true;
         deps.setPaged(null);
         deps.setLoading(false);
         return;
       }
+      canAppend = false;
       deps.setLoading(true);
       try {
         const first = await deps.query(buildRecordsQueryParams(next, { resolveKey: deps.resolveKey }));
@@ -356,9 +374,9 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
             nextCursor: result.next_cursor ?? null,
           });
         }
-      } catch {
-        // Non-denial error: keep whatever page was showing; the transport
-        // layer surfaces the error banner.
+        canAppend = true;
+      } catch (error) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "replace", message: pageError(error) });
       } finally {
         if (seq === seqCounter) deps.setLoading(false);
       }
@@ -377,8 +395,10 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
       baseCursor: string | null;
     }): Promise<void> {
       const cursor = current.paged ? current.paged.nextCursor : current.baseCursor;
-      if (!cursor) return;
+      if (!cursor || !canAppend || !filtersEquivalent(current.filter, applied)) return;
       const seq = ++seqCounter;
+      canAppend = false;
+      deps.setProblem?.(null);
       deps.setLoading(true, true);
       try {
         const first = await deps.query(
@@ -403,10 +423,13 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
             nextCursor: result.next_cursor ?? null,
           });
         }
-      } catch {
-        // Non-denial error: keep the current page.
+      } catch (error) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "append", message: pageError(error) });
       } finally {
-        if (seq === seqCounter) deps.setLoading(false);
+        if (seq === seqCounter) {
+          canAppend = true;
+          deps.setLoading(false);
+        }
       }
     },
   };

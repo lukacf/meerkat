@@ -145,6 +145,65 @@ describe("Memory in the console", () => {
     }
   });
 
+  it("keeps a failed filter visible, retries that filter and never uses an earlier list's cursor", async () => {
+    const queries: Array<Record<string, unknown>> = [];
+    let rejectOld: ((error: Error) => void) | undefined;
+    let fail = true;
+    const { transport } = scripted({ available: true, can_read: true }, (command, params) => {
+      if (command !== "listMemoryRecords") return {};
+      if (params?.status === "superseded") return new Promise((_, reject) => { rejectOld = reject; });
+      if (params?.status === "active") {
+        queries.push(params);
+        if (fail) throw Object.assign(new Error("RPC failed"), { rpcError: { code: -32603, message: "temporarily unavailable" } });
+        const id = params.cursor ? "next" : "match";
+        return { records: [record(id, id)], next_cursor: params.cursor ? null : "more-matches", realms: ["ops"] };
+      }
+      return { records: [record("earlier", "Earlier page")], next_cursor: params?.limit ? null : "earlier-page", realms: ["ops"] };
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={transport} />);
+    try {
+      await openMemory(view);
+      fireEvent.click(await view.findByTestId("memory-tab:records"));
+      await view.findByTestId("memory-record:earlier");
+      const status = view.getByTestId("memory-filter:status");
+      fireEvent.change(status, { target: { value: "superseded" } });
+      await waitFor(() => expect(rejectOld).toBeDefined());
+      fireEvent.change(status, { target: { value: "active" } });
+      const failure = await view.findByTestId("memory-records-error");
+      expect(failure.textContent).toContain("temporarily unavailable");
+      expect(view.getByTestId("memory-panel").textContent).not.toContain("Matching records");
+      expect(view.queryByTestId("memory-record:earlier")).not.toBeNull();
+      expect(view.queryByTestId("memory-load-more")).toBeNull();
+      expect(view.queryByTestId("memory-records-empty")).toBeNull();
+      // The unfiltered overview may finish after the filter query.
+      await act(async () => { fireEvent.click(view.getByTestId("memory-refresh")); });
+      expect(view.queryByTestId("memory-records-error")).not.toBeNull();
+      fail = false;
+      view.getByTestId("memory-retry-filter").focus();
+      fireEvent.click(view.getByTestId("memory-retry-filter"));
+      const match = await view.findByTestId("memory-record:match");
+      expect(match.contains(document.activeElement)).toBe(true);
+      expect(queries.map(query => query.cursor)).toEqual([undefined, undefined, undefined]);
+      await act(async () => { rejectOld?.(new Error("late rejection")); });
+      expect(view.queryByTestId("memory-error")).toBeNull();
+      expect(view.queryByTestId("memory-records-error")).toBeNull();
+      fail = true;
+      view.getByTestId("memory-load-more").focus();
+      fireEvent.click(view.getByTestId("memory-load-more"));
+      await view.findByTestId("memory-records-error");
+      expect(document.activeElement === view.getByTestId("memory-load-more")).toBe(true);
+      expect(view.queryByTestId("memory-record:match")).not.toBeNull();
+      fail = false;
+      fireEvent.click(view.getByTestId("memory-load-more"));
+      await view.findByTestId("memory-record:next");
+      expect(queries.slice(-2).map(query => query.cursor)).toEqual(["more-matches", "more-matches"]);
+      expect(view.queryByTestId("memory-records-error")).toBeNull();
+      expect(view.queryByTestId("memory-load-more")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
   it("uses visible store totals throughout the review path and opens the complete filtered listing", async () => {
     const queries: Array<Record<string, unknown> | undefined> = [];
     let releasePage: (() => void) | undefined;

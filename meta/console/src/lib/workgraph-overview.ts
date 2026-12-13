@@ -344,45 +344,77 @@ function downstreamCounts(edges: number[][]): Uint32Array {
     }
   }
 
-  // Visit predecessors in reverse finish order. All items in a cycle can
-  // reach exactly the same set (including themselves).
+  // Visit predecessors in reverse finish order. Members of a cycle
+  // have identical reach, so only one row per component is needed.
   const groups: number[][] = [];
-  const sets: Uint32Array[] = [];
+  const groupOf = new Int32Array(n).fill(-1);
   for (let i = n - 1; i >= 0; i--) {
     const root = order[i]!;
-    if (sets[root]) continue;
-    const set = new Uint32Array(Math.ceil(n / 32));
+    if (groupOf[root] !== -1) continue;
     const members = [root];
+    const group = groups.length;
     groups.push(members);
-    sets[root] = set;
+    groupOf[root] = group;
     for (let j = 0; j < members.length; j++) {
-      const id = members[j]!;
-      set[id >>> 5]! |= 1 << (id & 31);
-      for (const parent of parents[id]!) {
-        if (sets[parent]) continue;
-        sets[parent] = set;
+      for (const parent of parents[members[j]!]!) {
+        if (groupOf[parent] !== -1) continue;
+        groupOf[parent] = group;
         members.push(parent);
       }
     }
   }
 
-  const counts = new Uint32Array(n);
-  for (let i = groups.length - 1; i >= 0; i--) {
-    const members = groups[i]!;
-    const set = sets[members[0]!]!;
-    for (const id of members) {
-      for (const child of edges[id]!) {
-        // Already reached by a longer path, or in this same cycle.
-        if (set[child >>> 5]! & (1 << (child & 31))) continue;
-        const descendants = sets[child]!;
-        for (let j = 0; j < set.length; j++) set[j]! |= descendants[j]!;
+  // Count disjoint batches of targets. A row needs at most 128 bytes
+  // regardless of the total number of items loaded. For chains most
+  // rows reach all or none of the batch, so skip the word-by-word union.
+  const words = Math.min(32, Math.ceil(n / 32));
+  const bits = new Uint32Array(groups.length * words);
+  const reached = new Uint16Array(groups.length);
+  const totals = new Uint32Array(groups.length);
+  for (let start = 0; start < n; start += words * 32) {
+    const end = Math.min(n, start + words * 32);
+    const size = end - start;
+    bits.fill(0);
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const base = i * words;
+      let any = false;
+      let full = false;
+      members: for (const id of groups[i]!) {
+        if (id >= start && id < end) {
+          bits[base + ((id - start) >>> 5)]! |= 1 << (id & 31);
+          any = true;
+        }
+        for (const child of edges[id]!) {
+          const below = groupOf[child]!;
+          if (below === i || !reached[below]) continue;
+          if (reached[below] === size) {
+            full = true;
+            break members;
+          }
+          // A longer path has already contributed this child's whole row.
+          if (child >= start && child < end && (bits[base + ((child - start) >>> 5)]! & (1 << (child & 31)))) continue;
+          const from = below * words;
+          for (let j = 0; j < words; j++) bits[base + j]! |= bits[from + j]!;
+          any = true;
+        }
       }
+      let count = full ? size : 0;
+      if (any && !full) {
+        for (let j = 0; j < words; j++) count += bitCount(bits[base + j]!);
+      }
+      reached[i] = count;
+      totals[i]! += count;
     }
-    let count = 0;
-    for (const word of set) {
-      for (let bits = word; bits; bits &= bits - 1) count++;
-    }
-    for (const id of members) counts[id] = count - 1; // Exclude the item itself.
   }
+  const counts = new Uint32Array(n);
+  for (let i = 0; i < n; i++) counts[i] = totals[groupOf[i]!]! - 1; // Exclude the item itself.
   return counts;
+}
+
+// Population count in parallel pairs, nibbles and bytes. Unlike clearing
+// one bit at a time, a long path costs no more per word than a sparse one.
+function bitCount(word: number): number {
+  const pairs = word - ((word >>> 1) & 0x55555555);
+  const nibbles = (pairs & 0x33333333) + ((pairs >>> 2) & 0x33333333);
+  return Math.imul((nibbles + (nibbles >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
 }

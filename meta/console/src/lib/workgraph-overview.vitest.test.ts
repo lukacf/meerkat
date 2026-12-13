@@ -188,6 +188,25 @@ describe("dependency impact", () => {
     expect(groupImpactLinks(subset, "goal").rows.map(row => row.key)).toEqual([rows[1]!.key]);
   });
 
+  it("counts each item once across batches, including cycles that straddle their boundaries", () => {
+    const size = 2053;
+    const { items } = ledger(size);
+    const edges = items.slice(1).flatMap((item, i) => [
+      block(String(i), item.id!), block(String(Math.max(0, i - 33)), item.id!),
+    ]);
+    edges.push(block("1025", "1022"), block("2049", "2047"));
+    const model = buildWorkGraphModel({ items, edges });
+    const rows = workGraphImpact(model, model.links);
+    expect(rows).toHaveLength(size - 1);
+    const expected = rows.map(row => {
+      const id = Number(row.item.id);
+      if (id >= 1022 && id <= 1025) return size - 1022 - 1;
+      if (id >= 2047 && id <= 2049) return size - 2047 - 1;
+      return size - id - 1;
+    });
+    expect(rows.map(row => row.downstream)).toEqual(expected);
+  });
+
   it("counts the full 1,000-item chain across word boundaries even with shortcuts", () => {
     const { items } = ledger(1_000);
     const edges = items.slice(1).flatMap((item, i) => [

@@ -98739,42 +98739,68 @@ function downstreamCounts(edges) {
     }
   }
   const groups = [];
-  const sets = [];
+  const groupOf = new Int32Array(n2).fill(-1);
   for (let i2 = n2 - 1; i2 >= 0; i2--) {
     const root4 = order2[i2];
-    if (sets[root4]) continue;
-    const set3 = new Uint32Array(Math.ceil(n2 / 32));
+    if (groupOf[root4] !== -1) continue;
     const members = [root4];
+    const group = groups.length;
     groups.push(members);
-    sets[root4] = set3;
+    groupOf[root4] = group;
     for (let j2 = 0; j2 < members.length; j2++) {
-      const id = members[j2];
-      set3[id >>> 5] |= 1 << (id & 31);
-      for (const parent of parents[id]) {
-        if (sets[parent]) continue;
-        sets[parent] = set3;
+      for (const parent of parents[members[j2]]) {
+        if (groupOf[parent] !== -1) continue;
+        groupOf[parent] = group;
         members.push(parent);
       }
     }
   }
-  const counts = new Uint32Array(n2);
-  for (let i2 = groups.length - 1; i2 >= 0; i2--) {
-    const members = groups[i2];
-    const set3 = sets[members[0]];
-    for (const id of members) {
-      for (const child of edges[id]) {
-        if (set3[child >>> 5] & 1 << (child & 31)) continue;
-        const descendants = sets[child];
-        for (let j2 = 0; j2 < set3.length; j2++) set3[j2] |= descendants[j2];
+  const words3 = Math.min(32, Math.ceil(n2 / 32));
+  const bits = new Uint32Array(groups.length * words3);
+  const reached = new Uint16Array(groups.length);
+  const totals = new Uint32Array(groups.length);
+  for (let start2 = 0; start2 < n2; start2 += words3 * 32) {
+    const end = Math.min(n2, start2 + words3 * 32);
+    const size = end - start2;
+    bits.fill(0);
+    for (let i2 = groups.length - 1; i2 >= 0; i2--) {
+      const base = i2 * words3;
+      let any2 = false;
+      let full = false;
+      members: for (const id of groups[i2]) {
+        if (id >= start2 && id < end) {
+          bits[base + (id - start2 >>> 5)] |= 1 << (id & 31);
+          any2 = true;
+        }
+        for (const child of edges[id]) {
+          const below = groupOf[child];
+          if (below === i2 || !reached[below]) continue;
+          if (reached[below] === size) {
+            full = true;
+            break members;
+          }
+          if (child >= start2 && child < end && bits[base + (child - start2 >>> 5)] & 1 << (child & 31)) continue;
+          const from = below * words3;
+          for (let j2 = 0; j2 < words3; j2++) bits[base + j2] |= bits[from + j2];
+          any2 = true;
+        }
       }
+      let count3 = full ? size : 0;
+      if (any2 && !full) {
+        for (let j2 = 0; j2 < words3; j2++) count3 += bitCount(bits[base + j2]);
+      }
+      reached[i2] = count3;
+      totals[i2] += count3;
     }
-    let count3 = 0;
-    for (const word of set3) {
-      for (let bits = word; bits; bits &= bits - 1) count3++;
-    }
-    for (const id of members) counts[id] = count3 - 1;
   }
+  const counts = new Uint32Array(n2);
+  for (let i2 = 0; i2 < n2; i2++) counts[i2] = totals[groupOf[i2]] - 1;
   return counts;
+}
+function bitCount(word) {
+  const pairs = word - (word >>> 1 & 1431655765);
+  const nibbles = (pairs & 858993459) + (pairs >>> 2 & 858993459);
+  return Math.imul(nibbles + (nibbles >>> 4) & 252645135, 16843009) >>> 24;
 }
 
 // src/panels/WorkGraphLinks.tsx
@@ -114246,7 +114272,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "d7fcbdf31891".trim() : "";
+  const named = true ? "83361595ea39".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

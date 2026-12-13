@@ -26,6 +26,7 @@ import {
   StatusMark,
   StatusPill,
   agentDisplayName,
+  cx,
   formatAbsoluteTime,
   formatClockTime,
   formatDuration,
@@ -254,7 +255,12 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
 
   const runs = React.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const tools = React.useMemo(() => ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const [chartOpen, setChartOpen] = React.useState(true);
+  // A mark's drawer can remain open when the chart is folded. Keep its
+  // neighbours available until that drawer closes.
+  const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
+  const tools = React.useMemo(() => summaryOnly ? [] : ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }),
+    [ledger, range, summaryOnly]);
   const agentsByKey = React.useMemo(() => {
     const map = new Map<string, ConsoleAgent>();
     for (const agent of agents ?? []) {
@@ -270,7 +276,6 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   }, [agentsByKey, directory, ledger]);
   const [lanePage, setLanePage] = React.useState(0);
   const [bodyHeight, setBodyHeight] = React.useState(0);
-  const [chartOpen, setChartOpen] = React.useState(true);
   const chartId = React.useId();
   const reposition = React.useRef(true);
   const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
@@ -303,9 +308,9 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   }), [agents]);
   const projectLanes = React.useMemo(createLaneProjection, []);
   const lanes = React.useMemo(
-    () => projectLanes({ entries, runs, tools, window: range, nameOf, isLive, workingAgents,
+    () => projectLanes({ entries, runs, tools, summaryOnly, window: range, nameOf, isLive, workingAgents,
       pinned: located ? [located] : undefined, maxLanes: laneLimit, page: lanePage }),
-    [projectLanes, entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
+    [projectLanes, entries, runs, tools, summaryOnly, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
   );
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
@@ -656,49 +661,48 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     <div className="today__main">
       {hasChart || showPicker ? (
       <section className="today__lanes" aria-label="Day lanes">
-        {showPicker || !chartOpen ? (
-          <div className="today__lane-controls">
-            {hasChart ? (
-              <button type="button" aria-expanded={chartOpen} aria-controls={chartId} onClick={() => setChartOpen(open => !open)}>
-                <KitGlyph name="chevron" /> Agent activity
-              </button>
-            ) : <span>Agent activity</span>}
-            {showPicker && (
-              <ActivityAgentPicker
-                agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
-                coverage={history.coverage}
-                onChange={agent => { setLocated(agent); movePage(0); }}
-              />
-            )}
-            {showPager && (
-              <PageControls index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
-                {firstLane}–{lastLane} of {lanes.ranked.length}
-              </PageControls>
-            )}
-          </div>
-        ) : null}
+        <div className={cx("today__lane-controls", !showPicker && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
+          {hasChart ? (
+            <button type="button" aria-label="Agent activity" aria-expanded={chartOpen} aria-controls={chartId}
+              onClick={() => setChartOpen(open => !open)}>
+              <KitGlyph name="chevron" /> <span><span className="today__lane-prefix">Agent </span>activity</span>
+            </button>
+          ) : <span>Agent activity</span>}
+          {showPicker && (
+            <ActivityAgentPicker
+              agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
+              coverage={history.coverage}
+              onChange={agent => { setLocated(agent); movePage(0); }}
+            />
+          )}
+          {showPager && (
+            <PageControls index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
+              {firstLane}–{lastLane} of {lanes.ranked.length}
+            </PageControls>
+          )}
+        </div>
         <div id={chartId} hidden={!chartOpen || !hasChart}>
-        {lanes.lanes.length ? (
-          <ActivityChart
-            lanes={laneRows}
-            spans={lanes.spans}
-            links={lanes.links}
-            marks={lanes.marks}
-            problems={lanes.problems}
-            start={range.start}
-            end={range.end}
-            now={nowMs}
-            laneHeight={laneHeight}
-            labelWidth="auto"
-            label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}`}
-            onSelect={onLaneSelect}
-            onSelectGroup={onLaneSelect}
-            selectedId={selectedLaneId}
-            testIdPrefix="timeline"
-          />
-        ) : firstLoad ? (
-          <LoadingState variant="timeline" label="Loading today's activity" />
-        ) : null}
+          {chartOpen && lanes.lanes.length ? (
+            <ActivityChart
+              lanes={laneRows}
+              spans={lanes.spans}
+              links={lanes.links}
+              marks={lanes.marks}
+              problems={lanes.problems}
+              start={range.start}
+              end={range.end}
+              now={nowMs}
+              laneHeight={laneHeight}
+              labelWidth="auto"
+              label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}`}
+              onSelect={onLaneSelect}
+              onSelectGroup={onLaneSelect}
+              selectedId={selectedLaneId}
+              testIdPrefix="timeline"
+            />
+          ) : chartOpen && firstLoad ? (
+            <LoadingState variant="timeline" label="Loading today's activity" />
+          ) : null}
         </div>
       </section>
       ) : null}

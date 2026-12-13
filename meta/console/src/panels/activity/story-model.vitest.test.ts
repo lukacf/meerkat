@@ -298,6 +298,25 @@ describe("Today's live story", () => {
 });
 
 describe("paging Today's lanes", () => {
+  it("keeps live counts and page membership without computing marks while closed", () => {
+    const project = createLaneProjection();
+    const ledger = createActivityLedger({ now: () => NOW, notifyMs: 0 });
+    const frames = Array.from({ length: 520 }, (_, i) => turn("agent-" + i, "shared", 50, 20)).flat();
+    ledger.ingestMany(frames);
+    const input = {
+      entries: buildActivityEntries(frames), runs: ledger.runSpans(null), tools: ledger.toolSpans(null),
+      window: todayWindow("1h", NOW), nameOf, maxLanes: 9, page: 17,
+      isLive: (agent: string) => agent.endsWith("0"),
+    };
+    const open = project(input);
+    const closed = project({ ...input, summaryOnly: true });
+    expect(closed).toEqual({ ...open, spans: [], links: [], marks: [], problems: [] });
+    expect(closed.working).toBe(52);
+    const updated = { ...input, workingAgents: ["new-0"] };
+    expect(project({ ...updated, summaryOnly: true })).toMatchObject({ active: 521, working: 53, page: 17 });
+    expect(project(updated)).toEqual(buildLaneModel(updated));
+  });
+
   it("keeps all folded work, reuses labels on page changes, and refreshes late ticks and revised runs", () => {
     const project = createLaneProjection();
     const frames = Array.from({ length: 10 }, (_, index) => turn("agent-" + index, "shared", 50, 20)).flat();

@@ -657,6 +657,8 @@ export interface LaneModelInput {
   maxLanes?: number;
   /** Zero-based page of individually named agents. */
   page?: number;
+  /** A collapsed chart still reports active and working agents. */
+  summaryOnly?: boolean;
   /** Working agents the roster knows about before their first event here. */
   workingAgents?: readonly string[];
   /** Agents whose lanes show even when quiet (a selection). */
@@ -732,7 +734,7 @@ export function createLaneProjection() {
   let spans = new Map<string, TurnSpan>();
   return (input: LaneModelInput): LaneModel => {
     if (!previous || !data || previous.entries !== input.entries || previous.runs !== input.runs
-      || previous.tools !== input.tools || previous.nameOf !== input.nameOf || previous.isLive !== input.isLive
+      || previous.summaryOnly !== input.summaryOnly || previous.tools !== input.tools || previous.nameOf !== input.nameOf || previous.isLive !== input.isLive
       || previous.workingAgents !== input.workingAgents || previous.window.start !== input.window.start
       || previous.window.end !== input.window.end || (previous.page === undefined) !== (input.page === undefined)
       || previous.pinned?.length !== input.pinned?.length || input.pinned?.some((id, i) => previous?.pinned?.[i] !== id)) {
@@ -769,6 +771,7 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
   for (const entry of input.entries) {
     if (!inWindow(entry.atMs, window)) continue;
     bump(entry.actor);
+    if (input.summaryOnly) continue;
     if (entry.family === "message" || entry.family === "approval" || entry.family === "lifecycle" || isProblem(entry)) {
       entries.push(entry);
     }
@@ -790,6 +793,7 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
     id: agent, agent, label: nameOf(agent), ...(input.isLive?.(agent) ? { live: true } : {}),
   }));
   const working = lanes.reduce((count, lane) => count + Number(Boolean(lane.live)), 0);
+  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links: [], marks: [], problems: [] };
   const toolsByAgent = new Map<string, number[]>();
   for (const tool of input.tools) {
     const at = tool.startMs ?? tool.endMs;

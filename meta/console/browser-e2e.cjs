@@ -2603,7 +2603,16 @@ async function runLargeColonyProof() {
     assert.ok(await page.locator(".cc-lanes__label").count() < 20);
     const first = await page.locator(".cc-lanes__label-btn").first().textContent();
     await page.getByRole("button", { name: "Next agents" }).click();
-    assert.notEqual(await page.locator(".cc-lanes__label-btn").first().textContent(), first);
+    const second = await page.locator(".cc-lanes__label-btn").first().textContent();
+    assert.notEqual(second, first);
+    const disclosure = page.getByRole("button", { name: "Agent activity", exact: true });
+    await disclosure.press("Enter");
+    await id("timeline-swimlanes").waitFor({ state: "detached" });
+    assert.match(await summary.textContent(), /520 agents active/);
+    assert.match(await summary.textContent(), /130 working now/);
+    await disclosure.press("Space");
+    await id("timeline-swimlanes").waitFor();
+    assert.equal(await page.locator(".cc-lanes__label-btn").first().textContent(), second);
     await page.getByRole("button", { name: "Previous agents" }).click();
 
     // All 520 have live activity, but only the initial 24 histories

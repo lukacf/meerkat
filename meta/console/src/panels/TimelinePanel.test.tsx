@@ -163,6 +163,22 @@ describe("Today v2", () => {
     expect(view.getByTestId("timeline-lane:problems")).toBeTruthy();
   });
 
+  it("folds a single page of lanes without losing an open turn or the story", () => {
+    const view = renderToday();
+    const toggle = view.getByRole("button", { name: "Agent activity" });
+    fireEvent.click(view.getByTestId("timeline-span:run:identity:shipping:run-b"));
+    const drawer = view.getByTestId("timeline-drawer");
+    expect(drawer.textContent).toContain("The provider timed out.");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(view.queryByTestId("timeline-swimlanes")).toBeNull();
+    expect(view.getByTestId("timeline-drawer")).toBe(drawer);
+    expect(drawer.textContent).toContain("The provider timed out.");
+    expect(view.container.querySelector(".today__row")).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(view.getByTestId("timeline-span:run:identity:shipping:run-b")).toBeTruthy();
+  });
+
   it("opens the right agent even when two lanes reuse a run ID, including a one-event turn", () => {
     const shared = frames.map(item => item.runId === "run-b" ? { ...item, runId: "run-a" } : item);
     const ledger = createActivityLedger({ notifyMs: 0 });

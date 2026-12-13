@@ -78221,7 +78221,7 @@ function createLaneProjection() {
   let data;
   let spans = /* @__PURE__ */ new Map();
   return (input) => {
-    if (!previous3 || !data || previous3.entries !== input.entries || previous3.runs !== input.runs || previous3.tools !== input.tools || previous3.nameOf !== input.nameOf || previous3.isLive !== input.isLive || previous3.workingAgents !== input.workingAgents || previous3.window.start !== input.window.start || previous3.window.end !== input.window.end || previous3.page === void 0 !== (input.page === void 0) || previous3.pinned?.length !== input.pinned?.length || input.pinned?.some((id, i2) => previous3?.pinned?.[i2] !== id)) {
+    if (!previous3 || !data || previous3.entries !== input.entries || previous3.runs !== input.runs || previous3.summaryOnly !== input.summaryOnly || previous3.tools !== input.tools || previous3.nameOf !== input.nameOf || previous3.isLive !== input.isLive || previous3.workingAgents !== input.workingAgents || previous3.window.start !== input.window.start || previous3.window.end !== input.window.end || previous3.page === void 0 !== (input.page === void 0) || previous3.pinned?.length !== input.pinned?.length || input.pinned?.some((id, i2) => previous3?.pinned?.[i2] !== id)) {
       const current = /* @__PURE__ */ new Map();
       data = laneData(input, spans, current);
       spans = current;
@@ -78254,6 +78254,7 @@ function laneData(input, previous3, current) {
   for (const entry of input.entries) {
     if (!inWindow(entry.atMs, window2)) continue;
     bump(entry.actor);
+    if (input.summaryOnly) continue;
     if (entry.family === "message" || entry.family === "approval" || entry.family === "lifecycle" || isProblem(entry)) {
       entries.push(entry);
     }
@@ -78274,6 +78275,7 @@ function laneData(input, previous3, current) {
     ...input.isLive?.(agent) ? { live: true } : {}
   }));
   const working = lanes.reduce((count3, lane) => count3 + Number(Boolean(lane.live)), 0);
+  if (input.summaryOnly) return { lanes, ranked, active, working, spans: [], links: [], marks: [], problems: [] };
   const toolsByAgent = /* @__PURE__ */ new Map();
   for (const tool of input.tools) {
     const at = tool.startMs ?? tool.endMs;
@@ -78922,7 +78924,12 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   const updatedAt = import_react75.default.useRef(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
   const runs = import_react75.default.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const tools = import_react75.default.useMemo(() => ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const [chartOpen, setChartOpen] = import_react75.default.useState(true);
+  const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
+  const tools = import_react75.default.useMemo(
+    () => summaryOnly ? [] : ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }),
+    [ledger, range, summaryOnly]
+  );
   const agentsByKey = import_react75.default.useMemo(() => {
     const map4 = /* @__PURE__ */ new Map();
     for (const agent of agents ?? []) {
@@ -78938,7 +78945,6 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   }, [agentsByKey, directory, ledger]);
   const [lanePage2, setLanePage] = import_react75.default.useState(0);
   const [bodyHeight, setBodyHeight] = import_react75.default.useState(0);
-  const [chartOpen, setChartOpen] = import_react75.default.useState(true);
   const chartId = import_react75.default.useId();
   const reposition = import_react75.default.useRef(true);
   const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
@@ -78972,6 +78978,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       entries,
       runs,
       tools,
+      summaryOnly,
       window: range,
       nameOf,
       isLive,
@@ -78980,7 +78987,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
       maxLanes: laneLimit,
       page: lanePage2
     }),
-    [projectLanes, entries, runs, tools, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage2]
+    [projectLanes, entries, runs, tools, summaryOnly, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage2]
   );
   const firstLane = lanes.page * laneLimit + 1;
   const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
@@ -79292,11 +79299,25 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
   ) : null;
   const main = /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: "today__main", children: [
     hasChart || showPicker ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("section", { className: "today__lanes", "aria-label": "Day lanes", children: [
-      showPicker || !chartOpen ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: "today__lane-controls", children: [
-        hasChart ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("button", { type: "button", "aria-expanded": chartOpen, "aria-controls": chartId, onClick: () => setChartOpen((open2) => !open2), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(KitGlyph, { name: "chevron" }),
-          " Agent activity"
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { children: "Agent activity" }),
+      /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("div", { className: cx("today__lane-controls", !showPicker && chartOpen && lanes.lanes.length > 0 && "is-inline"), children: [
+        hasChart ? /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)(
+          "button",
+          {
+            type: "button",
+            "aria-label": "Agent activity",
+            "aria-expanded": chartOpen,
+            "aria-controls": chartId,
+            onClick: () => setChartOpen((open2) => !open2),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(KitGlyph, { name: "chevron" }),
+              " ",
+              /* @__PURE__ */ (0, import_jsx_runtime102.jsxs)("span", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { className: "today__lane-prefix", children: "Agent " }),
+                "activity"
+              ] })
+            ]
+          }
+        ) : /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("span", { children: "Agent activity" }),
         showPicker && /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
           ActivityAgentPicker,
           {
@@ -79319,8 +79340,8 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
           " of ",
           lanes.ranked.length
         ] })
-      ] }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("div", { id: chartId, hidden: !chartOpen || !hasChart, children: lanes.lanes.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime102.jsx)("div", { id: chartId, hidden: !chartOpen || !hasChart, children: chartOpen && lanes.lanes.length ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
         ActivityChart,
         {
           lanes: laneRows,
@@ -79339,7 +79360,7 @@ var TimelinePanel = import_react75.default.memo(function TimelinePanel2({
           selectedId: selectedLaneId,
           testIdPrefix: "timeline"
         }
-      ) : firstLoad ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(LoadingState, { variant: "timeline", label: "Loading today's activity" }) : null })
+      ) : chartOpen && firstLoad ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(LoadingState, { variant: "timeline", label: "Loading today's activity" }) : null })
     ] }) : null,
     partial2 ? /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(Notice, { tone: "info", flush: true, testId: "timeline-partial", children: "Showing activity since ".concat(formatClockTime(oldestLoaded), ", when this console connected. Earlier events load per agent.") }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime102.jsx)(
@@ -116019,7 +116040,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "99a0f557386d".trim() : "";
+  const named = true ? "ec692e9db6f9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

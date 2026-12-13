@@ -1427,3 +1427,8 @@
 .console-mcp-app__wake:disabled { cursor: default; opacity: 0.6; }
 
 
+
+/* Keep scrolled text out of the gutter above pinned search fields. */
+@container cc-pane (min-height: 520px) and (min-width: 360px) {
+  .pane__body .conv__body .record-pages__filters { top: -14px; }
+}

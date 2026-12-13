@@ -656,7 +656,7 @@ function ScopedQuestionSetList({ view, inboxDrafts, identity, open = false, read
     </Notice>
   ) : null;
   return (
-    <div {...page.container} tabIndex={-1} data-testid={testId} role="region" aria-label="Question sets"
+    <div {...page.container} tabIndex={-1} data-testid={testId} data-search-scope={identity ? "" : undefined} role="region" aria-label="Question sets"
       className={[(className || "cc-pending-pages"), page.filters && "record-pages"].filter(Boolean).join(" ")}>
       {failed}{line}
       {page.filters}

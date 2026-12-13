@@ -1,5 +1,5 @@
 import React from "react";
-import { ApprovalCard, DepartedApprovalCard, HostAttentionCard, PrivateReplyCard, deadlineWords, useApprovalClock, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
+import { ApprovalCard, DepartedApprovalCard, HostAttentionCard, PrivateReplyCard, deadlineWords, useApprovalClock, useApprovalSearch, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
 import { QuestionSetList, useQuestionSetDrafts, type QuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
 import { AlertList, type AlertsView } from "../../../packages/console-components/src/conversation/alert-card";
 import { approvalAudience } from "../../../packages/console-core/src/pending-approvals";
@@ -621,15 +621,8 @@ export function GatingInboxPanel({
   // showing counts that cannot apply to it.
   const approvalsUnsupported = resource?.status === "unsupported";
   const pendingCount = pendingRequests ? pendingRequests.length : pending.length;
-  const directory = useAgentDirectory();
   const cards = React.useMemo(() => byDeadline(resource?.requests ?? []), [resource?.requests]);
-  const describeRequest = React.useCallback((request: PendingApproval) => [
-    request.pendingId, request.actionId, humanizeEnum(request.actionId), request.action,
-    request.rationale, request.requestedApprover, request.approvalRecipient, request.approvalChannel,
-    request.riskTier, riskTierWord(request.riskTier), request.actorId, request.origin?.identity,
-    request.actorId && agentDisplayName(request.actorId, directory),
-    request.origin && agentDisplayName(request.origin.identity, directory),
-  ].join(" "), [directory]);
+  const describeRequest = useApprovalSearch();
   const queue = useRecordPages(cards, describeRequest, { size: 12, label: "approvals", testId: "gating-search" });
   const selectedRef = React.useRef<HTMLDivElement>(null);
   const target = React.useRef<string | null>(null);

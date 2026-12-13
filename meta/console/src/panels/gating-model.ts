@@ -191,13 +191,4 @@ export function groupByDay<T extends { at: number | null }>(rows: readonly T[], 
   return groups;
 }
 
-/** The pending queue soonest deadline first; requests without a deadline
- * after them, oldest first. */
-export function byDeadline(requests: readonly PendingApproval[]): PendingApproval[] {
-  return [...requests].sort((a, b) => {
-    const ad = a.deadlineAtMs ?? Infinity;
-    const bd = b.deadlineAtMs ?? Infinity;
-    if (ad !== bd) return ad - bd;
-    return (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0);
-  });
-}
+export { approvalsByDeadline as byDeadline } from "../../../packages/console-core/src/pending-approvals";

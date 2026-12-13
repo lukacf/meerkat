@@ -102,7 +102,8 @@ export function FilterBar({
     // Let the key bubble out from the list being read. Its own search
     // gets first refusal, even if a different filter mounted first. A
     // drawer and the panel behind it are separate search areas.
-    const area = (node: Element) => node.closest(".cc-drawer-layout__drawer")
+    const area = (node: Element) => node.closest("[data-search-scope]")
+      ?? node.closest(".cc-drawer-layout__drawer")
       ?? node.closest(".cc-drawer, .cc-panel") ?? node.ownerDocument;
     const scope = area(root);
     const listeners = new Set<EventTarget>([scope, root]);

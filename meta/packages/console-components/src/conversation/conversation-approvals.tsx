@@ -1,7 +1,11 @@
-import { approvalMatchesConversation, type ApprovalAction, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
+import * as React from "react";
+import { KitGlyph } from "../panel-kit";
+import { usePendingFocus } from "./pending-pages";
+import { useRecordPages } from "../panel-kit/record-pages";
+import { approvalMatchesConversation, approvalsByDeadline, type ApprovalAction, type PendingApproval, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
 import { hostDecideLinks } from "../../../console-core/src/host-attention";
 import { ConversationAlerts } from "./alert-card";
-import { ApprovalCard, useHostDecideSources } from "./approval-card";
+import { ApprovalCard, useApprovalSearch, useHostDecideSources } from "./approval-card";
 import { ConversationQuestionReceipts, ConversationQuestionSets } from "./question-set-card";
 
 export type ConversationApprovalProps = {
@@ -54,7 +58,6 @@ export function ConversationApprovals({ approvalSnapshot, approvalIdentity, onAp
    *  drawn where a host names none. */
   questionReceiptIds?: readonly string[];
 }) {
-  const decideSources = useHostDecideSources();
   // The question sets the conversation's agent asked that still need the
   // person sit with the conversation's own approvals (the placement without
   // interaction IDs), above them, once per conversation. They come from
@@ -67,9 +70,86 @@ export function ConversationApprovals({ approvalSnapshot, approvalIdentity, onAp
   const requests = approvalSnapshot.requests.filter((request) =>
     Boolean(request.origin?.interactionId) === Boolean(interactionIds)
     && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }));
-  const readOnly = approvalSnapshot.readOnly || !onApprovalDecision;
-  const readOnlyReason = approvalSnapshot.readOnly ? approvalSnapshot.readOnlyReason : undefined;
-  return <>{questionSets}{requests.map((request) => <ApprovalCard key={request.pendingId} request={request} resourceStatus={approvalSnapshot.status} decision={approvalSnapshot.decisions[request.pendingId]} readOnly={readOnly}
-    readOnlyReason={readOnlyReason}
-    decideLinks={readOnly ? hostDecideLinks(decideSources, request.pendingId) : undefined} onDecide={onApprovalDecision ?? (() => {})} />)}</>;
+  return <>{questionSets}{requests.length ? (
+    <ConversationRequests key={JSON.stringify([approvalSnapshot.scopeKey, approvalIdentity, conversationId])}
+      snapshot={approvalSnapshot} requests={requests} onDecide={onApprovalDecision} />
+  ) : null}</>;
+}
+
+/** Short conversations keep their inline cards. A batch can be hundreds
+ * of requests on a single turn. Review one exact ID, never a row number. */
+function ConversationRequests({ snapshot, requests, onDecide }: {
+  snapshot: PendingApprovalSnapshot;
+  requests: PendingApprovalSnapshot["requests"];
+  onDecide: ConversationApprovalProps["onApprovalDecision"];
+}) {
+  const sources = useHostDecideSources();
+  const readOnly = snapshot.readOnly || !onDecide;
+  const [selectedId, select] = React.useState<string | null>(null);
+  const review = React.useRef<HTMLButtonElement>(null);
+  const { focus, events } = usePendingFocus();
+  const restore = React.useRef<string | null>(null);
+  const describe = useApprovalSearch();
+  const batch = requests.length > 3;
+  const items = React.useMemo(() => batch ? approvalsByDeadline(requests) : requests, [batch, requests]);
+  const page = useRecordPages(items, describe, {
+    size: 5, label: "approval requests", testId: "chat-approval-search", searchable: batch,
+    keepVisible: request => request.pendingId === (selectedId ?? focus.current),
+  });
+  const selected = selectedId ? items.find(request => request.pendingId === selectedId) : undefined;
+  const reviewing = !!selected;
+  const back = () => {
+    restore.current = selectedId;
+    select(null);
+  };
+  React.useLayoutEffect(() => {
+    if (selectedId) {
+      if (reviewing) {
+        review.current?.focus({ preventScroll: true });
+        review.current?.scrollIntoView?.({ block: "start" });
+      } else {
+        select(null);
+        if (document.activeElement === document.body) page.section.current?.focus();
+      }
+    } else if (restore.current) {
+      const row = Array.from(page.section.current?.querySelectorAll<HTMLButtonElement>(".cc-approval-row") ?? [])
+        .find(node => node.dataset.inboxCard === restore.current);
+      restore.current = null;
+      (row ?? page.section.current)?.focus();
+    }
+  }, [selectedId, reviewing, page.section]);
+  const card = (request: PendingApproval, onReview?: () => void) => (
+    <ApprovalCard key={request.pendingId} request={request} resourceStatus={snapshot.status}
+      decision={snapshot.decisions[request.pendingId]} readOnly={readOnly} onReview={onReview}
+      readOnlyReason={snapshot.readOnly ? snapshot.readOnlyReason : undefined}
+      decideLinks={!onReview && readOnly ? hostDecideLinks(sources, request.pendingId) : undefined}
+      onDecide={onDecide ?? (() => {})} />
+  );
+  if (!batch && !page.query && !selected) return <>{items.map(request => card(request))}</>;
+  return (
+    <div ref={page.section} {...events} className="cc-approval-batch record-pages" role="region"
+      aria-label="Approval requests" tabIndex={-1} data-search-scope=""
+      onKeyDown={event => {
+        if (selected && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          back();
+        }
+      }}>
+      {selected ? (
+        <>
+          <button ref={review} type="button" className="cc-approval-batch__back" onClick={back}>
+            <KitGlyph name="chevron" /> Back to requests
+          </button>
+          {card(selected)}
+        </>
+      ) : (
+        <>
+          {page.filters}
+          {!page.visible.length ? <p role="status">No approval requests match this search.</p> : null}
+          {page.visible.map(request => card(request, () => select(request.pendingId)))}
+        </>
+      )}
+    </div>
+  );
 }

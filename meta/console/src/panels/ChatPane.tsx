@@ -1724,6 +1724,7 @@ const TranscriptView = React.memo(function TranscriptView({
       aria-busy={isLoadingHistory || loadingOlderHistory}
       aria-label="Conversation transcript"
       className="conv__body"
+      data-record-scroll=""
       onKeyDown={onTranscriptKeyDown}
       onScroll={onScroll}
       ref={bodyRef}

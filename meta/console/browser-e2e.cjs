@@ -1880,14 +1880,40 @@ async function runLargeInboxProof() {
   }));
   await withWorkbench({ width: 1520, height: 940 }, {
     sidebarAgents: agents, questionSets: sets,
+    timelineFramesByIdentity: {
+      "operator-100": [{
+        id: "batch", cursor: "console:1", kind: "user_input", timestamp_ms: now - 900_000,
+        identity: "operator-100", interaction_id: "shipments", payload: { content: "Check shipments" },
+      }],
+    },
     alerts: agents.map((agent, i) => ({ ...card(agent, i + agents.length), text: "Check shipment " + (i + 1) })),
     pendingApprovals: agents.filter((_, i) => i % 3 === 0).map((agent, i) => ({
       pending_id: "review-" + i, action_id: "approve-transfer-preview", action: "Approve transfer preview",
       actor_id: agent.identity, risk_tier: "r3", created_at_ms: now - i * 5000,
+      origin: { identity: "operator-100", interaction_id: "shipments" }, rationale: "Check shipment " + i,
       deadline_at_ms: now + 300_000 + i * 1000,
     })),
   }, async (page, server) => {
     const id = key => page.getByTestId(key);
+    // A coordinator can receive a whole batch in a single turn. Find
+    // the last item and return from review without deciding anything.
+    await id("sidebar-search").fill("operator-100");
+    await id("sidebar-agent:operator-100").click();
+    const batch = page.locator(".conv__body .cc-approval-batch");
+    await batch.waitFor();
+    assert.equal(await batch.locator(".cc-approval-row").count(), 5);
+    await page.setViewportSize({ width: 390, height: 812 });
+    await batch.getByLabel("Search approval requests").fill("shipment 173");
+    const shipment = batch.getByTestId("chat-request:review-173");
+    await shipment.press("Enter");
+    await page.waitForFunction(() => {
+      const title = document.querySelector(".cc-approval-batch .cc-approval__title");
+      const r = title?.getBoundingClientRect();
+      return r && title.contains(document.elementFromPoint(r.left + r.width / 2, r.top + 6));
+    });
+    await page.keyboard.press("Escape");
+    assert.ok(await shipment.evaluate(el => el === document.activeElement));
+    await page.setViewportSize({ width: 1520, height: 940 });
     await id("nav:gating").click();
     const jump = key => id("gating-jump:" + key).press("Enter");
     await jump("questions");

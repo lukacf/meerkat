@@ -28290,6 +28290,14 @@ function normalizePendingApproval(value) {
     raw
   };
 }
+function approvalsByDeadline(requests) {
+  return [...requests].sort((a2, b2) => {
+    const ad = a2.deadlineAtMs ?? Infinity;
+    const bd = b2.deadlineAtMs ?? Infinity;
+    if (ad !== bd) return ad - bd;
+    return (a2.createdAtMs ?? 0) - (b2.createdAtMs ?? 0);
+  });
+}
 function approvalMatchesConversation(request, target) {
   const origin = request.origin;
   if (!origin || origin.identity !== target.identity) return false;
@@ -30367,11 +30375,8 @@ function JumpToLatest({ onClick, working = false }) {
   ) });
 }
 
-// ../packages/console-components/src/conversation/alert-card.tsx
-var React7 = __toESM(require("react"));
-
-// ../packages/console-components/src/conversation/pending-pages.tsx
-var React5 = __toESM(require("react"));
+// ../packages/console-components/src/conversation/conversation-approvals.tsx
+var React9 = __toESM(require("react"));
 
 // ../packages/console-components/src/panel-kit/cx.ts
 function cx(...parts) {
@@ -33165,7 +33170,7 @@ function FilterBar({
   (0, import_react19.useEffect)(() => {
     const root4 = rootRef.current;
     if (!root4 || !hasSearch) return void 0;
-    const area = (node2) => node2.closest(".cc-drawer-layout__drawer") ?? node2.closest(".cc-drawer, .cc-panel") ?? node2.ownerDocument;
+    const area = (node2) => node2.closest("[data-search-scope]") ?? node2.closest(".cc-drawer-layout__drawer") ?? node2.closest(".cc-drawer, .cc-panel") ?? node2.ownerDocument;
     const scope = area(root4);
     const listeners2 = /* @__PURE__ */ new Set([scope, root4]);
     if (root4.parentElement) listeners2.add(root4.parentElement);
@@ -34956,6 +34961,9 @@ function DotStrip({
   ] });
 }
 
+// ../packages/console-components/src/conversation/pending-pages.tsx
+var React5 = __toESM(require("react"));
+
 // ../packages/console-components/src/panel-kit/record-pages.tsx
 var import_react30 = __toESM(require("react"));
 var import_jsx_runtime50 = require("react/jsx-runtime");
@@ -34983,7 +34991,7 @@ function useRecordPages(items, describe3, { size, label: label2, testId, placeho
     setPage(index3);
     setQuery(value);
     const root4 = section.current;
-    const scroller = root4?.closest(".cc-drawer, .cc-drawer-layout__main, .cc-panel__body");
+    const scroller = root4?.closest(".cc-drawer, .cc-drawer-layout__main, .cc-panel__body, [data-record-scroll]");
     if (root4 && scroller) {
       const pinned = scroller.hasAttribute("data-pinned-heading") ? scroller.querySelector(".cc-drawer__head")?.getBoundingClientRect().height ?? 0 : 0;
       const offset = root4.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pinned;
@@ -35007,29 +35015,35 @@ function useRecordPages(items, describe3, { size, label: label2, testId, placeho
 }
 
 // ../packages/console-components/src/conversation/pending-pages.tsx
-function usePendingPages(entries, notices, card, describe3, options) {
-  const directory = useAgentDirectory();
-  const text18 = React5.useCallback((entry) => {
-    const item = card(entry);
-    return [item.pendingId, item.origin.identity, agentDisplayName(item.origin.identity, directory), describe3(item)].join(" ");
-  }, [directory, describe3, card]);
+function usePendingFocus() {
   const focus = React5.useRef(null);
-  const page = useRecordPages(entries, text18, {
-    ...options,
-    keepVisible: focus.current ? (entry) => card(entry).pendingId === focus.current : void 0
-  });
-  const container = {
-    ref: page.section,
+  const moving = (event) => {
+    if (event.target.closest(".record-pages__filters")) focus.current = null;
+  };
+  const events = {
     onFocusCapture: (event) => {
       focus.current = event.target.closest("[data-inbox-card]")?.dataset.inboxCard ?? null;
     },
     onBlurCapture: () => {
       focus.current = null;
     },
-    onPointerDownCapture: (event) => {
-      if (event.target.closest(".record-pages__filters")) focus.current = null;
-    }
+    onClickCapture: moving,
+    onChangeCapture: moving
   };
+  return { focus, events };
+}
+function usePendingPages(entries, notices, card, describe3, options) {
+  const directory = useAgentDirectory();
+  const text18 = React5.useCallback((entry) => {
+    const item = card(entry);
+    return [item.pendingId, item.origin.identity, agentDisplayName(item.origin.identity, directory), describe3(item)].join(" ");
+  }, [directory, describe3, card]);
+  const { focus, events } = usePendingFocus();
+  const page = useRecordPages(entries, text18, {
+    ...options,
+    keepVisible: focus.current ? (entry) => card(entry).pendingId === focus.current : void 0
+  });
+  const container = { ref: page.section, ...events };
   const seen = React5.useRef(/* @__PURE__ */ new Set());
   React5.useEffect(() => {
     const visible = new Set(page.visible);
@@ -35042,6 +35056,9 @@ function usePendingPages(entries, notices, card, describe3, options) {
   }, [page.visible, entries, notices]);
   return { ...page, container, shown: seen };
 }
+
+// ../packages/console-components/src/conversation/alert-card.tsx
+var React7 = __toESM(require("react"));
 
 // ../packages/console-components/src/conversation/approval-card.tsx
 var React6 = __toESM(require("react"));
@@ -35279,7 +35296,26 @@ function AskedLine({ request, waiting, testId }) {
     waiting ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { className: "cc-approval__waiting", children: "Waiting ".concat(waiting) }) : null
   ] });
 }
-function ApprovalCard({ request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }) {
+function useApprovalSearch() {
+  const directory = useAgentDirectory();
+  return React6.useCallback((request) => [
+    request.pendingId,
+    request.actionId,
+    humanizeEnum(request.actionId),
+    request.action,
+    request.rationale,
+    request.requestedApprover,
+    request.approvalRecipient,
+    request.approvalChannel,
+    request.riskTier,
+    riskTierWord(request.riskTier),
+    request.actorId,
+    request.origin?.identity,
+    request.actorId && agentDisplayName(request.actorId, directory),
+    request.origin && agentDisplayName(request.origin.identity, directory)
+  ].join(" "), [directory]);
+}
+function ApprovalCard({ onReview, request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }) {
   const now3 = useApprovalClock([request.deadlineAtMs]);
   const pending = request.status === "pending" && decision?.phase !== "settled";
   const submitting = decision?.phase === "submitting";
@@ -35298,6 +35334,42 @@ function ApprovalCard({ request, resourceStatus, decision, readOnly = false, rea
   const noEscalationRoute = request.escalation === "unavailable" || decision?.phase === "refused" && decision.refusal?.kind === "no_escalation_route";
   const shownActions = noEscalationRoute && !request.actions.includes("escalate") ? [...request.actions, "escalate"] : [...request.actions];
   const deadline = pending && request.deadlineAtMs !== void 0 ? request.deadlineAtMs : void 0;
+  if (onReview) {
+    const actor = request.actorId || request.origin?.identity;
+    return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(
+      "button",
+      {
+        type: "button",
+        className: "cc-approval-row",
+        "data-inbox-card": request.pendingId,
+        "data-testid": "chat-request:".concat(request.pendingId),
+        onClick: onReview,
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval-row__main", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval-row__title", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("strong", { title, children: title }),
+              request.rationale ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)("span", { children: request.rationale }) : null
+            ] }),
+            /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval-row__facts", children: [
+              risk ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: riskTone(request.riskTier), mark: true, title: risk.title, children: risk.text }) : null,
+              state !== "pending" ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: words3.tone, children: words3.text }) : null,
+              forYou ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(Chip, { tone: "info", children: "For you" }) : null,
+              actor ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(AgentName, { id: actor }) : null,
+              waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { children: [
+                "Waiting for ",
+                waitingFor
+              ] }) : null
+            ] })
+          ] }),
+          deadline !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(DeadlineChip, { deadlineAtMs: deadline, now: now3 }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)("span", { className: "cc-approval-row__open", children: [
+            "Review ",
+            /* @__PURE__ */ (0, import_jsx_runtime52.jsx)(KitGlyph, { name: "chevron" })
+          ] })
+        ]
+      }
+    );
+  }
   const span2 = deadline !== void 0 && request.createdAtMs !== void 0 && deadline > request.createdAtMs ? deadline - request.createdAtMs : null;
   const remaining = deadline !== void 0 ? deadline - now3 : null;
   return /* @__PURE__ */ (0, import_jsx_runtime52.jsxs)(
@@ -35794,6 +35866,7 @@ function ScopedAlertList({ view, identity, readOnly = false, className, testId, 
       ...page.container,
       tabIndex: -1,
       "data-testid": testId,
+      "data-search-scope": identity ? "" : void 0,
       role: "region",
       "aria-label": "Alerts",
       className: [className || "cc-pending-pages", page.filters && "record-pages"].filter(Boolean).join(" "),
@@ -36255,6 +36328,7 @@ function ScopedQuestionSetList({ view, inboxDrafts, identity, open = false, read
       ...page.container,
       tabIndex: -1,
       "data-testid": testId,
+      "data-search-scope": identity ? "" : void 0,
       role: "region",
       "aria-label": "Question sets",
       className: [className || "cc-pending-pages", page.filters && "record-pages"].filter(Boolean).join(" "),
@@ -36365,7 +36439,6 @@ function pendingApprovalTurns(turns, interactionIds, requests, identity, convers
   return result;
 }
 function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalDecision, conversationId, interactionIds, questionReceiptIds }) {
-  const decideSources = useHostDecideSources();
   const receipts = /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(ConversationQuestionReceipts, { identity: approvalIdentity, pendingIds: questionReceiptIds });
   const questionSets = interactionIds ? receipts : /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)(import_jsx_runtime55.Fragment, { children: [
     receipts,
@@ -36374,25 +36447,103 @@ function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalD
   ] });
   if (!approvalSnapshot || !approvalIdentity || interactionIds?.length === 0) return questionSets;
   const requests = approvalSnapshot.requests.filter((request) => Boolean(request.origin?.interactionId) === Boolean(interactionIds) && approvalMatchesConversation(request, { identity: approvalIdentity, conversationId, interactionIds }));
-  const readOnly = approvalSnapshot.readOnly || !onApprovalDecision;
-  const readOnlyReason = approvalSnapshot.readOnly ? approvalSnapshot.readOnlyReason : void 0;
   return /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)(import_jsx_runtime55.Fragment, { children: [
     questionSets,
-    requests.map((request) => /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(
-      ApprovalCard,
+    requests.length ? /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(
+      ConversationRequests,
       {
-        request,
-        resourceStatus: approvalSnapshot.status,
-        decision: approvalSnapshot.decisions[request.pendingId],
-        readOnly,
-        readOnlyReason,
-        decideLinks: readOnly ? hostDecideLinks(decideSources, request.pendingId) : void 0,
-        onDecide: onApprovalDecision ?? (() => {
-        })
+        snapshot: approvalSnapshot,
+        requests,
+        onDecide: onApprovalDecision
       },
-      request.pendingId
-    ))
+      JSON.stringify([approvalSnapshot.scopeKey, approvalIdentity, conversationId])
+    ) : null
   ] });
+}
+function ConversationRequests({ snapshot, requests, onDecide }) {
+  const sources = useHostDecideSources();
+  const readOnly = snapshot.readOnly || !onDecide;
+  const [selectedId, select] = React9.useState(null);
+  const review = React9.useRef(null);
+  const { focus, events } = usePendingFocus();
+  const restore = React9.useRef(null);
+  const describe3 = useApprovalSearch();
+  const batch = requests.length > 3;
+  const items = React9.useMemo(() => batch ? approvalsByDeadline(requests) : requests, [batch, requests]);
+  const page = useRecordPages(items, describe3, {
+    size: 5,
+    label: "approval requests",
+    testId: "chat-approval-search",
+    searchable: batch,
+    keepVisible: (request) => request.pendingId === (selectedId ?? focus.current)
+  });
+  const selected = selectedId ? items.find((request) => request.pendingId === selectedId) : void 0;
+  const reviewing = !!selected;
+  const back = () => {
+    restore.current = selectedId;
+    select(null);
+  };
+  React9.useLayoutEffect(() => {
+    if (selectedId) {
+      if (reviewing) {
+        review.current?.focus({ preventScroll: true });
+        review.current?.scrollIntoView?.({ block: "start" });
+      } else {
+        select(null);
+        if (document.activeElement === document.body) page.section.current?.focus();
+      }
+    } else if (restore.current) {
+      const row = Array.from(page.section.current?.querySelectorAll(".cc-approval-row") ?? []).find((node2) => node2.dataset.inboxCard === restore.current);
+      restore.current = null;
+      (row ?? page.section.current)?.focus();
+    }
+  }, [selectedId, reviewing, page.section]);
+  const card = (request, onReview) => /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(
+    ApprovalCard,
+    {
+      request,
+      resourceStatus: snapshot.status,
+      decision: snapshot.decisions[request.pendingId],
+      readOnly,
+      onReview,
+      readOnlyReason: snapshot.readOnly ? snapshot.readOnlyReason : void 0,
+      decideLinks: !onReview && readOnly ? hostDecideLinks(sources, request.pendingId) : void 0,
+      onDecide: onDecide ?? (() => {
+      })
+    },
+    request.pendingId
+  );
+  if (!batch && !page.query && !selected) return /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(import_jsx_runtime55.Fragment, { children: items.map((request) => card(request)) });
+  return /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(
+    "div",
+    {
+      ref: page.section,
+      ...events,
+      className: "cc-approval-batch record-pages",
+      role: "region",
+      "aria-label": "Approval requests",
+      tabIndex: -1,
+      "data-search-scope": "",
+      onKeyDown: (event) => {
+        if (selected && event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          event.stopPropagation();
+          back();
+        }
+      },
+      children: selected ? /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)(import_jsx_runtime55.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)("button", { ref: review, type: "button", className: "cc-approval-batch__back", onClick: back, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(KitGlyph, { name: "chevron" }),
+          " Back to requests"
+        ] }),
+        card(selected)
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)(import_jsx_runtime55.Fragment, { children: [
+        page.filters,
+        !page.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime55.jsx)("p", { role: "status", children: "No approval requests match this search." }) : null,
+        page.visible.map((request) => card(request, () => select(request.pendingId)))
+      ] })
+    }
+  );
 }
 
 // ../packages/console-components/src/conversation/conversation-pane.tsx
@@ -79596,14 +79747,6 @@ function groupByDay(rows2, now3) {
   }
   return groups;
 }
-function byDeadline(requests) {
-  return [...requests].sort((a2, b2) => {
-    const ad = a2.deadlineAtMs ?? Infinity;
-    const bd = b2.deadlineAtMs ?? Infinity;
-    if (ad !== bd) return ad - bd;
-    return (a2.createdAtMs ?? 0) - (b2.createdAtMs ?? 0);
-  });
-}
 
 // src/panels/DecisionCard.tsx
 var import_react77 = __toESM(require("react"));
@@ -79690,7 +79833,7 @@ function wholeDecisionIds(page) {
     return id ? [id] : [];
   });
 }
-function byDeadline2(left, right) {
+function byDeadline(left, right) {
   return (left.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) || left.decisionId.localeCompare(right.decisionId);
 }
 function decisionCardsOf(page, renderings) {
@@ -79706,7 +79849,7 @@ function decisionCardsOf(page, renderings) {
     const card = status ? statusCard(status) : null;
     return card ? [card] : [];
   }) : [];
-  return [...whole, ...statuses].sort(byDeadline2);
+  return [...whole, ...statuses].sort(byDeadline);
 }
 var QUESTION_SET_DECISION_KIND = "ask_user.questions";
 function decisionCardsBesideQuestions(cards, questions) {
@@ -79748,7 +79891,7 @@ function decisionPageCursor(page) {
 function mergeDecisionCards(current, more) {
   const byId = /* @__PURE__ */ new Map();
   for (const card of [...current, ...more]) byId.set(card.decisionId, card);
-  return [...byId.values()].sort(byDeadline2);
+  return [...byId.values()].sort(byDeadline);
 }
 function renderingOf(answer) {
   const record15 = recordOf9(answer);
@@ -80288,24 +80431,8 @@ function GatingInboxPanel({
   const pendingKnown = !resource || resource.status === "ready";
   const approvalsUnsupported = resource?.status === "unsupported";
   const pendingCount = pendingRequests ? pendingRequests.length : pending.length;
-  const directory = useAgentDirectory();
-  const cards = import_react78.default.useMemo(() => byDeadline(resource?.requests ?? []), [resource?.requests]);
-  const describeRequest = import_react78.default.useCallback((request) => [
-    request.pendingId,
-    request.actionId,
-    humanizeEnum(request.actionId),
-    request.action,
-    request.rationale,
-    request.requestedApprover,
-    request.approvalRecipient,
-    request.approvalChannel,
-    request.riskTier,
-    riskTierWord(request.riskTier),
-    request.actorId,
-    request.origin?.identity,
-    request.actorId && agentDisplayName(request.actorId, directory),
-    request.origin && agentDisplayName(request.origin.identity, directory)
-  ].join(" "), [directory]);
+  const cards = import_react78.default.useMemo(() => approvalsByDeadline(resource?.requests ?? []), [resource?.requests]);
+  const describeRequest = useApprovalSearch();
   const queue = useRecordPages(cards, describeRequest, { size: 12, label: "approvals", testId: "gating-search" });
   const selectedRef = import_react78.default.useRef(null);
   const target = import_react78.default.useRef(null);
@@ -110602,7 +110729,7 @@ function composerFits(contentHeight, lineHeight) {
 }
 
 // src/panels/transcript-window.ts
-var React82 = __toESM(require("react"));
+var React83 = __toESM(require("react"));
 var RESIZE_QUIET_MS = 100;
 var WIDTH_BATCH = 24;
 var TURN_WINDOW_OVERSCAN = 1.5;
@@ -110688,14 +110815,14 @@ function turnSlots(turns, mounted, measurements, gap, parked = []) {
 }
 var NO_ACTIONABLE_TURNS = /* @__PURE__ */ new Set();
 function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIONABLE_TURNS) {
-  const measurements = React82.useRef(/* @__PURE__ */ new Map());
-  const widthTimer = React82.useRef(null);
-  const geometry = React82.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
-  const turnsRef = React82.useRef(turns);
+  const measurements = React83.useRef(/* @__PURE__ */ new Map());
+  const widthTimer = React83.useRef(null);
+  const geometry = React83.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
+  const turnsRef = React83.useRef(turns);
   turnsRef.current = turns;
-  const keys2 = React82.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
-  const indexes = React82.useRef(/* @__PURE__ */ new Map());
-  const indexById = React82.useMemo(() => {
+  const keys2 = React83.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
+  const indexes = React83.useRef(/* @__PURE__ */ new Map());
+  const indexById = React83.useMemo(() => {
     const current = indexes.current;
     if (!enabled) return current;
     if (current.size === turns.length && turns.every((turn, index3) => current.get(turn.id) === index3)) return current;
@@ -110704,7 +110831,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     return next;
   }, [enabled, turns]);
   indexes.current = indexById;
-  React82.useLayoutEffect(() => {
+  React83.useLayoutEffect(() => {
     if (!enabled) {
       measurements.current.clear();
       return;
@@ -110713,15 +110840,15 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       if (!indexById.has(id)) measurements.current.delete(id);
     }
   }, [enabled, indexById]);
-  const keysRef = React82.useRef(keys2);
+  const keysRef = React83.useRef(keys2);
   keysRef.current = keys2;
-  const pins = React82.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
-  const actionableRef = React82.useRef(actionable);
+  const pins = React83.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
+  const actionableRef = React83.useRef(actionable);
   actionableRef.current = actionable;
-  const [plan, setPlan] = React82.useState(null);
-  const planRef = React82.useRef(plan);
+  const [plan, setPlan] = React83.useState(null);
+  const planRef = React83.useRef(plan);
   planRef.current = plan;
-  const replan = React82.useCallback(() => {
+  const replan = React83.useCallback(() => {
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
@@ -110751,8 +110878,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
     setPlan(indexed);
   }, [bodyRef, enabled]);
-  const observeMounted = React82.useRef(null);
-  React82.useLayoutEffect(() => {
+  const observeMounted = React83.useRef(null);
+  React83.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
     const indexOf = /* @__PURE__ */ new Map();
@@ -110866,7 +110993,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       body.removeEventListener("focusout", onFocus);
     };
   }, [bodyRef, enabled, replan]);
-  React82.useLayoutEffect(() => {
+  React83.useLayoutEffect(() => {
     if (!enabled) return;
     const body = bodyRef.current;
     if (body) {
@@ -110880,20 +111007,20 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     }
   }, [turns, keys2, enabled, bodyRef, indexById]);
   const actionableKey = [...actionable].sort().join("\n");
-  const actionableKeyRef = React82.useRef(actionableKey);
-  React82.useEffect(() => {
+  const actionableKeyRef = React83.useRef(actionableKey);
+  React83.useEffect(() => {
     if (actionableKeyRef.current === actionableKey) return;
     actionableKeyRef.current = actionableKey;
     replan();
   }, [actionableKey, replan]);
-  const mount = React82.useCallback((index3) => {
+  const mount = React83.useCallback((index3) => {
     if (index3 < 0 || index3 >= turnsRef.current.length) return false;
     pins.current.jump = /* @__PURE__ */ new Set([turnsRef.current[index3].id]);
     replan();
     return true;
   }, [replan]);
-  const pendingFocus = React82.useRef(null);
-  const focusTurn = React82.useCallback((id) => {
+  const pendingFocus = React83.useRef(null);
+  const focusTurn = React83.useCallback((id) => {
     pendingFocus.current = id;
     const index3 = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index3 >= 0) {
@@ -110906,8 +111033,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       element2.focus();
     }
   }, [bodyRef, enabled, mount]);
-  const committed = React82.useRef(null);
-  const slots = React82.useMemo(() => {
+  const committed = React83.useRef(null);
+  const slots = React83.useMemo(() => {
     if (!enabled || !plan) return turns.map((_2, index3) => ({ kind: "turn", index: index3 }));
     const previous3 = committed.current;
     const tail = turns.length - 1;
@@ -110927,13 +111054,13 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
-  React82.useLayoutEffect(() => {
+  React83.useLayoutEffect(() => {
     observeMounted.current?.();
   }, [slots]);
-  React82.useLayoutEffect(() => {
+  React83.useLayoutEffect(() => {
     committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length ? { plan, positions: indexById, keys: keys2, width: geometry.current.width, gap: geometry.current.gap, slots } : null;
   }, [enabled, plan, slots, indexById, keys2]);
-  React82.useLayoutEffect(() => {
+  React83.useLayoutEffect(() => {
     const id = pendingFocus.current;
     if (!id) return;
     const element2 = bodyRef.current?.querySelector(':scope > [data-conversation-turn-id="'.concat(CSS.escape(id), '"]:not([hidden])'));
@@ -110941,7 +111068,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     pendingFocus.current = null;
     element2.focus();
   });
-  return React82.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
+  return React83.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
 }
 
 // src/panels/visible-turns.ts
@@ -112778,6 +112905,7 @@ var TranscriptView = import_react129.default.memo(function TranscriptView2({
       "aria-busy": isLoadingHistory || loadingOlderHistory,
       "aria-label": "Conversation transcript",
       className: "conv__body",
+      "data-record-scroll": "",
       onKeyDown: onTranscriptKeyDown,
       onScroll,
       ref: bodyRef,
@@ -115493,7 +115621,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c7d510383c66".trim() : "";
+  const named = true ? "b3f2fef35d72".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

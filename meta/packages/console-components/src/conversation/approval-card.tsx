@@ -58,6 +58,8 @@ function useApprovalAudience(request: PendingApproval): ApprovalAudience | null 
   return viewer ? approvalAudience(request, viewer) : null;
 }
 export interface ApprovalCardProps {
+  /** Open the full review card from a row in a large batch. */
+  onReview?: () => void;
   request: PendingApproval;
   resourceStatus: PendingApprovalSnapshot["status"];
   decision?: ApprovalDecisionState;
@@ -209,8 +211,20 @@ function AskedLine({ request, waiting, testId }: { request: PendingApproval; wai
   );
 }
 
+/** Search only the facts a person can inspect on the card. */
+export function useApprovalSearch() {
+  const directory = useAgentDirectory();
+  return React.useCallback((request: PendingApproval) => [
+    request.pendingId, request.actionId, humanizeEnum(request.actionId), request.action,
+    request.rationale, request.requestedApprover, request.approvalRecipient, request.approvalChannel,
+    request.riskTier, riskTierWord(request.riskTier), request.actorId, request.origin?.identity,
+    request.actorId && agentDisplayName(request.actorId, directory),
+    request.origin && agentDisplayName(request.origin.identity, directory),
+  ].join(" "), [directory]);
+}
+
 /** The same request and decision owner can feed an inbox and several panes. */
-export function ApprovalCard({ request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }: ApprovalCardProps) {
+export function ApprovalCard({ onReview, request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }: ApprovalCardProps) {
   const now = useApprovalClock([request.deadlineAtMs]);
   const pending = request.status === "pending" && decision?.phase !== "settled";
   const submitting = decision?.phase === "submitting";
@@ -249,6 +263,29 @@ export function ApprovalCard({ request, resourceStatus, decision, readOnly = fal
     ? [...request.actions, "escalate"]
     : [...request.actions];
   const deadline = pending && request.deadlineAtMs !== undefined ? request.deadlineAtMs : undefined;
+  if (onReview) {
+    const actor = request.actorId || request.origin?.identity;
+    return (
+      <button type="button" className="cc-approval-row" data-inbox-card={request.pendingId} data-testid={`chat-request:${request.pendingId}`}
+        onClick={onReview}>
+        <span className="cc-approval-row__main">
+          <span className="cc-approval-row__title">
+            <strong title={title}>{title}</strong>
+            {request.rationale ? <span>{request.rationale}</span> : null}
+          </span>
+          <span className="cc-approval-row__facts">
+            {risk ? <Chip tone={riskTone(request.riskTier)} mark title={risk.title}>{risk.text}</Chip> : null}
+            {state !== "pending" ? <Chip tone={words.tone}>{words.text}</Chip> : null}
+            {forYou ? <Chip tone="info">For you</Chip> : null}
+            {actor ? <AgentName id={actor} /> : null}
+            {waitingFor ? <span>Waiting for {waitingFor}</span> : null}
+          </span>
+        </span>
+        {deadline !== undefined ? <DeadlineChip deadlineAtMs={deadline} now={now} /> : null}
+        <span className="cc-approval-row__open">Review <KitGlyph name="chevron" /></span>
+      </button>
+    );
+  }
   const span = deadline !== undefined && request.createdAtMs !== undefined && deadline > request.createdAtMs
     ? deadline - request.createdAtMs
     : null;

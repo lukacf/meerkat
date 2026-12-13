@@ -41,7 +41,7 @@ export function useRecordPages<T>(
     setPage(index);
     setQuery(value);
     const root = section.current;
-    const scroller = root?.closest(".cc-drawer, .cc-drawer-layout__main, .cc-panel__body");
+    const scroller = root?.closest(".cc-drawer, .cc-drawer-layout__main, .cc-panel__body, [data-record-scroll]");
     // Only rewind if the reader scrolled past the start of this list.
     if (root && scroller) {
       const pinned = scroller.hasAttribute("data-pinned-heading")

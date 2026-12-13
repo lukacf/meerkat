@@ -9,6 +9,24 @@ interface PendingCard {
 
 interface Place { slot?: number }
 
+/** Remember focus without rerendering a queue for each tab stop. A
+ * click on the pager or search field is an explicit choice to move on. */
+export function usePendingFocus() {
+  const focus = React.useRef<string | null>(null);
+  const moving = (event: React.SyntheticEvent<HTMLDivElement>) => {
+    if ((event.target as Element).closest(".record-pages__filters")) focus.current = null;
+  };
+  const events = {
+    onFocusCapture: (event: React.FocusEvent<HTMLDivElement>) => {
+      focus.current = event.target.closest<HTMLElement>("[data-inbox-card]")?.dataset.inboxCard ?? null;
+    },
+    onBlurCapture: () => { focus.current = null; },
+    onClickCapture: moving,
+    onChangeCapture: moving,
+  };
+  return { focus, events };
+}
+
 /** Shared by the inbox and the corresponding cards in a conversation.
  * Only a card the user could have seen gets a departure notice. A refresh
  * that shifts an answer across a page boundary keeps its input mounted. */
@@ -24,21 +42,12 @@ export function usePendingPages<T extends Place, C extends PendingCard>(
     const item = card(entry);
     return [item.pendingId, item.origin.identity, agentDisplayName(item.origin.identity, directory), describe(item)].join(" ");
   }, [directory, describe, card]);
-  const focus = React.useRef<string | null>(null);
+  const { focus, events } = usePendingFocus();
   const page = useRecordPages(entries, text, {
     ...options,
     keepVisible: focus.current ? entry => card(entry).pendingId === focus.current : undefined,
   });
-  const container = {
-    ref: page.section,
-    onFocusCapture: (event: React.FocusEvent<HTMLDivElement>) => {
-      focus.current = event.target.closest<HTMLElement>("[data-inbox-card]")?.dataset.inboxCard ?? null;
-    },
-    onBlurCapture: () => { focus.current = null; },
-    onPointerDownCapture: (event: React.PointerEvent<HTMLDivElement>) => {
-      if ((event.target as Element).closest(".record-pages__filters")) focus.current = null;
-    },
-  };
+  const container = { ref: page.section, ...events };
   const seen = React.useRef(new Set<number>());
   React.useEffect(() => {
     const visible = new Set(page.visible);

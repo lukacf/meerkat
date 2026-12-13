@@ -341,6 +341,10 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(present(view, "schedules-takeover")).toBe(true));
     expect(view.getByTestId("schedules-takeover").textContent?.includes("ops@example.test")).toBe(true);
     expect(view.getByTestId("schedules-phase:sch_weekend_handover").textContent).toBe("Paused");
+    // The server did not mutate anything. The prompt must be actionable
+    // immediately even if a follow-up list request would be very slow.
+    expect(calls.at(-1)?.command).toBe("resumeSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm"));
     await waitFor(() => expect(view.getByTestId("schedules-phase:sch_weekend_handover").textContent).toBe("Active"));
     const resumes = calls.filter((call) => call.command === "resumeSchedule");
@@ -357,6 +361,8 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(present(view, "schedules-takeover")).toBe(true));
     // The edit's question sits in its form.
     expect(within(view.getByTestId("schedules-drawer")).queryByTestId("schedules-takeover") !== null).toBe(true);
+    expect(calls.at(-1)?.command).toBe("updateSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm"));
     await waitFor(() => expect(present(view, "schedules-drawer")).toBe(false));
     const updates = calls.filter((call) => call.command === "updateSchedule");

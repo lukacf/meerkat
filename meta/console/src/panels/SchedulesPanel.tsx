@@ -538,16 +538,17 @@ export function SchedulesPanel({
       done = true;
     } catch (error) {
       if (alive.current) {
-        // A change that would take the schedule over waits for the viewer;
-        // nothing was changed.
         const asked = scheduleTakeover(error);
         if (asked) {
+          // No write occurred. Enable the prompt immediately, without
+          // waiting for a refresh. Confirmation retains the original revision.
           setTakeover({ identity, command, params, key, takeover: asked });
-        } else {
-          const message = scheduleErrorMessage(error, command);
-          setActionError(message);
-          setDrawer((current) => (current?.kind === "form" ? { ...current, error: message } : current));
+          setBusy(null);
+          return false;
         }
+        const message = scheduleErrorMessage(error, command);
+        setActionError(message);
+        setDrawer((current) => (current?.kind === "form" ? { ...current, error: message } : current));
         if (scheduleIsGone(error)) {
           setConfirmingDelete(null);
           setDrawer(null);

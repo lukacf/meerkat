@@ -95405,9 +95405,10 @@ function AgentSchedules({
         const asked = scheduleTakeover(error48);
         if (asked) {
           setTakeover({ identity, command, params, key, takeover: asked });
-        } else {
-          setActionError(scheduleErrorMessage(error48, command));
+          setBusy(null);
+          return false;
         }
+        setActionError(scheduleErrorMessage(error48, command));
         if (scheduleIsGone(error48)) {
           setForm(null);
           setConfirmingDelete(null);
@@ -96347,11 +96348,12 @@ function SchedulesPanel({
         const asked = scheduleTakeover(error48);
         if (asked) {
           setTakeover({ identity, command, params, key, takeover: asked });
-        } else {
-          const message = scheduleErrorMessage(error48, command);
-          setActionError(message);
-          setDrawer((current) => current?.kind === "form" ? { ...current, error: message } : current);
+          setBusy(null);
+          return false;
         }
+        const message = scheduleErrorMessage(error48, command);
+        setActionError(message);
+        setDrawer((current) => current?.kind === "form" ? { ...current, error: message } : current);
         if (scheduleIsGone(error48)) {
           setConfirmingDelete(null);
           setDrawer(null);
@@ -115036,7 +115038,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e4043b3bab08".trim() : "";
+  const named = true ? "b09f788c1373".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

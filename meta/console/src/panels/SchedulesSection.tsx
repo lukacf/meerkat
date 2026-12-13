@@ -681,14 +681,15 @@ function AgentSchedules({
       done = true;
     } catch (error) {
       if (alive.current) {
-        // A change that would take the schedule over waits for the viewer;
-        // nothing was changed.
         const asked = scheduleTakeover(error);
         if (asked) {
+          // No write occurred. Enable the prompt immediately, without
+          // waiting for a refresh. Confirmation retains the original revision.
           setTakeover({ identity, command, params, key, takeover: asked });
-        } else {
-          setActionError(scheduleErrorMessage(error, command));
+          setBusy(null);
+          return false;
         }
+        setActionError(scheduleErrorMessage(error, command));
         if (scheduleIsGone(error)) {
           setForm(null);
           setConfirmingDelete(null);

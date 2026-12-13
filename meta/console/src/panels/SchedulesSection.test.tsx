@@ -423,6 +423,8 @@ describe("SchedulesSection", () => {
     expect(view.getByTestId("schedule:sch_1").textContent).toContain("Post the standup summary");
     expect(present(view, "schedule-form:alpha")).toBe(true);
 
+    expect(state.calls.at(-1)?.command).toBe("updateSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm:alpha")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm:alpha"));
     await waitFor(() => expect(view.getByTestId("schedule:sch_1").textContent).toContain("Post it now"));
     expect(present(view, "schedules-takeover:alpha")).toBe(false);

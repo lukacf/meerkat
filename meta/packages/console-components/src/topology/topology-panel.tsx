@@ -32,6 +32,8 @@ import {
   type SegmentOption,
 } from "../panel-kit";
 import { KitGlyph } from "../panel-kit/glyphs";
+import { ClusterBrowser } from "./cluster-browser";
+import { topologyClusters } from "./cluster-model";
 import { GraphList, GraphView, graphSummary, type GraphViewHandle, type VizMemoryEvent, type VizMessage } from "../viz";
 import type {
   ConsoleAgent,
@@ -580,6 +582,14 @@ export function TopologyPanel({
     : automatic && (model.nodes.length > CLUSTER_THRESHOLD || (grouped && controlledView == null))
       ? "clusters"
       : view;
+  // The initial default can adapt to the available space. Once someone
+  // starts using it, a resize must not discard their search or selection.
+  // Only an explicit choice belongs in the preference for the next visit.
+  const keepView = (event: React.SyntheticEvent) => {
+    if (automatic && controlledView == null && (event.target as Element).closest?.(".topo__body")) {
+      setUncontrolledView(shownView);
+    }
+  };
   const chooseView = (next: TopologyPanelView) => {
     setPickedThisSession(true);
     setRoleTarget(null);
@@ -604,6 +614,7 @@ export function TopologyPanel({
   }, [graph.agents, model.statusById, sectionOf, show.helpers, show.retired, shownView]);
 
   const findAgent = (id: string) => {
+    if (automatic && controlledView == null) setUncontrolledView(shownView);
     if (shownView === "roles") {
       setRoleTarget({ id });
       return;
@@ -784,6 +795,10 @@ export function TopologyPanel({
     ? grouped || model.nodes.length > CLUSTER_THRESHOLD ? "clusters" as const : "force" as const
     : "lanes" as const;
 
+  const clusterIndex = React.useMemo(() =>
+    shownView === "clusters" && layout === "clusters" && model.lanes.length > 1
+      ? topologyClusters(model.nodes, listEdges, model.lanes) : null,
+  [shownView, layout, model.nodes, model.lanes, listEdges]);
   const map = (
     <div className="topo__map" data-testid="topology-map">
       {noAgents ? (
@@ -911,7 +926,12 @@ export function TopologyPanel({
   } else {
     body = (
       <DrawerLayout
-        main={map}
+        main={clusterIndex && clusterIndex.groups.length > 1 ? (
+          <ClusterBrowser key={teamKey} index={clusterIndex} selection={selected}
+            onSelect={target => { setConnectFor(null); setSelected(target); }}>
+            {map}
+          </ClusterBrowser>
+        ) : map}
         drawer={drawer}
         open={Boolean(drawer)}
         onClose={() => setSelected(null)}
@@ -931,6 +951,8 @@ export function TopologyPanel({
       data-live-count={liveCount}
       data-management-mode={management?.policy.mode || "unavailable"}
       data-view={shownView}
+      onPointerDownCapture={keepView}
+      onFocusCapture={keepView}
     >
       <PanelShell
         className="topo__frame"

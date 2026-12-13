@@ -310,6 +310,7 @@
 .pane__body .topo__frame > .topo__body:has(.topo__map) {
   min-height: clamp(176px, 100cqh - 48px, 400px);
 }
+.pane__body .topo__frame > .topo__body:has(.topo-groups__content) { min-height: 310px; }
 @container cc-pane (max-height: 460px) {
   .today .today__filters { position: relative; }
   .cc-panel .cc-panel-head--v2 { padding-block: 7px; }

@@ -2494,6 +2494,20 @@ async function runLargeColonyProof() {
     assert.equal(await map.getAttribute("data-layout"), "clusters");
     assert.equal(await id("topology-view:clusters").getAttribute("aria-pressed"), "true");
     assert.match(await id("topology-glance:agents").textContent(), /420 helpers/);
+    // The same worker is reachable by group without panning across hundreds of dots.
+    await id("topology-group-switch").click();
+    const groupSearch = id("topology-group-search");
+    await groupSearch.fill("transfer 519");
+    const matchingGroup = page.locator(".topo-groups__card");
+    await matchingGroup.click();
+    await id("topology-group-member:operator-519").click();
+    await id("topology-drawer").filter({ hasText: "Transfer worker 519" }).waitFor();
+    await page.keyboard.press("Escape");
+    await id("topology-group-back").click();
+    assert.equal(await groupSearch.inputValue(), "transfer 519");
+    assert.ok(await matchingGroup.evaluate(el => el === document.activeElement));
+    await id("topology-group-switch").click();
+    await map.waitFor();
     await id("topology-view:graph").click();
     assert.equal(await map.getAttribute("data-layout"), "lanes");
     const find = async () => {

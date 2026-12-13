@@ -586,15 +586,43 @@ export function sidebarAgentsWithLineage(agents: ConsoleAgent[], topologyQuery: 
   return changed ? out : agents;
 }
 
+/** A wired peer is a fallback for older rosters. Mutual wiring (or a
+ * circular parent report) must not leave a family with no root. Discard
+ * only the links in the loop, keeping any actual children attached. */
+function sidebarParents(agents: ConsoleAgent[]) {
+  const host = agents.find(isCommanderLike) ?? null;
+  const parentById = new Map<string, string>();
+  for (const agent of agents) {
+    const parent = findSpawnHost(agent, agents, host);
+    if (parent) parentById.set(agent.member_id, parent.member_id);
+  }
+  // Each member has at most one parent. Visit each link once, skipping
+  // chains already checked from a different starting member.
+  const visitedFrom = new Map<string, string>();
+  for (const start of parentById.keys()) {
+    let id: string | undefined = start;
+    while (id !== undefined && !visitedFrom.has(id)) {
+      visitedFrom.set(id, start);
+      id = parentById.get(id);
+    }
+    if (id === undefined || visitedFrom.get(id) !== start) continue;
+    while (id !== undefined && parentById.has(id)) {
+      const parent: string | undefined = parentById.get(id);
+      parentById.delete(id);
+      id = parent;
+    }
+  }
+  return { host, parentById };
+}
+
 export function sidebarPinnedFamilyPinIds(agent: ConsoleAgent, agents: ConsoleAgent[]): Set<string> {
-  const host = agents.find(isCommanderLike);
-  const byId = new Map(agents.map((candidate) => [candidate.member_id, candidate]));
+  const { parentById } = sidebarParents(agents);
   const childrenById = new Map<string, ConsoleAgent[]>();
   for (const candidate of agents) {
-    const parent = findSpawnHost(candidate, agents, host || null);
+    const parent = parentById.get(candidate.member_id);
     if (!parent) continue;
-    if (!childrenById.has(parent.member_id)) childrenById.set(parent.member_id, []);
-    childrenById.get(parent.member_id)!.push(candidate);
+    if (!childrenById.has(parent)) childrenById.set(parent, []);
+    childrenById.get(parent)!.push(candidate);
   }
 
   const ids = new Set<string>();
@@ -602,7 +630,7 @@ export function sidebarPinnedFamilyPinIds(agent: ConsoleAgent, agents: ConsoleAg
     if (!current || ids.has(current.member_id)) return;
     ids.add(sidebarAgentPinId(current));
     ids.add(current.member_id);
-    for (const child of childrenById.get(current.member_id) || []) visit(byId.get(child.member_id));
+    for (const child of childrenById.get(current.member_id) || []) visit(child);
   };
   visit(agent);
   return ids;
@@ -901,11 +929,17 @@ function agentDetailText(agent: ConsoleAgent, openRun = false): string {
   return [kind, status].filter(Boolean).join(" · ");
 }
 
-/** Each search term can match a different field, e.g. "transfer 519". */
-function agentMatchesSearch(agent: ConsoleAgent, words: readonly string[]): boolean {
-  const values = [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id,
-    agent.role, agent.group, agent.labels?.console_group, agent.labels?.group].join(" ").toLowerCase();
-  return words.every(word => values.includes(word));
+/** Include the section and subgroup visible in the roster. A worker's
+ * raw group can differ from the section inherited from its parent. */
+function sidebarSearchIndex(classified: SidebarClassification) {
+  const index = new Map<string, string>();
+  for (const [section, rows] of classified.rowsByBucket) {
+    for (const { agent, subgroup } of rows) {
+      index.set(agent.member_id, [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id,
+        agent.role, agent.group, agent.labels?.console_group, agent.labels?.group, section, subgroup].join(" ").toLowerCase());
+    }
+  }
+  return index;
 }
 
 /** The roster's Show filter: every agent, or one activity. Session state. */
@@ -1044,19 +1078,14 @@ interface SidebarClassification {
 }
 
 function classifySidebarAgents(
-  filtered: ConsoleAgent[],
+  agents: ConsoleAgent[],
   config?: ConsoleAgentListConfig,
 ): SidebarClassification {
   const rowsByBucket = new Map<string, AgentRow[]>();
-  const host = filtered.find(isCommanderLike) || null;
-  const byId = new Map(filtered.map((a) => [a.member_id, a]));
-  const parentById = new Map<string, string>();
-  for (const a of filtered) {
-    const parent = findSpawnHost(a, filtered, host);
-    if (parent) parentById.set(a.member_id, parent.member_id);
-  }
+  const { host, parentById } = sidebarParents(agents);
+  const byId = new Map(agents.map((a) => [a.member_id, a]));
   const sections = agentSectionRuleFor(config);
-  for (const a of filtered) {
+  for (const a of agents) {
     const childOfHost = parentById.has(a.member_id);
     const chain = spawnChain(a, (memberId) => {
       const parentId = parentById.get(memberId);
@@ -1068,7 +1097,7 @@ function classifySidebarAgents(
     rowsByBucket.get(key)!.push({
       agent: a,
       childOfHost,
-      depth: depthForAgent(a, parentById),
+      depth: chain.length - 1,
       parentMemberId: parentById.get(a.member_id) || null,
       subgroup,
     });
@@ -1079,6 +1108,32 @@ function classifySidebarAgents(
     host,
     orderSubgroups: configuredSelectors(config, "subgroup_by").length > 0,
   };
+}
+
+/** Filter the rows, never the source of the family relationships. A
+ * hidden parent leaves its child at the top level of the same section. */
+function visibleSidebarAgents(classified: SidebarClassification, agents: ConsoleAgent[]): SidebarClassification {
+  const visible = new Set(agents.map(agent => agent.member_id));
+  const parentById = new Map<string, string>();
+  for (const [id, parent] of classified.parentById) {
+    if (visible.has(id) && visible.has(parent)) parentById.set(id, parent);
+  }
+  const rowsByBucket = new Map<string, AgentRow[]>();
+  for (const [section, rows] of classified.rowsByBucket) {
+    const matches: AgentRow[] = [];
+    for (const row of rows) {
+      if (!visible.has(row.agent.member_id)) continue;
+      const depth = depthForAgent(row.agent, parentById);
+      matches.push(depth === row.depth ? row : {
+        ...row,
+        depth,
+        childOfHost: depth > 0,
+        parentMemberId: parentById.get(row.agent.member_id) ?? null,
+      });
+    }
+    if (matches.length) rowsByBucket.set(section, matches);
+  }
+  return { ...classified, parentById, rowsByBucket };
 }
 
 /** The flat list's classification: every agent in one section, without subgroups, nested as before. */
@@ -2626,17 +2681,21 @@ export const Sidebar = React.memo(function Sidebar({
     () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
     [filteredByAgent, mobShown, matchesFilters],
   );
+  const allRows = React.useMemo(() => classifySidebarAgents(agents, grouping), [agents, grouping]);
   const searchWords = React.useMemo(() => q.toLowerCase().split(/\s+/).filter(Boolean), [q]);
-  const filtered = React.useMemo(() => {
-    if (!searchWords.length) return shown;
-    return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
-  }, [shown, searchWords]);
+  const hasQuery = searchWords.length > 0;
+  const searchIndex = React.useMemo(() => hasQuery ? sidebarSearchIndex(allRows) : null, [hasQuery, allRows]);
+  const matchesSearch = React.useCallback((agent: ConsoleAgent) => {
+    const text = searchIndex?.get(agent.member_id) ?? "";
+    return searchWords.every(word => text.includes(word));
+  }, [searchWords, searchIndex]);
+  const filtered = React.useMemo(() => hasQuery ? shown.filter(matchesSearch) : shown, [shown, hasQuery, matchesSearch]);
   // If a search finds an agent outside the chosen activity or type, let
   // the person reveal the matches without losing their query or mob.
   const hiddenMatches = React.useMemo(() => {
-    if (filtered.length || !filteredByAgent || !searchWords.length) return 0;
-    return mobShown.filter(agent => agentMatchesSearch(agent, searchWords)).length;
-  }, [filtered.length, filteredByAgent, mobShown, searchWords]);
+    if (filtered.length || !filteredByAgent || !hasQuery) return 0;
+    return mobShown.filter(matchesSearch).length;
+  }, [filtered.length, filteredByAgent, mobShown, hasQuery, matchesSearch]);
   // With a mob chosen and nothing matching in it: how many agents of the
   // other mobs match, so the empty roster can say where the matches are.
   const matchesInOtherMobs = React.useMemo(() => {
@@ -2644,8 +2703,8 @@ export const Sidebar = React.memo(function Sidebar({
     return agents.filter((agent) =>
       !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")
       && matchesFilters(agent)
-      && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
-  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
+      && matchesSearch(agent)).length;
+  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, matchesSearch, searchActive]);
   const partialCount = searchActive || chosenMobIds !== null;
   const mastNumbers = partialCount
     ? `${filtered.length.toLocaleString()} of ${agents.length.toLocaleString()}`
@@ -2672,7 +2731,10 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
   }, [subgroupOrderStorageKey]);
-  const classified = React.useMemo(() => classifySidebarAgents(filtered, grouping), [filtered, grouping]);
+  const classified = React.useMemo(
+    () => filtered.length === agents.length ? allRows : visibleSidebarAgents(allRows, filtered),
+    [filtered, agents.length, allRows],
+  );
   // The category view's rows. The flat list and the mob view need them only
   // for Manual, where they give their default order and the one list every
   // view stores.

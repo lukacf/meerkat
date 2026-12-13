@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
-import { Sidebar, sidebarAgentsWithLineage, type NavKind } from "./Sidebar";
+import { Sidebar, sidebarAgentsWithLineage, sidebarPinnedFamilyPinIds, type NavKind } from "./Sidebar";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 
 // DOM assertions compare booleans and strings, never elements.
@@ -513,6 +513,51 @@ describe("Roster rows (B14)", () => {
     fireEvent.click(head);
     expect(head.getAttribute("aria-expanded")).toBe("false");
     expect(rows(view.container)).toEqual([]);
+  });
+
+  it("keeps a helper in its inherited section when search hides the parent and shows a peer", () => {
+    const parent = agent("roadmap", "Roadmap", { group: "Operations", labels: { team: "West" } });
+    const peer = agent("peer", "Eclipse analyst", { group: "Support" });
+    const helper = agent("helper", "Eclipse helper", {
+      role: "person-worker", group: "Workers", labels: { spawned_by: "agent:roadmap" }, wired_to: ["agent:roadmap", "agent:peer"],
+    });
+    const child = agent("child", "Eclipse child", { group: "Workers", labels: { spawned_by: "agent:helper" } });
+    const view = render(<Sidebar {...props} agents={[parent, peer, helper, child]}
+      grouping={{ group_by: ["group"], subgroup_by: ["labels.team"], collapse_single_subgroup: false }} />);
+    const search = (value: string) => fireEvent.change(view.getByTestId("sidebar-search"), { target: { value } });
+    search("eclipse");
+    expect(view.queryByTestId("sidebar-section-toggle:Operations") !== null).toBe(true);
+    expect(view.getByTestId("sidebar-agent:helper").getAttribute("data-depth")).toBeNull();
+    expect(view.getByTestId("sidebar-agent:child").getAttribute("data-depth")).toBe("1");
+    search("west operations eclipse");
+    expect(rows(view.container)).toEqual(["helper", "child"]);
+    search("");
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-type:helpers"));
+    expect(rows(view.container)).toEqual(["helper", "child"]);
+    expect(view.queryByTestId("sidebar-subgroup-toggle:Operations:West") !== null).toBe(true);
+  });
+
+  it("keeps circular links visible without turning peers into parents or losing their children", () => {
+    const wire = (id: string, peer: string) => agent(id, id, { role: "person-worker", wired_to: ["agent:" + peer] });
+    const spawn = (id: string, parent: string) => agent(id, id, { labels: { spawned_by: "agent:" + parent } });
+    const parent = spawn("C", "D");
+    const agents = [wire("A", "B"), wire("B", "A"), spawn("F", "C"), parent, spawn("D", "E"), spawn("E", "C")];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const check = () => {
+      expect(rows(view.container).sort()).toEqual(["A", "B", "C", "D", "E", "F"]);
+      for (const id of ["A", "B", "C", "D", "E"]) {
+        expect(view.getByTestId("sidebar-agent:" + id).getAttribute("data-depth")).toBeNull();
+      }
+      expect(view.getByTestId("sidebar-agent:F").getAttribute("data-depth")).toBe("1");
+    };
+    check();
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-group:none"));
+    check();
+    const family = sidebarPinnedFamilyPinIds(parent, agents);
+    expect(family.has("F")).toBe(true);
+    expect(family.has("D")).toBe(false);
   });
 
   it("lists a helper under the agent the topology read says spawned it", () => {

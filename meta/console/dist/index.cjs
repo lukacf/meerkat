@@ -107276,22 +107276,44 @@ function sidebarAgentsWithLineage(agents, topologyQuery) {
   });
   return changed ? out : agents;
 }
+function sidebarParents(agents) {
+  const host = agents.find(isCommanderLike) ?? null;
+  const parentById = /* @__PURE__ */ new Map();
+  for (const agent of agents) {
+    const parent = findSpawnHost(agent, agents, host);
+    if (parent) parentById.set(agent.member_id, parent.member_id);
+  }
+  const visitedFrom = /* @__PURE__ */ new Map();
+  for (const start2 of parentById.keys()) {
+    let id = start2;
+    while (id !== void 0 && !visitedFrom.has(id)) {
+      visitedFrom.set(id, start2);
+      id = parentById.get(id);
+    }
+    if (id === void 0 || visitedFrom.get(id) !== start2) continue;
+    while (id !== void 0 && parentById.has(id)) {
+      const parent = parentById.get(id);
+      parentById.delete(id);
+      id = parent;
+    }
+  }
+  return { host, parentById };
+}
 function sidebarPinnedFamilyPinIds(agent, agents) {
-  const host = agents.find(isCommanderLike);
-  const byId = new Map(agents.map((candidate) => [candidate.member_id, candidate]));
+  const { parentById } = sidebarParents(agents);
   const childrenById = /* @__PURE__ */ new Map();
   for (const candidate of agents) {
-    const parent = findSpawnHost(candidate, agents, host || null);
+    const parent = parentById.get(candidate.member_id);
     if (!parent) continue;
-    if (!childrenById.has(parent.member_id)) childrenById.set(parent.member_id, []);
-    childrenById.get(parent.member_id).push(candidate);
+    if (!childrenById.has(parent)) childrenById.set(parent, []);
+    childrenById.get(parent).push(candidate);
   }
   const ids = /* @__PURE__ */ new Set();
   const visit2 = (current) => {
     if (!current || ids.has(current.member_id)) return;
     ids.add(sidebarAgentPinId2(current));
     ids.add(current.member_id);
-    for (const child of childrenById.get(current.member_id) || []) visit2(byId.get(child.member_id));
+    for (const child of childrenById.get(current.member_id) || []) visit2(child);
   };
   visit2(agent);
   return ids;
@@ -107488,18 +107510,25 @@ function agentRowStatus(agent, openRun = false) {
     status: kind || !words3 ? words3 : words3[0].toUpperCase() + words3.slice(1)
   };
 }
-function agentMatchesSearch(agent, words3) {
-  const values = [
-    sidebarAgentTitle(agent),
-    agent.label,
-    agent.identity,
-    agent.member_id,
-    agent.role,
-    agent.group,
-    agent.labels?.console_group,
-    agent.labels?.group
-  ].join(" ").toLowerCase();
-  return words3.every((word) => values.includes(word));
+function sidebarSearchIndex(classified) {
+  const index3 = /* @__PURE__ */ new Map();
+  for (const [section, rows2] of classified.rowsByBucket) {
+    for (const { agent, subgroup } of rows2) {
+      index3.set(agent.member_id, [
+        sidebarAgentTitle(agent),
+        agent.label,
+        agent.identity,
+        agent.member_id,
+        agent.role,
+        agent.group,
+        agent.labels?.console_group,
+        agent.labels?.group,
+        section,
+        subgroup
+      ].join(" ").toLowerCase());
+    }
+  }
+  return index3;
 }
 var ACTIVITY_SUMMARY_WORD = {
   working: "Working",
@@ -107581,17 +107610,12 @@ function orderRowsPreorderByIndex(rows2, orderIndex, order2) {
   for (const root4 of roots) visit2(root4);
   return ordered;
 }
-function classifySidebarAgents(filtered, config2) {
+function classifySidebarAgents(agents, config2) {
   const rowsByBucket = /* @__PURE__ */ new Map();
-  const host = filtered.find(isCommanderLike) || null;
-  const byId = new Map(filtered.map((a2) => [a2.member_id, a2]));
-  const parentById = /* @__PURE__ */ new Map();
-  for (const a2 of filtered) {
-    const parent = findSpawnHost(a2, filtered, host);
-    if (parent) parentById.set(a2.member_id, parent.member_id);
-  }
+  const { host, parentById } = sidebarParents(agents);
+  const byId = new Map(agents.map((a2) => [a2.member_id, a2]));
   const sections = agentSectionRuleFor(config2);
-  for (const a2 of filtered) {
+  for (const a2 of agents) {
     const childOfHost = parentById.has(a2.member_id);
     const chain = spawnChain(a2, (memberId) => {
       const parentId = parentById.get(memberId);
@@ -107603,7 +107627,7 @@ function classifySidebarAgents(filtered, config2) {
     rowsByBucket.get(key).push({
       agent: a2,
       childOfHost,
-      depth: depthForAgent(a2, parentById),
+      depth: chain.length - 1,
       parentMemberId: parentById.get(a2.member_id) || null,
       subgroup
     });
@@ -107614,6 +107638,29 @@ function classifySidebarAgents(filtered, config2) {
     host,
     orderSubgroups: configuredSelectors(config2, "subgroup_by").length > 0
   };
+}
+function visibleSidebarAgents(classified, agents) {
+  const visible = new Set(agents.map((agent) => agent.member_id));
+  const parentById = /* @__PURE__ */ new Map();
+  for (const [id, parent] of classified.parentById) {
+    if (visible.has(id) && visible.has(parent)) parentById.set(id, parent);
+  }
+  const rowsByBucket = /* @__PURE__ */ new Map();
+  for (const [section, rows2] of classified.rowsByBucket) {
+    const matches = [];
+    for (const row of rows2) {
+      if (!visible.has(row.agent.member_id)) continue;
+      const depth = depthForAgent(row.agent, parentById);
+      matches.push(depth === row.depth ? row : {
+        ...row,
+        depth,
+        childOfHost: depth > 0,
+        parentMemberId: parentById.get(row.agent.member_id) ?? null
+      });
+    }
+    if (matches.length) rowsByBucket.set(section, matches);
+  }
+  return { ...classified, parentById, rowsByBucket };
 }
 function flattenSidebarClassification(classified) {
   const rows2 = Array.from(classified.rowsByBucket.values()).flat().map((row) => ({ ...row, subgroup: null }));
@@ -108870,19 +108917,23 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
     () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
     [filteredByAgent, mobShown, matchesFilters]
   );
+  const allRows = import_react122.default.useMemo(() => classifySidebarAgents(agents, grouping), [agents, grouping]);
   const searchWords = import_react122.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
-  const filtered = import_react122.default.useMemo(() => {
-    if (!searchWords.length) return shown;
-    return shown.filter((agent) => agentMatchesSearch(agent, searchWords));
-  }, [shown, searchWords]);
+  const hasQuery = searchWords.length > 0;
+  const searchIndex = import_react122.default.useMemo(() => hasQuery ? sidebarSearchIndex(allRows) : null, [hasQuery, allRows]);
+  const matchesSearch = import_react122.default.useCallback((agent) => {
+    const text18 = searchIndex?.get(agent.member_id) ?? "";
+    return searchWords.every((word) => text18.includes(word));
+  }, [searchWords, searchIndex]);
+  const filtered = import_react122.default.useMemo(() => hasQuery ? shown.filter(matchesSearch) : shown, [shown, hasQuery, matchesSearch]);
   const hiddenMatches = import_react122.default.useMemo(() => {
-    if (filtered.length || !filteredByAgent || !searchWords.length) return 0;
-    return mobShown.filter((agent) => agentMatchesSearch(agent, searchWords)).length;
-  }, [filtered.length, filteredByAgent, mobShown, searchWords]);
+    if (filtered.length || !filteredByAgent || !hasQuery) return 0;
+    return mobShown.filter(matchesSearch).length;
+  }, [filtered.length, filteredByAgent, mobShown, hasQuery, matchesSearch]);
   const matchesInOtherMobs = import_react122.default.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
-    return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && matchesFilters(agent) && (!searchWords.length || agentMatchesSearch(agent, searchWords))).length;
-  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, searchWords, searchActive]);
+    return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && matchesFilters(agent) && matchesSearch(agent)).length;
+  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, matchesSearch, searchActive]);
   const partialCount = searchActive || chosenMobIds !== null;
   const mastNumbers = partialCount ? "".concat(filtered.length.toLocaleString(), " of ").concat(agents.length.toLocaleString()) : agents.length.toLocaleString();
   const mastUnit = agents.length === 1 ? " agent" : " agents";
@@ -108906,7 +108957,10 @@ var Sidebar = import_react122.default.memo(function Sidebar2({
   import_react122.default.useEffect(() => {
     setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
   }, [subgroupOrderStorageKey]);
-  const classified = import_react122.default.useMemo(() => classifySidebarAgents(filtered, grouping), [filtered, grouping]);
+  const classified = import_react122.default.useMemo(
+    () => filtered.length === agents.length ? allRows : visibleSidebarAgents(allRows, filtered),
+    [filtered, agents.length, allRows]
+  );
   const categoryGrouped = import_react122.default.useMemo(
     () => (flat || byMob) && view.sortBy !== "manual" ? null : orderSidebarGroups(classified, sortContext),
     [byMob, classified, flat, sortContext, view.sortBy]
@@ -116530,7 +116584,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3789ffab7ed6".trim() : "";
+  const named = true ? "3acced0c86c5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -464,6 +464,31 @@ describe("GraphView", () => {
     expect(wheel(root, { ctrlKey: true })).toBe(false);
   });
 
+  it("clips dense links out of cluster rings and keeps all pairs in a bounded number of strokes", () => {
+    const nodes: VizNode[] = Array.from({ length: 520 }, (_, i) => ({
+      id: String(i), label: "Agent " + i, kind: "agent", lane: "Team " + i % 32,
+    }));
+    const edges: VizEdge[] = nodes.slice(0, 32).flatMap((node, i) =>
+      Array.from({ length: 6 }, (_, j) => ({
+        id: i + "-" + j, from: node.id, to: String((i + j + 1) % 32), relation: "wired" as const,
+      })));
+    const ref = React.createRef<GraphViewHandle>();
+    const renderMap = (items: VizNode[]) => (
+      <GraphView ref={ref} nodes={items} edges={edges} layout="clusters" ariaLabel="Groups" />
+    );
+    const { container, rerender } = render(renderMap(nodes));
+    const paths = Array.from(container.querySelectorAll<SVGPathElement>(".cc-viz-bundle"));
+    expect(paths.length).toBeLessThanOrEqual(9);
+    expect(paths.reduce((count, path) => count + Number(path.dataset.pairs), 0)).toBe(192);
+    const clip = container.querySelector("clipPath")!;
+    expect(paths[0]!.parentElement).toHaveAttribute("clip-path", "url(#" + clip.id + ")");
+    expect(clip.firstChild).toHaveAttribute("clip-rule", "evenodd");
+    expect(clip.querySelector("path")!.getAttribute("d")!.match(/M/g)).toHaveLength(33);
+    const before = ref.current!.viewport().scale;
+    rerender(renderMap(nodes.map(node => ({ ...node, label: node.label.repeat(40) }))));
+    expect(ref.current!.viewport().scale).toBe(before);
+  });
+
   it("draws above 300 nodes on a canvas with one focus proxy, and switches force to clusters above 150", () => {
     const nodes: VizNode[] = Array.from({ length: 320 }, (_, index) => ({ id: `n${index}`, kind: index < 4 ? "coordinator" : "agent", label: `Agent ${index}`, lane: `g${index % 4}` }));
     const edges: VizEdge[] = nodes.slice(4).map((node, index) => ({ id: `e${index}`, from: `n${index % 4}`, to: node.id, relation: "wired" }));

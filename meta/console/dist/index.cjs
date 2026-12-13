@@ -54030,8 +54030,26 @@ var CLUSTERS = {
   pad: 40,
   /** A bundle starts this far outside its rings, and passes other groups this far out. */
   bundleGap: 4,
-  bundleClear: 14
+  bundleClear: 14,
+  /** Above this, show the links of one group at a time by default. */
+  densePairs: 24
 };
+function along(cluster, towardX, towardY) {
+  const length = Math.hypot(towardX - cluster.cx, towardY - cluster.cy) || 1;
+  const reach = cluster.r + CLUSTERS.bundleGap;
+  return { x: cluster.cx + (towardX - cluster.cx) / length * reach, y: cluster.cy + (towardY - cluster.cy) / length * reach };
+}
+function denseRoute(a2, b2) {
+  const dx = b2.cx - a2.cx;
+  const dy = b2.cy - a2.cy;
+  const distance = Math.hypot(dx, dy) || 1;
+  const bend = Math.min(CLUSTERS.pad, Math.max(0, (distance - a2.r - b2.r - CLUSTERS.groupGap) / 4));
+  const cx6 = (a2.cx + b2.cx) / 2 - dy / distance * bend;
+  const cy = (a2.cy + b2.cy) / 2 + dx / distance * bend;
+  const start2 = along(a2, cx6, cy);
+  const end = along(b2, cx6, cy);
+  return { x0: start2.x, y0: start2.y, cx: cx6, cy, x1: end.x, y1: end.y, bowed: bend > 0 };
+}
 function routeBundle(a2, b2, others, centre) {
   const dx = b2.cx - a2.cx;
   const dy = b2.cy - a2.cy;
@@ -54048,11 +54066,6 @@ function routeBundle(a2, b2, others, centre) {
     const d2 = (other.cx - a2.cx) * nx + (other.cy - a2.cy) * ny;
     if (Math.abs(d2) < other.r - 2) blocking.push({ t, d: d2, r: other.r });
   }
-  const along = (cluster, towardX, towardY) => {
-    const length2 = Math.hypot(towardX - cluster.cx, towardY - cluster.cy) || 1;
-    const reach = cluster.r + CLUSTERS.bundleGap;
-    return { x: cluster.cx + (towardX - cluster.cx) / length2 * reach, y: cluster.cy + (towardY - cluster.cy) / length2 * reach };
-  };
   if (blocking.length === 0) {
     const start3 = along(a2, b2.cx, b2.cy);
     const end2 = along(b2, a2.cx, a2.cy);
@@ -54159,22 +54172,32 @@ function layoutClusters(nodes, edges, lanes, options) {
     return result;
   };
   const extent = (arranged) => {
-    const width = Math.max(...arranged.map((line) => line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * CLUSTERS.groupGap));
+    const width2 = Math.max(...arranged.map((line) => line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * CLUSTERS.groupGap));
     const height = arranged.reduce((sum, line) => sum + Math.max(...line.map((shape) => shape.r * 2)) + CLUSTERS.labelRoom, 0) + (arranged.length - 1) * (CLUSTERS.groupGap / 2);
-    return { width: width + 2 * CLUSTERS.pad, height: height + 2 * CLUSTERS.pad };
+    return { width: width2 + 2 * CLUSTERS.pad, height: height + 2 * CLUSTERS.pad };
   };
-  let rows2 = arrange(shapes.length);
+  let rows2 = [];
   let best = -Infinity;
+  let bestScale = 1;
+  let firstWidth = 2 * CLUSTERS.pad - CLUSTERS.groupGap;
   for (let columns = 1; columns <= shapes.length; columns += 1) {
+    firstWidth += 2 * shapes[columns - 1].r + CLUSTERS.groupGap;
+    if (frameW / firstWidth <= best + 1e-6) break;
     const arranged = arrange(columns);
-    const { width, height } = extent(arranged);
-    const scale = Math.min(frameW / width, frameH / height);
-    if (scale > best + 1e-6) {
-      best = scale;
+    const { width: width2, height } = extent(arranged);
+    const scale = Math.min(frameW / width2, frameH / height);
+    const score = scale * Math.sqrt(shapes.length / (columns * arranged.length));
+    if (score > best + 1e-6) {
+      best = score;
+      bestScale = scale;
       rows2 = arranged;
     }
   }
-  const usable = extent(rows2).width - 2 * CLUSTERS.pad;
+  const width = extent(rows2).width;
+  const gaps = rows2[0].length - 1;
+  const spacing = gaps > 0 ? Math.min(CLUSTERS.groupGap, Math.max(0, (frameW / bestScale - width) / gaps)) : 0;
+  const usable = width - 2 * CLUSTERS.pad + gaps * spacing;
+  const gap = CLUSTERS.groupGap + spacing;
   const boxes = /* @__PURE__ */ new Map();
   const clusters = [];
   const groupOf = /* @__PURE__ */ new Map();
@@ -54182,8 +54205,8 @@ function layoutClusters(nodes, edges, lanes, options) {
   let maxX = 0;
   for (const line of rows2) {
     const height = Math.max(...line.map((shape) => shape.r * 2));
-    const width = line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * CLUSTERS.groupGap;
-    let x3 = CLUSTERS.pad + Math.max(0, (usable - width) / 2);
+    const width2 = line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * gap;
+    let x3 = CLUSTERS.pad + Math.max(0, (usable - width2) / 2);
     for (const shape of line) {
       const cx6 = x3 + shape.r;
       const cy = y4 + height / 2;
@@ -54208,7 +54231,7 @@ function layoutClusters(nodes, edges, lanes, options) {
         count: shape.members.length + (shape.lead ? 1 : 0),
         lead: shape.lead?.id
       });
-      x3 += shape.r * 2 + CLUSTERS.groupGap;
+      x3 += shape.r * 2 + gap;
       maxX = Math.max(maxX, cx6 + shape.r);
     }
     y4 += height + CLUSTERS.labelRoom + CLUSTERS.groupGap / 2;
@@ -54225,7 +54248,7 @@ function layoutClusters(nodes, edges, lanes, options) {
       bundle.count += 1;
       if (!bundle.relations.includes(edge.relation)) bundle.relations.push(edge.relation);
     } else {
-      bundles.set(key, { id: "bundle:".concat(from, ":").concat(to), from, to, count: 1, relations: [edge.relation], route: STRAIGHT });
+      bundles.set(key, { id: "bundle:".concat(from.length, ":").concat(from, ":").concat(to), from, to, count: 1, relations: [edge.relation], route: STRAIGHT });
     }
   }
   let bounds = { x: 0, y: 0, w: Math.max(maxX + CLUSTERS.pad, usable + 2 * CLUSTERS.pad), h: y4 - CLUSTERS.groupGap / 2 + CLUSTERS.pad };
@@ -54234,6 +54257,10 @@ function layoutClusters(nodes, edges, lanes, options) {
   for (const bundle of bundles.values()) {
     const a2 = clusterById.get(bundle.from);
     const b2 = clusterById.get(bundle.to);
+    if (bundles.size > CLUSTERS.densePairs) {
+      bundle.route = denseRoute(a2, b2);
+      continue;
+    }
     bundle.route = routeBundle(a2, b2, clusters, centre);
     if (!bundle.route.bowed) continue;
     const extent2 = routeExtent(bundle.route);
@@ -55687,8 +55714,9 @@ function framesFor(nodes, frames = []) {
 }
 function computeGraphLayout(input) {
   const density = input.density ?? "comfortable";
-  const nodes = toLayoutNodes(input.nodes, density, input.measure);
-  const edges = toLayoutEdges(input.edges);
+  const kind = effectiveLayoutKind(input.layout, input.nodes.length);
+  const nodes = toLayoutNodes(input.nodes, density, kind === "clusters" ? () => 0 : input.measure);
+  const edges = kind === "clusters" ? input.edges : toLayoutEdges(input.edges);
   const lanes = (input.lanes ?? []).map((lane) => ({ id: lane.id, label: lane.label }));
   const options = {
     width: input.width ?? 0,
@@ -55698,7 +55726,6 @@ function computeGraphLayout(input) {
     wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows
   };
-  const kind = effectiveLayoutKind(input.layout, nodes.length);
   switch (kind) {
     case "lanes":
       return layoutLanes(nodes, edges, lanes, options);
@@ -57434,28 +57461,52 @@ var FrameView = import_react54.default.memo(function FrameView2({ frame: frame2,
     }
   );
 });
-function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
-  const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
+function bundlePath(bundle) {
   const at = (value) => Math.round(value * 10) / 10;
-  return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus"), children: [
-    bundles.map((bundle) => {
-      const a2 = byId.get(bundle.from);
-      const b2 = byId.get(bundle.to);
-      if (!a2 || !b2) return null;
-      if (Math.hypot(b2.cx - a2.cx, b2.cy - a2.cy) <= a2.r + b2.r + 8) return null;
-      const { x0, y0, cx: qx, cy: qy, x1, y1, bowed } = bundle.route;
-      return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
-        "path",
-        {
-          className: cx3("cc-viz-bundle", (hot.has(bundle.from) || hot.has(bundle.to)) && "is-hot"),
-          d: bowed ? "M".concat(at(x0), " ").concat(at(y0), "Q").concat(at(qx), " ").concat(at(qy), " ").concat(at(x1), " ").concat(at(y1)) : "M".concat(at(x0), " ").concat(at(y0), "L").concat(at(x1), " ").concat(at(y1)),
-          style: { strokeWidth: bundleWidth(bundle.count) },
-          "data-bundle": "".concat(bundle.from, ":").concat(bundle.to),
-          "data-count": bundle.count
-        },
-        bundle.id
-      );
-    }),
+  const { x0, y0, cx: cx6, cy, x1, y1, bowed } = bundle.route;
+  return bowed ? "M".concat(at(x0), " ").concat(at(y0), "Q").concat(at(cx6), " ").concat(at(cy), " ").concat(at(x1), " ").concat(at(y1)) : "M".concat(at(x0), " ").concat(at(y0), "L").concat(at(x1), " ").concat(at(y1));
+}
+var BundleStrokes = import_react54.default.memo(function BundleStrokes2({ bundles, dense, active }) {
+  const className = cx3("cc-viz-bundle", active && "is-hot");
+  if (!dense) return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(import_jsx_runtime82.Fragment, { children: bundles.map((bundle) => /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+    "path",
+    {
+      className,
+      d: bundlePath(bundle),
+      style: { strokeWidth: bundleWidth(bundle.count) },
+      "data-bundle": "".concat(bundle.from, ":").concat(bundle.to),
+      "data-count": bundle.count
+    },
+    bundle.id
+  )) });
+  const paths = /* @__PURE__ */ new Map();
+  for (const bundle of bundles) {
+    const width = Math.round(bundleWidth(bundle.count) * 4) / 4;
+    const list5 = paths.get(width) ?? [];
+    list5.push(bundlePath(bundle));
+    paths.set(width, list5);
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(import_jsx_runtime82.Fragment, { children: Array.from(paths, ([strokeWidth, lines]) => /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("path", { className, style: { strokeWidth }, d: lines.join(""), "data-pairs": lines.length }, strokeWidth)) });
+});
+var ClusterLinks = import_react54.default.memo(function ClusterLinks2({ clusters, bounds, bundles, hot }) {
+  const clipId = import_react54.default.useId();
+  const clip = import_react54.default.useMemo(() => {
+    const { x: x3, y: y4, w: w2, h: h2 } = bounds;
+    return "M".concat(x3, " ").concat(y4, "h").concat(w2, "v").concat(h2, "h").concat(-w2, "Z") + clusters.map(({ cx: cx6, cy, r: r3 }) => "M".concat(cx6 - r3, " ").concat(cy, "a").concat(r3, " ").concat(r3, " 0 1 0 ").concat(2 * r3, " 0a").concat(r3, " ").concat(r3, " 0 1 0 ").concat(-2 * r3, " 0Z")).join("");
+  }, [bounds, clusters]);
+  const dense = bundles.length > CLUSTERS.densePairs;
+  const focused = import_react54.default.useMemo(() => hot == null ? [] : bundles.filter((bundle) => bundle.from === hot || bundle.to === hot), [hot, bundles]);
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { "aria-hidden": "true", pointerEvents: "none", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("defs", { children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("clipPath", { id: clipId, children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("path", { clipRule: "evenodd", d: clip }) }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { clipPath: "url(#".concat(clipId, ")"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(BundleStrokes, { bundles, dense }),
+      focused.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(BundleStrokes, { bundles: focused, dense: true, active: true })
+    ] })
+  ] });
+});
+var ClustersLayer = import_react54.default.memo(function ClustersLayer2({ clusters, bundles, bounds, hot, scale, measure }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > CLUSTERS.densePairs && "is-dense", hot != null && "has-focus"), children: [
+    bundles.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ClusterLinks, { clusters, bundles, bounds, hot }),
     clusters.map((cluster, index3) => {
       const prev = clusters[index3 - 1];
       const next = clusters[index3 + 1];
@@ -57464,16 +57515,16 @@ function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
         next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
         2 * (cluster.r + 36)
       ) * scale;
-      if (room < 22 || scale < 0.32) return null;
+      if (room < 20 || scale < 0.28) return null;
       const full = cluster.label.toUpperCase();
-      const label2 = fitGroupLabel(full, Math.max(12, room - 16), measure);
+      const label2 = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 14)), measure);
       const count3 = cluster.count.toLocaleString();
       const twoLines = scale >= 0.56;
-      const plate = Math.max(measure(label2), twoLines ? 8 * count3.length : 0) + 10;
+      const plate = Math.max(measure(label2), twoLines ? 8 * count3.length : 0) + (twoLines ? 10 : 6);
       return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(
         "g",
         {
-          className: cx3("cc-viz-cluster", hot.has(cluster.id) && "is-hot"),
+          className: cx3("cc-viz-cluster", hot === cluster.id && "is-hot"),
           transform: "translate(".concat(Math.round(cluster.cx), " ").concat(Math.round(cluster.cy + cluster.r + 12 / scale), ")"),
           children: [
             /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("title", { children: [
@@ -57492,7 +57543,7 @@ function ClustersLayer({ clusters, bundles, hot, scale, measure }) {
       );
     })
   ] });
-}
+});
 function LanesLayer({ part: part2, lanes, viewport, width, compact: compact3, inset, measure = estimateLaneLabelWidth, testIdOf }) {
   if (part2 === "rules") {
     return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("g", { className: "cc-viz-lanes", "aria-hidden": "true", children: lanes.map((lane, index3) => {
@@ -57947,7 +57998,7 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
   const expandedCards = cards && wrapItemTitles && density === "comfortable" && !useCanvas;
   const tokens = useVizTokens(rootRef, useCanvas);
   const fitPad = fitPadding !== void 0 && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
-  const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
+  const fitTop = (kind === "lanes" || kind === "clusters") && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
   const layoutWidth = size.width > 0 ? Math.max(cards ? 1 : 320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   const chromeRef = import_react55.default.useRef(null);
@@ -57987,8 +58038,8 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
       center,
       density,
       width: layoutWidth,
-      // Lanes share the height the fit leaves them (clear of the chrome).
-      height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
+      // Pack rows into the height left after the legend and controls.
+      height: (kind === "lanes" || kind === "clusters") && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
       measureItemTitle: expandedCards ? measures.title : void 0,
       wrapLoose,
@@ -58139,6 +58190,7 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
   const overflow = wrapItemTitles && (layout.bounds.h > (size.height - fitPad - fitBottom) * 2 || layout.bounds.w > (size.width - 2 * fitPad) * 2);
   const limits = cards ? { minScale: overflow ? 1 : CARD_MIN_SCALE, maxScale: 1, alignTop: true } : kind === "lanes" ? { minScale: LANE_MIN_SCALE, maxScale: 1 } : kind === "clusters" ? { minScale: 0.3, maxScale: 1.6 } : { minScale: 0.45, maxScale: 1.5 };
   const fitBounds = import_react55.default.useMemo(() => {
+    if (kind === "clusters" && labels2 === "auto") return layout.bounds;
     let { x: x0, y: y0 } = layout.bounds;
     let x1 = layout.bounds.x + layout.bounds.w;
     let y1 = layout.bounds.y + layout.bounds.h;
@@ -58161,7 +58213,7 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
       y1 = Math.max(y1, box.y + box.h / 2 + 22);
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }, [layout, model.nodes, measures.label, kind]);
+  }, [layout, model.nodes, measures.label, kind, labels2]);
   const fit = import_react55.default.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -58747,8 +58799,8 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
         const { enabled, size: size2, pad: pad4 } = scrollBounds.current;
         const { x: x3, y: y4, w: w2, h: h2 } = layoutRef.current.bounds;
         const scale = viewportRef.current.scale;
-        const along = enabled && !dx && graphScrollAxis(x3, w2, size2.width, scale, pad4) && !graphScrollAxis(y4, h2, size2.height, scale, pad4);
-        const sideways = (event.shiftKey || along || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
+        const along2 = enabled && !dx && graphScrollAxis(x3, w2, size2.width, scale, pad4) && !graphScrollAxis(y4, h2, size2.height, scale, pad4);
+        const sideways = (event.shiftKey || along2 || rail?.classList.contains("is-horizontal")) && Math.abs(dx) < Math.abs(dy);
         const moveX = sideways ? dy : dx;
         const moveY = sideways ? 0 : dy;
         setViewport((current) => ({ ...current, tx: current.tx - moveX, ty: current.ty - moveY }), true, Math.abs(moveX) > Math.abs(moveY) ? "x" : "y");
@@ -59083,10 +59135,8 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
                 bundles: layout.bundles,
                 scale: viewport.scale,
                 measure: measures.lane,
-                hot: new Set([hover?.node, focusedId, selectedNode].flatMap((id) => {
-                  const lane = id ? model.byId.get(id)?.lane : void 0;
-                  return lane ? [lane] : [];
-                }))
+                bounds: layout.bounds,
+                hot: model.byId.get(hover?.node ?? focusedId ?? selectedNode ?? "")?.lane
               }
             ) : null,
             !useCanvas ? svgEdges.map((edge) => {
@@ -114849,7 +114899,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8e2dcd5af163".trim() : "";
+  const named = true ? "c21ab966cd86".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

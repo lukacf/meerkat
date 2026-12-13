@@ -368,7 +368,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   // Layout. Lanes and clusters spread across the frame; force settles in idle chunks.
   // Layered pictures sit closer to the frame's edge (the A3.9 WorkGraph frames, 24 px in).
   const fitPad = fitPadding !== undefined && fitPadding >= 0 ? fitPadding : cards ? CARD_FIT_PAD : ZOOM.pad;
-  const fitTop = kind === "lanes" && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
+  const fitTop = (kind === "lanes" || kind === "clusters") && shortFrame && fitPadding == null ? Math.min(16, size.height * 0.035) : fitPad;
   const layoutWidth = size.width > 0 ? Math.max(cards ? 1 : 320, size.width - 2 * fitPad) : 960;
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   // The bottom-left chrome (legend and zoom controls) stays clear of the fitted picture.
@@ -410,8 +410,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       center,
       density,
       width: layoutWidth,
-      // Lanes share the height the fit leaves them (clear of the chrome).
-      height: kind === "lanes" && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
+      // Pack rows into the height left after the legend and controls.
+      height: (kind === "lanes" || kind === "clusters") && size.height > 0 ? Math.max(120, size.height - fitTop - fitBottom) : layoutHeight,
       measure: measures.label,
       measureItemTitle: expandedCards ? measures.title : undefined,
       wrapLoose,
@@ -594,6 +594,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         : { minScale: 0.45, maxScale: 1.5 };
   // What the fit must show: the layout, and every mark's label and helper around it.
   const fitBounds = React.useMemo(() => {
+    // Cluster captions sit inside the layout. Individual member names only
+    // appear on demand, so even very long names should not shrink the map.
+    if (kind === "clusters" && labels === "auto") return layout.bounds;
     let { x: x0, y: y0 } = layout.bounds;
     let x1 = layout.bounds.x + layout.bounds.w;
     let y1 = layout.bounds.y + layout.bounds.h;
@@ -617,7 +620,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       y1 = Math.max(y1, box.y + box.h / 2 + 22);
     }
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-  }, [layout, model.nodes, measures.label, kind]);
+  }, [layout, model.nodes, measures.label, kind, labels]);
   const fit = React.useMemo(
     () => fitViewport(fitBounds, size.width, size.height, limits, { top: fitTop, right: fitPad, bottom: fitBottom, left: fitPad }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1648,10 +1651,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
               bundles={layout.bundles}
               scale={viewport.scale}
               measure={measures.lane}
-              hot={new Set([hover?.node, focusedId, selectedNode].flatMap(id => {
-                const lane = id ? model.byId.get(id)?.lane : undefined;
-                return lane ? [lane] : [];
-              }))}
+              bounds={layout.bounds}
+              hot={model.byId.get(hover?.node ?? focusedId ?? selectedNode ?? "")?.lane}
             />
           ) : null}
           {!useCanvas

@@ -101,8 +101,11 @@ export function framesFor(nodes: readonly VizNode[], frames: readonly VizFrame[]
 
 export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   const density = input.density ?? "comfortable";
-  const nodes = toLayoutNodes(input.nodes, density, input.measure);
-  const edges = toLayoutEdges(input.edges);
+  const kind = effectiveLayoutKind(input.layout, input.nodes.length);
+  // A cluster only needs each member's mark and its lane. No label
+  // measurements or second copy of all its links on an interactive resize.
+  const nodes = toLayoutNodes(input.nodes, density, kind === "clusters" ? () => 0 : input.measure);
+  const edges = kind === "clusters" ? input.edges : toLayoutEdges(input.edges);
   const lanes = (input.lanes ?? []).map((lane) => ({ id: lane.id, label: lane.label }));
   const options = {
     width: input.width ?? 0,
@@ -112,7 +115,6 @@ export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
     wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows,
   };
-  const kind = effectiveLayoutKind(input.layout, nodes.length);
   switch (kind) {
     case "lanes":
       return layoutLanes(nodes, edges, lanes, options);

@@ -7,7 +7,8 @@
 import React from "react";
 
 import { ITEM_TITLE_LINE, estimateLaneLabelWidth } from "../layout/geometry";
-import type { ClusterBundle, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
+import { CLUSTERS } from "../layout/clusters";
+import type { ClusterBundle, LayoutBounds, LayoutPoint, PlacedCluster, PlacedFrame, PlacedLane } from "../layout/types";
 import { bundleWidth } from "./edge-geometry";
 import { fitGroupLabel, type LabelPlacement } from "./labels";
 import { FlagGlyph, MarkGlyph, ProgressRingShape, StatusSquareShape, chevronPath, itemStatusOf } from "./marks";
@@ -432,36 +433,73 @@ export const FrameView = React.memo(function FrameView({ frame, hasHeaderNode, l
   );
 });
 
-/** Clusters: one line per group pair, then each group's label and count under its rings. */
-export function ClustersLayer({ clusters, bundles, hot, scale, measure }: {
+function bundlePath(bundle: ClusterBundle) {
+  const at = (value: number) => Math.round(value * 10) / 10;
+  const { x0, y0, cx, cy, x1, y1, bowed } = bundle.route;
+  return bowed ? `M${at(x0)} ${at(y0)}Q${at(cx)} ${at(cy)} ${at(x1)} ${at(y1)}` : `M${at(x0)} ${at(y0)}L${at(x1)} ${at(y1)}`;
+}
+
+// No hit targets on bundle strokes. In dense maps keep the world transform
+// cheap to pan by combining paths of similar weight into at most nine strokes.
+const BundleStrokes = React.memo(function BundleStrokes({ bundles, dense, active }: {
+  bundles: readonly ClusterBundle[]; dense: boolean; active?: boolean;
+}) {
+  const className = cx("cc-viz-bundle", active && "is-hot");
+  if (!dense) return <>{bundles.map(bundle => (
+    <path key={bundle.id} className={className} d={bundlePath(bundle)}
+      style={{ strokeWidth: bundleWidth(bundle.count) }}
+      data-bundle={`${bundle.from}:${bundle.to}`} data-count={bundle.count} />
+  ))}</>;
+  const paths = new Map<number, string[]>();
+  for (const bundle of bundles) {
+    const width = Math.round(bundleWidth(bundle.count) * 4) / 4;
+    const list = paths.get(width) ?? [];
+    list.push(bundlePath(bundle));
+    paths.set(width, list);
+  }
+  return <>{Array.from(paths, ([strokeWidth, lines]) => (
+    <path key={strokeWidth} className={className} style={{ strokeWidth }} d={lines.join("")} data-pairs={lines.length} />
+  ))}</>;
+});
+
+type ClusterDrawing = {
+  clusters: readonly PlacedCluster[];
+  bounds: LayoutBounds;
+  bundles: readonly ClusterBundle[];
+  hot?: string;
+};
+
+const ClusterLinks = React.memo(function ClusterLinks({ clusters, bounds, bundles, hot }: ClusterDrawing) {
+  const clipId = React.useId();
+  // Canvas dots sit under the SVG, so an opaque backdrop would erase them.
+  // Cut the rings out of the link layer itself in both renderers.
+  const clip = React.useMemo(() => {
+    const { x, y, w, h } = bounds;
+    return `M${x} ${y}h${w}v${h}h${-w}Z` + clusters.map(({ cx, cy, r }) =>
+      `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`).join("");
+  }, [bounds, clusters]);
+  const dense = bundles.length > CLUSTERS.densePairs;
+  const focused = React.useMemo(() => hot == null ? [] :
+    bundles.filter(bundle => bundle.from === hot || bundle.to === hot), [hot, bundles]);
+  return (
+    <g aria-hidden="true" pointerEvents="none">
+      <defs><clipPath id={clipId}><path clipRule="evenodd" d={clip} /></clipPath></defs>
+      <g clipPath={`url(#${clipId})`}>
+        <BundleStrokes bundles={bundles} dense={dense} />
+        {focused.length > 0 && <BundleStrokes bundles={focused} dense active />}
+      </g>
+    </g>
+  );
+});
+
+/** One line per group pair, then each group's label and count under its rings. */
+export const ClustersLayer = React.memo(function ClustersLayer({ clusters, bundles, bounds, hot, scale, measure }: ClusterDrawing & {
   scale: number;
   measure: (text: string) => number;
-  clusters: readonly PlacedCluster[];
-  bundles: readonly ClusterBundle[];
-  hot: ReadonlySet<string>;
 }): React.JSX.Element {
-  const byId = new Map(clusters.map((cluster) => [cluster.id, cluster]));
-  const at = (value: number) => Math.round(value * 10) / 10;
   return (
-    <g className={cx("cc-viz-clusters", bundles.length > 24 && "is-dense", hot.size > 0 && "has-focus")}>
-      {bundles.map((bundle) => {
-        const a = byId.get(bundle.from);
-        const b = byId.get(bundle.to);
-        if (!a || !b) return null;
-        // Touching groups need no line.
-        if (Math.hypot(b.cx - a.cx, b.cy - a.cy) <= a.r + b.r + 8) return null;
-        const { x0, y0, cx: qx, cy: qy, x1, y1, bowed } = bundle.route;
-        return (
-          <path
-            key={bundle.id}
-            className={cx("cc-viz-bundle", (hot.has(bundle.from) || hot.has(bundle.to)) && "is-hot")}
-            d={bowed ? `M${at(x0)} ${at(y0)}Q${at(qx)} ${at(qy)} ${at(x1)} ${at(y1)}` : `M${at(x0)} ${at(y0)}L${at(x1)} ${at(y1)}`}
-            style={{ strokeWidth: bundleWidth(bundle.count) }}
-            data-bundle={`${bundle.from}:${bundle.to}`}
-            data-count={bundle.count}
-          />
-        );
-      })}
+    <g className={cx("cc-viz-clusters", bundles.length > CLUSTERS.densePairs && "is-dense", hot != null && "has-focus")}>
+      {bundles.length > 0 && <ClusterLinks clusters={clusters} bundles={bundles} bounds={bounds} hot={hot} />}
       {clusters.map((cluster, index) => {
         // Clusters are in row order. Their labels keep a fixed font size
         // through zoom, so fit each between its neighbours in screen px.
@@ -472,14 +510,14 @@ export function ClustersLayer({ clusters, bundles, hot, scale, measure }: {
           next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
           2 * (cluster.r + 36),
         ) * scale;
-        if (room < 22 || scale < 0.32) return null;
+        if (room < 20 || scale < 0.28) return null;
         const full = cluster.label.toUpperCase();
-        const label = fitGroupLabel(full, Math.max(12, room - 16), measure);
+        const label = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 14)), measure);
         const count = cluster.count.toLocaleString();
         const twoLines = scale >= 0.56;
-        const plate = Math.max(measure(label), twoLines ? 8 * count.length : 0) + 10;
+        const plate = Math.max(measure(label), twoLines ? 8 * count.length : 0) + (twoLines ? 10 : 6);
         return (
-          <g key={cluster.id} className={cx("cc-viz-cluster", hot.has(cluster.id) && "is-hot")}
+          <g key={cluster.id} className={cx("cc-viz-cluster", hot === cluster.id && "is-hot")}
             transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 12 / scale)})`}>
             <title>{cluster.label} · {count}</title>
             <g className="cc-viz-k">
@@ -498,7 +536,7 @@ export function ClustersLayer({ clusters, bundles, hot, scale, measure }: {
       })}
     </g>
   );
-}
+});
 
 /**
  * Lane rules across the frame (drawn under the picture) or the lane labels

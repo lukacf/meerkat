@@ -8416,7 +8416,7 @@ button.topo-roletree__agent:focus-visible {
   transition: stroke var(--_cc-dur-fast, 120ms);
 }
 .cc-viz-clusters.is-dense .cc-viz-bundle:not(.is-hot) {
-  stroke-opacity: 0.36;
+  stroke-opacity: 0.28;
 }
 .cc-viz-clusters.has-focus .cc-viz-bundle:not(.is-hot) {
   stroke-opacity: 0.15;
@@ -8545,6 +8545,7 @@ button.topo-roletree__agent:focus-visible {
   opacity: 0;
   transition: opacity var(--_cc-dur-fast, 120ms) var(--_cc-ease-out, ease-out);
 }
+.cc-viz-graph.is-clusters .cc-viz-controls,
 .cc-viz-graph:hover .cc-viz-controls,
 .cc-viz-graph:focus-within .cc-viz-controls,
 .cc-viz-graph.is-narrow .cc-viz-controls {

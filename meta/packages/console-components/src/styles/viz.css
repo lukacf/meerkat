@@ -1722,3 +1722,20 @@ td.cc-viz-list__connections {
   color: var(--_cc-foreground-meta);
   font-size: 12px;
 }
+
+/* A pinned group and its direct neighbours stay distinct at any zoom. */
+.cc-viz-cluster[role="button"] { pointer-events: all; cursor: pointer; }
+.cc-viz-cluster[role="button"]:focus-visible .cc-viz-cluster__plate {
+  stroke: var(--_cc-focus-ring);
+  stroke-width: 2;
+}
+.cc-viz-cluster[aria-pressed="true"] .cc-viz-cluster__label { fill: var(--_cc-accent-ink); }
+.cc-viz-cluster__halo {
+  fill: none;
+  stroke: var(--_cc-foreground-muted);
+  vector-effect: non-scaling-stroke;
+}
+.cc-viz-cluster__halo.is-hot {
+  stroke: var(--_cc-member-accent);
+  stroke-width: 2;
+}

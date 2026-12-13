@@ -259,6 +259,12 @@ export interface GraphViewProps {
   layout: VizLayoutKind;
   /** Lanes, top to bottom. Nodes in no listed lane go to a last, unlabelled band. */
   lanes?: readonly VizLane[];
+  /** Clusters: follow a group selected on the map or in the host's picker. */
+  clusterFocus?: {
+    id?: string;
+    showAll: boolean;
+    onChange: (id: string | null) => void;
+  };
   frames?: readonly VizFrame[];
   /**
    * Layered: cards with no link to another card of their frame wrap into a

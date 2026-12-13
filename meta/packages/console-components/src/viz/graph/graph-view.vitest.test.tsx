@@ -489,6 +489,32 @@ describe("GraphView", () => {
     expect(ref.current!.viewport().scale).toBe(before);
   });
 
+  it("traces just the immediate neighbours of a group without selecting an agent", () => {
+    const { nodes, edges } = team();
+    const pick = vi.fn();
+    const focus = vi.fn();
+    const view = (id?: string) => (
+      <GraphView nodes={nodes} edges={edges} lanes={lanes} layout="clusters" ariaLabel="Groups"
+        onSelect={pick} clusterFocus={{ id, showAll: false, onChange: focus }} />
+    );
+    const { container, rerender } = render(view());
+    expect(container.querySelectorAll(".cc-viz-bundle")).toHaveLength(0);
+    const trigger = container.querySelector<SVGGElement>(".cc-viz-cluster[role=button]")!;
+    fireEvent.pointerEnter(trigger);
+    expect(container.querySelector(".cc-viz-bundle.is-hot")).toBeTruthy();
+    fireEvent.pointerLeave(trigger);
+    expect(container.querySelector(".cc-viz-bundle")).toBeNull();
+    fireEvent.click(trigger);
+    const group = focus.mock.calls[0]![0];
+    expect(group).toBeTruthy();
+    rerender(view(group));
+    expect(trigger).toHaveAttribute("aria-pressed", "true");
+    expect(container.querySelectorAll(".cc-viz-cluster__halo.is-hot")).toHaveLength(1);
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    expect(focus).toHaveBeenLastCalledWith(null);
+    expect(pick).not.toHaveBeenCalled();
+  });
+
   it("draws above 300 nodes on a canvas with one focus proxy, and switches force to clusters above 150", () => {
     const nodes: VizNode[] = Array.from({ length: 320 }, (_, index) => ({ id: `n${index}`, kind: index < 4 ? "coordinator" : "agent", label: `Agent ${index}`, lane: `g${index % 4}` }));
     const edges: VizEdge[] = nodes.slice(4).map((node, index) => ({ id: `e${index}`, from: `n${index % 4}`, to: node.id, relation: "wired" }));

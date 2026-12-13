@@ -54330,6 +54330,7 @@ function connectedClusters(index3, group) {
 
 // ../packages/console-components/src/topology/cluster-browser.tsx
 var import_jsx_runtime79 = require("react/jsx-runtime");
+var GROUPS_PER_PAGE = 24;
 var FIRST = { query: "", page: 0 };
 function activeSummary(group) {
   return group.working ? group.working.toLocaleString() + " working" : "";
@@ -54414,13 +54415,23 @@ function memberText(node2) {
 }
 function ClusterBrowser({ index: index3, children, selection, onSelect }) {
   const [showMap, setShowMap] = import_react51.default.useState(null);
+  const [pin, setPin] = import_react51.default.useState(null);
+  const [allLinks, setAllLinks] = import_react51.default.useState(false);
   const [overview, setOverview] = import_react51.default.useState(FIRST);
   const [detail, setDetail] = import_react51.default.useState(null);
   const [pair, setPair] = import_react51.default.useState(null);
   const content3 = import_react51.default.useRef(null);
   const back = import_react51.default.useRef(null);
   const origins = import_react51.default.useRef([]);
-  const map4 = showMap ?? (index3.groups.length <= 12 && index3.pairs <= 24 && !detail && !overview.query && !overview.page);
+  const dense = index3.pairs > CLUSTERS.densePairs;
+  const map4 = showMap ?? (index3.groups.length <= 12 && !dense && !detail && !overview.query && !overview.page);
+  const pinned = pin == null ? void 0 : index3.clusters.get(pin);
+  const focus = import_react51.default.useMemo(() => ({ id: pinned?.id, showAll: !dense || allLinks, onChange: setPin }), [pinned?.id, dense, allLinks]);
+  const choices = import_react51.default.useCallback(() => index3.groups.map((row) => ({
+    key: ":" + row.id,
+    label: row.label,
+    detail: memberSummary(row) + " \xB7 " + plural(row.neighbors.size, "connected group")
+  })), [index3]);
   const group = detail ? index3.clusters.get(detail.id) : void 0;
   const peer = group && pair ? index3.clusters.get(pair.peer) : void 0;
   const links = peer && group ? peer === group ? group.internal : group.neighbors.get(peer.id) : void 0;
@@ -54509,10 +54520,11 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
     const entries = !terms.length ? connections : connections.filter((row) => matches([row.name, row.group.label, row.summary].join(" ")));
     return { kind: "connections", entries };
   }, [index3, state.query, group, members, links, pathDepth, connections]);
-  const range = pageRange(results.entries.length, results.kind === "groups" ? 24 : 16, state.page);
+  const range = pageRange(results.entries.length, results.kind === "groups" ? GROUPS_PER_PAGE : 16, state.page);
   const { start: start2, end } = range;
   const backLabel = pathDepth === 2 ? "Connections" : "All groups";
-  const action = map4 ? "Browse groups" : "Full map";
+  const inspect = map4 && pinned && pinned !== group;
+  const action = inspect ? "Inspect group" : map4 ? "Browse groups" : "Full map";
   const switcher = /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
     Button,
     {
@@ -54524,6 +54536,14 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
       "aria-label": action,
       onClick: () => {
         if (!map4) mapOrigin.current = content3.current?.scrollTop ?? 0;
+        if (inspect) {
+          mapOrigin.current = null;
+          depth.current = 0;
+          origins.current = [{ key: pinned.id, scroll: 0 }];
+          setOverview({ query: "", page: Math.floor(index3.groups.indexOf(pinned) / GROUPS_PER_PAGE) });
+          setPair(null);
+          setDetail({ ...FIRST, id: pinned.id, tab: pinned.neighbors.size || pinned.internal.length ? "connections" : "members" });
+        }
         setShowMap(!map4);
       },
       "data-testid": "topology-group-switch",
@@ -54549,7 +54569,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
       },
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__toolbar", "data-overview": !map4 && !group || void 0, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__bar", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__bar", "data-map": map4 || void 0, children: [
             !map4 && group ? /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
               /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
                 Button,
@@ -54581,6 +54601,33 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
               ] })
             ] }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("h4", { className: "topo-groups__heading", children: plural(index3.groups.length, "group") }),
             (!group || map4) && /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "topo-groups__muted", children: plural(index3.pairs, "linked pair") }),
+            map4 && /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+                SearchPicker,
+                {
+                  noun: "group",
+                  label: "Focus group",
+                  caption: pinned?.label ?? "Focus group",
+                  choices,
+                  className: "topo-groups__focus",
+                  testId: "topology-focus-group",
+                  reset: { key: "", label: "Clear focus" },
+                  value: pinned ? ":" + pinned.id : "",
+                  onChange: (key) => setPin(key ? key.slice(1) : null)
+                }
+              ),
+              dense && /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(
+                Button,
+                {
+                  size: "sm",
+                  "aria-pressed": allLinks,
+                  onClick: () => setAllLinks((value) => !value),
+                  "data-testid": "topology-all-links",
+                  children: "All links"
+                }
+              ),
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "topo-groups__hint topo-groups__muted", children: pinned ? plural(pinned.neighbors.size, "connected group") : "Select a group name to trace its links" })
+            ] }),
             switcher
           ] }),
           !map4 && /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__filters", children: [
@@ -54617,7 +54664,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
             /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-groups__range", children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(RangePager, { label: results.kind, range, onChange: (page) => update({ ...state, page }) }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { className: "topo-groups__muted", role: "status", children: plural(range.count, "result") }) })
           ] })
         ] }),
-        map4 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-groups__map", children }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__content", ref: content3, tabIndex: -1, "data-testid": "topology-group-results", children: [
+        map4 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-groups__map", children: children(focus) }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)("div", { className: "topo-groups__content", ref: content3, tabIndex: -1, "data-testid": "topology-group-results", children: [
           range.count === 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-groups__empty", children: state.query ? "No matches" : /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(import_jsx_runtime79.Fragment, { children: [
             "No connections ",
             /* @__PURE__ */ (0, import_jsx_runtime79.jsx)(Button, { size: "sm", onClick: () => setDetail({ ...FIRST, id: group.id, tab: "members" }), children: "View members" })
@@ -57488,7 +57535,7 @@ var BundleStrokes = import_react54.default.memo(function BundleStrokes2({ bundle
   }
   return /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(import_jsx_runtime82.Fragment, { children: Array.from(paths, ([strokeWidth, lines]) => /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("path", { className, style: { strokeWidth }, d: lines.join(""), "data-pairs": lines.length }, strokeWidth)) });
 });
-var ClusterLinks = import_react54.default.memo(function ClusterLinks2({ clusters, bounds, bundles, hot }) {
+var ClusterLinks = import_react54.default.memo(function ClusterLinks2({ clusters, bounds, bundles, hot, showAll }) {
   const clipId = import_react54.default.useId();
   const clip = import_react54.default.useMemo(() => {
     const { x: x3, y: y4, w: w2, h: h2 } = bounds;
@@ -57496,35 +57543,68 @@ var ClusterLinks = import_react54.default.memo(function ClusterLinks2({ clusters
   }, [bounds, clusters]);
   const dense = bundles.length > CLUSTERS.densePairs;
   const focused = import_react54.default.useMemo(() => hot == null ? [] : bundles.filter((bundle) => bundle.from === hot || bundle.to === hot), [hot, bundles]);
+  const peers = new Set(focused.map((link3) => link3.from === hot ? link3.to : link3.from));
   return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { "aria-hidden": "true", pointerEvents: "none", children: [
     /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("defs", { children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("clipPath", { id: clipId, children: /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("path", { clipRule: "evenodd", d: clip }) }) }),
     /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { clipPath: "url(#".concat(clipId, ")"), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(BundleStrokes, { bundles, dense }),
+      showAll && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(BundleStrokes, { bundles, dense }),
       focused.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(BundleStrokes, { bundles: focused, dense: true, active: true })
-    ] })
+    ] }),
+    hot != null && clusters.map((group) => group.id === hot || peers.has(group.id) ? /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(
+      "circle",
+      {
+        className: cx3("cc-viz-cluster__halo", group.id === hot && "is-hot"),
+        cx: group.cx,
+        cy: group.cy,
+        r: group.r
+      },
+      group.id
+    ) : null)
   ] });
 });
-var ClustersLayer = import_react54.default.memo(function ClustersLayer2({ clusters, bundles, bounds, hot, scale, measure }) {
+var ClustersLayer = import_react54.default.memo(function ClustersLayer2({ clusters, bundles, bounds, hot: active, scale, measure, clusterFocus }) {
+  const [hover, setHover] = import_react54.default.useState(null);
+  const hot = hover != null && clusters.some((group) => group.id === hover) ? hover : active;
   return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("g", { className: cx3("cc-viz-clusters", bundles.length > CLUSTERS.densePairs && "is-dense", hot != null && "has-focus"), children: [
-    bundles.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ClusterLinks, { clusters, bundles, bounds, hot }),
+    bundles.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime82.jsx)(ClusterLinks, { clusters, bundles, bounds, hot, showAll: clusterFocus?.showAll ?? true }),
     clusters.map((cluster, index3) => {
       const prev = clusters[index3 - 1];
       const next = clusters[index3 + 1];
       const room = Math.min(
         prev?.cy === cluster.cy ? cluster.cx - prev.cx : Infinity,
         next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
-        2 * (cluster.r + 36)
+        // The outer captions may use up to 20 screen px of fit padding.
+        2 * (cluster.r + 36 + 20 / scale)
       ) * scale;
       if (room < 20 || scale < 0.28) return null;
       const full = cluster.label.toUpperCase();
-      const label2 = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 14)), measure);
+      const label2 = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 12)), measure);
       const count3 = cluster.count.toLocaleString();
       const twoLines = scale >= 0.56;
       const plate = Math.max(measure(label2), twoLines ? 8 * count3.length : 0) + (twoLines ? 10 : 6);
+      const pinned = clusterFocus?.id === cluster.id;
+      const pick2 = () => clusterFocus?.onChange(pinned ? null : cluster.id);
       return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(
         "g",
         {
           className: cx3("cc-viz-cluster", hot === cluster.id && "is-hot"),
+          ...clusterFocus && {
+            role: "button",
+            tabIndex: -1,
+            "aria-label": "Focus group " + cluster.label,
+            "aria-pressed": pinned,
+            onPointerEnter: (event) => {
+              if (event.pointerType !== "touch") setHover(cluster.id);
+            },
+            onPointerLeave: () => setHover(null),
+            onClick: pick2,
+            onKeyDown: (event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                pick2();
+              }
+            }
+          },
           transform: "translate(".concat(Math.round(cluster.cx), " ").concat(Math.round(cluster.cy + cluster.r + 12 / scale), ")"),
           children: [
             /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)("title", { children: [
@@ -58550,6 +58630,22 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
   import_react55.default.useLayoutEffect(() => {
     if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
   }, [selectedNode, kind, reveal]);
+  const groupId = props.clusterFocus?.id;
+  import_react55.default.useLayoutEffect(() => {
+    if (kind !== "clusters" || groupId == null || !size.measured) return;
+    const cluster = layout.clusters.find((row) => row.id === groupId);
+    if (!cluster) return;
+    const clearHeight = size.height - (chromeHeight > 0 ? chromeHeight + 12 : 0);
+    setViewport((current) => {
+      const caption = 30 / current.scale;
+      return revealViewport(current, {
+        x: cluster.cx,
+        y: cluster.cy + caption / 2,
+        w: 2 * cluster.r,
+        h: 2 * cluster.r + caption
+      }, size.width, clearHeight);
+    }, false);
+  }, [groupId, kind, layout.clusters, size.measured, size.width, size.height, chromeHeight, setViewport]);
   const nodeElement = import_react55.default.useCallback((id) => {
     const svg3 = svgRef.current;
     if (!svg3) return null;
@@ -58631,7 +58727,7 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
   };
   const targetOf = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
-    if (element2?.closest(".cc-viz-chrome")) return { chrome: true };
+    if (element2?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]")) return { chrome: true };
     if (useCanvas) {
       const rect = rootRect();
       if (event.clientX === void 0 || event.clientY === void 0) return {};
@@ -58821,7 +58917,7 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
   }, [setViewport]);
   const onKeyDown = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
-    if (element2?.closest(".cc-viz-chrome") || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (element2?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
     const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element2?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
     if (isNavigationKey(event.key)) {
       event.preventDefault();
@@ -59136,7 +59232,8 @@ var GraphView = import_react55.default.forwardRef(function GraphView2(props, ref
                 scale: viewport.scale,
                 measure: measures.lane,
                 bounds: layout.bounds,
-                hot: model.byId.get(hover?.node ?? focusedId ?? selectedNode ?? "")?.lane
+                clusterFocus: props.clusterFocus,
+                hot: model.byId.get(hover?.node ?? "")?.lane ?? groupId ?? model.byId.get(selectedNode ?? focusedId ?? "")?.lane
               }
             ) : null,
             !useCanvas ? svgEdges.map((edge) => {
@@ -61839,7 +61936,7 @@ function TopologyPanel({
     () => shownView === "clusters" && layout === "clusters" && model.lanes.length > 1 ? topologyClusters(model.nodes, listEdges, model.lanes) : null,
     [shownView, layout, model.nodes, model.lanes, listEdges]
   );
-  const map4 = /* @__PURE__ */ (0, import_jsx_runtime89.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime89.jsx)(
+  const map4 = (clusterFocus) => /* @__PURE__ */ (0, import_jsx_runtime89.jsx)("div", { className: "topo__map", "data-testid": "topology-map", children: noAgents ? /* @__PURE__ */ (0, import_jsx_runtime89.jsx)(
     EmptyState,
     {
       illustration: "agents",
@@ -61856,6 +61953,7 @@ function TopologyPanel({
         nodes: model.nodes,
         edges,
         lanes: model.lanes,
+        clusterFocus,
         layout,
         density,
         ariaLabel: graphSummary(model.nodes, edges),
@@ -61972,7 +62070,7 @@ function TopologyPanel({
             children: map4
           },
           teamKey
-        ) : map4,
+        ) : map4(),
         drawer,
         open: Boolean(drawer),
         onClose: () => setSelected(null),
@@ -114899,7 +114997,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c21ab966cd86".trim() : "";
+  const named = true ? "95821c38bfde".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -34,6 +34,7 @@ import {
 import { KitGlyph } from "../panel-kit/glyphs";
 import { ClusterBrowser } from "./cluster-browser";
 import { topologyClusters } from "./cluster-model";
+import type { GraphViewProps } from "../viz/graph/types";
 import { GraphList, GraphView, graphSummary, type GraphViewHandle, type VizMemoryEvent, type VizMessage } from "../viz";
 import type {
   ConsoleAgent,
@@ -799,7 +800,7 @@ export function TopologyPanel({
     shownView === "clusters" && layout === "clusters" && model.lanes.length > 1
       ? topologyClusters(model.nodes, listEdges, model.lanes) : null,
   [shownView, layout, model.nodes, model.lanes, listEdges]);
-  const map = (
+  const map = (clusterFocus?: GraphViewProps["clusterFocus"]) => (
     <div className="topo__map" data-testid="topology-map">
       {noAgents ? (
         <EmptyState
@@ -818,6 +819,7 @@ export function TopologyPanel({
             nodes={model.nodes}
             edges={edges}
             lanes={model.lanes}
+            clusterFocus={clusterFocus}
             layout={layout}
             density={density}
             ariaLabel={graphSummary(model.nodes, edges)}
@@ -931,7 +933,7 @@ export function TopologyPanel({
             onSelect={target => { setConnectFor(null); setSelected(target); }}>
             {map}
           </ClusterBrowser>
-        ) : map}
+        ) : map()}
         drawer={drawer}
         open={Boolean(drawer)}
         onClose={() => setSelected(null)}

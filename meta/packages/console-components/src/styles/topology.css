@@ -978,3 +978,21 @@ button.topo-roletree__agent:focus-visible {
   .topo-groups__filters .cc-filterbar { flex-basis: 100%; }
   .topo-groups__range > .topo-groups__muted { display: none; }
 }
+
+.topo-groups__bar > .topo-groups__focus { flex: 0 1 auto; min-width: 0; max-width: 210px; }
+.topo-groups__focus > svg { width: 14px; height: 14px; flex: none; }
+.topo-groups__bar[data-map] > .topo-groups__muted { white-space: nowrap; }
+.topo-groups__hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container topo-groups (max-width: 800px) {
+  .topo-groups__hint { display: none; }
+}
+@container topo-groups (max-width: 600px) {
+  .topo-groups__bar[data-map] > .topo-groups__muted { display: none; }
+}
+@container topo-groups (max-width: 460px) {
+  .topo-groups__bar[data-map] .topo-groups__heading { display: none; }
+}
+@container topo-groups (max-width: 350px) {
+  .topo-groups__bar[data-map] > .topo-groups__switch .cc-btn__label { display: none; }
+  .topo-groups__bar[data-map] > .topo-groups__switch { width: 28px; height: 28px; padding: 0; }
+}

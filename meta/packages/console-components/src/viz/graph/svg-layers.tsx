@@ -13,7 +13,7 @@ import { bundleWidth } from "./edge-geometry";
 import { fitGroupLabel, type LabelPlacement } from "./labels";
 import { FlagGlyph, MarkGlyph, ProgressRingShape, StatusSquareShape, chevronPath, itemStatusOf } from "./marks";
 import type { GlyphState } from "./marks";
-import type { GraphClassNames, VizAttributes, VizEdge, VizMemoryState, VizNode, VizNodeBox, VizProgress, VizViewport } from "./types";
+import type { GraphClassNames, GraphViewProps, VizAttributes, VizEdge, VizMemoryState, VizNode, VizNodeBox, VizProgress, VizViewport } from "./types";
 
 function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
@@ -469,7 +469,7 @@ type ClusterDrawing = {
   hot?: string;
 };
 
-const ClusterLinks = React.memo(function ClusterLinks({ clusters, bounds, bundles, hot }: ClusterDrawing) {
+const ClusterLinks = React.memo(function ClusterLinks({ clusters, bounds, bundles, hot, showAll }: ClusterDrawing & { showAll: boolean }) {
   const clipId = React.useId();
   // Canvas dots sit under the SVG, so an opaque backdrop would erase them.
   // Cut the rings out of the link layer itself in both renderers.
@@ -481,25 +481,33 @@ const ClusterLinks = React.memo(function ClusterLinks({ clusters, bounds, bundle
   const dense = bundles.length > CLUSTERS.densePairs;
   const focused = React.useMemo(() => hot == null ? [] :
     bundles.filter(bundle => bundle.from === hot || bundle.to === hot), [hot, bundles]);
+  const peers = new Set(focused.map(link => link.from === hot ? link.to : link.from));
   return (
     <g aria-hidden="true" pointerEvents="none">
       <defs><clipPath id={clipId}><path clipRule="evenodd" d={clip} /></clipPath></defs>
       <g clipPath={`url(#${clipId})`}>
-        <BundleStrokes bundles={bundles} dense={dense} />
+        {showAll && <BundleStrokes bundles={bundles} dense={dense} />}
         {focused.length > 0 && <BundleStrokes bundles={focused} dense active />}
       </g>
+      {hot != null && clusters.map(group => group.id === hot || peers.has(group.id) ? (
+        <circle key={group.id} className={cx("cc-viz-cluster__halo", group.id === hot && "is-hot")}
+          cx={group.cx} cy={group.cy} r={group.r} />
+      ) : null)}
     </g>
   );
 });
 
 /** One line per group pair, then each group's label and count under its rings. */
-export const ClustersLayer = React.memo(function ClustersLayer({ clusters, bundles, bounds, hot, scale, measure }: ClusterDrawing & {
+export const ClustersLayer = React.memo(function ClustersLayer({ clusters, bundles, bounds, hot: active, scale, measure, clusterFocus }: ClusterDrawing & {
+  clusterFocus?: GraphViewProps["clusterFocus"];
   scale: number;
   measure: (text: string) => number;
 }): React.JSX.Element {
+  const [hover, setHover] = React.useState<string | null>(null);
+  const hot = hover != null && clusters.some(group => group.id === hover) ? hover : active;
   return (
     <g className={cx("cc-viz-clusters", bundles.length > CLUSTERS.densePairs && "is-dense", hot != null && "has-focus")}>
-      {bundles.length > 0 && <ClusterLinks clusters={clusters} bundles={bundles} bounds={bounds} hot={hot} />}
+      {bundles.length > 0 && <ClusterLinks clusters={clusters} bundles={bundles} bounds={bounds} hot={hot} showAll={clusterFocus?.showAll ?? true} />}
       {clusters.map((cluster, index) => {
         // Clusters are in row order. Their labels keep a fixed font size
         // through zoom, so fit each between its neighbours in screen px.
@@ -508,16 +516,28 @@ export const ClustersLayer = React.memo(function ClustersLayer({ clusters, bundl
         const room = Math.min(
           prev?.cy === cluster.cy ? cluster.cx - prev.cx : Infinity,
           next?.cy === cluster.cy ? next.cx - cluster.cx : Infinity,
-          2 * (cluster.r + 36),
+          // The outer captions may use up to 20 screen px of fit padding.
+          2 * (cluster.r + 36 + 20 / scale),
         ) * scale;
         if (room < 20 || scale < 0.28) return null;
         const full = cluster.label.toUpperCase();
-        const label = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 14)), measure);
+        const label = fitGroupLabel(full, Math.max(12, room - (scale < 0.56 ? 9 : 12)), measure);
         const count = cluster.count.toLocaleString();
         const twoLines = scale >= 0.56;
         const plate = Math.max(measure(label), twoLines ? 8 * count.length : 0) + (twoLines ? 10 : 6);
+        const pinned = clusterFocus?.id === cluster.id;
+        const pick = () => clusterFocus?.onChange(pinned ? null : cluster.id);
         return (
           <g key={cluster.id} className={cx("cc-viz-cluster", hot === cluster.id && "is-hot")}
+            {...(clusterFocus && {
+              role: "button", tabIndex: -1, "aria-label": "Focus group " + cluster.label, "aria-pressed": pinned,
+              onPointerEnter: (event: React.PointerEvent) => { if (event.pointerType !== "touch") setHover(cluster.id); },
+              onPointerLeave: () => setHover(null),
+              onClick: pick,
+              onKeyDown: (event: React.KeyboardEvent) => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); pick(); }
+              },
+            })}
             transform={`translate(${Math.round(cluster.cx)} ${Math.round(cluster.cy + cluster.r + 12 / scale)})`}>
             <title>{cluster.label} · {count}</title>
             <g className="cc-viz-k">

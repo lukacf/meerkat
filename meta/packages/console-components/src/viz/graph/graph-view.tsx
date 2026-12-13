@@ -1007,6 +1007,20 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   React.useLayoutEffect(() => {
     if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
   }, [selectedNode, kind, reveal]);
+  const groupId = props.clusterFocus?.id;
+  React.useLayoutEffect(() => {
+    if (kind !== "clusters" || groupId == null || !size.measured) return;
+    const cluster = layout.clusters.find(row => row.id === groupId);
+    if (!cluster) return;
+    const clearHeight = size.height - (chromeHeight > 0 ? chromeHeight + 12 : 0);
+    setViewport(current => {
+      const caption = 30 / current.scale;
+      return revealViewport(current, {
+        x: cluster.cx, y: cluster.cy + caption / 2,
+        w: 2 * cluster.r, h: 2 * cluster.r + caption,
+      }, size.width, clearHeight);
+    }, false);
+  }, [groupId, kind, layout.clusters, size.measured, size.width, size.height, chromeHeight, setViewport]);
   const nodeElement = React.useCallback((id: string): SVGGElement | null => {
     const svg = svgRef.current;
     if (!svg) return null;
@@ -1092,7 +1106,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const targetOf = (event: { target: EventTarget | null; clientX?: number; clientY?: number }): { node?: string; edge?: string; chrome?: boolean } => {
     const element = event.target instanceof Element ? event.target : null;
-    if (element?.closest(".cc-viz-chrome")) return { chrome: true };
+    if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]")) return { chrome: true };
     if (useCanvas) {
       const rect = rootRect();
       if (event.clientX === undefined || event.clientY === undefined) return {};
@@ -1306,7 +1320,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const element = event.target instanceof Element ? event.target : null;
-    if (element?.closest(".cc-viz-chrome") || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (element?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
     const fromId = element?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
     if (isNavigationKey(event.key)) {
       event.preventDefault();
@@ -1652,7 +1666,8 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
               scale={viewport.scale}
               measure={measures.lane}
               bounds={layout.bounds}
-              hot={model.byId.get(hover?.node ?? focusedId ?? selectedNode ?? "")?.lane}
+              clusterFocus={props.clusterFocus}
+              hot={model.byId.get(hover?.node ?? "")?.lane ?? groupId ?? model.byId.get(selectedNode ?? focusedId ?? "")?.lane}
             />
           ) : null}
           {!useCanvas

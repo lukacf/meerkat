@@ -5,8 +5,9 @@ import { plural } from "../panel-kit/format";
 import { KitGlyph } from "../panel-kit/glyphs";
 import { NumberedName } from "../panel-kit/numbered-name";
 import { pageRange, RangePager } from "../panel-kit/page-controls";
-import type { VizEdge, VizNode } from "../viz/graph/types";
-import { ringSlots } from "../viz/layout/clusters";
+import { SearchPicker } from "../panel-kit/search-picker";
+import type { GraphViewProps, VizEdge, VizNode } from "../viz/graph/types";
+import { CLUSTERS, ringSlots } from "../viz/layout/clusters";
 import { connectedClusters, type ClusterIndex, type TopologyCluster } from "./cluster-model";
 import type { TopoEdge } from "./data";
 import type { TopologyDrawerTarget } from "./topology-drawer";
@@ -14,6 +15,7 @@ import type { TopologyDrawerTarget } from "./topology-drawer";
 type Page = { query: string; page: number };
 type Detail = Page & { id: string; tab: "connections" | "members" };
 type Pair = Page & { peer: string };
+const GROUPS_PER_PAGE = 24;
 const FIRST: Page = { query: "", page: 0 };
 
 function activeSummary(group: TopologyCluster) {
@@ -107,7 +109,7 @@ function memberText(node: VizNode) {
 
 interface Props {
   index: ClusterIndex;
-  children: React.ReactNode;
+  children: (focus: GraphViewProps["clusterFocus"]) => React.ReactNode;
   selection: TopologyDrawerTarget | null;
   onSelect: (target: TopologyDrawerTarget) => void;
 }
@@ -116,13 +118,21 @@ interface Props {
  * readable group names, then follow a single pair to its actual links. */
 export function ClusterBrowser({ index, children, selection, onSelect }: Props) {
   const [showMap, setShowMap] = React.useState<boolean | null>(null);
+  const [pin, setPin] = React.useState<string | null>(null);
+  const [allLinks, setAllLinks] = React.useState(false);
   const [overview, setOverview] = React.useState<Page>(FIRST);
   const [detail, setDetail] = React.useState<Detail | null>(null);
   const [pair, setPair] = React.useState<Pair | null>(null);
   const content = React.useRef<HTMLDivElement>(null);
   const back = React.useRef<HTMLButtonElement>(null);
   const origins = React.useRef<{ key: string; scroll: number }[]>([]);
-  const map = showMap ?? (index.groups.length <= 12 && index.pairs <= 24 && !detail && !overview.query && !overview.page);
+  const dense = index.pairs > CLUSTERS.densePairs;
+  const map = showMap ?? (index.groups.length <= 12 && !dense && !detail && !overview.query && !overview.page);
+  const pinned = pin == null ? undefined : index.clusters.get(pin);
+  const focus = React.useMemo(() => ({ id: pinned?.id, showAll: !dense || allLinks, onChange: setPin }), [pinned?.id, dense, allLinks]);
+  const choices = React.useCallback(() => index.groups.map(row => ({
+    key: ":" + row.id, label: row.label, detail: memberSummary(row) + " · " + plural(row.neighbors.size, "connected group"),
+  })), [index]);
   const group = detail ? index.clusters.get(detail.id) : undefined;
   const peer = group && pair ? index.clusters.get(pair.peer) : undefined;
   const links = peer && group ? (peer === group ? group.internal : group.neighbors.get(peer.id)) : undefined;
@@ -209,15 +219,25 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
       : connections.filter(row => matches([row.name, row.group.label, row.summary].join(" ")));
     return { kind: "connections" as const, entries };
   }, [index, state.query, group, members, links, pathDepth, connections]);
-  const range = pageRange(results.entries.length, results.kind === "groups" ? 24 : 16, state.page);
+  const range = pageRange(results.entries.length, results.kind === "groups" ? GROUPS_PER_PAGE : 16, state.page);
   const { start, end } = range;
   const backLabel = pathDepth === 2 ? "Connections" : "All groups";
-  const action = map ? "Browse groups" : "Full map";
+  const inspect = map && pinned && pinned !== group;
+  const action = inspect ? "Inspect group" : map ? "Browse groups" : "Full map";
   const switcher = (
     <Button size="sm" icon={<KitGlyph name={map ? "list" : "clusters"} />} collapsible
       className="topo-groups__switch" title={action} aria-label={action}
       onClick={() => {
         if (!map) mapOrigin.current = content.current?.scrollTop ?? 0;
+        if (inspect) {
+          // Back from a group opened on the map returns to its card.
+          mapOrigin.current = null;
+          depth.current = 0;
+          origins.current = [{ key: pinned.id, scroll: 0 }];
+          setOverview({ query: "", page: Math.floor(index.groups.indexOf(pinned) / GROUPS_PER_PAGE) });
+          setPair(null);
+          setDetail({ ...FIRST, id: pinned.id, tab: pinned.neighbors.size || pinned.internal.length ? "connections" : "members" });
+        }
         setShowMap(!map);
       }} data-testid="topology-group-switch">{action}</Button>
   );
@@ -239,7 +259,7 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
         leave();
       }}>
       <div className="topo-groups__toolbar" data-overview={!map && !group || undefined}>
-        <div className="topo-groups__bar">
+        <div className="topo-groups__bar" data-map={map || undefined}>
           {!map && group ? (
             <>
               <Button size="sm" ref={back} collapsible aria-label={backLabel} title={backLabel} icon={<KitGlyph name="arrow-right" className="topo-groups__back" />}
@@ -264,6 +284,19 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
             <h4 className="topo-groups__heading">{plural(index.groups.length, "group")}</h4>
           )}
           {(!group || map) && <span className="topo-groups__muted">{plural(index.pairs, "linked pair")}</span>}
+          {map && (
+            <>
+              <SearchPicker noun="group" label="Focus group" caption={pinned?.label ?? "Focus group"} choices={choices}
+                className="topo-groups__focus" testId="topology-focus-group"
+                reset={{ key: "", label: "Clear focus" }} value={pinned ? ":" + pinned.id : ""}
+                onChange={key => setPin(key ? key.slice(1) : null)} />
+              {dense && <Button size="sm" aria-pressed={allLinks} onClick={() => setAllLinks(value => !value)}
+                data-testid="topology-all-links">All links</Button>}
+              <span className="topo-groups__hint topo-groups__muted">
+                {pinned ? plural(pinned.neighbors.size, "connected group") : "Select a group name to trace its links"}
+              </span>
+            </>
+          )}
           {switcher}
         </div>
         {!map && (
@@ -290,7 +323,7 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
           </div>
         )}
       </div>
-      {map ? <div className="topo-groups__map">{children}</div> : (
+      {map ? <div className="topo-groups__map">{children(focus)}</div> : (
         <div className="topo-groups__content" ref={content} tabIndex={-1} data-testid="topology-group-results">
           {range.count === 0 ? (
             <div className="topo-groups__empty">

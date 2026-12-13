@@ -27,7 +27,7 @@ function setup(index: ClusterIndex = topologyClusters(nodes, edges, groups)) {
   const pick = vi.fn();
   const view = (value: ClusterIndex) => (
     <ClusterBrowser index={value} onSelect={pick} selection={null}>
-      <div data-testid="map" />
+      {() => <div data-testid="map" />}
     </ClusterBrowser>
   );
   const { rerender } = render(view(index));
@@ -97,6 +97,26 @@ describe("Topology group navigation", () => {
     refresh(topologyClusters(nodes.filter(node => node.lane !== "6"), [], groups));
     expect(screen.queryByTestId("topology-group:6")).toBeNull();
     expect(screen.getByTestId("topology-group:5")).toBeInTheDocument();
+  });
+
+  it("pins one group on the full map and returns to its card on the right page", () => {
+    const links = nodes.slice(1, 32).map((node, i): VizEdge => ({
+      from: nodes[0]!.id, to: node.id, relation: "wired", id: "wire" + i,
+    }));
+    render(
+      <ClusterBrowser index={topologyClusters(nodes, links, groups)} onSelect={vi.fn()} selection={null}>
+        {focus => <button type="button" onClick={() => focus!.onChange("31")}>{focus?.showAll ? "All pairs" : "Focus 31"}</button>}
+      </ClusterBrowser>,
+    );
+    fireEvent.click(id("switch"));
+    fireEvent.click(screen.getByRole("button", { name: "Focus 31" }));
+    expect(screen.getByTestId("topology-focus-group")).toHaveTextContent("Group 31");
+    fireEvent.click(screen.getByRole("button", { name: "All links" }));
+    expect(screen.getByRole("button", { name: "All pairs" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Inspect group" }));
+    expect(id("neighbor:0")).toHaveTextContent("Group 0");
+    fireEvent.click(id("back"));
+    expect(document.activeElement).toBe(screen.getByTestId("topology-group:31"));
   });
 
   it("leaves a sparse, readable map open and offers access to its groups", () => {

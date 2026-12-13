@@ -93,7 +93,7 @@ function ConversationRequests({ snapshot, requests, onDecide }: {
   const batch = requests.length > 3;
   const items = React.useMemo(() => batch ? approvalsByDeadline(requests) : requests, [batch, requests]);
   const page = useRecordPages(items, describe, {
-    size: 5, label: "approval requests", testId: "chat-approval-search", searchable: batch,
+    size: 5, label: "approval requests", placeholder: "Search requests", testId: "chat-approval-search", searchable: batch,
     keepVisible: request => request.pendingId === (selectedId ?? focus.current),
   });
   const selected = selectedId ? items.find(request => request.pendingId === selectedId) : undefined;
@@ -105,8 +105,8 @@ function ConversationRequests({ snapshot, requests, onDecide }: {
   React.useLayoutEffect(() => {
     if (selectedId) {
       if (reviewing) {
-        review.current?.focus({ preventScroll: true });
         review.current?.scrollIntoView?.({ block: "start" });
+        review.current?.focus({ preventScroll: true });
       } else {
         select(null);
         if (document.activeElement === document.body) page.section.current?.focus();
@@ -115,6 +115,7 @@ function ConversationRequests({ snapshot, requests, onDecide }: {
       const row = Array.from(page.section.current?.querySelectorAll<HTMLButtonElement>(".cc-approval-row") ?? [])
         .find(node => node.dataset.inboxCard === restore.current);
       restore.current = null;
+      row?.scrollIntoView?.({ block: "nearest" });
       (row ?? page.section.current)?.focus();
     }
   }, [selectedId, reviewing, page.section]);
@@ -138,7 +139,7 @@ function ConversationRequests({ snapshot, requests, onDecide }: {
       }}>
       {selected ? (
         <>
-          <button ref={review} type="button" className="cc-approval-batch__back" onClick={back}>
+          <button ref={review} type="button" data-conversation-reveal="" className="cc-approval-batch__back" onClick={back}>
             <KitGlyph name="chevron" /> Back to requests
           </button>
           {card(selected)}

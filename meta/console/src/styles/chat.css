@@ -1197,7 +1197,11 @@
 .composer__footer {
   margin-top: 8px;
   display: flex; align-items: center; flex-wrap: wrap;
-  gap: 2px 6px;
+  gap: 2px 15px;
+  /* Separators live in the gap. A wrapped line starts with its first fact. */
+  overflow-x: clip;
+  margin-inline: -3px;
+  padding-inline: 3px;
   font-family: var(--_cc-font-display);
   font-size: var(--_cc-panel-fs-meta);
   line-height: 1.4;
@@ -1205,6 +1209,7 @@
   font-variant-numeric: tabular-nums;
 }
 .composer__fact {
+  position: relative;
   max-width: 100%;
   overflow-wrap: anywhere;
   display: inline-flex;
@@ -1219,8 +1224,16 @@
 .composer__fact > .cc-mark[data-tone="live"] {
   box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live);
 }
-.composer__to b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: var(--_cc-foreground-muted); }
-.composer__sep { color: var(--_cc-foreground-meta); }
+.composer__to { white-space: nowrap; }
+.composer__to b, .composer__role { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.composer__to b { font-weight: 600; color: var(--_cc-foreground-muted); }
+.composer__sep {
+  position: absolute;
+  inset-inline-start: -15px;
+  width: 15px;
+  text-align: center;
+  color: var(--_cc-foreground-meta);
+}
 .composer__fact[data-tone="crit"] { color: var(--_cc-negative-ink); }
 
 /* Compact overrides when view content lives inside a narrow pane */
@@ -1267,11 +1280,20 @@
 @container (max-width: 372px) {
   .conv__actions, .conv__tools { gap: 0; }
   .conv__head .conv__avatar { display: none; }
-}
-@container (max-width: 315px) {
-  .conv__head, .pane__body .conv__head { flex-wrap: wrap; row-gap: 2px; }
-  .conv__target { flex-basis: 100%; }
-  .conv__actions { margin-left: 0; gap: 4px; }
+  /* Give the name and actions the first line. The agent's status and
+     activity share the full second line, even with Stop and More. */
+  .conv__head, .pane__body .conv__head {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 2px 6px;
+  }
+  .conv__target, .conv__title-row { display: contents; }
+  .conv__title { grid-area: 1 / 1 / 2 / 3; min-width: 0; }
+  .conv__actions { grid-area: 1 / 3; }
+  .conv__title-row > .conv__status { grid-area: 2 / 1; }
+  .conv__live { grid-area: 2 / 1 / 3 / -1; }
+  .conv__target:has(.conv__title-row > .conv__status) .conv__live { grid-column-start: 2; }
+  .conv__target:has(.conv__status[data-tone="live"]) .conv__live-mark { display: none; }
 }
 @media (max-width: 540px), (pointer: coarse) {
   .msg .msg__copy { opacity: 1; min-height: 26px; min-width: 26px; }
@@ -1293,7 +1315,7 @@
 /* When a keyboard, landscape phone or split leaves very little height,
    place Send beside the input. Keep the two-line draft, message status
    and any attachment and voice actions in reach. */
-@container cc-pane (max-height: 292px) {
+@container cc-pane (max-height: 440px) {
   .conv__body { flex-basis: 54px; }
   .pane__body .conv__body { padding-block: 6px; }
   .pane__body .conv__head { padding-block: 4px; }
@@ -1311,10 +1333,9 @@
   .composer__chip, .composer__spacer { display: none; }
   .composer__footer { margin-top: 3px; }
 }
-@container cc-pane (max-height: 268px) and (max-width: 315px) {
-  .pane__body .conv__head { flex-wrap: nowrap; gap: 4px; }
-  .conv__target { flex: 1; }
-  .conv__actions { gap: 0; }
+@container cc-pane (max-height: 440px) and (max-width: 520px) {
+  .composer__to { max-width: 44%; }
+  .composer__fact:has(.composer__role) { max-width: 28%; }
 }
 
 /* In a short split keep the transcript readable while Find is open.
@@ -1324,8 +1345,7 @@
   .conv[data-finding] .composer__input:not(:focus-within) { max-height: calc(4.5em + 4px); }
 }
 @container cc-pane (max-height: 565px) {
-  .conv[data-finding] .conv__head { flex-wrap: nowrap; gap: 4px; padding-block: 4px; }
-  .conv[data-finding] .conv__target { flex: 1; }
+  .conv[data-finding] .conv__head { gap: 2px 4px; padding-block: 4px; }
   .conv[data-finding] .conv__actions { gap: 0; }
   .conv[data-finding] .conv__live:not([data-live]) { display: none; }
   .conv[data-finding] .composer { padding-block: 4px; }

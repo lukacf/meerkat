@@ -2076,13 +2076,11 @@ function SideChatSourceName({ id, label }: { id?: string | null; label: string }
 /// ink, with the tone's mark when the fact is a status.
 function FooterFact({ tone, children }: { tone?: Tone; children: React.ReactNode }) {
   return (
-    <>
+    <span className="composer__fact" data-tone={tone}>
       <span className="composer__sep" aria-hidden="true">·</span>
-      <span className="composer__fact" data-tone={tone}>
-        {tone ? <StatusMark tone={tone} /> : null}
-        {children}
-      </span>
-    </>
+      {tone ? <StatusMark tone={tone} /> : null}
+      {children}
+    </span>
   );
 }
 
@@ -2945,7 +2943,7 @@ export function ChatPane({
           {voiceActive && <FooterFact>text to background agent</FooterFact>}
           {/* The role, unless it only repeats the name ("To: Coordinator"). */}
           {agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && (
-            <FooterFact>{humanizeEnum(agent.role)}</FooterFact>
+            <FooterFact><span className="composer__role" title={humanizeEnum(agent.role)}>{humanizeEnum(agent.role)}</span></FooterFact>
           )}
           {/* The member's state: a running member is up (ok), not "working now". */}
           {state && <FooterFact tone={state === "running" ? "ok" : statusTone(state)}>{state}</FooterFact>}

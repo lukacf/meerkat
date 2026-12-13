@@ -499,6 +499,13 @@ export function useConversationScrollController(options: ConversationScrollContr
       noteGesture(delta);
       if (isConversationScrollTarget(event.target, viewport, delta) && canLeaveLiveEdge(delta)) readHistory();
     };
+    // An explicitly opened review can grow a short list at the live
+    // edge. Its start may then lie *below* the old scroll position.
+    // Adopt the reveal before the next layout re-pins the new end.
+    const onReveal = (event: FocusEvent) => {
+      if (event.target instanceof Element && event.target.hasAttribute("data-conversation-reveal")
+        && !conversationIsAtEnd(viewport.scrollTop, viewport.scrollHeight, viewport.clientHeight)) readHistory();
+    };
     const onSelection = (event?: Event) => {
       // A caret moving in a text field (every key typed into the composer)
       // selects nothing in the transcript. Its event is left unread: reading
@@ -538,6 +545,7 @@ export function useConversationScrollController(options: ConversationScrollContr
     viewport.addEventListener("pointerdown", onPointerDown, true);
     viewport.addEventListener("wheel", onWheel, { passive: true });
     viewport.addEventListener("keydown", onKey);
+    viewport.addEventListener("focusin", onReveal);
     viewport.addEventListener("load", notifyLayoutChange, true);
     viewport.ownerDocument.addEventListener("selectionchange", onSelection);
     window.addEventListener("resize", notifyLayoutChange);
@@ -583,6 +591,7 @@ export function useConversationScrollController(options: ConversationScrollContr
       viewport.removeEventListener("pointerdown", onPointerDown, true);
       viewport.removeEventListener("wheel", onWheel);
       viewport.removeEventListener("keydown", onKey);
+      viewport.removeEventListener("focusin", onReveal);
       viewport.removeEventListener("load", notifyLayoutChange, true);
       viewport.ownerDocument.removeEventListener("selectionchange", onSelection);
       window.removeEventListener("resize", notifyLayoutChange);

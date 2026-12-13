@@ -35341,6 +35341,7 @@ function ApprovalCard({ onReview, request, resourceStatus, decision, readOnly = 
       {
         type: "button",
         className: "cc-approval-row",
+        "data-conversation-reveal": "",
         "data-inbox-card": request.pendingId,
         "data-testid": "chat-request:".concat(request.pendingId),
         onClick: onReview,
@@ -36473,6 +36474,7 @@ function ConversationRequests({ snapshot, requests, onDecide }) {
   const page = useRecordPages(items, describe3, {
     size: 5,
     label: "approval requests",
+    placeholder: "Search requests",
     testId: "chat-approval-search",
     searchable: batch,
     keepVisible: (request) => request.pendingId === (selectedId ?? focus.current)
@@ -36486,8 +36488,8 @@ function ConversationRequests({ snapshot, requests, onDecide }) {
   React9.useLayoutEffect(() => {
     if (selectedId) {
       if (reviewing) {
-        review.current?.focus({ preventScroll: true });
         review.current?.scrollIntoView?.({ block: "start" });
+        review.current?.focus({ preventScroll: true });
       } else {
         select(null);
         if (document.activeElement === document.body) page.section.current?.focus();
@@ -36495,6 +36497,7 @@ function ConversationRequests({ snapshot, requests, onDecide }) {
     } else if (restore.current) {
       const row = Array.from(page.section.current?.querySelectorAll(".cc-approval-row") ?? []).find((node2) => node2.dataset.inboxCard === restore.current);
       restore.current = null;
+      row?.scrollIntoView?.({ block: "nearest" });
       (row ?? page.section.current)?.focus();
     }
   }, [selectedId, reviewing, page.section]);
@@ -36532,7 +36535,7 @@ function ConversationRequests({ snapshot, requests, onDecide }) {
         }
       },
       children: selected ? /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)(import_jsx_runtime55.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)("button", { ref: review, type: "button", className: "cc-approval-batch__back", onClick: back, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)("button", { ref: review, type: "button", "data-conversation-reveal": "", className: "cc-approval-batch__back", onClick: back, children: [
           /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(KitGlyph, { name: "chevron" }),
           " Back to requests"
         ] }),
@@ -36922,6 +36925,9 @@ function useConversationScrollController(options) {
       noteGesture(delta);
       if (isConversationScrollTarget(event.target, viewport, delta) && canLeaveLiveEdge(delta)) readHistory();
     };
+    const onReveal = (event) => {
+      if (event.target instanceof Element && event.target.hasAttribute("data-conversation-reveal") && !conversationIsAtEnd(viewport.scrollTop, viewport.scrollHeight, viewport.clientHeight)) readHistory();
+    };
     const onSelection = (event) => {
       if (selectionChangeIsInTextField(event)) return;
       const selection = viewport.ownerDocument.getSelection();
@@ -36942,6 +36948,7 @@ function useConversationScrollController(options) {
     viewport.addEventListener("pointerdown", onPointerDown, true);
     viewport.addEventListener("wheel", onWheel, { passive: true });
     viewport.addEventListener("keydown", onKey);
+    viewport.addEventListener("focusin", onReveal);
     viewport.addEventListener("load", notifyLayoutChange, true);
     viewport.ownerDocument.addEventListener("selectionchange", onSelection);
     window.addEventListener("resize", notifyLayoutChange);
@@ -36975,6 +36982,7 @@ function useConversationScrollController(options) {
       viewport.removeEventListener("pointerdown", onPointerDown, true);
       viewport.removeEventListener("wheel", onWheel);
       viewport.removeEventListener("keydown", onKey);
+      viewport.removeEventListener("focusin", onReveal);
       viewport.removeEventListener("load", notifyLayoutChange, true);
       viewport.ownerDocument.removeEventListener("selectionchange", onSelection);
       window.removeEventListener("resize", notifyLayoutChange);
@@ -113184,12 +113192,10 @@ function SideChatSourceName({ id, label: label2 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
 }
 function FooterFact({ tone, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
     /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "composer__sep", "aria-hidden": "true", children: "\xB7" }),
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
-      tone ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusMark, { tone }) : null,
-      children
-    ] })
+    tone ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusMark, { tone }) : null,
+    children
   ] });
 }
 function ChatPane({
@@ -113983,7 +113989,7 @@ function ChatPane({
                 /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("b", { title: identity, children: agentLabel })
               ] }),
               voiceActive && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { children: "text to background agent" }),
-              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { children: humanizeEnum(agent.role) }),
+              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
               state && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { tone: state === "running" ? "ok" : statusTone(state), children: state }),
               phase2 && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
               readOnly && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(FooterFact, { tone: "locked", children: "view only" }),
@@ -115621,7 +115627,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b3f2fef35d72".trim() : "";
+  const named = true ? "644c96bef6ad".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

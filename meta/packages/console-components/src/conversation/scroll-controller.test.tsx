@@ -858,6 +858,22 @@ describe("a native settle of the end after a content press", () => {
     expect(viewport.scrollTop).toBe(2336);
   });
 
+  test("a deliberate review reveal holds the heading when its card grows below the old end", () => {
+    const view = render(<Harness rows={rows} />);
+    const viewport = screen.getByTestId("viewport");
+    const target = row(viewport, "tool");
+    target.setAttribute("data-conversation-reveal", "");
+    fireEvent.focusIn(target);
+    expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
+    Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 2536 });
+    viewport.scrollTop = 2240;
+    fireEvent.focusIn(target);
+    fireEvent.scroll(viewport);
+    view.rerender(<Harness rows={opened} />);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    expect(viewport.scrollTop).toBe(2240);
+  });
+
   test("a native scroll down after content growth does not resume following while reading", () => {
     const view = render(<Harness rows={rows} />);
     const viewport = screen.getByTestId("viewport");

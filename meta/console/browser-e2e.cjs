@@ -2930,6 +2930,18 @@ async function runComposerInteractionProof() {
       assert.equal(await composer.inputValue(), value + "\n");
     }
     await page.setViewportSize({ width: 320, height: 558 });
+    // The header and composer must leave room to read a reply even
+    // when the split is narrow enough for compact actions and a draft.
+    await page.waitForFunction(() => {
+      const body = document.querySelector(".conv__body");
+      const action = body?.closest(".conv").querySelector(".conv__actions");
+      const send = body?.closest(".conv").querySelector(".composer__send");
+      const visible = node => {
+        const r = node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      };
+      return body?.clientHeight >= 195 && [send, ...action.querySelectorAll("button")].every(visible);
+    }, null, { timeout: 5000 });
     await page.getByTestId("sidebar-collapse-toggle").click();
     await page.locator(".shell[data-drawer=sidebar]").waitFor();
     // Inert suppresses hit testing even for content painted over the drawer.

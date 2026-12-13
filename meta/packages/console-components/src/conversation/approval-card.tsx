@@ -266,7 +266,7 @@ export function ApprovalCard({ onReview, request, resourceStatus, decision, read
   if (onReview) {
     const actor = request.actorId || request.origin?.identity;
     return (
-      <button type="button" className="cc-approval-row" data-inbox-card={request.pendingId} data-testid={`chat-request:${request.pendingId}`}
+      <button type="button" className="cc-approval-row" data-conversation-reveal="" data-inbox-card={request.pendingId} data-testid={`chat-request:${request.pendingId}`}
         onClick={onReview}>
         <span className="cc-approval-row__main">
           <span className="cc-approval-row__title">

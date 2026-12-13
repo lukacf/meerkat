@@ -31952,7 +31952,7 @@ function SegmentedControl({
   testId
 }) {
   const strip = useOverflowStrip(scrollable ? options.length : 0, value, '[aria-pressed="true"]');
-  return /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("div", { className: cx("cc-seg", scrollable && "cc-seg--scroll", className), ...scrollable ? strip : {}, role: "group", "aria-label": ariaLabel, "data-testid": testId, children: options.map((option) => {
+  const control = /* @__PURE__ */ (0, import_jsx_runtime24.jsx)("div", { className: cx("cc-seg", scrollable && "cc-seg--scroll", className), ...scrollable ? strip : {}, role: "group", "aria-label": ariaLabel, "data-testid": testId, children: options.map((option) => {
     const pressed = option.id === value;
     return /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)(
       "button",
@@ -31979,6 +31979,10 @@ function SegmentedControl({
       option.id
     );
   }) });
+  return scrollable ? /* @__PURE__ */ (0, import_jsx_runtime24.jsxs)("div", { className: "cc-strip cc-strip--segments", children: [
+    control,
+    /* @__PURE__ */ (0, import_jsx_runtime24.jsx)(StripSteps, { strip, kind: "filters" })
+  ] }) : control;
 }
 
 // ../packages/console-components/src/panel-kit/panel.tsx
@@ -110915,10 +110919,13 @@ function SignalPulse({ list: list5, latest }) {
         /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(KitGlyph, { name: "chevron" }),
         /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: "Back to latest" })
       ] }) : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "rail__sub", children: [
-        pulseTotal.toLocaleString(),
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { children: [
+          pulseTotal.toLocaleString(),
+          " ",
+          pulseTotal === 1 ? "event" : "events"
+        ] }),
         " ",
-        pulseTotal === 1 ? "event" : "events",
-        " \xB7 15m"
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: "in 15m" })
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
@@ -111136,7 +111143,7 @@ var SignalsRail = import_react124.default.memo(function SignalsRail2({
         onChange: selectPreset,
         options: presets.map((preset) => ({
           id: preset.id,
-          label: preset.label,
+          label: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "rail__filter-label", children: preset.label }),
           title: preset.label,
           count: counts.get(preset.id) || 0,
           testId: "signals-filter:".concat(preset.id)
@@ -111151,7 +111158,7 @@ var SignalsRail = import_react124.default.memo(function SignalsRail2({
         testId: "signals-search",
         value: query,
         onChange: setQuery,
-        placeholder: "Search signals or agents",
+        placeholder: "Search signals",
         onFocus: () => setSearchFocused(true),
         onBlur: () => setSearchFocused(false),
         onKeyDown: (event) => {
@@ -116674,7 +116681,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "174f2a635273".trim() : "";
+  const named = true ? "c4a3210a5225".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

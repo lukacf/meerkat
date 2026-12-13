@@ -1279,6 +1279,10 @@ async function runConsoleRecoveryProof() {
       return box.left >= row.left && box.right <= row.right;
     }));
     assert.equal(await presets.getAttribute("data-fade-end"), "");
+    await rail.getByRole("button", { name: "Show next filters" }).click();
+    await rail.locator(".rail__filters[data-fade-start]").waitFor();
+    await rail.getByRole("button", { name: "Show previous filters" }).click();
+    await page.waitForFunction(() => document.querySelector(".rail__filters")?.scrollLeft <= 1);
     await presets.hover();
     await page.mouse.wheel(0, 1000);
     await rail.locator(".rail__filters[data-fade-start]:not([data-fade-end])").waitFor();
@@ -2665,6 +2669,27 @@ async function runLargeColonyProof() {
     await id("timeline-view:3h").click();
     const summary = id("timeline-summary");
     await summary.filter({ hasText: /130 working now/ }).waitFor();
+    // Even at minimum width, show all three presets and their counts.
+    // Keep the 15-minute chart's keyboard readout inside the rail.
+    const resizeRail = page.getByRole("separator", { name: "Resize signals rail" });
+    await id("signals-search").waitFor();
+    await resizeRail.press("Home");
+    const rail = id("signals-rail");
+    assert.ok(await rail.getByRole("group", { name: "Show signals" }).evaluate(el =>
+      el.scrollWidth <= el.clientWidth + 1 && el.children.length === 3
+      && [...el.children].every(button => button.scrollWidth <= button.clientWidth + 1)));
+    const pulse = id("signals-pulse").getByRole("img");
+    for (const key of ["Home", "End"]) {
+      await pulse.press(key);
+      const tip = rail.locator(".cc-chart-tip");
+      await tip.waitFor();
+      assert.match(await tip.innerText(), /events? · \d\d:\d\d/);
+      assert.ok(await tip.evaluate(node => {
+        const b = node.getBoundingClientRect(), panel = node.closest(".rail").getBoundingClientRect();
+        return b.left >= panel.left && b.right <= panel.right && b.top >= panel.top;
+      }));
+    }
+    await resizeRail.dblclick();
     await page.locator(".cc-lanes__volume").first().waitFor();
     assert.ok(server.emitTimelineStreamFrames(live) > 0);
     await summary.filter({ hasText: /520 agents active/ }).waitFor();

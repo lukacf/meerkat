@@ -18399,7 +18399,7 @@ svg[data-svg=fit],
   height: 36px;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   min-height: 0;
   flex: none;
 }
@@ -18421,7 +18421,11 @@ svg[data-svg=fit],
 }
 .rail__sub {
   margin-left: auto;
-  text-align: right;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  column-gap: 3px;
+  white-space: nowrap;
   font-family: var(--_cc-font-display);
   font-size: 10.5px;
   color: var(--_cc-foreground-meta);
@@ -18466,16 +18470,41 @@ svg[data-svg=fit],
     display: block;
   }
 }
-.rail__filters.cc-seg {
-  display: flex;
+.rail > .cc-strip--segments {
+  container: rail-filters / inline-size;
   flex: none;
   margin: 0 12px 8px;
 }
 .rail__filters.cc-seg .cc-seg__btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding-inline: 7px;
-  max-width: 100%;
+  max-width: calc(100% - 48px);
+}
+.rail__filter-label {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.rail__filters .cc-count {
+  flex: none;
+}
+@container rail-filters (max-width: 300px) {
+  .rail__filters.cc-seg .cc-seg__btn {
+    padding-inline: 4px;
+  }
+}
+@container rail-filters (max-width: 266px) {
+  .rail__filters.cc-seg .cc-seg__btn {
+    height: 38px;
+    flex-direction: column;
+    line-height: 15px;
+    gap: 0;
+  }
+  .rail__filter-label {
+    max-width: 100%;
+  }
 }
 .rail__search {
   flex: none;

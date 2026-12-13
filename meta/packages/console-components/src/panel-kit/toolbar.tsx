@@ -1,6 +1,7 @@
 import { useId, type ChangeEvent, type ComponentPropsWithRef, type ReactNode } from "react";
 
 import { useOverflowStrip } from "./overflow-strip";
+import { StripSteps } from "./strip-steps";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 
@@ -171,7 +172,7 @@ export function SegmentedControl<Id extends string>({
   testId?: string;
 }) {
   const strip = useOverflowStrip<HTMLDivElement>(scrollable ? options.length : 0, value, '[aria-pressed="true"]');
-  return (
+  const control = (
     <div className={cx("cc-seg", scrollable && "cc-seg--scroll", className)} {...(scrollable ? strip : {})} role="group" aria-label={ariaLabel} data-testid={testId}>
       {options.map((option) => {
         const pressed = option.id === value;
@@ -208,4 +209,10 @@ export function SegmentedControl<Id extends string>({
       })}
     </div>
   );
+  return scrollable ? (
+    <div className="cc-strip cc-strip--segments">
+      {control}
+      <StripSteps strip={strip} kind="filters" />
+    </div>
+  ) : control;
 }

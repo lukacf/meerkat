@@ -120,7 +120,7 @@ describe("Signals lead somewhere", () => {
           <SignalsRail frames={[]} collapsed={false} />
         </ActivityLedgerProvider>,
       );
-      expect(view.container.querySelector(".rail__sub")?.textContent).toBe("4 events · 15m");
+      expect(view.container.querySelector(".rail__sub")?.textContent).toBe("4 events in 15m");
       const pulse = within(view.getByTestId("signals-pulse")).getByRole("img");
       expect(pulse).toHaveAttribute("tabindex", "0");
       fireEvent.focus(pulse);

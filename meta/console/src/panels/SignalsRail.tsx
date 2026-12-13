@@ -131,7 +131,10 @@ function SignalPulse({ list, latest }: {
             <span>Back to latest</span>
           </Button>
         ) : (
-          <span className="rail__sub">{pulseTotal.toLocaleString()} {pulseTotal === 1 ? "event" : "events"} · 15m</span>
+          <span className="rail__sub">
+            <span>{pulseTotal.toLocaleString()} {pulseTotal === 1 ? "event" : "events"}</span>{" "}
+            <span>in 15m</span>
+          </span>
         )}
       </div>
       <div className="rail__pulse">
@@ -346,7 +349,7 @@ export const SignalsRail = React.memo(function SignalsRail({
         onChange={selectPreset}
         options={presets.map((preset) => ({
           id: preset.id,
-          label: preset.label,
+          label: <span className="rail__filter-label">{preset.label}</span>,
           title: preset.label,
           count: counts.get(preset.id) || 0,
           testId: `signals-filter:${preset.id}`,
@@ -355,7 +358,7 @@ export const SignalsRail = React.memo(function SignalsRail({
       {groups.length > 10 || query || searchFocused ? (
         <SearchField
           className="rail__search" label="Search signals" testId="signals-search"
-          value={query} onChange={setQuery} placeholder="Search signals or agents"
+          value={query} onChange={setQuery} placeholder="Search signals"
           onFocus={() => setSearchFocused(true)}
           onBlur={() => setSearchFocused(false)}
           onKeyDown={event => {

@@ -24,7 +24,7 @@
   margin-bottom: 8px;
   min-height: 24px;
 }
-.work-map__head h4 {
+.work-map__head h3 {
   display: flex;
   align-items: baseline;
   gap: 8px;
@@ -33,7 +33,7 @@
   min-width: 0;
   margin: 0 auto 0 0;
 }
-.work-map__head h4 > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.work-map__head h3 > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .work-map__head small,
 .work-map__note,
 .work-map__summary,
@@ -145,8 +145,8 @@
 .work-map__title { flex: auto; }
 .work-map__group .work-map__title,
 .work-map__group .cc-numbered-name > :first-child,
-.work-map [data-section="items"] .work-map__head h4 > span,
-.work-map [data-section="items"] .work-map__head h4 .cc-numbered-name > :first-child,
+.work-map [data-section="items"] .work-map__head h3 > span,
+.work-map [data-section="items"] .work-map__head h3 .cc-numbered-name > :first-child,
 .work-map__item .work-map__title,
 .work-flow__party .work-map__title,
 .work-flow__party .cc-numbered-name > :first-child {
@@ -165,10 +165,10 @@
   font-weight: 500;
 }
 .work-map__group .cc-numbered-name,
-.work-map [data-section="items"] h4 .cc-numbered-name { align-items: flex-end; }
+.work-map [data-section="items"] h3 .cc-numbered-name { align-items: flex-end; }
 .work-map__group .work-map__summary { white-space: normal; text-wrap: pretty; }
-.work-map [data-section="items"] .work-map__head h4 { flex: 1 1 250px; align-items: flex-start; }
-.work-map [data-section="items"] .work-map__head h4 span { -webkit-line-clamp: 4; }
+.work-map [data-section="items"] .work-map__head h3 { flex: 1 1 250px; align-items: flex-start; }
+.work-map [data-section="items"] .work-map__head h3 span { -webkit-line-clamp: 4; }
 /* Line up the bars across each row even when a title or a status wraps. */
 @supports (grid-template-rows: subgrid) {
   .work-map__grid > .work-map__group:has(> .work-map__bar) {
@@ -646,7 +646,7 @@
 }
 @container work-canvas (max-width: 490px) {
   .work-map__head[data-link-modes] { gap: 4px; }
-  .work-map__head[data-link-modes] h4 > span,
+  .work-map__head[data-link-modes] h3 > span,
   .work-map__head .work-links__find .cc-search-picker__caption { display: none; }
   .work-map__head .work-links__find { justify-content: center; padding-inline: 5px; width: 28px; }
   .work-impact__tools { gap: 4px; }

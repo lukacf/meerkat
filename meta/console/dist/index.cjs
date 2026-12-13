@@ -55076,7 +55076,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
               /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { className: "topo-groups__summary", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(Rings, { group }),
                 /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("div", { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("h4", { className: "topo-groups__heading", title: heading3, children: heading3 }),
+                  /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("h3", { className: "topo-groups__heading", title: heading3, children: heading3 }),
                   /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("span", { className: "topo-groups__muted", children: pathDepth === 2 ? plural(links.length, peer === group ? "internal link" : "link between groups", peer === group ? "internal links" : "links between groups") : /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
                     [memberSummary(group), activeSummary(group)].filter(Boolean).join(" \xB7 "),
                     /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)("span", { className: "topo-groups__degree", children: [
@@ -55087,7 +55087,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
                 ] }),
                 pathDepth === 2 && peer && peer !== group && /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(Rings, { group: peer })
               ] })
-            ] }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("h4", { className: "topo-groups__heading", children: plural(index3.groups.length, "group") }),
+            ] }) : /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("h3", { className: "topo-groups__heading", children: plural(index3.groups.length, "group") }),
             (!group || map4) && /* @__PURE__ */ (0, import_jsx_runtime81.jsx)("span", { className: "topo-groups__muted", children: plural(index3.pairs, "linked pair") }),
             map4 && /* @__PURE__ */ (0, import_jsx_runtime81.jsxs)(import_jsx_runtime81.Fragment, { children: [
               /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
@@ -101375,7 +101375,7 @@ function WorkGraphLinks(props) {
   ) : null;
   return /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("section", { "data-section": "links", ref: measure, children: [
     /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("div", { className: "work-map__head", "data-link-modes": trace || void 0, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("h4", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime136.jsxs)("h3", { children: [
         /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("span", { children: "Linked work" }),
         " ",
         /* @__PURE__ */ (0, import_jsx_runtime136.jsx)("small", { children: plural(links.length, "link") })
@@ -101756,7 +101756,7 @@ function WorkGraphOverview({
                 /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(KitGlyph, { name: "arrow-right" }),
                 " Overview"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h4", { title: group.name, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h3", { title: group.name, children: [
                 /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(NumberedName, { children: group.name }) }),
                 " ",
                 /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("small", { children: plural(items.length, "item") })
@@ -101767,7 +101767,7 @@ function WorkGraphOverview({
           ] }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)(import_jsx_runtime137.Fragment, { children: [
             map4.goals.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("section", { "data-section": "goals", children: [
               /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h4", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h3", { children: [
                   "Goals ",
                   /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("small", { children: plural(map4.goalCount, "item") })
                 ] }),
@@ -101777,7 +101777,7 @@ function WorkGraphOverview({
             ] }) : null,
             map4.otherCount ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("section", { "data-section": by, children: [
               /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h4", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h3", { children: [
                   map4.goalCount ? "Other work" : "Work by " + by,
                   " ",
                   /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("small", { children: plural(map4.otherCount, "item") })
@@ -101789,7 +101789,7 @@ function WorkGraphOverview({
             ] }) : null,
             map4.outside.length ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("section", { "data-section": "outside", children: [
               /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "work-map__head", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h4", { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("h3", { children: [
                   "Work outside these links ",
                   /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("small", { children: plural(map4.outside.length, "item") })
                 ] }),
@@ -102256,7 +102256,6 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
       testId: "workgraph-graph-detail",
       title: item?.title || (item ? "Untitled work item" : "Work item unavailable in this snapshot"),
       titleClassName: "workgraph-graph__detail-title",
-      headingLevel: 4,
       mark: goal ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "flag" }) : /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(StatusSquare, { status, size: 16 }),
       status: item ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { className: "workgraph-graph__detail-status", "data-status": status, children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) }) }) : void 0,
       subtitle,
@@ -102820,7 +102819,6 @@ function WorkGraphGraphView({
       {
         testId: aside.testId,
         title: aside.title,
-        headingLevel: 4,
         mark: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(KitGlyph, { name: "clock" }),
         onClose: aside.onClose,
         children: aside.content
@@ -116710,7 +116708,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "0dd6206b1c3f".trim() : "";
+  const named = true ? "ab0e192f3c29".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

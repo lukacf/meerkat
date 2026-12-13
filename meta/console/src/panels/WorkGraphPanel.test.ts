@@ -282,9 +282,9 @@ test("selected work item exposes its full title and description before collapsed
     items: [selected], edges: [], attention: [], selectedId: selected.id,
   }));
   const detail = html.slice(html.indexOf('data-testid="workgraph-graph-detail"'));
-  const heading = detail.match(/<h4\b[^>]*class="[^"]*\bworkgraph-graph__detail-title\b[^"]*"[^>]*>([^<]*)<\/h4>/);
+  const heading = detail.match(/<h3\b[^>]*class="[^"]*\bworkgraph-graph__detail-title\b[^"]*"[^>]*>([^<]*)<\/h3>/);
   assert.equal(heading?.[1], selected.title, "selection has a full heading, independent of truncated card text");
-  assert.equal(count(detail, "<h4"), 1, "the drawer has exactly one heading");
+  assert.equal(count(detail, "<h3"), 1, "the drawer has exactly one heading");
   assert.equal(count(detail, "data-status="), 1, "the drawer has exactly one status");
   assert.ok(detail.includes("Verify the source review and release badge.\nPreserve both reviewers&#x27; evidence before publishing the report."), "description keeps every source line");
   assert.ok(detail.includes("In progress"));

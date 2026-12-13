@@ -269,7 +269,7 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
               <div className="topo-groups__summary">
                 <Rings group={group} />
                 <div>
-                  <h4 className="topo-groups__heading" title={heading}>{heading}</h4>
+                  <h3 className="topo-groups__heading" title={heading}>{heading}</h3>
                   <span className="topo-groups__muted">
                     {pathDepth === 2
                       ? plural(links!.length, peer === group ? "internal link" : "link between groups", peer === group ? "internal links" : "links between groups")
@@ -281,7 +281,7 @@ export function ClusterBrowser({ index, children, selection, onSelect }: Props) 
               </div>
             </>
           ) : (
-            <h4 className="topo-groups__heading">{plural(index.groups.length, "group")}</h4>
+            <h3 className="topo-groups__heading">{plural(index.groups.length, "group")}</h3>
           )}
           {(!group || map) && <span className="topo-groups__muted">{plural(index.pairs, "linked pair")}</span>}
           {map && (

@@ -561,7 +561,7 @@ export function WorkGraphLinks(props: LinksProps) {
   return (
     <section data-section="links" ref={measure}>
       <div className="work-map__head" data-link-modes={trace || undefined}>
-        <h4><span>Linked work</span> <small>{plural(links.length, "link")}</small></h4>
+        <h3><span>Linked work</span> <small>{plural(links.length, "link")}</small></h3>
         {trace ? (
           <>
             <SearchPicker noun="linked item" label="Find a linked item" caption="Find item"

@@ -734,7 +734,6 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       testId="workgraph-graph-detail"
       title={item?.title || (item ? "Untitled work item" : "Work item unavailable in this snapshot")}
       titleClassName="workgraph-graph__detail-title"
-      headingLevel={4}
       mark={goal ? <KitGlyph name="flag" /> : <StatusSquare status={status} size={16} />}
       status={item ? (
         <span className="workgraph-graph__detail-status" data-status={status}>
@@ -1458,7 +1457,6 @@ export function WorkGraphGraphView({
           <DetailDrawer
             testId={aside.testId}
             title={aside.title}
-            headingLevel={4}
             mark={<KitGlyph name="clock" />}
             onClose={aside.onClose}
           >

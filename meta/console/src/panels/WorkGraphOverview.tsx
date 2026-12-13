@@ -293,7 +293,7 @@ export function WorkGraphOverview({
               <button type="button" ref={back} className="work-map__back" onClick={() => setOpen(null)}>
                 <KitGlyph name="arrow-right" /> Overview
               </button>
-              <h4 title={group.name}><span><NumberedName>{group.name}</NumberedName></span> <small>{plural(items.length, "item")}</small></h4>
+              <h3 title={group.name}><span><NumberedName>{group.name}</NumberedName></span> <small>{plural(items.length, "item")}</small></h3>
               {detail.controls}
             </div>
             <div className="work-map__grid work-map__items">
@@ -305,7 +305,7 @@ export function WorkGraphOverview({
             {map.goals.length ? (
               <section data-section="goals">
                 <div className="work-map__head">
-                  <h4>Goals <small>{plural(map.goalCount, "item")}</small></h4>
+                  <h3>Goals <small>{plural(map.goalCount, "item")}</small></h3>
                   {goals.controls}
                 </div>
                 {groups(map.goals, goals)}
@@ -314,7 +314,7 @@ export function WorkGraphOverview({
             {map.otherCount ? (
               <section data-section={by}>
                 <div className="work-map__head">
-                  <h4>{map.goalCount ? "Other work" : "Work by " + by} <small>{plural(map.otherCount, "item")}</small></h4>
+                  <h3>{map.goalCount ? "Other work" : "Work by " + by} <small>{plural(map.otherCount, "item")}</small></h3>
                   <SegmentedControl options={GROUP_OPTIONS} value={by} onChange={setBy} ariaLabel="Group work by" />
                   {other.controls}
                 </div>
@@ -324,7 +324,7 @@ export function WorkGraphOverview({
             {map.outside.length ? (
               <section data-section="outside">
                 <div className="work-map__head">
-                  <h4>Work outside these links <small>{plural(map.outside.length, "item")}</small></h4>
+                  <h3>Work outside these links <small>{plural(map.outside.length, "item")}</small></h3>
                   {outside.controls}
                 </div>
                 <div className="work-map__grid work-map__items">

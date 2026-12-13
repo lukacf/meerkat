@@ -2146,6 +2146,9 @@ async function runLargeWorkGraphProof() {
     const id = name => page.getByTestId(name);
     await id("nav:workgraph").click();
     await id("workgraph-overview").waitFor();
+    const sections = id("workgraph-overview").getByRole("heading", { level: 3 });
+    assert.equal(await sections.filter({ hasText: /^Linked work/ }).count(), 1);
+    assert.equal(await sections.count(), await id("workgraph-overview").getByRole("heading").count());
     assert.equal(await page.locator(".workgraph-row, .workgraph-goal").count(), 0);
     // Keep the activity action beside the view switch, including on a
     // short screen where the overview scrolls with the whole panel.

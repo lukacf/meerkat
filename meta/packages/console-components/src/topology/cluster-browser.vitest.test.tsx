@@ -38,10 +38,12 @@ describe("Topology group navigation", () => {
   it("can find one of 420 helpers without mounting the map and restores the member search", () => {
     const { pick } = setup();
     expect(screen.queryByTestId("map")).toBeNull();
+    expect(screen.getByRole("heading", { level: 3, name: "32 groups" })).toBeVisible();
     expect(screen.getAllByTestId(/^topology-group:/)).toHaveLength(24);
     search("Worker 519");
     const groupId = "topology-group:19";
     fireEvent.click(screen.getByTestId(groupId));
+    expect(screen.getByRole("heading", { level: 3, name: "Group 19" })).toBeVisible();
     expect(screen.getAllByTestId(/^topology-group-member:/)).toHaveLength(1);
     fireEvent.click(id("member:node:519"));
     expect(pick).toHaveBeenCalledWith({ kind: "agent", id: "node:519" });

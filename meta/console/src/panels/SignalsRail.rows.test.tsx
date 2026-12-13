@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SignalsRail } from "./SignalsRail";
+import { ActivityLedgerProvider, createActivityLedger } from "../lib/activity-ledger";
 import { ConsoleNavigationProvider } from "../../../packages/console-components/src/panel-kit";
 import type { ConsoleFrame } from "../types";
 
@@ -103,6 +104,36 @@ describe("Signals lead somewhere", () => {
     fireEvent.click(view.getByTestId("signal-memory-pivot"));
     expect(onOpenMemory).toHaveBeenCalledTimes(1);
     expect(onOpenMemory.mock.calls[0][0].id).toBe("mem-quarantine");
+  });
+
+  it("counts the events in the pulse independently of grouped signals and lets the keyboard inspect a minute", () => {
+    const clock = Date.UTC(2026, 9, 31, 16, 5, 23);
+    vi.useFakeTimers();
+    vi.setSystemTime(clock);
+    try {
+      const ledger = createActivityLedger({ now: () => clock, notifyMs: 0 });
+      ledger.ingestMany([0, 1, 1, 14, 15].map((minutes, i) => ({
+        id: "ev-" + i, event: "member_ready", identity: "member-7", timestampMs: clock - minutes * 60_000, data: {},
+      })));
+      const view = render(
+        <ActivityLedgerProvider ledger={ledger}>
+          <SignalsRail frames={[]} collapsed={false} />
+        </ActivityLedgerProvider>,
+      );
+      expect(view.container.querySelector(".rail__sub")?.textContent).toBe("4 events · 15m");
+      const pulse = within(view.getByTestId("signals-pulse")).getByRole("img");
+      expect(pulse).toHaveAttribute("tabindex", "0");
+      fireEvent.focus(pulse);
+      expect(pulse.getAttribute("aria-label")).toContain("1 event ·");
+      fireEvent.keyDown(pulse, { key: "ArrowLeft" });
+      expect(pulse.getAttribute("aria-label")).toContain("2 events ·");
+      fireEvent.keyDown(pulse, { key: "Home" });
+      expect(pulse.getAttribute("aria-label")).toContain("1 event ·");
+      fireEvent.blur(pulse);
+      expect(view.container.querySelector(".cc-chart-tip")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("draws the 15-minute pulse and offers Review on an approval waiting for a decision", () => {

@@ -114,6 +114,9 @@ export function ActivityBars({
         onBlur={() => setHover(null)}
         onKeyDown={onKeyDown}
       >
+        {tip !== null && hover !== null && !values[hover] ? (
+          <rect className="cc-activity__zero" x={hover * (barW + gap)} width={barW} height={plotH} opacity={0.45} />
+        ) : null}
         <line className="cc-activity__base" x1={0} x2={width} y1={baseline} y2={baseline} />
         {values.map((raw, index) => {
           const value = Number.isFinite(raw) ? Math.max(0, raw) : 0;

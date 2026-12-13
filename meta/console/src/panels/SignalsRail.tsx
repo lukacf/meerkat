@@ -5,16 +5,17 @@ import { filterWords } from "./record-pages";
 import { countRender } from "../lib/render-counts";
 import { useActivityLedger } from "../lib/activity-ledger";
 import {
+  ActivityBars,
   AgentName,
   Button,
   EmptyIllustration,
   IconButton,
+  KitGlyph,
   RelativeTime,
   SearchField,
   riskTierWord,
   riskTone,
   SegmentedControl,
-  Sparkline,
   StatusMark,
   useConsoleNavigation,
   EMPTY_AGENT_DIRECTORY,
@@ -97,8 +98,7 @@ function openLabel(target: SignalTarget): string {
 
 /** Only this small header subscribes to the ledger. A token in the
  * activity count must not remount or reconcile the list of signals. */
-function SignalPulse({ groups, list, latest }: {
-  groups: readonly SignalGroup[];
+function SignalPulse({ list, latest }: {
   latest: () => void;
   list: React.RefObject<HTMLOListElement | null>;
 }) {
@@ -111,13 +111,13 @@ function SignalPulse({ groups, list, latest }: {
     node.addEventListener("scroll", onScroll, { passive: true });
     return () => node.removeEventListener("scroll", onScroll);
   }, [list]);
-  const nowMs = ledger.nowMs;
-  const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1000).length;
+  // Ledger timestamps identify the start of each minute. Include this
+  // minute even on its first millisecond, also on the keyboard readout.
+  const minute = 60_000;
+  const endMs = (Math.floor(ledger.nowMs / minute) + 1) * minute;
   const pulse = React.useMemo(
-    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: 60_000, endMs: nowMs }),
-    // The ledger's version moves with every change it counts.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ledger.version, nowMs],
+    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: minute, endMs }),
+    [ledger, endMs],
   );
   const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
 
@@ -126,19 +126,25 @@ function SignalPulse({ groups, list, latest }: {
       <div className="rail__head">
         <span className="rail__title">Signals</span>
         {away ? (
-          <Button size="sm" variant="ghost" className="rail__latest" onClick={latest}>Back to latest</Button>
-        ) : <span className="rail__sub">{recent15m} in 15m</span>}
+          <Button size="sm" variant="ghost" className="rail__latest" onClick={latest} title="Back to latest" aria-label="Back to latest">
+            <KitGlyph name="chevron" />
+            <span>Back to latest</span>
+          </Button>
+        ) : (
+          <span className="rail__sub">{pulseTotal.toLocaleString()} {pulseTotal === 1 ? "event" : "events"} · 15m</span>
+        )}
       </div>
       <div className="rail__pulse">
-        <Sparkline
+        <ActivityBars
           values={pulse}
-          kind="bars"
-          fillWidth
-          width={260}
+          span={PULSE_BINS * minute}
+          end={endMs}
+          ticks={false}
+          width="auto"
           height={22}
           live={pulse[pulse.length - 1] > 0}
           label={pulseTotal
-            ? `Activity in the last 15 minutes: ${pulseTotal} ${pulseTotal === 1 ? "event" : "events"}, ${pulse[pulse.length - 1]} in the last minute`
+            ? `${pulseTotal.toLocaleString()} ${pulseTotal === 1 ? "event" : "events"} in the last 15 minutes, ${pulse[pulse.length - 1]} this minute`
             : "No activity in the last 15 minutes"}
           className="rail__spark"
           testId="signals-pulse"
@@ -331,7 +337,7 @@ export const SignalsRail = React.memo(function SignalsRail({
 
   return (
     <aside className="rail" tabIndex={-1} data-testid="signals-rail" aria-label="Signals">
-      <SignalPulse groups={groups} list={list} latest={() => focusSignal(0)} />
+      <SignalPulse list={list} latest={() => focusSignal(0)} />
       <SegmentedControl
         className="rail__filters"
         scrollable

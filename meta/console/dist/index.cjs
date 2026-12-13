@@ -34450,6 +34450,7 @@ function ActivityBars({
         onBlur: () => setHover(null),
         onKeyDown,
         children: [
+          tip !== null && hover !== null && !values[hover] ? /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("rect", { className: "cc-activity__zero", x: hover * (barW + gap), width: barW, height: plotH, opacity: 0.45 }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime45.jsx)("line", { className: "cc-activity__base", x1: 0, x2: width, y1: baseline, y2: baseline }),
           values.map((raw, index3) => {
             const value = Number.isFinite(raw) ? Math.max(0, raw) : 0;
@@ -110890,7 +110891,7 @@ function openLabel(target) {
       return "Open Routing";
   }
 }
-function SignalPulse({ groups, list: list5, latest }) {
+function SignalPulse({ list: list5, latest }) {
   const ledger = useActivityLedger({ tickMs: 6e4 });
   const [away, setAway] = import_react124.default.useState(false);
   import_react124.default.useEffect(() => {
@@ -110900,33 +110901,37 @@ function SignalPulse({ groups, list: list5, latest }) {
     node2.addEventListener("scroll", onScroll, { passive: true });
     return () => node2.removeEventListener("scroll", onScroll);
   }, [list5]);
-  const nowMs = ledger.nowMs;
-  const recent15m = groups.filter((group) => nowMs - (group.items[0]?.atMs || 0) < 15 * 60 * 1e3).length;
+  const minute = 6e4;
+  const endMs = (Math.floor(ledger.nowMs / minute) + 1) * minute;
   const pulse = import_react124.default.useMemo(
-    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: 6e4, endMs: nowMs }),
-    // The ledger's version moves with every change it counts.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ledger.version, nowMs]
+    () => ledger.series(null, "events", { bins: PULSE_BINS, binMs: minute, endMs }),
+    [ledger, endMs]
   );
   const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
   return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("div", { className: "rail__head", children: [
       /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "rail__title", children: "Signals" }),
-      away ? /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, children: "Back to latest" }) : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "rail__sub", children: [
-        recent15m,
-        " in 15m"
+      away ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, title: "Back to latest", "aria-label": "Back to latest", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(KitGlyph, { name: "chevron" }),
+        /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: "Back to latest" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "rail__sub", children: [
+        pulseTotal.toLocaleString(),
+        " ",
+        pulseTotal === 1 ? "event" : "events",
+        " \xB7 15m"
       ] })
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
-      Sparkline,
+      ActivityBars,
       {
         values: pulse,
-        kind: "bars",
-        fillWidth: true,
-        width: 260,
+        span: PULSE_BINS * minute,
+        end: endMs,
+        ticks: false,
+        width: "auto",
         height: 22,
         live: pulse[pulse.length - 1] > 0,
-        label: pulseTotal ? "Activity in the last 15 minutes: ".concat(pulseTotal, " ").concat(pulseTotal === 1 ? "event" : "events", ", ").concat(pulse[pulse.length - 1], " in the last minute") : "No activity in the last 15 minutes",
+        label: pulseTotal ? "".concat(pulseTotal.toLocaleString(), " ").concat(pulseTotal === 1 ? "event" : "events", " in the last 15 minutes, ").concat(pulse[pulse.length - 1], " this minute") : "No activity in the last 15 minutes",
         className: "rail__spark",
         testId: "signals-pulse"
       }
@@ -111120,7 +111125,7 @@ var SignalsRail = import_react124.default.memo(function SignalsRail2({
     );
   }
   return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(SignalPulse, { groups, list: list5, latest: () => focusSignal(0) }),
+    /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(SignalPulse, { list: list5, latest: () => focusSignal(0) }),
     /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(
       SegmentedControl,
       {
@@ -116669,7 +116674,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ef05b1266211".trim() : "";
+  const named = true ? "174f2a635273".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

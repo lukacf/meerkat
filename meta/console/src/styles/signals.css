@@ -59,6 +59,7 @@
 }
 
 .rail__head {
+  container: rail-head / inline-size;
   padding: 4px 16px 0;
   box-sizing: border-box;
   height: 36px;
@@ -75,9 +76,11 @@
   font-family: var(--_cc-font-display);
 }
 .rail__latest.cc-btn { margin-left: auto; margin-right: -6px; color: var(--_cc-foreground); }
+.rail__latest > svg { transform: rotate(180deg); }
 .rail__sub {
   margin-left: auto;
-  font-family: var(--_cc-font-mono);
+  text-align: right;
+  font-family: var(--_cc-font-display);
   font-size: 10.5px;
   color: var(--_cc-foreground-meta);
   font-variant-numeric: tabular-nums;
@@ -88,7 +91,30 @@
   padding: 2px 16px 10px;
   line-height: 0;
 }
-.rail__pulse .cc-spark { display: block; }
+.rail__pulse .cc-activity { display: block; }
+/* Inspecting a minute replaces the total in place. Keep the return
+   action usable when the list is scrolled away from the latest signal. */
+.rail__pulse .cc-chart-tip {
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  font-variant-numeric: tabular-nums;
+  transform: translate(calc(var(--_cc-tip-right) - 100%), calc(-50% - 18px));
+}
+.rail__head:has(+ .rail__pulse .cc-chart-tip) .rail__sub,
+.rail__head:has(.rail__latest):has(+ .rail__pulse .cc-chart-tip) .rail__title { visibility: hidden; }
+.rail__head:has(.rail__latest) + .rail__pulse .cc-chart-tip {
+  transform: translate(calc(-1 * var(--_cc-tip-x)), calc(-50% - 18px));
+}
+@container rail-head (max-width: 254px) {
+  .rail__head:has(+ .rail__pulse .cc-chart-tip) .rail__latest > span { display: none; }
+}
+@container rail-head (max-width: 210px) {
+  .rail__head:has(+ .rail__pulse .cc-chart-tip) .rail__title { visibility: hidden; }
+  .rail__latest > svg { display: none; }
+  .rail__head:has(+ .rail__pulse .cc-chart-tip) .rail__latest > svg { display: block; }
+}
 
 /* Presets: a segmented control across the rail. */
 .rail__filters.cc-seg {

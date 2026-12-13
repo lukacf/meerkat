@@ -31472,15 +31472,16 @@ function useOverflowStrip(count3, active, activeSelector) {
   const revealActive = (0, import_react9.useCallback)(() => {
     const list5 = listRef.current;
     if (!list5) return;
-    const item = activeSelector && list5.querySelector(activeSelector);
+    const item = list5.querySelector(":focus") ?? (activeSelector && list5.querySelector(activeSelector));
     if (item && list5.scrollWidth > list5.clientWidth + 1) {
       const box = list5.getBoundingClientRect();
       const rect = (item.closest("[data-tab-item]") ?? item).getBoundingClientRect();
       const left = rect.left - box.left + list5.scrollLeft;
       const right = left + rect.width;
       const view = list5.clientWidth;
-      if (left - STRIP_FADE < list5.scrollLeft) list5.scrollLeft = Math.max(0, left - STRIP_FADE);
-      else if (right + STRIP_FADE > list5.scrollLeft + view) list5.scrollLeft = Math.min(list5.scrollWidth - view, right + STRIP_FADE - view);
+      const margin = Math.min(STRIP_FADE, Math.max(0, (view - rect.width) / 2));
+      if (left - margin < list5.scrollLeft || rect.width >= view) list5.scrollLeft = Math.max(0, left - margin);
+      else if (right + margin > list5.scrollLeft + view) list5.scrollLeft = Math.min(list5.scrollWidth - view, right + margin - view);
     }
     updateFade();
   }, [activeSelector, updateFade]);
@@ -31497,6 +31498,10 @@ function useOverflowStrip(count3, active, activeSelector) {
       list5.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
       if (list5.scrollLeft !== before) event.preventDefault();
     };
+    const onFocus = () => {
+      if (!list5.matches(":active")) revealActive();
+    };
+    list5.addEventListener("focusin", onFocus);
     list5.addEventListener("wheel", onWheel, { passive: false });
     list5.addEventListener("scroll", updateFade, { passive: true });
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => revealActive()) : null;
@@ -31505,6 +31510,7 @@ function useOverflowStrip(count3, active, activeSelector) {
       for (const item of Array.from(list5.children)) observer.observe(item);
     } else view?.addEventListener("resize", revealActive);
     return () => {
+      list5.removeEventListener("focusin", onFocus);
       list5.removeEventListener("wheel", onWheel);
       list5.removeEventListener("scroll", updateFade);
       observer?.disconnect();
@@ -32170,7 +32176,7 @@ function useTabStrip(active, count3, activateOnFocus = false) {
     if (current < 0 || !buttons.length) return;
     event.preventDefault();
     const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : event.key === "ArrowRight" ? (current + 1) % buttons.length : (current - 1 + buttons.length) % buttons.length;
-    buttons[next]?.focus();
+    buttons[next]?.focus({ preventScroll: true });
     if (activateOnFocus) buttons[next]?.click();
   };
   return { ...strip, onKeyDown };
@@ -116434,7 +116440,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "feb951edd896".trim() : "";
+  const named = true ? "47e762846a1d".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

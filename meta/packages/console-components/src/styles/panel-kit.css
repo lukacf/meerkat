@@ -356,6 +356,9 @@ table.cc-visually-hidden caption { white-space: normal; overflow-wrap: anywhere;
   color: var(--_cc-foreground);
   box-shadow: inset 0 -2px 0 var(--_cc-member-accent);
 }
+/* Arrow navigation can focus an unselected tab without :focus-visible
+   in WebKit. It still needs a ring distinct from the current underline. */
+.cc-tab:focus[aria-selected="false"]:not(:active),
 .cc-tab:focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: -2px;

@@ -576,6 +576,26 @@ describe("panel tabs", () => {
     });
   });
 
+  it("keeps keyboard focus in view without activating a tab or scrolling the page", () => {
+    withTabLayout(260, () => {
+      const onSelect = vi.fn();
+      const view = render(<PanelTabs tabs={FIVE_TABS} active="holdings" onSelect={onSelect} ariaLabel="Memory sections" testId="tabs" />);
+      const strip = view.getByTestId("tabs");
+      const first = view.getByTestId("tab:holdings");
+      act(() => first.focus());
+      fireEvent.keyDown(first, { key: "End" });
+      expect(document.activeElement).toBe(view.getByTestId("tab:dreams"));
+      expect(strip.scrollLeft).toBe(240);
+      // A width change while browsing must not send us back to Holdings.
+      act(() => window.dispatchEvent(new Event("resize")));
+      expect(strip.scrollLeft).toBe(240);
+      fireEvent.keyDown(view.getByTestId("tab:dreams"), { key: "Home" });
+      expect(document.activeElement).toBe(first);
+      expect(strip.scrollLeft).toBe(0);
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+  });
+
   it("fades only the edge with more tabs beyond it, and none without overflow", () => {
     withTabLayout(260, () => {
       const view = render(<PanelTabs tabs={FIVE_TABS} active="holdings" onSelect={() => {}} ariaLabel="Memory sections" testId="tabs" />);

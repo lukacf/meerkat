@@ -439,7 +439,7 @@ export function useTabStrip(active: string | undefined, count: number, activateO
         : event.key === "End" ? buttons.length - 1
           : event.key === "ArrowRight" ? (current + 1) % buttons.length
             : (current - 1 + buttons.length) % buttons.length;
-    buttons[next]?.focus();
+    buttons[next]?.focus({ preventScroll: true });
     if (activateOnFocus) buttons[next]?.click();
   };
   return { ...strip, onKeyDown };

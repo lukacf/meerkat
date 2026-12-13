@@ -258,6 +258,7 @@
   border-color: var(--_cc-border-strong);
   font-weight: 600;
 }
+.meta-gateway-strip__entry:focus:not([aria-current="true"], :active),
 .meta-gateway-strip__entry:focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: -2px;

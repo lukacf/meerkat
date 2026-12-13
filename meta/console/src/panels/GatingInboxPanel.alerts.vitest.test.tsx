@@ -42,6 +42,41 @@ const decisionOf = (decisionId: string, kind = ALERT_DECISION_KIND): DecisionCar
 );
 
 describe("GatingInboxPanel alerts", () => {
+  it("jumps between busy queues without submitting, and preserves a reply while checking Audit", () => {
+    const many = Array.from({ length: 20 }, (_, i) => ({ ...alert, pendingId: "a" + i }));
+    const onDecide = vi.fn(), onAnswer = vi.fn(), onAcknowledge = vi.fn();
+    const inbox = (snapshot: QuestionSetSnapshot) => (
+      <GatingInboxPanel pending={[]} audit={[]} onDecide={onDecide} resource={approvals()}
+        questions={{ snapshot, onAnswer, onDismiss: vi.fn() }}
+        alerts={{ snapshot: alerts({ alerts: many }), onAcknowledge }} />
+    );
+    const view = render(inbox(sets()));
+    const jump = (key: string) => fireEvent.click(view.getByTestId("gating-jump:" + key));
+    const choice = () => within(view.getByTestId("question-set:" + SET_ID)).getByRole("radio", { name: "Europe" }) as HTMLInputElement;
+    expect(tabCount(view)).toBe("22");
+    jump("questions");
+    expect(document.activeElement === view.getByTestId("question-set-list")).toBe(true);
+    fireEvent.click(choice());
+    jump("requests");
+    expect(document.activeElement === view.getByRole("region", { name: "Approval requests" })).toBe(true);
+    jump("alerts");
+    expect(document.activeElement === view.getByTestId("alert-list")).toBe(true);
+    expect(choice().checked).toBe(true);
+    fireEvent.click(view.getByTestId("gating-tab:audit"));
+    expect(view.queryByTestId("gating-jump:questions")).toBeNull();
+    fireEvent.click(view.getByTestId("gating-tab:pending"));
+    expect(choice().checked).toBe(true);
+    // Closed requests are forgotten even if removed while browsing another tab.
+    fireEvent.click(view.getByTestId("gating-tab:audit"));
+    view.rerender(inbox({ ...sets(), sets: [], slots: {} }));
+    view.rerender(inbox(sets()));
+    fireEvent.click(view.getByTestId("gating-tab:pending"));
+    expect(choice().checked).toBe(false);
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(onDecide).not.toHaveBeenCalled();
+    expect(onAcknowledge).not.toHaveBeenCalled();
+  });
+
   it("shows an alert first on Pending, above the question sets and the approvals, and counts it with what waits", () => {
     const onAcknowledge = vi.fn();
     const view = render(

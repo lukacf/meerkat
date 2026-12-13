@@ -594,12 +594,15 @@ does not say whether the mob runs; a stopped mob's dot is red.
 ### Approvals
 
 Open **Approvals** from the sidebar or **Needs you** to inspect current requests.
-The earliest deadlines come first. In a long list, search across all pages by
-agent, action, risk level or request ID. Select the numbered range to jump to
-a page. The search applies to approval cards only. Alerts, questions and
-host-provided items remain visible. **Review** in Signals opens the page
-containing that request and highlights its card, even after a search.
-**Audit** and **Auto** each search the records already loaded for that tab.
+The earliest approval deadlines come first. When several queues are busy,
+use the links below **Pending** to jump to alerts, questions, approvals or
+other requests. Each long list has its own search. Select the numbered
+range to jump to a page. Searching one list leaves the others in place.
+
+Search approval requests by agent, action, risk level or request ID.
+**Review** in Signals opens the page containing that request and highlights
+its card, even after a search. **Audit** and **Auto** each search the records
+already loaded for that tab.
 
 **Needs you** also counts host-provided attention items when the console configuration
 names `[[attention.sources]]`. The inbox lists them after the approvals, as cards with one
@@ -754,6 +757,12 @@ once the approvals were read, never beside approvals that were not. The
 those of a list that was read. A list that may be out of date keeps its
 cards on the tab and is not counted until it is read again.
 
+In a long list, search by agent, title, prompt, choice or request ID.
+Search skips your draft answers. Changing pages or checking another
+Approvals tab keeps an unfinished reply in that pane while the request
+stays open. The chat and the inbox keep separate drafts. Closing the pane
+or switching viewers discards the draft.
+
 The card names the set (its title, or "Questions from" the agent), who asked,
 its status and its deadline, and says what to do: "Pick one choice per
 question, then send. Your answers go to" the agent, "which continues with
@@ -859,6 +868,9 @@ open alerts with the approvals and the question sets ("1 pending approval, 2
 alerts, 1 question set"); with an alert waiting, **Needs you** opens the
 Pending list. As for question sets, only the alerts of a list that was read
 are counted.
+
+When many alerts arrive, search their text, the agent or the alert ID
+across pages. Opening a result leaves the alert pending.
 
 The card is titled "Alert from" the agent, names who raised it, its status
 and its deadline, and shows the alert's words as plain text with their line

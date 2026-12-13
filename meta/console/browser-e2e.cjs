@@ -599,6 +599,7 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/audit",
                 "meta/gating/decide",
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
+                ...(options.alerts ? ["meta/gating/alerts"] : []),
                 ...(options.workGraphSnapshot ? ["meta/workgraph/snapshot", "meta/workgraph/events"] : []),
                 ...(options.schedules ? ["list", "create", "pause", "resume", "update", "delete"].map(name => `meta/schedule/${name}`) : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
@@ -829,6 +830,11 @@ function startMockConsoleServer(options = {}) {
               }],
             },
           }));
+          return;
+        }
+        if (options.alerts && payload.method === "meta/gating/alerts") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { alerts: options.alerts } }));
           return;
         }
         if (openQuestionSets && payload.method === "meta/gating/questions") {
@@ -1852,6 +1858,71 @@ function largeColonyAgents(now) {
       response_phase: i % 4 === 0 ? "tool-executing" : null,
       addressable: true, affordances: { can_send_message: true },
     };
+  });
+}
+
+async function runLargeInboxProof() {
+  const now = Date.now();
+  const agents = largeColonyAgents(now);
+  const card = (agent, index) => {
+    const id = index.toString(16).padStart(64, "0");
+    return {
+      pending_id: "decision:" + id, origin: { identity: agent.identity }, subject_digest: "sha256:" + id,
+      created_at_ms: now - index * 1000, deadline_at_ms: now + 3_600_000,
+    };
+  };
+  const sets = agents.map((agent, i) => ({
+    ...card(agent, i), title: "Release plan " + (i + 1),
+    questions: [{
+      id: "q", prompt: "Who should review the release?", allow_free_text: true,
+      choices: [{ id: "eu", label: "Europe" }, { id: "am", label: "Americas" }],
+    }],
+  }));
+  await withWorkbench({ width: 1520, height: 940 }, {
+    sidebarAgents: agents, questionSets: sets,
+    alerts: agents.map((agent, i) => ({ ...card(agent, i + agents.length), text: "Check shipment " + (i + 1) })),
+    pendingApprovals: agents.filter((_, i) => i % 3 === 0).map((agent, i) => ({
+      pending_id: "review-" + i, action_id: "approve-transfer-preview", action: "Approve transfer preview",
+      actor_id: agent.identity, risk_tier: "r3", created_at_ms: now - i * 5000,
+      deadline_at_ms: now + 300_000 + i * 1000,
+    })),
+  }, async (page, server) => {
+    const id = key => page.getByTestId(key);
+    await id("nav:gating").click();
+    const jump = key => id("gating-jump:" + key).press("Enter");
+    await jump("questions");
+    await id("question-set-search").waitFor();
+    assert.equal(await id("question-set-list").locator("article").count(), 4);
+    assert.equal(await id("alert-list").locator("article").count(), 6);
+    assert.equal(await page.locator("[data-approval-id]").count(), 12);
+    await page.keyboard.press("/");
+    assert.ok(await id("question-set-search").evaluate(el => el === document.activeElement));
+    await id("question-set-search").fill("release 520");
+    const last = id("question-set:" + sets.at(-1).pending_id);
+    await last.getByRole("radio", { name: "Write my own reply" }).click();
+    await last.getByRole("textbox").fill("Check with Operations");
+    await id("question-set-search").fill("");
+    await page.setViewportSize({ width: 320, height: 550 });
+    for (const [section, search] of [["alerts", "alert-search"], ["requests", "gating-search"], ["questions", "question-set-search"]]) {
+      await jump(section);
+      await page.keyboard.press("Tab");
+      assert.ok(await id(search).evaluate(input => {
+        const r = input.getBoundingClientRect();
+        return input === document.activeElement && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === input;
+      }), search);
+    }
+    await page.getByLabel("Select range of question sets").selectOption("129");
+    assert.equal(await last.getByRole("textbox").inputValue(), "Check with Operations");
+    // Reviewing the earliest deadline from far down the page must not
+    // leave the title and risk behind a pinned search bar.
+    await page.setViewportSize({ width: 1520, height: 940 });
+    await id("signal-review:review-0").click();
+    await page.waitForFunction(() => document.activeElement?.dataset.approvalId === "review-0");
+    assert.ok(await id("gating-pending:review-0").locator(".cc-approval__title").evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+    }));
+    assert.equal(rpcMethodsFromRequests(server.requests).includes("meta/gating/decide"), false);
   });
 }
 
@@ -8267,6 +8338,7 @@ const allScenarios = [
     { id: "compact-workbench", family: "console", backend: "mock", run: runCompactWorkbenchProof },
     { id: "workspace-keyboard", family: "console", backend: "mock", run: runWorkspaceKeyboardProof },
     { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
+    { id: "large-inbox", family: "console", backend: "mock", run: runLargeInboxProof },
     { id: "large-colony", family: "console", backend: "mock", run: runLargeColonyProof },
     { id: "large-workgraph", family: "console", backend: "mock", run: runLargeWorkGraphProof },
     { id: "activity-window", family: "console", backend: "mock", run: runActivityWindowProof },

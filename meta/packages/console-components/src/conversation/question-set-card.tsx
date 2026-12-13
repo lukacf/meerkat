@@ -1,4 +1,5 @@
 import * as React from "react";
+import { usePendingPages } from "./pending-pages";
 import {
   FREE_TEXT_MAX_BYTES,
   QUESTION_SET_REFUSAL_WORDS,
@@ -19,6 +20,7 @@ import type {
   QuestionSetDecisionState,
   QuestionSetNoticeKind,
   QuestionSetSnapshot,
+  QuestionSetEntry,
 } from "../../../console-core/src/pending-questions";
 import {
   AgentAvatar,
@@ -315,6 +317,27 @@ function AnswerByChip({ deadlineAtMs, now, testId }: { deadlineAtMs: number; now
   );
 }
 
+// A draft belongs only to its card in this mounted list. Never persist
+// the reply or carry it to a reused ID, changed prompt or different pane.
+const Drafts = React.createContext<Map<string, QuestionSetAnswers> | null>(null);
+const draftKey = (set: QuestionSet, slot?: number) =>
+  JSON.stringify([set.pendingId, set.origin.identity, set.subjectDigest, slot]);
+
+/** Own these in the pane so inspecting Audit and returning to Pending
+ * does not throw away a half-written answer. A chat owns a separate map. */
+export function useQuestionSetDrafts(snapshot?: QuestionSetSnapshot) {
+  const scopeKey = snapshot?.scopeKey;
+  const drafts = React.useMemo(() => ({
+    scopeKey, values: new Map<string, QuestionSetAnswers>(),
+  }), [scopeKey]);
+  React.useLayoutEffect(() => {
+    if (!snapshot || !drafts.values.size) return;
+    const open = new Set(snapshot.sets.map(set => draftKey(set, snapshot.slots[set.pendingId])));
+    for (const key of drafts.values.keys()) if (!open.has(key)) drafts.values.delete(key);
+  }, [drafts, snapshot?.sets, snapshot?.slots]);
+  return drafts;
+}
+
 /** One set of questions an agent asked a person, in the approval card's
  * family. The same set and decision owner can feed an inbox and several
  * panes; each card keeps its own draft until it is sent. */
@@ -322,7 +345,14 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const now = useApprovalClock([set.deadlineAtMs]);
-  const [draft, setDraft] = React.useState<QuestionSetAnswers>({});
+  const drafts = React.useContext(Drafts);
+  const key = draftKey(set, slot);
+  const [draft, setDraft] = React.useState<QuestionSetAnswers>(() => drafts?.get(key) ?? {});
+  React.useLayoutEffect(() => {
+    if (!drafts) return;
+    if (closed || !Object.keys(draft).length) drafts.delete(key);
+    else drafts.set(key, draft);
+  }, [drafts, key, draft, closed]);
   const identity = set.origin.identity;
   const agentName = agentDisplayName(identity, directory) || "an agent";
   const refusal = decision?.phase === "refused" ? decision.refusal : undefined;
@@ -415,7 +445,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
     set.shortened ? "Some text is too long and is shown shortened." : "",
   ].filter(Boolean).join(" ");
   return (
-    <article ref={cardRef} className="cc-approval cc-question-set" data-state={state} data-testid={`question-set:${set.pendingId}`}>
+    <article ref={cardRef} data-inbox-card={set.pendingId} className="cc-approval cc-question-set" data-state={state} data-testid={`question-set:${set.pendingId}`}>
       <header className="cc-approval__header">
         <div className="cc-approval__heading">
           <strong className="cc-approval__title">{title}</strong>
@@ -518,12 +548,26 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   );
 }
 
+const setOf = (entry: QuestionSetEntry) => entry.set;
+const describeQuestionSet = (set: QuestionSet) => [
+  set.title, ...set.questions.flatMap(question => [question.prompt, ...question.choices.map(choice => choice.label)]),
+].join(" ");
+
 /** The cards of a snapshot, for the inbox (every agent) or one agent's
  * conversation. A gateway without question sets, a denied read and a read
  * that has not answered yet show nothing. A card whose set the gateway no
  * longer lists is gone, and where this list showed it one neutral line
  * stays for a while: the newest, when several cards left. */
-export function QuestionSetList({ view, identity, open = false, readOnly = false, className, testId, onContent }: {
+export function QuestionSetList(props: QuestionSetListProps): React.JSX.Element | null {
+  // A different viewer or agent starts with a fresh list, including
+  // its visited cards, search and any unsubmitted input.
+  const scope = JSON.stringify([props.view?.snapshot.scopeKey, props.identity]);
+  return <ScopedQuestionSetList key={scope} {...props} />;
+}
+
+type QuestionSetListProps = {
+  /** Owned by the inbox while its Pending tab is unmounted. */
+  inboxDrafts?: ReturnType<typeof useQuestionSetDrafts>;
   view?: QuestionSetsView;
   /** Only the sets this agent asked. */
   identity?: string;
@@ -539,22 +583,20 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
    *  failed first read), whenever that changes: a host lays out what is
    *  beside the list by what the list shows, not by what the snapshot holds. */
   onContent?(shows: boolean): void;
-}): React.JSX.Element | null {
-  // The places of the cards this list has shown: numbers the console
-  // counts, so the list can tell which lines are for cards it showed
-  // without keeping anything of a set.
-  const shown = React.useRef(new Set<number>());
-  const entries = view ? questionSetEntries(view.snapshot, identity).filter((entry) => !open || entry.closed === undefined) : [];
-  const notices = view?.snapshot.notices;
-  React.useEffect(() => {
-    // The places of the cards on screen now, and of the cards this list
-    // showed whose lines are still kept: nothing older.
-    const places = new Set<number>();
-    for (const entry of entries) if (entry.slot !== undefined) places.add(entry.slot);
-    for (const line of notices ?? []) if (shown.current.has(line.slot)) places.add(line.slot);
-    shown.current = places;
+};
+
+function ScopedQuestionSetList({ view, inboxDrafts, identity, open = false, readOnly = false, className, testId, onContent }: QuestionSetListProps): React.JSX.Element | null {
+  const snapshot = view?.snapshot;
+  const entries = React.useMemo(() => snapshot
+    ? questionSetEntries(snapshot, identity).filter(entry => !open || entry.closed === undefined)
+    : [], [snapshot, identity, open]);
+  const page = usePendingPages(entries, snapshot?.notices, setOf, describeQuestionSet, {
+    size: 4, label: "question sets", testId: "question-set-search",
   });
-  const notice = view?.snapshot.notices.find((line) => shown.current.has(line.slot));
+  const shared = identity === undefined && inboxDrafts?.scopeKey === snapshot?.scopeKey ? inboxDrafts : undefined;
+  const local = useQuestionSetDrafts(shared ? undefined : snapshot);
+  const drafts = shared ?? local;
+  const notice = view?.snapshot.notices.find((line) => page.shown.current.has(line.slot));
   // The first read failed: nothing was ever listed. The inbox's list says so
   // once, with a way to try again; a conversation does not repeat it.
   const unread = view !== undefined && identity === undefined && view.snapshot.status === "unavailable" && view.snapshot.error !== undefined;
@@ -575,7 +617,7 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
   // the conversation (its receipt), which takes the focus before this
   // runs: the list then leaves it there.
   const lineRef = React.useRef<HTMLDivElement | null>(null);
-  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = page.section;
   const leftFocused = React.useRef(false);
   React.useEffect(() => {
     const left = leftFocused.current;
@@ -583,11 +625,10 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (left && (active === null || active === document.body)) (lineRef.current ?? listRef.current)?.focus();
   });
-  if (!view || !shows) return null;
-  const { snapshot } = view;
-  const cards = entries.map((entry) => (
+  if (!view || !snapshot || !shows) return null;
+  const cards = page.visible.map((entry) => (
     <QuestionSetCard
-      key={entry.set.pendingId}
+      key={draftKey(entry.set, entry.slot)}
       set={entry.set}
       resourceStatus={snapshot.status}
       readFailed={snapshot.status !== "ready" && snapshot.error !== undefined}
@@ -614,7 +655,16 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
       The questions agents asked could not be loaded. The Console keeps trying; you can also try now.
     </Notice>
   ) : null;
-  return className || testId ? <div ref={listRef} tabIndex={-1} className={className} data-testid={testId}>{failed}{line}{cards}</div> : <>{failed}{line}{cards}</>;
+  return (
+    <div {...page.container} tabIndex={-1} data-testid={testId} role="region" aria-label="Question sets"
+      className={[(className || "cc-pending-pages"), page.filters && "record-pages"].filter(Boolean).join(" ")}>
+      {failed}{line}
+      {page.filters}
+      {page.visible.length === 0 && entries.length > 0 ? (
+        <p className="cc-question-set__hint">No question sets match this search.</p>
+      ) : <Drafts.Provider value={drafts.values}>{cards}</Drafts.Provider>}
+    </div>
+  );
 }
 
 /** The question sets the conversation's agent asked that still need the

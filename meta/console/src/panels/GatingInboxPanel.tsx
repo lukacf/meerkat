@@ -1,6 +1,6 @@
 import React from "react";
 import { ApprovalCard, DepartedApprovalCard, HostAttentionCard, PrivateReplyCard, deadlineWords, useApprovalClock, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
-import { QuestionSetList, type QuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
+import { QuestionSetList, useQuestionSetDrafts, type QuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
 import { AlertList, type AlertsView } from "../../../packages/console-components/src/conversation/alert-card";
 import { approvalAudience } from "../../../packages/console-core/src/pending-approvals";
 import { countedQuestionSets } from "../../../packages/console-core/src/pending-questions";
@@ -303,7 +303,7 @@ function GatingRecordList({ rows, now, tab, titles, expandedId, toggle, onDecide
   });
   const visible = new Set(page.visible);
   return (
-    <div ref={page.section} className="record-pages">
+    <div ref={page.section} className={pending ? "record-pages gating-inbox__requests" : "record-pages"} tabIndex={pending ? -1 : undefined}>
       {page.filters}
       {!page.visible.length ? <EmptyState inline title="No records match this search." /> : null}
       {groups.map(group => {
@@ -664,7 +664,18 @@ export function GatingInboxPanel({
     const selected = selectedRef.current;
     if (!selected || selected.dataset.approvalId !== focusRequest.current) return;
     focusRequest.current = null;
-    selected.scrollIntoView?.({ block: "nearest" });
+    // Review may jump from another queue or the end of a long page.
+    // Leave the title, risk and deadline clear of the pinned search bar,
+    // even when a card is taller than the pane or the bar wraps.
+    const body = bodyRef.current;
+    if (body) {
+      const bar = queue.section.current?.querySelector(".record-pages__filters");
+      const inset = bar && getComputedStyle(bar).position === "sticky" ? bar.getBoundingClientRect().height : 0;
+      const bounds = body.getBoundingClientRect();
+      const card = selected.getBoundingClientRect();
+      const top = bounds.top + inset + 8;
+      if (card.top < top || card.bottom > bounds.bottom - 8) body.scrollTop += card.top - top;
+    }
     selected.focus({ preventScroll: true });
   });
 
@@ -719,7 +730,7 @@ export function GatingInboxPanel({
   const hostShown = replyItems.length > 0 || hostCardsShown || decisionCards.length > 0
     || decisionCursor !== undefined;
   const hostList = hostShown ? (
-    <>
+    <div className="gating-inbox__other" tabIndex={-1} role="region" aria-label="Other pending items">
       {decisionCards.length || decisionCursor !== undefined ? (
         <DecisionCardList
           cards={decisionCards}
@@ -747,7 +758,7 @@ export function GatingInboxPanel({
           ) : null}
         </div>
       ) : null}
-    </>
+    </div>
   ) : null;
   // The agents' question sets head Pending (the only tab that lists what
   // waits): each is answered on its card. The ones still open count with the
@@ -760,8 +771,9 @@ export function GatingInboxPanel({
   // the list knows.
   const [questionListShows, setQuestionListShows] = React.useState(false);
   const questionsShown = questions !== undefined && questionListShows;
+  const inboxDrafts = useQuestionSetDrafts(questions?.snapshot);
   const questionList = questions !== undefined ? (
-    <QuestionSetList view={questions} readOnly={readOnly} className="gating-inbox__cards gating-inbox__questions" testId="question-set-list" onContent={setQuestionListShows} />
+    <QuestionSetList view={questions} inboxDrafts={inboxDrafts} readOnly={readOnly} className="gating-inbox__cards gating-inbox__questions" testId="question-set-list" onContent={setQuestionListShows} />
   ) : null;
   // The agents' alerts stand first on Pending, above the question sets, by
   // the same rules: each is acknowledged on its card; the open ones count
@@ -770,9 +782,37 @@ export function GatingInboxPanel({
   const [alertListShows, setAlertListShows] = React.useState(false);
   const alertsShown = alerts !== undefined && alertListShows;
   const alertList = alerts !== undefined ? (
-    <AlertList view={alerts} readOnly={readOnly} className="gating-inbox__cards gating-inbox__questions gating-inbox__alerts" testId="alert-list" onContent={setAlertListShows} />
+    <AlertList view={alerts} readOnly={readOnly} className="gating-inbox__cards gating-inbox__alerts" testId="alert-list" onContent={setAlertListShows} />
   ) : null;
   const listsShown = questionsShown || alertsShown;
+
+  // Long alerts and question sets can put the first approval many
+  // screens away. Jump within the same Pending list, preserving every
+  // search, page and draft. No category is hidden.
+  const sections = tab === "pending" ? [
+    { key: "alerts", name: "Alerts", count: alerts ? alerts.snapshot.alerts.length + alerts.snapshot.closed.length : 0 },
+    { key: "questions", name: "Questions", count: questions ? questions.snapshot.sets.length + questions.snapshot.closed.length : 0 },
+    { key: "requests", name: "Approvals", count: cards.length || legacyRequests.length },
+    { key: "other", name: "Other", count: decisionCards.length + replyItems.length + hostItems.length + hostFailedSources.length },
+  ].filter(section => section.count) : [];
+  const jumpTo = (key: string) => {
+    const body = bodyRef.current;
+    const section = body?.querySelector<HTMLElement>(`.gating-inbox__${key}`);
+    if (!body || !section) return;
+    section.focus({ preventScroll: true });
+    body.scrollTop += section.getBoundingClientRect().top - body.getBoundingClientRect().top;
+  };
+  const jumps = sections.length > 1 && sections.some(section => section.count > 1) ? (
+    <nav aria-label="Pending sections" className="gating-inbox__jumps">
+      <span>Jump to</span>
+      {sections.map(({ key, name }) => (
+        <Button key={key} variant="ghost" size="sm" aria-label={`Go to ${name.toLowerCase()}`}
+          onClick={() => jumpTo(key)} data-testid={`gating-jump:${key}`}>
+          {name}
+        </Button>
+      ))}
+    </nav>
+  ) : null;
 
   let content: React.ReactNode;
   if (tab === "pending" && resource) {
@@ -800,7 +840,7 @@ export function GatingInboxPanel({
           />
         ) : null}
         {cards.length ? (
-          <div ref={queue.section} className="record-pages">
+          <div ref={queue.section} className="record-pages gating-inbox__requests" tabIndex={-1} role="region" aria-label="Approval requests">
             {queue.filters}
             {queue.visible.length === 0 ? (
               <EmptyState inline title="No approvals match this search." />
@@ -997,6 +1037,7 @@ export function GatingInboxPanel({
           { id: "policies", label: "Policies", testId: "gating-tab:policies" },
         ]}
       />
+      {jumps}
       <StatusRow mode="toast" error={errorShown} errorTestId="gating-audit-error" updatedAt={updatedShown ?? undefined} onRetry={refreshShown} />
       <PanelBody className="gating-inbox__body" scrollRef={bodyRef}>
         <PanelTabPanel className="gating-inbox__content" idBase={tabIds} tab={tab}>{content}</PanelTabPanel>

@@ -69899,6 +69899,32 @@ function createExperienceRefresh(refresh) {
     }
   };
 }
+function createPanelRefreshFlight() {
+  const flight = createSingleFlight();
+  let pending;
+  return {
+    noteEvent() {
+      pending = /* @__PURE__ */ new Map();
+    },
+    finishEvent() {
+      pending = void 0;
+    },
+    run(key, task, signal) {
+      const covered = signal === "activity" && pending?.get(key);
+      if (covered) return covered;
+      return flight(key, () => {
+        const reads = pending;
+        const request = task();
+        if (!reads) return request;
+        reads.set(key, request);
+        void request.catch(() => {
+          if (reads.get(key) === request) reads.delete(key);
+        });
+        return request;
+      });
+    }
+  };
+}
 
 // src/lib/conversation-visibility.ts
 function richBlockHasVisibleContent(block) {
@@ -116208,7 +116234,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8f49879d4cf0".trim() : "";
+  const named = true ? "c70136358102".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121214,7 +121240,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       dock.openTarget(buildControlTarget2("roster"), "replace_focused");
     }
   }, [agents, dock.focusedTarget, rosterIsWhole]);
-  const panelRefreshFlight = import_react136.default.useMemo(() => createSingleFlight(), []);
+  const { run: panelRefreshFlight, noteEvent: notePanelEvent, finishEvent: finishPanelEvent } = import_react136.default.useMemo(createPanelRefreshFlight, []);
   const visiblePanelTargets = import_react136.default.useMemo(() => {
     const activeTab = dock.viewState.tabs.find((tab2) => tab2.id === dock.viewState.activeTabId);
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
@@ -121284,7 +121310,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     });
   }, [panelRefreshFlight, baseUrl, accessScope]);
-  const refreshMemoryData = import_react136.default.useCallback(() => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
+  const refreshMemoryData = import_react136.default.useCallback((signal) => panelRefreshFlight("memory:".concat(panelRuntimeKey), async () => {
     if (emptyPanelRegistry) return;
     if (memoryNotSetUp(experience?.memory)) {
       if (panelRuntimeKeyRef.current !== panelRuntimeKey) return;
@@ -121473,7 +121499,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
   const workGraphRefreshSequencerRef = import_react136.default.useRef(createWorkGraphRefreshSequencer());
   const workGraphSignalRefreshRef = import_react136.default.useRef(async () => {
   });
@@ -121812,7 +121838,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [topologyRefreshing, setTopologyRefreshing] = import_react136.default.useState(false);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   const topologyBackfilledLedgerRef = import_react136.default.useRef(null);
-  const refreshTopologyData = import_react136.default.useCallback(() => panelRefreshFlight("topology", async () => {
+  const refreshTopologyData = import_react136.default.useCallback((signal) => panelRefreshFlight("topology", async () => {
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -121852,9 +121878,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setTopologyRelations((current) => ({ ...current, error: errorMessage(error49) }));
       throw error49;
     }
-  }), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
   const [gatingAuditError, setGatingAuditError] = import_react136.default.useState(null);
-  const refreshGatingAudit = import_react136.default.useCallback(() => panelRefreshFlight("gating-audit", async () => {
+  const refreshGatingAudit = import_react136.default.useCallback((signal) => panelRefreshFlight("gating-audit", async () => {
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
       setGatingData({
@@ -121868,7 +121894,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setGatingAuditError(errorMessage(error49));
       throw error49;
     }
-  }), [baseUrl, panelRefreshFlight]);
+  }, signal), [baseUrl, panelRefreshFlight]);
   const [decisionRead, setDecisionRead] = import_react136.default.useState({ scope: "", cards: [] });
   const decisionReadRef = import_react136.default.useRef(decisionRead);
   decisionReadRef.current = decisionRead;
@@ -121902,7 +121928,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (error49?.kind === "console-capability-unavailable") return;
       throw error49;
     }
-  }), [baseUrl, panelRefreshFlight]);
+  }, signal), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = import_react136.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current);
@@ -121921,7 +121947,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const decisionNextAfter = decisionRead.scope === accessScope ? decisionRead.nextAfter : void 0;
   const decisionLoadingMore = decisionRead.scope === accessScope && decisionRead.loadingMore === true;
   const decisionMoreFailed = decisionRead.scope === accessScope && decisionRead.moreFailed === true;
-  const refreshRoutingData = import_react136.default.useCallback(() => panelRefreshFlight("routing", async () => {
+  const refreshRoutingData = import_react136.default.useCallback((signal) => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
     const routingTarget = controlWorkbenchTarget("routing");
@@ -121951,7 +121977,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
       throw error49;
     }
-  }), [baseUrl, panelRefreshFlight, accessEnforcing]);
+  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing]);
   import_react136.default.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
@@ -121965,19 +121991,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const r3 = await inspectIdentityViaHeadless(t.identity, AUTOMATIC);
       const result = normalizeConsoleInspectResult(r3);
       setInspectByIdentity((c2) => ({ ...c2, [t.identity]: result }));
-    }));
+    }, afterEvents));
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "routing")) {
-      refreshes.push(refreshRoutingData());
+      refreshes.push(refreshRoutingData(afterEvents));
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
-    if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
+    if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData(afterEvents));
     if (openPanels.some((t) => t.kind === "workgraph")) {
       if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
       else refreshes.push(refreshWorkGraphData(workGraph));
     }
-    if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
+    if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData(afterEvents));
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "gating" || t.kind === "gates")) {
-      refreshes.push(refreshGatingAudit());
+      refreshes.push(refreshGatingAudit(afterEvents));
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
@@ -122009,9 +122035,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     void refreshPanelDataRef.current({ access: false, afterEvents: signal }).catch(() => {
     });
-  }), [loadExperience, panelRefreshFlight]);
+    finishPanelEvent();
+  }), [loadExperience, panelRefreshFlight, finishPanelEvent]);
   const scheduleExperienceRefresh = experienceRefresh.schedule;
-  import_react136.default.useEffect(() => () => experienceRefresh.stop(), [experienceRefresh]);
+  import_react136.default.useEffect(() => () => {
+    experienceRefresh.stop();
+    finishPanelEvent();
+  }, [experienceRefresh, finishPanelEvent]);
   const handleAccessChangedRef = import_react136.default.useRef(() => {
   });
   handleAccessChangedRef.current = (revision) => {
@@ -122250,6 +122280,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         const visibleTurn = frame2.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
           (target) => target.kind === "agent-chat" && (target.identity || target.memberId) === identity
         );
+        notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
       if (frame2.event.startsWith("memory.") && memoryPanelDockedRef.current && memoryRefreshTimerRef.current === null) {

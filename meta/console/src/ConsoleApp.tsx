@@ -125,8 +125,7 @@ import {
 } from "./lib/adapters";
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
 import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
-import { createSingleFlight } from "./lib/single-flight";
-import { createExperienceRefresh, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
+import { createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
 import {
   DEFAULT_CONSOLE_FETCH_TIMEOUT_MS,
@@ -4802,7 +4801,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 
   // Panel and experience refreshes are triggered by stream events. One run
   // per kind at a time, with one trailing re-run for requests made mid-run.
-  const panelRefreshFlight = React.useMemo(() => createSingleFlight(), []);
+  const { run: panelRefreshFlight, noteEvent: notePanelEvent, finishEvent: finishPanelEvent } = React.useMemo(createPanelRefreshFlight, []);
   // Only panels in the active tab are on screen; hidden tabs refresh when
   // they become active instead of on every event.
   const visiblePanelTargets = React.useMemo(() => {
@@ -4885,7 +4884,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelRefreshFlight, baseUrl, accessScope]);
 
-  const refreshMemoryData = React.useCallback(() => panelRefreshFlight(`memory:${panelRuntimeKey}`, async () => {
+  const refreshMemoryData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight(`memory:${panelRuntimeKey}`, async () => {
     if (emptyPanelRegistry) return;
     // A runtime without a memory store says so in its experience: the panel
     // shows "not set up" and reads nothing.
@@ -5107,7 +5106,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setMemoryData((current) => ({ ...current, error: errorMessage(err) }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
+  }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
 
   // Overlapping refreshes (signals, a person's refresh, the read after their
   // own change) can resolve out of order: sequence them so a stale snapshot
@@ -5562,7 +5561,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // so "messages in the last hour" is not only what arrived since the page
   // loaded (and a message's two ends meet in one batch).
   const topologyBackfilledLedgerRef = React.useRef<object | null>(null);
-  const refreshTopologyData = React.useCallback(() => panelRefreshFlight("topology", async () => {
+  const refreshTopologyData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("topology", async () => {
     const ledger = timelineScopeRef.current?.ledger;
     if (ledger && topologyBackfilledLedgerRef.current !== ledger) {
       topologyBackfilledLedgerRef.current = ledger;
@@ -5605,14 +5604,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     // The timeline scope's ledger is a ref, read when the refresh runs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
+  }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable]);
 
   // Access is read when its panel opens or its scope changes, on Refresh and
   // after a save, and when the owner signals a newer access revision
   // (access_changed); a refresh caused by activity leaves it out.
   // The recorded approvals behind the Approvals panel's Audit and Auto tabs.
   const [gatingAuditError, setGatingAuditError] = React.useState<string | null>(null);
-  const refreshGatingAudit = React.useCallback(() => panelRefreshFlight("gating-audit", async () => {
+  const refreshGatingAudit = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("gating-audit", async () => {
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT }) as { entries?: unknown[]; retention?: unknown };
       setGatingData({
@@ -5627,7 +5626,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setGatingAuditError(errorMessage(error));
       throw error;
     }
-  }), [baseUrl, panelRefreshFlight]);
+  }, signal), [baseUrl, panelRefreshFlight]);
 
   // The durable decisions the caller may see, on the Approvals panel's
   // Pending tab, read only: the open ones, a page at a time, with the
@@ -5680,7 +5679,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if ((error as { kind?: unknown } | null)?.kind === "console-capability-unavailable") return;
       throw error;
     }
-  }), [baseUrl, panelRefreshFlight]);
+  }, signal), [baseUrl, panelRefreshFlight]);
   const loadMoreDecisions = React.useCallback((after: string) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => (current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current));
@@ -5707,7 +5706,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Routing reads need routing access (runtime.admin): a refusal shows the
   // no-access state, never "no routes". The data belongs to the principal
   // and runtime it was read under and is cleared when either changes.
-  const refreshRoutingData = React.useCallback(() => panelRefreshFlight("routing", async () => {
+  const refreshRoutingData = React.useCallback((signal?: ExperienceSignal) => panelRefreshFlight("routing", async () => {
     const scope = accessScopeRef.current;
     setRoutingRead((current) => (current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true }));
     const routingTarget = controlWorkbenchTarget("routing");
@@ -5735,7 +5734,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
       throw error;
     }
-  }), [baseUrl, panelRefreshFlight, accessEnforcing]);
+  }, signal), [baseUrl, panelRefreshFlight, accessEnforcing]);
   React.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
@@ -5755,12 +5754,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const r = await inspectIdentityViaHeadless(t.identity, AUTOMATIC);
       const result = normalizeConsoleInspectResult(r);
       setInspectByIdentity((c) => ({ ...c, [t.identity]: result }));
-    }));
+    }, afterEvents));
     if (hasMobControlSurface && openPanels.some((t) => t.kind === "routing")) {
-      refreshes.push(refreshRoutingData());
+      refreshes.push(refreshRoutingData(afterEvents));
     }
     if (access && openPanels.some((t) => t.kind === "access")) refreshes.push(refreshAccessData("background"));
-    if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData());
+    if (openPanels.some((t) => t.kind === "memory")) refreshes.push(refreshMemoryData(afterEvents));
     if (openPanels.some((t) => t.kind === "workgraph")) {
       // After events that are not about the ledger (a turn started, a tool
       // ran) the WorkGraph is not read at once: such events come many times
@@ -5769,12 +5768,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (afterEvents) workGraphRefreshScheduleRef.current?.signal("activity");
       else refreshes.push(refreshWorkGraphData(workGraph));
     }
-    if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData());
+    if (openPanels.some((t) => t.kind === "topology")) refreshes.push(refreshTopologyData(afterEvents));
     if (
       hasMobControlSurface &&
       openPanels.some((t) => t.kind === "gating" || t.kind === "gates")
     ) {
-      refreshes.push(refreshGatingAudit());
+      refreshes.push(refreshGatingAudit(afterEvents));
       refreshes.push(refreshDecisions(afterEvents));
     }
     await Promise.all(refreshes);
@@ -5814,9 +5813,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const experienceRefresh = React.useMemo(() => createExperienceRefresh((signal) => {
     void panelRefreshFlight("experience-events", () => loadExperience().then(() => {}, () => {}));
     void refreshPanelDataRef.current({ access: false, afterEvents: signal }).catch(() => {});
-  }), [loadExperience, panelRefreshFlight]);
+    finishPanelEvent();
+  }), [loadExperience, panelRefreshFlight, finishPanelEvent]);
   const scheduleExperienceRefresh = experienceRefresh.schedule;
-  React.useEffect(() => () => experienceRefresh.stop(), [experienceRefresh]);
+  React.useEffect(() => () => {
+    experienceRefresh.stop();
+    finishPanelEvent();
+  }, [experienceRefresh, finishPanelEvent]);
 
   // The timeline stream names the owner's access revision when it goes live
   // and again after each committed access change (access_changed). A
@@ -6200,6 +6203,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         const visibleTurn = frame.event === "interaction_started" && !!identity && visibleTargetsRef.current.some(
           target => target.kind === "agent-chat" && (target.identity || target.memberId) === identity,
         );
+        notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
       if (

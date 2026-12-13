@@ -11,7 +11,7 @@ import React from "react";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createExperienceRefresh, experienceSignal } from "./experience-refresh";
+import { createExperienceRefresh, createPanelRefreshFlight, experienceSignal } from "./experience-refresh";
 import { ConsoleApp } from "../ConsoleApp";
 import { buildControlTarget } from "./adapters";
 import { CONSOLE_RPC_METHODS } from "./contract";
@@ -107,7 +107,7 @@ function seedDock(topologyVisible: boolean): void {
 
 async function wait(ms: number): Promise<void> {
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    await vi.advanceTimersByTimeAsync(ms);
   });
 }
 
@@ -131,6 +131,48 @@ async function agentActivity(harness: Harness, frames: number): Promise<void> {
 
 describe("live snapshot requests", () => {
   afterEach(() => vi.useRealTimers());
+
+  it("shares a read that began after the latest event only with activity on that panel", async () => {
+    const reads = createPanelRefreshFlight();
+    const topology = vi.fn(async () => {});
+    const routing = vi.fn(async () => {});
+    reads.noteEvent();
+    await reads.run("topology", topology);
+    await reads.run("topology", topology, "activity");
+    await reads.run("routing", routing, "activity");
+    expect(topology).toHaveBeenCalledTimes(1);
+    expect(routing).toHaveBeenCalledTimes(1);
+    await reads.run("topology", topology, "change");
+    await reads.run("topology", topology);
+    expect(topology).toHaveBeenCalledTimes(3);
+    reads.noteEvent();
+    await reads.run("topology", topology, "activity");
+    expect(topology).toHaveBeenCalledTimes(4);
+    reads.finishEvent();
+    await reads.run("topology", topology, "activity");
+    expect(topology).toHaveBeenCalledTimes(5);
+  });
+
+  it("follows an event received during a slow request, and retries a failed panel", async () => {
+    const reads = createPanelRefreshFlight();
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.fn(async () => {}).mockReturnValueOnce(slow);
+    reads.noteEvent();
+    const first = reads.run("topology", read, "activity");
+    const shared = reads.run("topology", read, "activity");
+    reads.noteEvent();
+    const later = reads.run("topology", read, "activity");
+    expect(read).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, shared, later]);
+    expect(read).toHaveBeenCalledTimes(2);
+    reads.noteEvent();
+    read.mockRejectedValueOnce(new Error("offline"));
+    await expect(reads.run("topology", read)).rejects.toThrow("offline");
+    await reads.run("topology", read, "activity");
+    expect(read).toHaveBeenCalledTimes(4);
+  });
 
   it("paces snapshots across tool bursts without losing the trailing read", () => {
     vi.useFakeTimers();
@@ -179,8 +221,14 @@ describe("live snapshot requests", () => {
 });
 
 describe("event-driven panel refresh", () => {
-  beforeEach(() => window.localStorage.clear());
-  afterEach(() => window.localStorage.clear());
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    window.localStorage.clear();
+  });
 
   it("never queries topology for a panel in a hidden tab", async () => {
     seedDock(false);
@@ -188,6 +236,7 @@ describe("event-driven panel refresh", () => {
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
     await wait(300);
     await agentActivity(harness, 12);
+    await wait(4500);
     expect(harness.topologyQueries).toBe(0);
     view.unmount();
   }, 30_000);
@@ -200,20 +249,18 @@ describe("event-driven panel refresh", () => {
     await agentActivity(harness, 12);
     expect(harness.maxInFlight).toBe(1);
     expect(harness.topologyQueries).toBe(1);
-    // The slow answers arrive one by one. The events that arrived meanwhile
-    // collapse into trailing refreshes (one per coalescing level: the
-    // event-driven refresh and the topology refresh), never overlapping, and
-    // the queries stop once the backlog is answered.
-    for (let answered = 0; answered < 5 && harness.release.length; answered += 1) {
-      await act(async () => { harness.release.shift()?.(); });
-      await wait(300);
-    }
+    // The last frame arrived at 2500 ms. Releasing the initial query at
+    // 2700 starts a trailing query covering even that last frame.
+    await act(async () => { harness.release.shift()?.(); });
+    expect(harness.topologyQueries).toBe(2);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    // Pass two full activity intervals, including the pending tick at
+    // 4450. A timer that fires after the server went quiet owes no third read.
+    await wait(4500);
     expect(harness.release).toHaveLength(0);
     expect(harness.maxInFlight).toBe(1);
-    expect(harness.topologyQueries).toBeLessThanOrEqual(3);
-    const settled = harness.topologyQueries;
-    await wait(600);
-    expect(harness.topologyQueries).toBe(settled);
+    expect(harness.topologyQueries).toBe(2);
     view.unmount();
   }, 30_000);
 });

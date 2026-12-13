@@ -1,3 +1,5 @@
+import { createSingleFlight } from "./single-flight";
+
 /** Frames update the live transcript, phase and activity immediately.
  * Reading the whole roster, modules and every open panel is much more
  * expensive. Settle short bursts and pace sustained activity, always
@@ -48,6 +50,39 @@ export function createExperienceRefresh(refresh: (signal: ExperienceSignal) => v
       if (planned) window.clearTimeout(planned.timer);
       planned = undefined;
       lastStart = -Infinity;
+    },
+  };
+}
+
+/** A slow panel can already have a trailing query queued when another
+ * event schedules a paced refresh. Count a read only if it actually starts
+ * after the latest event. A delayed activity tick may share that read.
+ * Explicit actions and changes to permissions or membership always run. */
+export function createPanelRefreshFlight() {
+  const flight = createSingleFlight();
+  let pending: Map<string, Promise<void>> | undefined;
+  return {
+    noteEvent() {
+      pending = new Map();
+    },
+    finishEvent() {
+      pending = undefined;
+    },
+    run(key: string, task: () => Promise<void>, signal?: ExperienceSignal): Promise<void> {
+      const covered = signal === "activity" && pending?.get(key);
+      if (covered) return covered;
+      return flight(key, () => {
+        // Track keys only while the timer is pending. Long-lived consoles
+        // need not retain a promise for every identity ever inspected.
+        const reads = pending;
+        const request = task();
+        if (!reads) return request;
+        reads.set(key, request);
+        void request.catch(() => {
+          if (reads.get(key) === request) reads.delete(key);
+        });
+        return request;
+      });
     },
   };
 }

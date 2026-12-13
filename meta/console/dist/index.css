@@ -20525,6 +20525,18 @@ button.signal__event:hover .signal__event-label {
 .agent-details__head .cc-panel-head__lead {
   align-self: center;
 }
+.agent-details__head .agent-details__chat {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container cc-panel (min-width: 300px) {
+  .agent-details__head .cc-panel-head__actions {
+    flex-wrap: nowrap;
+  }
+}
 @container cc-panel (max-width: 479px) {
   .agent-details__head.cc-panel-head--v2 {
     display: grid;
@@ -20535,6 +20547,23 @@ button.signal__event:hover .signal__event-label {
     grid-column: 2;
     justify-content: flex-start;
     margin-left: 0;
+  }
+}
+@container cc-panel (max-width: 359px) {
+  .agent-details__head .cc-panel-head__actions {
+    grid-column: 1 / -1;
+    gap: 3px;
+  }
+  .agent-details__head .cc-panel-head__tools {
+    margin-inline-start: auto;
+  }
+}
+@container cc-panel (max-width: 299px) {
+  .agent-details__head .cc-panel-head__tools {
+    display: none;
+  }
+  .agent-details__head .cc-panel-head__menu {
+    margin-inline-start: auto;
   }
 }
 .agent-details__confirm {

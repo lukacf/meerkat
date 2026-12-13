@@ -269,12 +269,6 @@
       "count": 1
     },
     {
-      "file": "console/src/panels/AgentDetailsPanel.identity.vitest.test.tsx",
-      "code": 2741,
-      "message": "Property 'agent' is missing in type '{ identity: string; inspect: IdentityInspectViewState; stateLabel: string; actions: {}; identityChanges: { api: IdentityChangesApi; controls: { ...; }; }; }' but required in type '{ identity: string; inspect: IdentityInspectViewState | ConsoleInspectView; agent: ConsoleAgent; stateLabel: string; ... 12 more ...; children?: ReactNode; }'.",
-      "count": 1
-    },
-    {
       "file": "console/src/panels/GatingInboxPanel.test.tsx",
       "code": 2353,
       "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",

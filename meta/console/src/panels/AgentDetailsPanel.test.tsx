@@ -300,6 +300,29 @@ describe("AgentDetailsPanel", () => {
     expect(view.queryByTestId("inspect-ego-edge:identity:analyst:identity:coordinator:lineage") !== null).toBe(true);
   });
 
+  it.each(["ready", "failed", "asleep"])("shows one pending refresh when the pane is %s", async state => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const refresh = vi.fn(() => pending);
+    const ready = state === "ready";
+    const view = render(
+      <AgentDetailsPanel identity="identity:coordinator" inspect={ready ? inspect() : state === "asleep" ? undefined : null}
+        agent={agent} stateLabel={ready ? "active" : null} actions={{}} onRefresh={refresh}
+        asleepTeam={state === "asleep" ? "Operations" : undefined} readAt={ready ? NOW : undefined} />,
+    );
+    const name = ready ? "Refresh agent details" : state === "asleep" ? "Wake and read details" : "Retry";
+    const button = view.getByRole("button", { name });
+    fireEvent.click(button);
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(view.getByTestId("inspect-freshness:identity:coordinator").textContent).toBe("Updating");
+    expect(view.container.querySelector(".cc-panel-head__progress") !== null).toBe(true);
+    finish();
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    if (ready) expect(view.getByTestId("inspect-freshness:identity:coordinator").textContent).toContain("Updated");
+  });
+
   it("explains an inspect answer it could not read, with Retry", () => {
     const refresh = vi.fn();
     const view = render(

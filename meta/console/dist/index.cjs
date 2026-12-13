@@ -94736,6 +94736,7 @@ function AgentDetailsPanel({
   onOpenChat,
   openChatLabel = "Open chat",
   onRefresh,
+  readAt,
   agents,
   work,
   spawnedBy,
@@ -94753,7 +94754,17 @@ function AgentDetailsPanel({
   const [showIds, setShowIds] = useShowTechnicalIds("agent-details");
   const [confirming, setConfirming] = import_react104.default.useState(null);
   const [changing, setChangingState] = import_react104.default.useState(null);
+  const [refreshing, setRefreshing] = import_react104.default.useState(false);
   const view = inspect;
+  const refreshDisabled = refreshing || view === void 0 && (asleepTeam === void 0 || teamUnavailable);
+  function refresh() {
+    if (!onRefresh || refreshDisabled) return;
+    const read = onRefresh();
+    if (!read) return;
+    setRefreshing(true);
+    const done = () => setRefreshing(false);
+    void read.then(done, done);
+  }
   const name2 = agent ? agentDisplayTitle({ ...agent, label: agent.label || view?.display_name || "" }) : (view?.display_name && view.display_name !== identity ? view.display_name : "") || agentDisplayName(identity, directory) || identity;
   const role = view?.role || agent?.role;
   const progress = view?.progress ?? agent?.progress;
@@ -94818,7 +94829,7 @@ function AgentDetailsPanel({
     menuItems.push({ kind: "separator", id: "record" });
   }
   menuItems.push({ kind: "checkbox", id: "technical-ids", label: "Show technical IDs", checked: showIds, onChange: setShowIds, testId: "inspect-menu:technical-ids" });
-  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, testId: "inspect-menu:refresh" });
+  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: refresh, disabled: refreshDisabled, testId: "inspect-menu:refresh" });
   const summary = [
     roleGroup ? { key: "role", text: roleGroup, announce: false } : null,
     view ? { key: "reach", text: reachabilityWords(view.addressability), announce: false } : null,
@@ -94847,9 +94858,12 @@ function AgentDetailsPanel({
         title: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(NumberedName, { children: name2 }) }),
         summary,
         summaryTestId: "inspect-summary:".concat(identity),
+        freshness: { at: view ? readAt : void 0, updating: refreshing, testId: "inspect-freshness:".concat(identity) },
+        refreshing,
+        tools: onRefresh && view ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(IconButton, { label: "Refresh agent details", glyph: "refresh", onClick: refresh, disabled: refreshing, "data-testid": "inspect-refresh:".concat(identity) }) : void 0,
         actions: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
           status ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: status.tone, testId: "inspect-status:".concat(identity), children: status.label }) : null,
-          onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { variant: "primary", onClick: onOpenChat, "data-testid": "inspect-chat:".concat(identity), children: openChatLabel }) : null
+          onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { variant: "primary", className: "agent-details__chat", onClick: onOpenChat, title: openChatLabel, "data-testid": "inspect-chat:".concat(identity), children: openChatLabel }) : null
         ] }),
         menu: { label: "More actions for ".concat(name2), items: menuItems, triggerTestId: "inspect-menu:".concat(identity) }
       }
@@ -94924,7 +94938,7 @@ function AgentDetailsPanel({
           kind: "unavailable",
           title: "".concat(asleepTeam || "This agent's team", " is asleep"),
           body: "Nothing was read for this agent, so its team stays asleep. Reading its details wakes the team.",
-          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Wake and read details" }) : void 0,
+          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Waking\u2026" : "Wake and read details" }) : void 0,
           testId: "inspect-asleep:".concat(identity)
         }
       ) : view === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(LoadingState, { label: "Loading agent details", rows: 4 }) : view === null ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
@@ -94933,7 +94947,7 @@ function AgentDetailsPanel({
           kind: "error",
           title: "Couldn't load this agent's details",
           body: "The gateway's answer could not be read. Try again in a moment.",
-          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Retry" }) : void 0
+          action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: refresh, disabled: refreshing, children: refreshing ? "Retrying\u2026" : "Retry" }) : void 0
         }
       ) : /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
         repair ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "agent-details__repair", "data-testid": "inspect-session-repair:".concat(identity), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Notice, { tone: "warn", children: [
@@ -116622,7 +116636,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1835f0698951".trim() : "";
+  const named = true ? "9fb53d2d318e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -122401,9 +122415,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         view = normalizeConsoleInspectResult(await inspectIdentityViaHeadless(identity, by));
       } finally {
         if (inspectionIds.get(identity) === id) {
+          const result = view ? { view, readAt: Date.now() } : null;
           setInspections((current) => {
             const rows2 = new Map(current.scope === inspectScope ? current.rows : []);
-            rows2.set(identity, view);
+            rows2.set(identity, result);
             return { scope: inspectScope, rows: rows2 };
           });
         }
@@ -124105,7 +124120,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
   }
   function renderInspectPanel(target) {
-    const inspect = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : void 0;
+    const read = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : void 0;
+    const inspect = read === null ? null : read?.view;
     const agent = agents.find(
       (candidate) => candidate.identity === target.identity || candidate.member_id === target.identity
     );
@@ -124117,6 +124133,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       {
         identity: target.identity,
         inspect,
+        readAt: read?.readAt,
         agent,
         agents,
         work: agentWorkItems(workGraphData.items, target.identity, agent),
@@ -124126,12 +124143,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         openChatLabel: configuredActionLabels.chat,
         onRefresh: () => {
           const woke = identityHeldBack(target.identity);
-          if (!woke) void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
-          })).catch(() => {
-          });
-          void refreshInspectIdentity(target.identity).then(() => {
+          const roster = woke ? void 0 : panelRefreshFlight("experience-events", () => loadExperience().then(() => {
+          }));
+          const details = refreshInspectIdentity(target.identity).then(() => {
             if (woke) scheduleExperienceRefresh();
-          }).catch(() => {
+          });
+          return Promise.allSettled([roster, details]).then(() => {
           });
         },
         actions: {

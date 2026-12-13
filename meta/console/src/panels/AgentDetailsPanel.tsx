@@ -43,6 +43,7 @@ import {
   EntityRow,
   FigureTile,
   GlanceStrip,
+  IconButton,
   KeyValueList,
   LoadingState,
   Notice,
@@ -216,6 +217,7 @@ export function AgentDetailsPanel({
   onOpenChat,
   openChatLabel = "Open chat",
   onRefresh,
+  readAt,
   agents,
   work,
   spawnedBy,
@@ -236,7 +238,9 @@ export function AgentDetailsPanel({
   onOpenChat?: () => void;
   openChatLabel?: string;
   /** Reads the agent's details again. */
-  onRefresh?: () => void;
+  onRefresh?: () => void | Promise<void>;
+  /** Time the gateway supplied this inspection, including after a tab switch. */
+  readAt?: number;
   /** The roster: names, roles and live state of the agent's peers. */
   agents?: ConsoleAgent[];
   /** The work items it owns or has claimed, when the console has read them. */
@@ -278,7 +282,17 @@ export function AgentDetailsPanel({
   // archived or removed agent leaves the roster, and its outcome still
   // names it as it was asked for.
   const [changing, setChangingState] = React.useState<{ change: OpenAgentChange; identity: string; displayName: string } | null>(null);
+  const [refreshing, setRefreshing] = React.useState(false);
   const view = inspect as ConsoleInspectView | undefined | null;
+  const refreshDisabled = refreshing || (view === undefined && (asleepTeam === undefined || teamUnavailable));
+  function refresh() {
+    if (!onRefresh || refreshDisabled) return;
+    const read = onRefresh();
+    if (!read) return;
+    setRefreshing(true);
+    const done = () => setRefreshing(false);
+    void read.then(done, done);
+  }
   // Named the way the sidebar names the agent.
   const name = agent
     ? agentDisplayTitle({ ...agent, label: agent.label || view?.display_name || "" })
@@ -358,7 +372,7 @@ export function AgentDetailsPanel({
     menuItems.push({ kind: "separator", id: "record" });
   }
   menuItems.push({ kind: "checkbox", id: "technical-ids", label: "Show technical IDs", checked: showIds, onChange: setShowIds, testId: "inspect-menu:technical-ids" });
-  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, testId: "inspect-menu:refresh" });
+  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: refresh, disabled: refreshDisabled, testId: "inspect-menu:refresh" });
 
   const summary: Array<SummaryFact | null> = [
     roleGroup ? { key: "role", text: roleGroup, announce: false } : null,
@@ -388,10 +402,19 @@ export function AgentDetailsPanel({
         title={<span title={identity}><NumberedName>{name}</NumberedName></span>}
         summary={summary}
         summaryTestId={`inspect-summary:${identity}`}
+        freshness={{ at: view ? readAt : undefined, updating: refreshing, testId: `inspect-freshness:${identity}` }}
+        refreshing={refreshing}
+        tools={onRefresh && view ? (
+          <IconButton label="Refresh agent details" glyph="refresh" onClick={refresh} disabled={refreshing} data-testid={`inspect-refresh:${identity}`} />
+        ) : undefined}
         actions={
           <>
             {status ? <StatusPill tone={status.tone} testId={`inspect-status:${identity}`}>{status.label}</StatusPill> : null}
-            {onOpenChat ? <Button variant="primary" onClick={onOpenChat} data-testid={`inspect-chat:${identity}`}>{openChatLabel}</Button> : null}
+            {onOpenChat ? (
+              <Button variant="primary" className="agent-details__chat" onClick={onOpenChat} title={openChatLabel} data-testid={`inspect-chat:${identity}`}>
+                {openChatLabel}
+              </Button>
+            ) : null}
           </>
         }
         menu={{ label: `More actions for ${name}`, items: menuItems, triggerTestId: `inspect-menu:${identity}` }}
@@ -463,7 +486,7 @@ export function AgentDetailsPanel({
               kind="unavailable"
               title={`${asleepTeam || "This agent's team"} is asleep`}
               body="Nothing was read for this agent, so its team stays asleep. Reading its details wakes the team."
-              action={onRefresh ? <Button size="sm" onClick={onRefresh}>Wake and read details</Button> : undefined}
+              action={onRefresh ? <Button size="sm" onClick={refresh} disabled={refreshing}>{refreshing ? "Waking…" : "Wake and read details"}</Button> : undefined}
               testId={`inspect-asleep:${identity}`}
             />
           )
@@ -474,7 +497,7 @@ export function AgentDetailsPanel({
             kind="error"
             title="Couldn't load this agent's details"
             body="The gateway's answer could not be read. Try again in a moment."
-            action={onRefresh ? <Button size="sm" onClick={onRefresh}>Retry</Button> : undefined}
+            action={onRefresh ? <Button size="sm" onClick={refresh} disabled={refreshing}>{refreshing ? "Retrying…" : "Retry"}</Button> : undefined}
           />
         ) : (
           <>

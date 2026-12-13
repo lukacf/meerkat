@@ -1738,7 +1738,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const [inspections, setInspections] = React.useState<{
     scope: string;
-    rows: Map<string, IdentityInspectViewState | null>;
+    rows: Map<string, { view: IdentityInspectViewState; readAt: number } | null>;
   }>(() => ({ scope: "", rows: new Map() }));
   const [routingData, setRoutingData] = React.useState<RoutingPanelData>({
     routes: [],
@@ -5774,9 +5774,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // A refused read must also leave the loading state. Clear previous
         // details and commands when the gateway no longer supplies them.
         if (inspectionIds.get(identity) === id) {
+          const result = view ? { view, readAt: Date.now() } : null;
           setInspections(current => {
             const rows = new Map(current.scope === inspectScope ? current.rows : []);
-            rows.set(identity, view);
+            rows.set(identity, result);
             return { scope: inspectScope, rows };
           });
         }
@@ -8082,7 +8083,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function renderInspectPanel(
     target: Extract<MetaDockTarget, { kind: "identity-inspect" }>,
   ) {
-    const inspect = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : undefined;
+    const read = inspections.scope === inspectScope ? inspections.rows.get(target.identity) : undefined;
+    const inspect = read === null ? null : read?.view;
     const agent = agents.find(
       (candidate) =>
         candidate.identity === target.identity ||
@@ -8111,6 +8113,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         key={target.identity}
         identity={target.identity}
         inspect={inspect}
+        readAt={read?.readAt}
         agent={agent}
         agents={agents}
         work={agentWorkItems(workGraphData.items, target.identity, agent)}
@@ -8126,8 +8129,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           // Details gets progress from the roster. Refresh both sources,
           // waiting for an explicit wake before asking for a sleeping team.
           const woke = identityHeldBack(target.identity);
-          if (!woke) void panelRefreshFlight("experience-events", () => loadExperience().then(() => {})).catch(() => {});
-          void refreshInspectIdentity(target.identity).then(() => { if (woke) scheduleExperienceRefresh(); }).catch(() => {});
+          const roster = woke ? undefined : panelRefreshFlight("experience-events", () => loadExperience().then(() => {}));
+          const details = refreshInspectIdentity(target.identity).then(() => { if (woke) scheduleExperienceRefresh(); });
+          return Promise.allSettled([roster, details]).then(() => {});
         }}
         actions={{
           respawn: canRespawn ? { label: configuredActionLabels.respawn, onClick: () => void onLifecycleAction(target.identity, "meta/respawn") } : undefined,

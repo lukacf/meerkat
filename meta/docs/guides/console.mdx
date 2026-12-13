@@ -608,8 +608,10 @@ already loaded for that tab.
 
 The update time and **Refresh approvals** button refer to the current tab.
 On **Pending**, refresh checks for outstanding requests. On **Auto** and
-**Audit**, it reads the decision history. If the read fails, the console
-keeps any records it already has. Use **Retry** to check again.
+**Audit**, it reads the decision history. If the connection drops, the
+console keeps the records already on screen. Use **Retry** to check again.
+If the gateway denies access or no longer offers the history, the console
+clears the records.
 
 When a chat turn has more than three approval requests, the chat shows a
 searchable list with the earliest deadlines first. Select **Review** to see

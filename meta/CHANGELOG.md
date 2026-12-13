@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **WorkGraph** opens a grouped overview when a graph is too large to
+  read at once. Follow a dependency in **Trace**, rank blockers by the
+  open work they hold up in **Impact**, or switch to **Card view** or
+  **Outline**. The counts distinguish work outside the current page from
+  work hidden by a filter.
+- **Today** groups events that land in the same part of the chart. Open
+  a mark to inspect individual turns or follow a handoff. **History**
+  shows how many agents have been checked and lets you load the next
+  group. **Roster** can show temporary helpers by parent agent.
+- In the **Approvals** inbox, jump to a section and search or page through
+  it without losing a draft answer. In **Schedules**, choose an hour in
+  the week to see which jobs contribute to its count. The
+  [console guide](docs/guides/console.mdx#layout) covers the updated
+  navigation and keyboard controls.
+
+### Fixed
+
+- A long conversation keeps the turn you are reading in view while new
+  output arrives. Narrow panes keep the composer and its send control
+  within reach.
+- Switching teams while **Memory** or **WorkGraph** is loading no longer
+  leaves the new view waiting for an earlier request. A late reply cannot
+  replace the selected team's results. **Approvals** clears the previous
+  viewer's audit records when the viewer changes or the gateway refuses
+  access.
+
 ## [0.9.23] - 2026-12-12
 
 ### Breaking

@@ -1042,6 +1042,9 @@
 @container cc-pane (max-height: 292px) {
   .composer .cc-context-chips { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
   .composer .cc-context-chips__recipient { display: none; }
+  .composer .cc-context-chips ul { max-height: 44px; scroll-snap-type: y proximity; }
+  .composer .cc-context-chip { padding: 2px 3px; scroll-snap-align: start; }
+  .composer .cc-context-chip__actions { gap: 0; }
 }
 
 .composer > [role="alert"] { margin: 0 0 8px; color: var(--danger, #b64339); font-size: 12px; }
@@ -1151,6 +1154,10 @@
 .composer__input[data-fits] textarea::-webkit-scrollbar { display: none; }
 .composer__row { display: flex; align-items: center; gap: 6px; }
 .composer__attach { flex: none; }
+.composer__attach[data-count] { width: auto; gap: 3px; padding-inline: 4px; font-variant-numeric: tabular-nums; }
+.composer__attach[data-count]::after { content: attr(data-count); }
+.composer__attach[data-count]:disabled { opacity: 1; }
+.composer__attach:disabled .cc-btn__icon { opacity: 0.45; }
 .composer__chip {
   min-width: 0;
   white-space: nowrap;
@@ -1337,6 +1344,61 @@
 @container cc-pane (max-height: 440px) and (max-width: 520px) {
   .composer__to { max-width: 44%; }
   .composer__fact:has(.composer__role) { max-width: 28%; }
+}
+
+/* When the keyboard or a split leaves room for just one quote, put
+   thumbnails beside the draft. Keep each Remove button off its image
+   and let Tab or a swipe bring the rest of the strip into view. */
+@container cc-pane (max-height: 292px) {
+  .conv__body { flex-basis: 40px; }
+  .conv .cc-conversation-jump-latest { bottom: 2px; }
+  .composer__footer:has([role="alert"]) .composer__fact:not([data-tone="crit"]) { display: none; }
+}
+@container cc-pane (max-height: 292px) and (min-width: 270px) {
+  .composer__shell {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 0;
+  }
+  .composer__attachments {
+    grid-column: 1;
+    margin-inline-end: 4px;
+    max-width: clamp(64px, 26cqw, 272px);
+    gap: 4px;
+    scrollbar-width: thin;
+    /* Reveal the preview alongside the focused Remove button. */
+    scroll-padding-inline-start: 35px;
+  }
+  .composer__attachment { display: flex; width: auto; height: 36px; }
+  .composer__attachment img { width: 34px; }
+  .composer__attachment button {
+    position: static;
+    width: 28px;
+    height: 100%;
+    color: var(--ink-muted);
+    background: transparent;
+    border-radius: 0;
+  }
+  .composer__attachment button:hover { color: var(--ink); background: var(--_cc-surface-hover); }
+  .composer__attachment button:focus-visible { outline-offset: -2px; }
+  .composer__input { grid-column: 2; }
+  .composer__row { margin-inline-start: 4px; }
+}
+@container cc-pane (max-height: 440px) and (max-width: 372px) {
+  .composer__send { padding-inline: 7px; }
+}
+@container cc-pane (max-height: 244px) {
+  .pane__body .conv__head { padding-block: 1px; }
+  .pane__body .composer, .composer__shell { padding-block: 2px; }
+}
+@container cc-pane (max-height: 230px) and (max-width: 372px) {
+  /* Share the name line with the status unless there is live activity. */
+  .conv__head .conv__live:not([data-live]) { display: none; }
+  .conv__head:has(.conv__live:not([data-live])),
+  .conv__head:has(.conv__live:not([data-live])) :is(.conv__target, .conv__title-row) { display: flex; }
+}
+@container cc-pane (max-height: 212px) {
+  .composer > .cc-context-chips ~ .composer__shell .composer__input { max-height: calc(1.5em + 4px); }
 }
 
 /* In a short split keep the transcript readable while Find is open.

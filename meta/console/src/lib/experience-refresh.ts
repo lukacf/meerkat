@@ -1,3 +1,5 @@
+import type { ConsoleAgent } from "../types";
+import { isAgentWorking } from "./agent-status";
 import { createSingleFlight } from "./single-flight";
 
 /** Frames update the live transcript, phase and activity immediately.
@@ -50,6 +52,55 @@ export function createExperienceRefresh(refresh: (signal: ExperienceSignal) => v
       if (planned) window.clearTimeout(planned.timer);
       planned = undefined;
       lastStart = -Infinity;
+    },
+  };
+}
+
+/** A completion can reach the console before the owner's progress record
+ * closes its run. Let the usual paced read land first. If it still shows a
+ * finished agent working, ask once more for just the roster. A burst shares
+ * one check, even when hundreds of different agents finish together. */
+export function createCompletionCheck(
+  current: () => readonly ConsoleAgent[] | Promise<readonly ConsoleAgent[]>,
+  reload: () => Promise<unknown>,
+) {
+  const finished = new Map<string, number>();
+  const settleMs = 500;
+  let timer: number | undefined;
+  function schedule() {
+    if (timer !== undefined || !finished.size) return;
+    timer = window.setTimeout(async () => {
+      // A completion just before the check needs its own settling time.
+      // Keep later completions, including ones received during a slow read.
+      const cutoff = performance.now() - settleMs;
+      try {
+        if (!finished.size) return;
+        const agents = await current();
+        const stillWorking = agents.some(agent => {
+          const at = finished.get(agent.identity || agent.member_id);
+          return at !== undefined && at <= cutoff && isAgentWorking(agent);
+        });
+        if (stillWorking) await reload();
+      } catch {
+        // If a read fails the periodic poll remains the fallback.
+      } finally {
+        for (const [id, at] of finished) if (at <= cutoff) finished.delete(id);
+        timer = undefined;
+        schedule();
+      }
+    }, ACTIVITY_INTERVAL_MS + settleMs);
+  }
+  return {
+    ended(identity: string) {
+      finished.set(identity, performance.now());
+      schedule();
+    },
+    started(identity: string) {
+      finished.delete(identity);
+    },
+    stop() {
+      if (timer !== undefined) window.clearTimeout(timer);
+      finished.clear();
     },
   };
 }

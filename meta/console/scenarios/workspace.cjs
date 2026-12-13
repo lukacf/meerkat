@@ -548,6 +548,23 @@ async function runTopologyViewportProof({ withWorkbench }) {
     const legend = page.getByTestId("topology-legend");
     await legend.getByRole("button", { name: "Legend" }).click();
     await legend.getByRole("button", { name: /collapse legend/i }).click();
+
+    // Without a topology query the map reads membership from experience.
+    // A failed refresh keeps the last roster. Retry must fetch the new one
+    // even if no member event arrives and the next poll is still far away.
+    const leaving = map.locator('[data-node-id="agent-15"]');
+    await leaving.waitFor({ timeout: 3000 });
+    const path = "**/console/experience";
+    await page.route(path, route => route.fulfill({ status: 503, body: "Unavailable" }));
+    await page.getByTestId("topology-refresh").click();
+    const error = page.getByTestId("topology-error");
+    await error.waitFor({ timeout: 3000 });
+    assert.ok(await leaving.isVisible());
+    extraSidebarAgents.pop();
+    await page.unroute(path);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await error.waitFor({ state: "hidden", timeout: 3000 });
+    await leaving.waitFor({ state: "detached", timeout: 3000 });
   });
 }
 

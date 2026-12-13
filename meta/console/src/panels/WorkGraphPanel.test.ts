@@ -798,6 +798,18 @@ test("the glance strip answers what is done, moving, blocked, ready and how far 
   assert.match(summary.replace(/<[^>]+>/g, " "), /6 items .*1 in progress .*1 blocked .*1 ready/);
 });
 
+test("the Done figure shows today's completed count alongside failures", () => {
+  const at = new Date().toISOString();
+  const html = renderPanel(panelData({
+    items: [
+      item("sent", at, { status: "completed", terminal_at: at }),
+      item("rejected", at, { status: "failed", terminal_at: at }),
+    ],
+    edges: [],
+  }));
+  assert.match(figureText(html, "done"), /1 failed\s*\+1 today\b/);
+});
+
 /// The number the Ready figure shows.
 function readyFigure(html: string): number {
   const found = /\bReady\s+(\d+)\s/.exec(figureText(html, "ready"));

@@ -56487,7 +56487,13 @@ function useReducedMotion(ref) {
   import_react54.default.useLayoutEffect(() => {
     const element2 = ref.current;
     const query = typeof window.matchMedia === "function" ? window.matchMedia(REDUCED_QUERY) : null;
-    const update = () => setReduced(Boolean(query?.matches || element2?.closest(".reduced-motion")));
+    let last;
+    const update = () => {
+      const next = Boolean(query?.matches || element2?.closest(".reduced-motion"));
+      if (next === last) return;
+      last = next;
+      setReduced(next);
+    };
     update();
     query?.addEventListener?.("change", update);
     const observer = typeof MutationObserver === "undefined" ? null : new MutationObserver(update);
@@ -57965,6 +57971,7 @@ var NodeView = import_react56.default.memo(function NodeView2(props) {
   return /* @__PURE__ */ (0, import_jsx_runtime84.jsx)(
     "g",
     {
+      ref: props.tabStopRef,
       className: nodeClass(props),
       transform: "translate(".concat(Math.round(box.x * 10) / 10, " ").concat(Math.round(box.y * 10) / 10, ")"),
       "data-node-id": node2.id,
@@ -57974,7 +57981,7 @@ var NodeView = import_react56.default.memo(function NodeView2(props) {
       "data-selected": props.selected ? "true" : void 0,
       "data-testid": props.testId,
       role: interactive ? "button" : void 0,
-      tabIndex: interactive ? props.tabStop ? 0 : -1 : void 0,
+      tabIndex: interactive ? props.tabStopRef ? 0 : -1 : void 0,
       "aria-label": interactive ? props.ariaName : void 0,
       "aria-pressed": interactive ? props.selected : void 0,
       "aria-hidden": interactive ? void 0 : true,
@@ -58509,9 +58516,12 @@ function useMeasures(ref) {
   import_react57.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2 || typeof getComputedStyle !== "function") return void 0;
+    let last;
     const read = () => {
       const next = getComputedStyle(element2).fontFamily || null;
-      setFamily((previous3) => previous3 === next ? previous3 : next);
+      if (next === last) return;
+      last = next;
+      setFamily(next);
     };
     read();
     if (typeof MutationObserver === "undefined") return void 0;
@@ -59018,8 +59028,9 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const columns = cards && !mostlyGrid;
   const order2 = import_react57.default.useMemo(() => readingOrder(layout.nodes.values(), columns), [layout.nodes, columns]);
   const [cardFocused, setCardFocused] = import_react57.default.useState(false);
-  const preferred = focusedId && model.byId.has(focusedId) ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
-  const tabStopId = scrollable && !cardFocused && size.width > 0 && size.height > 0 ? visibleTabStop(order2, preferred, visibleWorld(viewport, size.width, size.height)) : preferred;
+  const hasFocusedNode = focusedId != null && model.byId.has(focusedId);
+  const preferred = hasFocusedNode ? focusedId : selection.find((id) => model.byId.has(id)) ?? order2[0]?.id ?? null;
+  const tabStopId = scrollable && (!cardFocused || !hasFocusedNode) && size.width > 0 && size.height > 0 ? visibleTabStop(order2, preferred, visibleWorld(viewport, size.width, size.height)) : preferred;
   import_react57.default.useEffect(() => {
     if (props.focusId && modelRef.current.byId.has(props.focusId)) setFocusedId(props.focusId);
   }, [props.focusId]);
@@ -59325,14 +59336,47 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
     const node2 = model.byId.get(id);
     if (node2) setAnnouncement(nodeAccessibleName(node2, model.degree.get(id) ?? 0));
   }, [model]);
+  const tabButton = import_react57.default.useRef(null);
+  const restoreTab = import_react57.default.useRef(false);
+  const trackTab = import_react57.default.useCallback((next) => {
+    const current = tabButton.current;
+    if (!next && current) restoreTab.current = current.ownerDocument.activeElement === current;
+    tabButton.current = next;
+  }, []);
+  import_react57.default.useLayoutEffect(() => {
+    const button = tabButton.current;
+    const restore = restoreTab.current;
+    restoreTab.current = false;
+    if (!button || !tabStopId) return;
+    const doc = button.ownerDocument;
+    if (restore && doc.activeElement === doc.body) {
+      button.focus({ preventScroll: true });
+      return;
+    }
+    if (useCanvas && button === doc.activeElement && focusedId !== tabStopId) {
+      setFocusedId(tabStopId);
+      reveal(tabStopId);
+      announce(tabStopId);
+    }
+  }, [useCanvas, tabStopId, focusedId, reveal, announce]);
   const focusNode = import_react57.default.useCallback((id) => {
     if (!model.byId.has(id)) return;
     setFocusedId(id);
     reveal(id);
     announce(id);
-    const element2 = useCanvas ? null : nodeElement(id);
-    if (!useCanvas) element2?.focus({ preventScroll: true });
-    else if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => svgRef.current?.querySelector(".cc-viz-proxy")?.focus({ preventScroll: true }));
+    if (!useCanvas) {
+      nodeElement(id)?.focus({ preventScroll: true });
+      return;
+    }
+    const proxy = tabButton.current;
+    const before = proxy?.ownerDocument.activeElement;
+    if (proxy && before !== proxy && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (proxy === tabButton.current && proxy.ownerDocument.activeElement === before && proxy.getAttribute("data-proxy-for") === id) {
+          proxy.focus({ preventScroll: true });
+        }
+      });
+    }
   }, [model, reveal, announce, nodeElement, useCanvas]);
   const fitTo = import_react57.default.useCallback((ids) => {
     let x0 = Infinity;
@@ -59597,7 +59641,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const onKeyDown = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
     if (element2?.closest(".cc-viz-chrome, .cc-viz-cluster[role=button]") || event.altKey || event.ctrlKey || event.metaKey) return;
-    const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? (element2?.closest(".cc-viz-proxy") ? focusedId : null) ?? tabStopId;
+    const fromId = element2?.closest("[data-node-id]")?.getAttribute("data-node-id") ?? tabStopId;
     if (scrollable && (event.key === "PageDown" || event.key === "PageUp")) {
       if (!fromId || !horizontal && !vertical) return;
       event.preventDefault();
@@ -59667,10 +59711,10 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   };
   const onFocus = (event) => {
     const element2 = event.target instanceof Element ? event.target : null;
-    const id = element2?.closest("[data-node-id]")?.getAttribute("data-node-id");
+    const id = element2?.getAttribute("data-proxy-for") ?? element2?.closest("[data-node-id]")?.getAttribute("data-node-id");
     if (id && element2?.getAttribute("role") === "button") {
       if (scrollable) setCardFocused(true);
-      if (scrollable || id !== focusedId) reveal(id);
+      if (scrollable || useCanvas || id !== focusedId) reveal(id);
       if (id !== focusedId) {
         setFocusedId(id);
         announce(id);
@@ -59790,7 +59834,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
         glyphScale,
         testId: exitingNode ? void 0 : nodeTestId(node2),
         ariaName: nodeAccessibleName(node2, model.degree.get(node2.id) ?? 0),
-        tabStop: node2.id === tabStopId,
+        tabStopRef: !exitingNode && node2.id === tabStopId ? trackTab : void 0,
         selected: selectedSet.has(node2.id),
         lit: hovering && highlight.nodes.has(node2.id),
         downstream: hovering && highlight.downstream.has(node2.id),
@@ -59991,6 +60035,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
               proxyNode && proxyBox ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
                 "g",
                 {
+                  ref: trackTab,
                   className: "cc-viz-proxy",
                   transform: "translate(".concat(proxyBox.x, " ").concat(proxyBox.y, ")"),
                   role: "button",
@@ -70112,6 +70157,44 @@ function createExperienceRefresh(refresh) {
     }
   };
 }
+function createCompletionCheck(current, reload) {
+  const finished = /* @__PURE__ */ new Map();
+  const settleMs = 500;
+  let timer3;
+  function schedule() {
+    if (timer3 !== void 0 || !finished.size) return;
+    timer3 = window.setTimeout(async () => {
+      const cutoff = performance.now() - settleMs;
+      try {
+        if (!finished.size) return;
+        const agents = await current();
+        const stillWorking = agents.some((agent) => {
+          const at = finished.get(agent.identity || agent.member_id);
+          return at !== void 0 && at <= cutoff && isAgentWorking(agent);
+        });
+        if (stillWorking) await reload();
+      } catch {
+      } finally {
+        for (const [id, at] of finished) if (at <= cutoff) finished.delete(id);
+        timer3 = void 0;
+        schedule();
+      }
+    }, ACTIVITY_INTERVAL_MS + settleMs);
+  }
+  return {
+    ended(identity) {
+      finished.set(identity, performance.now());
+      schedule();
+    },
+    started(identity) {
+      finished.delete(identity);
+    },
+    stop() {
+      if (timer3 !== void 0) window.clearTimeout(timer3);
+      finished.clear();
+    }
+  };
+}
 function createPanelRefreshFlight() {
   const flight = createSingleFlight();
   let pending;
@@ -72180,25 +72263,32 @@ function cutOf(snapshot, limit) {
   return (snapshot?.items?.length ?? 0) >= limit;
 }
 var WORKGRAPH_INITIAL_PAGES = 2;
-function nextReadinessChange(page, captured) {
-  let next = Infinity;
-  const consider = (value) => {
-    if (!value) return;
-    const at = Date.parse(value);
-    if (at > captured && at < next) next = at;
-  };
+function nextReadinessChange(page, capturedAt) {
+  let earliest = Infinity;
   for (const item of page.items ?? []) {
-    consider(item.not_before);
-    consider(item.snoozed_until);
-    consider(item.due_at);
-    consider(item.claim?.lease_expires_at);
+    if (item.status && item.status !== "open" && item.status !== "in_progress") continue;
+    if (!item.not_before && !item.snoozed_until && !item.due_at && !item.claim?.lease_expires_at) continue;
+    for (const value of [item.not_before, item.snoozed_until, item.due_at, item.claim?.lease_expires_at]) {
+      if (!value) continue;
+      const at = Date.parse(value);
+      if (!Number.isFinite(at) || !Number.isFinite(capturedAt)) return null;
+      if (at > capturedAt) earliest = Math.min(earliest, at);
+    }
   }
-  return next;
+  return earliest;
+}
+function sameReadinessWindow(items, from, to) {
+  const captured = Date.parse(from ?? "");
+  const next = nextReadinessChange({ items }, captured);
+  if (next === null) return false;
+  if (from == null && to == null) return true;
+  const at = Date.parse(to ?? "");
+  return captured <= at && at < next;
 }
 function sameScope(first, page) {
   return first?.realm_id === page.realm_id && first?.namespace === page.namespace && Boolean(first?.all_namespaces) === Boolean(page.all_namespaces);
 }
-async function snapshotWindow(read, params, maxPages, previous3) {
+async function snapshotWindow(read, params, maxPages, previous3, canRestart = true) {
   const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
   const resume = previous3 && previous3.visited.size + 1 < pageLimit ? previous3 : void 0;
   const first = resume?.result ?? await read(params);
@@ -72208,25 +72298,32 @@ async function snapshotWindow(read, params, maxPages, previous3) {
   const seen = new Set(first.items?.map((item) => item.id));
   const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
   let cursor = first.next_cursor;
+  const restart = () => snapshotWindow(read, params, pageLimit, void 0, false);
   let moved = false;
-  let captured = Date.parse(first.captured_at ?? "");
-  let validUntil = nextReadinessChange(first, captured);
+  let capturedAt = Date.parse(first.captured_at ?? "");
+  let nextChange = nextReadinessChange(first, capturedAt);
   while (cursor && visited.size + 1 < pageLimit) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
-    const next = Date.parse(page?.captured_at ?? "");
-    const timed = first.captured_at != null || page?.captured_at != null;
-    const clockMoved = timed && (!Number.isFinite(captured) || !Number.isFinite(next) || next < captured || next >= validUntil);
     const ids = new Set(page?.items?.map((item) => item.id));
-    if (!page || clockMoved || page.changed_since_anchor || resume && (page.anchor_event_seq !== anchor || page.event_high_water_mark !== anchor) || anchor !== void 0 && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor || anchor !== void 0 && page.event_high_water_mark !== void 0 && page.event_high_water_mark !== anchor || first.total_items !== void 0 && page.total_items !== first.total_items || !sameScope(first, page) || !page.items?.length || ids.size !== page.items.length || page.items.some((item) => !item.id || seen.has(item.id))) {
+    if (!page || page.changed_since_anchor || resume && (page.anchor_event_seq !== anchor || page.event_high_water_mark !== anchor) || anchor !== void 0 && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor || anchor !== void 0 && page.event_high_water_mark !== void 0 && page.event_high_water_mark !== anchor || first.total_items !== void 0 && page.total_items !== first.total_items || !sameScope(first, page) || !page.items?.length || ids.size !== page.items.length || page.items.some((item) => !item.id || seen.has(item.id))) {
       moved = true;
       cursor = void 0;
       break;
     }
+    const at = Date.parse(page.captured_at ?? "");
+    const gate = nextReadinessChange(page, at);
+    const undated = !resume && !first.captured_at && !page.captured_at;
+    if (gate === null || nextChange === null || !(undated || capturedAt <= at && at < nextChange)) {
+      if (canRestart) return restart();
+      moved = true;
+      cursor = void 0;
+      break;
+    }
+    capturedAt = at;
+    nextChange = Math.min(nextChange, gate);
     for (const item of page.items) seen.add(item.id);
     pages.push(page);
-    captured = next;
-    validUntil = Math.min(validUntil, nextReadinessChange(page, captured));
     cursor = page.truncated === false ? void 0 : page.next_cursor;
     if (cursor && visited.has(cursor)) {
       moved = true;
@@ -72235,9 +72332,7 @@ async function snapshotWindow(read, params, maxPages, previous3) {
     }
   }
   const last = pages[pages.length - 1];
-  if (resume && moved) {
-    return snapshotWindow(read, params, pageLimit);
-  }
+  if (resume && moved) return restart();
   const result = {
     ...first,
     captured_at: last.captured_at ?? first.captured_at,
@@ -72303,7 +72398,12 @@ async function ledgerFrom(all2, read, limit, maxPages) {
   }
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
-  if (working.moved || live && !sameScope(first ?? void 0, live)) {
+  const liveItems = live?.items ?? [];
+  const liveIds = idsOf(liveItems);
+  const historyOnly = items.filter((item) => !item.id || !liveIds.has(item.id));
+  const liveComplete = !cutOf(live, limit);
+  const markChanged = first?.event_high_water_mark !== live?.event_high_water_mark;
+  if (!live || working.moved || !sameScope(first ?? void 0, live) || historyOnly.some((item) => !FINISHED.has(item.status || "open")) && (liveComplete || markChanged || !sameReadinessWindow(historyOnly, first?.captured_at, live.captured_at))) {
     return {
       ...base,
       items,
@@ -72315,9 +72415,7 @@ async function ledgerFrom(all2, read, limit, maxPages) {
       moved: true
     };
   }
-  const liveItems = live?.items ?? [];
-  const liveIds = new Set(liveItems.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
-  const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
+  const joined = [...historyOnly, ...liveItems];
   const edgeKey3 = (edge) => "".concat(edge.kind ?? "", "\0").concat(edge.from_id ?? "", "\0").concat(edge.to_id ?? "");
   const edges = /* @__PURE__ */ new Map();
   for (const edge of [...first?.edges ?? [], ...live?.edges ?? []]) edges.set(edgeKey3(edge), edge);
@@ -72335,12 +72433,12 @@ async function ledgerFrom(all2, read, limit, maxPages) {
     edges: [...edges.values()],
     attention: [...attention2.values()],
     readyItemIds,
-    capturedAt: live?.captured_at ?? base.capturedAt,
-    eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
-    liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
-    liveComplete: !cutOf(live, limit),
+    capturedAt: live.captured_at ?? base.capturedAt,
+    eventHighWaterMark: live.event_high_water_mark ?? base.eventHighWaterMark,
+    liveTotal: live.total_items ?? null,
+    liveComplete,
     more: all2.more || working.more,
-    moved: all2.moved || working.moved || first?.event_high_water_mark != null && live?.event_high_water_mark != null && first.event_high_water_mark !== live.event_high_water_mark
+    moved: all2.moved || first?.event_high_water_mark != null && live.event_high_water_mark != null && markChanged
   };
 }
 async function readWorkGraphFinishedCounts(read, liveTotal) {
@@ -104674,7 +104772,7 @@ function WorkGraphPanel({
       }
     );
   };
-  const doneToday = (() => {
+  const doneTodayLabel = (() => {
     const start2 = startOfToday(now3);
     let count3 = 0;
     for (const entry of model.items.values()) {
@@ -104682,7 +104780,7 @@ function WorkGraphPanel({
       const at = Date.parse(entry.item.terminal_at);
       if (Number.isFinite(at) && at >= start2) count3 += 1;
     }
-    return count3;
+    return count3 ? "+".concat(count3.toLocaleString(), " today") : null;
   })();
   const statusControl = (status) => {
     const pressed = filter.statuses.includes(status);
@@ -104793,12 +104891,8 @@ function WorkGraphPanel({
           ),
           foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { className: "workgraph__ended", children: [
             failures,
-            doneToday ? /* @__PURE__ */ (0, import_jsx_runtime141.jsxs)("span", { children: [
-              "+",
-              doneToday.toLocaleString(),
-              " today"
-            ] }) : null
-          ] }) : doneToday ? "+".concat(doneToday.toLocaleString(), " today") : "none today",
+            doneTodayLabel && /* @__PURE__ */ (0, import_jsx_runtime141.jsx)("span", { children: doneTodayLabel })
+          ] }) : doneTodayLabel ?? "none today",
           testId: "workgraph-glance:done"
         }
       ) : finishedFigures.known ? (
@@ -114638,7 +114732,8 @@ var ComposerTextarea = import_react131.default.memo(function ComposerTextarea2({
       canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         IconButton,
         {
-          label: "Attach images",
+          label: stagedCount ? "Attach images (".concat(stagedCount, " of ").concat(MAX_ATTACHMENTS, " attached)") : "Attach images",
+          "data-count": stagedCount || void 0,
           title: "Attach up to ".concat(MAX_ATTACHMENTS, " images \xB7 PNG, JPEG, WebP or GIF \xB7 25 MiB each"),
           icon: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Icon, { name: "i-image" }),
           className: "composer__attach",
@@ -115148,7 +115243,13 @@ function ChatPane({
     });
     setAttachmentError(error48);
   }
-  function removeAttachment(id) {
+  function removeAttachment(id, button) {
+    if (button.ownerDocument.activeElement === button) {
+      const tile = button.parentElement;
+      const neighbor = tile?.nextElementSibling ?? tile?.previousElementSibling;
+      const target = neighbor?.querySelector("button") ?? button.closest(".composer__shell")?.querySelector(".composer__attach");
+      target?.focus({ preventScroll: true });
+    }
     setAttachmentError(null);
     onStagedChange((current) => {
       const removed = current.find((item) => item.id === id);
@@ -115443,9 +115544,18 @@ function ChatPane({
                   }
                 },
                 children: [
-                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__attachments", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__attachment", children: [
+                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "composer__attachments", role: "list", "aria-label": "Attached images", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "composer__attachment", role: "listitem", children: [
                     /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
-                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("button", { "aria-label": "Remove attachment", title: "Remove ".concat(item.file.name), onClick: () => removeAttachment(item.id), type: "button", children: "\xD7" })
+                    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+                      "button",
+                      {
+                        "aria-label": "Remove attachment",
+                        title: "Remove ".concat(item.file.name),
+                        onClick: (event) => removeAttachment(item.id, event.currentTarget),
+                        type: "button",
+                        children: "\xD7"
+                      }
+                    )
                   ] }, item.id)) }),
                   /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
                     ComposerTextarea,
@@ -117158,7 +117268,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "35bc9770b3ae".trim() : "";
+  const named = true ? "4b6b4489905c".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -121442,6 +121552,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const nextAgents = normalizeAgents(experienceJson, loadedModules);
       setError(null);
       setExperience(experienceJson);
+      setTopologyRosterFailure(null);
       if (!gatewayRef.current.listed) {
         gatewayRef.current.onListed(
           listedGatewaysOf(experienceJson, consolePageOrigin()),
@@ -122771,12 +122882,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
   const [topologyRelations, setTopologyRelations] = import_react138.default.useState(EMPTY_TOPOLOGY_RELATIONS);
+  const [topologyRosterFailure, setTopologyRosterFailure] = import_react138.default.useState(null);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   const topologyBackfilledLedgerRef = import_react138.default.useRef(null);
   import_react138.default.useLayoutEffect(() => {
     setTopologyCapabilities(null);
     setTopologyQueryResult(null);
     setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
+    setTopologyRosterFailure(null);
     setTopologyConnectionSourceId(null);
     setTopologyOperations((current) => current.length ? [] : current);
   }, [accessScope]);
@@ -122831,7 +122944,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
-  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {
+  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologySurfaces().catch(() => {
   }));
   const [auditRead, setAuditRead] = import_react138.default.useState();
   const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
@@ -123267,6 +123380,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const completions = createCompletionCheck(
+      () => experienceLoadInFlightRef.current ?? agentsRef.current,
+      loadExperience
+    );
     const hasVisibleChat = (identity) => visibleTargetsRef.current.some(
       (target) => target.kind === "agent-chat" && canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity
     );
@@ -123299,8 +123416,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         updatePhaseForIdentity(identity, frame2);
       }
       forceRender(cause);
-      if (refreshHistory && identity && identity !== "_system") {
-        scheduleHistoryRefreshRef.current(identity);
+      if (identity && identity !== "_system") {
+        if (refreshHistory) {
+          scheduleHistoryRefreshRef.current(identity);
+          if (frame2.event !== "message_delivery_failed") completions.ended(identity);
+        } else if (frame2.event === "interaction_started" || frame2.event === "run_started" || frame2.event === "turn_started") {
+          completions.started(identity);
+        }
       }
       const signal = experienceSignal(frame2.event);
       if (signal) {
@@ -123352,6 +123474,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return () => {
       stopped = true;
+      completions.stop();
       subscriptionLifetime.abort();
       unsubscribe?.();
     };
@@ -123973,10 +124096,24 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return executeHeadlessCommand(command, controlWorkbenchTarget("topology"), params);
   }
   async function refreshTopologySurfaces() {
-    await Promise.all([
-      refreshTopologyData(),
-      loadExperience()
-    ]);
+    const readRoster = async () => {
+      await experienceLoadInFlightRef.current?.catch(() => {
+      });
+      if (accessScope !== accessScopeRef.current) return;
+      try {
+        await loadExperience();
+      } catch (error49) {
+        if (accessScope === accessScopeRef.current) {
+          setTopologyRosterFailure((current) => current ?? {
+            error: errorMessage(error49),
+            updatedAtMs: topologyRelations.updatedAtMs
+          });
+        }
+        throw error49;
+      }
+    };
+    const results = await Promise.allSettled([refreshTopologyData(), readRoster()]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
   async function onTopologyMutation(intent) {
     const idempotencyKey = createConsoleId("topology");
@@ -124966,10 +125103,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dock.openTarget(inspect, "split_right");
           },
           onOpenMemory: visibleControls.includes("memory") ? () => dock.openTarget(buildControlTarget2("memory"), "split_right") : void 0,
-          updatedAtMs: topologyRelations.updatedAtMs,
+          updatedAtMs: topologyRosterFailure ? topologyRosterFailure.updatedAtMs : topologyRelations.updatedAtMs,
           refreshing: manualTopology.refreshing,
           loading: topologyRelations.updatedAtMs === null && agents.length === 0,
-          error: topologyRelations.error,
+          error: topologyRosterFailure?.error ?? topologyRelations.error,
           onRefresh: () => void manualTopology.refresh(),
           canWireMembers: experience?.runtime_capabilities?.can_wire_members === true,
           teamName: shownTeamName,

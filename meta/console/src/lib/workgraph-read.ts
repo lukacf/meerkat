@@ -75,9 +75,9 @@ function cutOf(snapshot: WorkGraphSnapshotResult | null, limit: number): boolean
   return (snapshot?.items?.length ?? 0) >= limit;
 }
 
-/** Ordinary refreshes read at most two pages per scope. The operator
- * can extend the window for a larger ledger. Each refresh starts from
- * a fresh first page because cursors belong to one ledger observation. */
+/** Ordinary refreshes cover two pages per scope. The operator can
+ * extend the window. If readiness changes while reading, the same
+ * window can be retried once from a fresh first page. */
 export const WORKGRAPH_INITIAL_PAGES = 2;
 
 interface SnapshotPrefix {
@@ -94,22 +94,32 @@ interface SnapshotWindow {
   extended?: boolean;
 }
 
-// A clock gate can change Ready without a ledger event. Use it only to
-// limit the lifetime of the server's answer, never to decide readiness.
-function nextReadinessChange(page: WorkGraphSnapshotResult, captured: number): number {
-  let next = Infinity;
-  const consider = (value?: string) => {
-    if (!value) return;
-    const at = Date.parse(value);
-    if (at > captured && at < next) next = at;
-  };
+// A snapshot's event sequence does not advance when a time gate opens.
+// Remember the first future gate across all accepted pages. Each row is
+// checked once, even when Load more follows many cursors. A page without
+// timing data is safe on legacy gateways only if no gate depends on it.
+function nextReadinessChange(page: WorkGraphSnapshotResult, capturedAt: number): number | null {
+  let earliest = Infinity;
   for (const item of page.items ?? []) {
-    consider(item.not_before);
-    consider(item.snoozed_until);
-    consider(item.due_at);
-    consider(item.claim?.lease_expires_at);
+    if (item.status && item.status !== "open" && item.status !== "in_progress") continue;
+    if (!item.not_before && !item.snoozed_until && !item.due_at && !item.claim?.lease_expires_at) continue;
+    for (const value of [item.not_before, item.snoozed_until, item.due_at, item.claim?.lease_expires_at]) {
+      if (!value) continue;
+      const at = Date.parse(value);
+      if (!Number.isFinite(at) || !Number.isFinite(capturedAt)) return null;
+      if (at > capturedAt) earliest = Math.min(earliest, at);
+    }
   }
-  return next;
+  return earliest;
+}
+
+function sameReadinessWindow(items: WorkGraphWireItem[], from?: string, to?: string): boolean {
+  const captured = Date.parse(from ?? "");
+  const next = nextReadinessChange({ items }, captured);
+  if (next === null) return false;
+  if (from == null && to == null) return true; // Legacy gateway without time gates.
+  const at = Date.parse(to ?? "");
+  return captured <= at && at < next;
 }
 
 function sameScope(first: WorkGraphLedgerRead["scope"], page: WorkGraphSnapshotResult): boolean {
@@ -122,6 +132,7 @@ async function snapshotWindow(
   params: { limit: number; include_terminal?: boolean; statuses?: string[] },
   maxPages: number,
   previous?: SnapshotPrefix,
+  canRestart = true,
 ): Promise<SnapshotWindow> {
   const pageLimit = Number.isSafeInteger(maxPages) && maxPages > 0 ? maxPages : WORKGRAPH_INITIAL_PAGES;
   const resume = previous && previous.visited.size + 1 < pageLimit ? previous : undefined;
@@ -133,24 +144,18 @@ async function snapshotWindow(
   const seen = new Set(first.items?.map(item => item.id));
   const anchor = first.anchor_event_seq ?? first.event_high_water_mark;
   let cursor: string | undefined = first.next_cursor;
+  const restart = () => snapshotWindow(read, params, pageLimit, undefined, false);
   let moved = false;
-  let captured = Date.parse(first.captured_at ?? "");
-  let validUntil = nextReadinessChange(first, captured);
+  let capturedAt = Date.parse(first.captured_at ?? "");
+  let nextChange = nextReadinessChange(first, capturedAt);
   while (cursor && visited.size + 1 < pageLimit) {
     visited.add(cursor);
     const page = await read({ ...params, cursor });
-    // A joined Ready set is stamped with the latest page's capture time.
-    // Keep each earlier page valid through that time, even on a fresh walk.
-    // Older gateways omit capture times entirely and cannot resume a prefix.
-    const next = Date.parse(page?.captured_at ?? "");
-    const timed = first.captured_at != null || page?.captured_at != null;
-    const clockMoved = timed
-      && (!Number.isFinite(captured) || !Number.isFinite(next) || next < captured || next >= validUntil);
     // The cursor orders items by last update. A moved item could
     // otherwise be missed, counted twice, or lose a dependency. Keep
     // only the coherent prefix and label it until the next refresh.
     const ids = new Set(page?.items?.map(item => item.id));
-    if (!page || clockMoved || page.changed_since_anchor
+    if (!page || page.changed_since_anchor
       || (resume && (page.anchor_event_seq !== anchor || page.event_high_water_mark !== anchor))
       || (anchor !== undefined && (page.anchor_event_seq ?? page.event_high_water_mark) !== anchor)
       || (anchor !== undefined && page.event_high_water_mark !== undefined && page.event_high_water_mark !== anchor)
@@ -162,10 +167,21 @@ async function snapshotWindow(
       cursor = undefined;
       break;
     }
+    // Judge earlier answers at this page's server time. Its own rows
+    // have already been judged at that time, even if a gate just opened.
+    const at = Date.parse(page.captured_at ?? "");
+    const gate = nextReadinessChange(page, at);
+    const undated = !resume && !first.captured_at && !page.captured_at;
+    if (gate === null || nextChange === null || !(undated || (capturedAt <= at && at < nextChange))) {
+      if (canRestart) return restart();
+      moved = true;
+      cursor = undefined;
+      break;
+    }
+    capturedAt = at;
+    nextChange = Math.min(nextChange, gate);
     for (const item of page.items) seen.add(item.id);
     pages.push(page);
-    captured = next;
-    validUntil = Math.min(validUntil, nextReadinessChange(page, captured));
     cursor = page.truncated === false ? undefined : page.next_cursor;
     if (cursor && visited.has(cursor)) {
       moved = true;
@@ -176,9 +192,7 @@ async function snapshotWindow(
   const last = pages[pages.length - 1];
   // A continuation after an operator pause may be stale. Start over
   // once, using the usual bounded walk. Refusals still propagate.
-  if (resume && moved) {
-    return snapshotWindow(read, params, pageLimit);
-  }
+  if (resume && moved) return restart();
   // Each continuation contributes edges to earlier pages as well as
   // its internal edges. Keep that evidence with the rows it describes.
   const result = {
@@ -266,19 +280,23 @@ async function ledgerFrom(
   // The working set: the snapshot leaves terminal rows out unless asked.
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
-  // A cut caused by a clock or ledger change may leave open rows only in
-  // the older history. Do not redate their Ready answers with the time of
-  // the newer, incomplete open read. Keep the original window for refresh.
-  if (working.moved || (live && !sameScope(first ?? undefined, live))) {
+  const liveItems = live?.items ?? [];
+  const liveIds = idsOf(liveItems);
+  // An item both reads hold is the later read's. An open item found only
+  // in history can survive a partial read, but not a changed ledger, a
+  // crossed time gate or a complete working set that no longer lists it.
+  const historyOnly = items.filter(item => !item.id || !liveIds.has(item.id));
+  const liveComplete = !cutOf(live, limit);
+  const markChanged = first?.event_high_water_mark !== live?.event_high_water_mark;
+  if (!live || working.moved || !sameScope(first ?? undefined, live)
+    || (historyOnly.some(item => !FINISHED.has(item.status || "open"))
+      && (liveComplete || markChanged || !sameReadinessWindow(historyOnly, first?.captured_at, live.captured_at)))) {
     return {
       ...base, items, edges: first?.edges ?? [], attention: first?.attention ?? [],
       readyItemIds: first?.ready_item_ids ?? null, liveTotal: null, liveComplete: false, moved: true,
     };
   }
-  const liveItems = live?.items ?? [];
-  const liveIds = new Set(liveItems.map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""));
-  // An item both reads hold is the later read's.
-  const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
+  const joined = [...historyOnly, ...liveItems];
   const edgeKey = (edge: WorkGraphWireEdge) => `${edge.kind ?? ""}\u0000${edge.from_id ?? ""}\u0000${edge.to_id ?? ""}`;
   const edges = new Map<string, WorkGraphWireEdge>();
   for (const edge of [...(first?.edges ?? []), ...(live?.edges ?? [])]) edges.set(edgeKey(edge), edge);
@@ -299,13 +317,12 @@ async function ledgerFrom(
     edges: [...edges.values()],
     attention: [...attention.values()],
     readyItemIds,
-    capturedAt: live?.captured_at ?? base.capturedAt,
-    eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
-    liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
-    liveComplete: !cutOf(live, limit),
+    capturedAt: live.captured_at ?? base.capturedAt,
+    eventHighWaterMark: live.event_high_water_mark ?? base.eventHighWaterMark,
+    liveTotal: live.total_items ?? null,
+    liveComplete,
     more: all.more || working.more,
-    moved: all.moved || working.moved || (first?.event_high_water_mark != null
-      && live?.event_high_water_mark != null && first.event_high_water_mark !== live.event_high_water_mark),
+    moved: all.moved || (first?.event_high_water_mark != null && live.event_high_water_mark != null && markChanged),
   };
 }
 

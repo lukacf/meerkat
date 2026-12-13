@@ -2029,7 +2029,8 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       <div className="composer__row">
         {canAttachImages && (
           <IconButton
-            label="Attach images"
+            label={stagedCount ? `Attach images (${stagedCount} of ${MAX_ATTACHMENTS} attached)` : "Attach images"}
+            data-count={stagedCount || undefined}
             title={`Attach up to ${MAX_ATTACHMENTS} images · PNG, JPEG, WebP or GIF · 25 MiB each`}
             icon={<Icon name="i-image" />}
             className="composer__attach"
@@ -2603,7 +2604,16 @@ export function ChatPane({
     setAttachmentError(error);
   }
 
-  function removeAttachment(id: string) {
+  function removeAttachment(id: string, button: HTMLButtonElement) {
+    // The following preview will take this one's place. At the end,
+    // go back one image, or to Attach when the strip disappears.
+    if (button.ownerDocument.activeElement === button) {
+      const tile = button.parentElement;
+      const neighbor = tile?.nextElementSibling ?? tile?.previousElementSibling;
+      const target = neighbor?.querySelector("button")
+        ?? button.closest(".composer__shell")?.querySelector<HTMLButtonElement>(".composer__attach");
+      target?.focus({ preventScroll: true });
+    }
     setAttachmentError(null);
     onStagedChange((current) => {
       const removed = current.find((item) => item.id === id);
@@ -2912,11 +2922,16 @@ export function ChatPane({
           }}
         >
           {staged.length > 0 && (
-            <div className="composer__attachments">
+            <div className="composer__attachments" role="list" aria-label="Attached images">
               {staged.map((item) => (
-                <div className="composer__attachment" key={item.id}>
+                <div className="composer__attachment" role="listitem" key={item.id}>
                   <img alt={item.file.name} title={item.file.name} src={item.previewUrl} />
-                  <button aria-label="Remove attachment" title={`Remove ${item.file.name}`} onClick={() => removeAttachment(item.id)} type="button">×</button>
+                  <button
+                    aria-label="Remove attachment"
+                    title={`Remove ${item.file.name}`}
+                    onClick={event => removeAttachment(item.id, event.currentTarget)}
+                    type="button"
+                  >×</button>
                 </div>
               ))}
             </div>

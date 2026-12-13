@@ -125,7 +125,7 @@ import {
 } from "./lib/adapters";
 import { accessSaveFailure, errorMessage, httpStatusCode, jsonRpcErrorCode } from "./lib/errors";
 import { workPanelAssignees, workPanelReassignRefusal } from "./lib/work-panel-door";
-import { createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
+import { createCompletionCheck, createExperienceRefresh, createPanelRefreshFlight, experienceSignal, type ExperienceSignal } from "./lib/experience-refresh";
 import { sanitizeConversationEntries } from "./lib/conversation-visibility";
 import {
   DEFAULT_CONSOLE_FETCH_TIMEOUT_MS,
@@ -3803,6 +3803,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // requiring a manual retry or a page reload.
       setError(null);
       setExperience(experienceJson);
+      setTopologyRosterFailure(null);
       // The page's own gateway names the gateways its host lists. A listed
       // gateway's own list is not followed (its transport leaves it out).
       if (!gatewayRef.current.listed) {
@@ -5555,6 +5556,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // advertised or fails leaves only its own relation out.
   const [topologyRelations, setTopologyRelations] =
     React.useState<ConsoleTopologyRelationsState>(EMPTY_TOPOLOGY_RELATIONS);
+  // A relation read can succeed while the roster is stale. Keep its failure
+  // and the last good timestamp until a roster read succeeds for this visit.
+  const [topologyRosterFailure, setTopologyRosterFailure] =
+    React.useState<{ error: string; updatedAtMs: number | null } | null>(null);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
   // The map counts messages from the activity ledger, which holds what the
   // console saw since it opened. The first map read of a timeline scope
@@ -5566,6 +5571,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setTopologyCapabilities(null);
     setTopologyQueryResult(null);
     setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
+    setTopologyRosterFailure(null);
     setTopologyConnectionSourceId(null);
     setTopologyOperations(current => current.length ? [] : current);
   }, [accessScope]);
@@ -5625,7 +5631,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // The timeline scope's ledger is a ref, read when the refresh runs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
-  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologyData().catch(() => {}));
+  const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologySurfaces().catch(() => {}));
 
   const [auditRead, setAuditRead] = React.useState<GatingPanelData>();
   const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
@@ -6241,6 +6247,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       bufferScopeRef.current = scope;
       commitLiveFrames([]);
     }
+    const completions = createCompletionCheck(
+      () => experienceLoadInFlightRef.current ?? agentsRef.current,
+      loadExperience,
+    );
     const hasVisibleChat = (identity: string) => visibleTargetsRef.current.some(
       target => target.kind === "agent-chat" &&
         canonicalConsoleIdentityFromMap(target.identity || target.memberId, identityAliasesRef.current) === identity,
@@ -6305,8 +6315,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       // Terminal events → reconcile server backfill (idempotent — keys
       // already seen via SSE are skipped). If hasServerLog is false,
       // scheduleHistoryRefresh short-circuits.
-      if (refreshHistory && identity && identity !== "_system") {
-        scheduleHistoryRefreshRef.current(identity);
+      if (identity && identity !== "_system") {
+        if (refreshHistory) {
+          scheduleHistoryRefreshRef.current(identity);
+          if (frame.event !== "message_delivery_failed") completions.ended(identity);
+        } else if (frame.event === "interaction_started" || frame.event === "run_started" || frame.event === "turn_started") {
+          completions.started(identity);
+        }
       }
       const signal = experienceSignal(frame.event);
       if (signal) {
@@ -6372,6 +6387,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 
     return () => {
       stopped = true;
+      completions.stop();
       subscriptionLifetime.abort();
       unsubscribe?.();
     };
@@ -7174,10 +7190,26 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
 
   async function refreshTopologySurfaces() {
-    await Promise.all([
-      refreshTopologyData(),
-      loadExperience(),
-    ]);
+    // The roster and passive map come from experience, even on gateways
+    // without topology/query. A poll begun before the click or mutation
+    // may still include a departed agent. Read again once that poll ends.
+    const readRoster = async () => {
+      await experienceLoadInFlightRef.current?.catch(() => {});
+      if (accessScope !== accessScopeRef.current) return;
+      try {
+        await loadExperience();
+      } catch (error) {
+        if (accessScope === accessScopeRef.current) {
+          setTopologyRosterFailure(current => current ?? {
+            error: errorMessage(error), updatedAtMs: topologyRelations.updatedAtMs,
+          });
+        }
+        throw error;
+      }
+    };
+    // Keep Refresh busy until both reads settle, even if one fails first.
+    const results = await Promise.allSettled([refreshTopologyData(), readRoster()]);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
   }
 
   async function onTopologyMutation(intent: TopologyMutationIntent) {
@@ -8467,10 +8499,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onOpenMemory={visibleControls.includes("memory")
             ? () => dock.openTarget(buildControlTarget("memory"), "split_right")
             : undefined}
-          updatedAtMs={topologyRelations.updatedAtMs}
+          updatedAtMs={topologyRosterFailure ? topologyRosterFailure.updatedAtMs : topologyRelations.updatedAtMs}
           refreshing={manualTopology.refreshing}
           loading={topologyRelations.updatedAtMs === null && agents.length === 0}
-          error={topologyRelations.error}
+          error={topologyRosterFailure?.error ?? topologyRelations.error}
           onRefresh={() => void manualTopology.refresh()}
           canWireMembers={experience?.runtime_capabilities?.can_wire_members === true}
           teamName={shownTeamName}

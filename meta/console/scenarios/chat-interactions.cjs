@@ -106,15 +106,17 @@ async function runToolDisclosureProof({ withWorkbench, openSidebarAgentChat }) {
 }
 
 async function runQuoteContextProof({ withWorkbench, openSidebarAgentChat }) {
-  const identity = "identity:luka";
+  const identity = "image-agent";
   const texts = Array.from({ length: 8 }, (_, i) => "Delivery window " + (i + 1));
   const frame = {
     id: "shipment", cursor: "console:1", kind: "interaction_complete",
     identity, interaction_id: "dispatch", timestamp_ms: Date.now() - 15000,
     payload: { text: texts.join("\n\n") },
   };
-  await withWorkbench({ width: 1280, height: 810 }, { timelineFramesByIdentity: { [identity]: [frame] } }, async page => {
-    await openSidebarAgentChat(page, /Identity Example/);
+  await withWorkbench({ width: 1280, height: 810 }, {
+    includeImageAgent: true, timelineFramesByIdentity: { [identity]: [frame] },
+  }, async page => {
+    await openSidebarAgentChat(page, /Image Agent/);
     const composer = page.getByTestId(`chat-composer:${identity}`);
     await composer.fill("Review these dates");
     const quotes = page.locator(".cc-context-chip");
@@ -166,6 +168,51 @@ async function runQuoteContextProof({ withWorkbench, openSidebarAgentChat }) {
     // In a short split the quotes already identify the destination. Keep
     // the footer out of the way until the last quote is removed.
     await footer.waitFor({ state: "hidden" });
+    // A warning must remain in view even with both kinds of context open.
+    // The final preview can be off to the side. Tab to it and remove it.
+    await page.getByLabel("Choose images").setInputFiles(Array.from({ length: 5 }, (_, index) => ({
+      name: `window-${index + 1}.png`, mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+    })));
+    const warning = footer.getByRole("alert");
+    await warning.filter({ hasText: "Maximum 4 images" }).waitFor();
+    await fits(warning);
+    for (const viewport of [{ width: 780, height: 320 }, { width: 320, height: 368 }]) {
+      await page.setViewportSize(viewport);
+      await fits(warning);
+      await fits(page.locator(".composer__send"));
+    }
+    const images = page.getByRole("list", { name: "Attached images" });
+    assert.equal(await images.getByRole("listitem").count(), 4);
+    assert.ok(await page.getByRole("button", { name: "Attach images (4 of 4 attached)" }).isDisabled());
+    const preview = async index => {
+      const file = `window-${index}.png`;
+      const remove = images.getByTitle(`Remove ${file}`);
+      assert.ok(await remove.evaluate(element => element === document.activeElement));
+      await fits(remove);
+      await fits(images.getByAltText(file));
+    };
+    await images.getByRole("button").first().focus();
+    for (const index of [2, 3, 4]) {
+      await page.keyboard.press("Tab");
+      await preview(index);
+    }
+    await page.keyboard.press("Shift+Tab");
+    await preview(3);
+    await page.keyboard.press("Tab");
+    await preview(4);
+    await page.keyboard.press("Enter");
+    await footer.waitFor({ state: "hidden" });
+    assert.equal(await images.getByAltText("window-4.png").count(), 0);
+    assert.ok(await page.getByRole("button", { name: "Attach images (3 of 4 attached)" }).isEnabled());
+    await preview(3);
+    await images.getByRole("button").first().click();
+    await images.getByRole("button").first().click();
+    await images.getByTitle("Remove window-3.png").focus();
+    await page.keyboard.press("Enter");
+    await images.waitFor({ state: "detached" });
+    assert.ok(await page.getByRole("button", { name: "Attach images" }).evaluate(element => element === document.activeElement));
+    await page.setViewportSize({ width: 780, height: 360 });
     await composer.press("End");
     await composer.press("Period");
     for (let remaining = texts.length - 1; remaining > 0; remaining -= 1) {

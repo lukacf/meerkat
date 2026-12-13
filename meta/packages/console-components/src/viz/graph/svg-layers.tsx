@@ -33,7 +33,7 @@ export interface NodeViewProps {
   box: VizNodeBox;
   testId?: string;
   ariaName: string;
-  tabStop: boolean;
+  tabStopRef?: React.RefCallback<SVGGElement>;
   selected: boolean;
   lit: boolean;
   /** Chain highlight: downstream of the hovered node (mid emphasis). */
@@ -211,6 +211,7 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
   const interactive = !props.exiting;
   return (
     <g
+      ref={props.tabStopRef}
       className={nodeClass(props)}
       transform={`translate(${Math.round(box.x * 10) / 10} ${Math.round(box.y * 10) / 10})`}
       data-node-id={node.id}
@@ -220,7 +221,7 @@ export const NodeView = React.memo(function NodeView(props: NodeViewProps): Reac
       data-selected={props.selected ? "true" : undefined}
       data-testid={props.testId}
       role={interactive ? "button" : undefined}
-      tabIndex={interactive ? (props.tabStop ? 0 : -1) : undefined}
+      tabIndex={interactive ? (props.tabStopRef ? 0 : -1) : undefined}
       aria-label={interactive ? props.ariaName : undefined}
       aria-pressed={interactive ? props.selected : undefined}
       aria-hidden={interactive ? undefined : true}

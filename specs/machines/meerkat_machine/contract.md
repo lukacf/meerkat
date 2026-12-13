@@ -2186,6 +2186,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Idle`
 
 ### `RegisterSessionAttached`
@@ -2194,6 +2196,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Attached`
 
 ### `RegisterSessionRunning`
@@ -2202,6 +2206,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Running`
 
 ### `RegisterSessionRetired`
@@ -2210,6 +2216,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Retired`
 
 ### `RegisterSessionIdempotentIdle`
@@ -2342,6 +2350,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RegisterSession`(session_id, runtime_epoch_id, initial_run_start_holds)
 - Guards:
   - `new_session_binding`
+  - `previous_live_channel_unbound`
   - `not_draining`
 - Emits: `RuntimeNotice`
 - To: `Idle`
@@ -18166,6 +18175,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18182,6 +18192,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18198,6 +18209,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18440,6 +18452,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Idle`
 
@@ -18454,6 +18467,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Attached`
 
@@ -18468,6 +18482,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Running`
 

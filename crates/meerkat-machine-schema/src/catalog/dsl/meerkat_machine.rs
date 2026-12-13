@@ -4831,18 +4831,12 @@ macro_rules! meerkat_catalog_machine_dsl {
             // media fault; a second fault on the same session closes without
             // the recommendation, so a broken media path never loops.
             //
-            // Lifetime: a channel close (committed close or abandoned open)
-            // clears the requested output and the judged mark, because a
-            // closed channel takes no further request or report. The verdict
-            // in live_media_fault_reopen_recommended_by_channel deliberately
-            // survives the close as a tombstone, like
-            // live_close_status_by_channel: live/status and the
-            // LiveChannelClosed media_fault reason read it after the channel
-            // is gone. It is not a leak: every UnregisterSession* transition
-            // and every resume from Stopped (RegisterSessionResumesStopped,
-            // RegisterSessionNewBindingFromStopped) clears all four maps, so
-            // growth is bounded by one session lifetime, and the reopen
-            // budget is earned again per session lifetime.
+            // A committed close and an abandoned open both clear the request
+            // and judged mark. Only a committed close keeps the verdict for
+            // live/status and the LiveChannelClosed media_fault reason.
+            // Neither path refunds an issued reopen recommendation. Unregister
+            // and resume from Stopped clear all four fields for the next
+            // session lifetime.
             live_media_health_requested_output_by_channel: Map<String, String>,
             live_media_health_judged_channels: Set<String>,
             live_media_fault_reopen_recommended_by_channel: Map<String, bool>,
@@ -13105,8 +13099,11 @@ macro_rules! meerkat_catalog_machine_dsl {
         // reorder transition bodies to repair generated Rust enum ordinals;
         // the kernel renderer owns its append-only public TransitionId order.
         //
-        // 2. RegisterSession: per-phase self-loop. Binding a NEW session id
-        // resets the per-session LLM state. Destroyed is intentionally absent:
+        // 2. RegisterSession: per-phase self-loop. A different session
+        // must wait for the old channel to close or be abandoned. Both
+        // binding indexes name the old session, including in recovered
+        // states that carry just one. Same-session registration keeps them.
+        // A new binding resets the per-session LLM state. Destroyed is intentionally absent:
         // RegisterSession is a resurrection input the DestroyedShapeInvariant
         // forbids, so the machine — not a shell preflight — rejects it there.
         // Draining is also excluded on every registration arm: it is the
@@ -13138,6 +13135,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input RegisterSession { session_id, runtime_epoch_id, initial_run_start_holds }
             guard "not_draining" { self.registration_phase != RegistrationPhase::Draining }
             guard "new_session_binding" { self.session_id != Some(session_id) }
+            guard "previous_live_channel_unbound" {
+                self.live_channel_session_by_channel == EmptyMap
+                && self.live_active_channel_by_session == EmptyMap
+            }
+            // A new registration cannot take over another session's
+            // placement. Its epoch may be the only identity for that
+            // placement. Stopped has a separate arm that clears it.
+            guard "previous_runtime_unbound" { self.active_runtime_id == None }
             update {
                 self.session_id = Some(session_id);
                 self.residency_owner = SessionResidencyOwner::Session;
@@ -13360,8 +13365,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit RuntimeNotice { kind: RuntimeNoticeKind::Recover, detail: "stopped session re-admitted for resume" }
         }
 
-        // 2d. RegisterSessionNewBindingFromStopped: keeps RegisterSession
-        // total over Stopped for a DIFFERENT session id. Entries are keyed by
+        // 2d. RegisterSessionNewBindingFromStopped: an exited executor
+        // can still have a live channel. A different session must wait for
+        // the channel to unbind here too. Entries are keyed by
         // session id so this is unreachable in the shipped shell, but the
         // machine still owns the verdict: a new tenant gets the full LLM reset
         // AND a cleared placement triple - the previous tenant's placement
@@ -13373,6 +13379,10 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input RegisterSession { session_id, runtime_epoch_id, initial_run_start_holds }
             guard { self.lifecycle_phase == Phase::Stopped }
             guard "new_session_binding" { self.session_id != Some(session_id) }
+            guard "previous_live_channel_unbound" {
+                self.live_channel_session_by_channel == EmptyMap
+                && self.live_active_channel_by_session == EmptyMap
+            }
             guard "not_draining" { self.registration_phase != RegistrationPhase::Draining }
             update {
                 // A resumed session starts a new lifetime: its media-health
@@ -13979,7 +13989,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // obligations (deliveries, bridge operations, execution custody).
             // A recorded close keeps its tombstone for closed replays; that
             // residue is allowed only for channels whose close is recorded.
-            // The residue is exactly these six fields (the close-removed
+            // The residue is exactly these seven fields (the close-removed
             // fields only AbandonLiveOpenAdmission clears); the classification
             // test live_close_removed_fields_are_classified pins the list:
             //   live_experimental_pending_receipt_by_channel,
@@ -13987,7 +13997,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             //   live_execution_profile_by_channel,
             //   live_execution_mode_by_channel,
             //   live_function_bridge_capable_channels,
-            //   live_client_context_capable_channels.
+            //   live_client_context_capable_channels,
+            //   live_media_fault_reopen_recommended_by_channel.
             guard "live_channels_closed" {
                 self.live_active_channel_by_session == EmptyMap
                 && self.live_active_interaction_by_channel == EmptyMap
@@ -14040,6 +14051,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
                 && for_all(channel_id in self.live_function_bridge_capable_channels,
+                    self.live_close_status_by_channel.get_copied(channel_id)
+                        == Some(LiveClosePublicStatus::Closed))
+                && for_all(channel_id in self.live_media_fault_reopen_recommended_by_channel.keys(),
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
             }
@@ -14141,7 +14155,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // obligations (deliveries, bridge operations, execution custody).
             // A recorded close keeps its tombstone for closed replays; that
             // residue is allowed only for channels whose close is recorded.
-            // The residue is exactly these six fields (the close-removed
+            // The residue is exactly these seven fields (the close-removed
             // fields only AbandonLiveOpenAdmission clears); the classification
             // test live_close_removed_fields_are_classified pins the list:
             //   live_experimental_pending_receipt_by_channel,
@@ -14149,7 +14163,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             //   live_execution_profile_by_channel,
             //   live_execution_mode_by_channel,
             //   live_function_bridge_capable_channels,
-            //   live_client_context_capable_channels.
+            //   live_client_context_capable_channels,
+            //   live_media_fault_reopen_recommended_by_channel.
             guard "live_channels_closed" {
                 self.live_active_channel_by_session == EmptyMap
                 && self.live_active_interaction_by_channel == EmptyMap
@@ -14202,6 +14217,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
                 && for_all(channel_id in self.live_function_bridge_capable_channels,
+                    self.live_close_status_by_channel.get_copied(channel_id)
+                        == Some(LiveClosePublicStatus::Closed))
+                && for_all(channel_id in self.live_media_fault_reopen_recommended_by_channel.keys(),
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
             }
@@ -14301,7 +14319,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // obligations (deliveries, bridge operations, execution custody).
             // A recorded close keeps its tombstone for closed replays; that
             // residue is allowed only for channels whose close is recorded.
-            // The residue is exactly these six fields (the close-removed
+            // The residue is exactly these seven fields (the close-removed
             // fields only AbandonLiveOpenAdmission clears); the classification
             // test live_close_removed_fields_are_classified pins the list:
             //   live_experimental_pending_receipt_by_channel,
@@ -14309,7 +14327,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             //   live_execution_profile_by_channel,
             //   live_execution_mode_by_channel,
             //   live_function_bridge_capable_channels,
-            //   live_client_context_capable_channels.
+            //   live_client_context_capable_channels,
+            //   live_media_fault_reopen_recommended_by_channel.
             guard "live_channels_closed" {
                 self.live_active_channel_by_session == EmptyMap
                 && self.live_active_interaction_by_channel == EmptyMap
@@ -14362,6 +14381,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
                 && for_all(channel_id in self.live_function_bridge_capable_channels,
+                    self.live_close_status_by_channel.get_copied(channel_id)
+                        == Some(LiveClosePublicStatus::Closed))
+                && for_all(channel_id in self.live_media_fault_reopen_recommended_by_channel.keys(),
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
             }
@@ -14463,7 +14485,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // obligations (deliveries, bridge operations, execution custody).
             // A recorded close keeps its tombstone for closed replays; that
             // residue is allowed only for channels whose close is recorded.
-            // The residue is exactly these six fields (the close-removed
+            // The residue is exactly these seven fields (the close-removed
             // fields only AbandonLiveOpenAdmission clears); the classification
             // test live_close_removed_fields_are_classified pins the list:
             //   live_experimental_pending_receipt_by_channel,
@@ -14471,7 +14493,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             //   live_execution_profile_by_channel,
             //   live_execution_mode_by_channel,
             //   live_function_bridge_capable_channels,
-            //   live_client_context_capable_channels.
+            //   live_client_context_capable_channels,
+            //   live_media_fault_reopen_recommended_by_channel.
             guard "live_channels_closed" {
                 self.live_active_channel_by_session == EmptyMap
                 && self.live_active_interaction_by_channel == EmptyMap
@@ -14524,6 +14547,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
                 && for_all(channel_id in self.live_function_bridge_capable_channels,
+                    self.live_close_status_by_channel.get_copied(channel_id)
+                        == Some(LiveClosePublicStatus::Closed))
+                && for_all(channel_id in self.live_media_fault_reopen_recommended_by_channel.keys(),
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
             }
@@ -14623,7 +14649,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             // obligations (deliveries, bridge operations, execution custody).
             // A recorded close keeps its tombstone for closed replays; that
             // residue is allowed only for channels whose close is recorded.
-            // The residue is exactly these six fields (the close-removed
+            // The residue is exactly these seven fields (the close-removed
             // fields only AbandonLiveOpenAdmission clears); the classification
             // test live_close_removed_fields_are_classified pins the list:
             //   live_experimental_pending_receipt_by_channel,
@@ -14631,7 +14657,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             //   live_execution_profile_by_channel,
             //   live_execution_mode_by_channel,
             //   live_function_bridge_capable_channels,
-            //   live_client_context_capable_channels.
+            //   live_client_context_capable_channels,
+            //   live_media_fault_reopen_recommended_by_channel.
             guard "live_channels_closed" {
                 self.live_active_channel_by_session == EmptyMap
                 && self.live_active_interaction_by_channel == EmptyMap
@@ -14684,6 +14711,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
                 && for_all(channel_id in self.live_function_bridge_capable_channels,
+                    self.live_close_status_by_channel.get_copied(channel_id)
+                        == Some(LiveClosePublicStatus::Closed))
+                && for_all(channel_id in self.live_media_fault_reopen_recommended_by_channel.keys(),
                     self.live_close_status_by_channel.get_copied(channel_id)
                         == Some(LiveClosePublicStatus::Closed))
             }
@@ -34136,11 +34166,21 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "session_matches_current" { meerkat_machine_session_id_matches_string(self.session_id, session_id) == true }
             guard "registration_not_draining" { self.registration_phase != RegistrationPhase::Draining }
             guard "runtime_not_stopping" { self.runtime_stop_deferred == false }
-            guard "session_not_active" { !self.live_active_channel_by_session.contains_key(session_id) }
+            guard "session_not_active" {
+                !self.live_active_channel_by_session.contains_key(session_id)
+                && self.live_channel_session_by_channel == EmptyMap
+            }
             guard "channel_not_bound" { !self.live_channel_session_by_channel.contains_key(channel_id) }
+            // Recovery can retain a revoked phase or a finished replay
+            // without the marker. Both reserve the id permanently. A lone
+            // settlement debt reserves the id only until settlement.
             guard "channel_id_not_revoked" {
                 !self.live_revoked_execution_channels.contains(channel_id)
                 && !self.live_cancelled_recovery_channels.contains(channel_id)
+                && !self.live_close_settlement_deferred_channels.contains(channel_id)
+                && self.live_execution_phase_by_channel.get_copied(channel_id)
+                    != Some(LiveExecutionChannelPhase::Revoked)
+                && !self.live_close_replay_outcome_by_channel.contains_key(channel_id)
             }
             update {
                 self.live_open_admission_sequence += 1;
@@ -34181,7 +34221,14 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "session_matches_current" { meerkat_machine_session_id_matches_string(self.session_id, session_id) == true }
             guard "registration_not_draining" { self.registration_phase != RegistrationPhase::Draining }
             guard "runtime_not_stopping" { self.runtime_stop_deferred == false }
-            guard "session_active" { self.live_active_channel_by_session.contains_key(session_id) }
+            // Recovery may retain only the channel-to-session index. Every
+            // entry belongs to the registered session. Preserve the specific
+            // ChannelAlreadyBound refusal for a direct hit in that index.
+            guard "session_active" {
+                self.live_active_channel_by_session.contains_key(session_id)
+                || (self.live_channel_session_by_channel != EmptyMap
+                    && !self.live_channel_session_by_channel.contains_key(channel_id))
+            }
             update {
                 self.live_open_admission_sequence += 1;
             }
@@ -34234,11 +34281,18 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "session_matches_current" { meerkat_machine_session_id_matches_string(self.session_id, session_id) == true }
             guard "registration_not_draining" { self.registration_phase != RegistrationPhase::Draining }
             guard "runtime_not_stopping" { self.runtime_stop_deferred == false }
-            guard "session_not_active" { !self.live_active_channel_by_session.contains_key(session_id) }
+            guard "session_not_active" {
+                !self.live_active_channel_by_session.contains_key(session_id)
+                && self.live_channel_session_by_channel == EmptyMap
+            }
             guard "channel_not_bound" { !self.live_channel_session_by_channel.contains_key(channel_id) }
             guard "channel_id_revoked" {
                 self.live_revoked_execution_channels.contains(channel_id)
                 || self.live_cancelled_recovery_channels.contains(channel_id)
+                || self.live_close_settlement_deferred_channels.contains(channel_id)
+                || self.live_execution_phase_by_channel.get_copied(channel_id)
+                    == Some(LiveExecutionChannelPhase::Revoked)
+                || self.live_close_replay_outcome_by_channel.contains_key(channel_id)
             }
             update {
                 self.live_open_admission_sequence += 1;
@@ -34386,10 +34440,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_open_admission_sequence += 1;
                 self.live_active_channel_by_session.remove(session_id);
                 self.live_channel_session_by_channel.remove(channel_id);
-                // A closed channel takes no media-health request or report;
-                // its verdict stays as the close tombstone (status reads it).
+                // Abandonment records no public close to carry a verdict.
                 self.live_media_health_requested_output_by_channel.remove(channel_id);
                 self.live_media_health_judged_channels.remove(channel_id);
+                self.live_media_fault_reopen_recommended_by_channel.remove(channel_id);
                 self.live_channel_identity_by_channel.remove(channel_id);
                 self.live_member_turn_reasoning_by_channel.remove(channel_id);
                 self.live_execution_runtime_id_by_channel.remove(channel_id);
@@ -34564,6 +34618,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "pending_receipt_present" { pending_receipt != "" }
             guard "recovery_not_cancelled" { !self.live_cancelled_recovery_channels.contains(channel_id) }
+            // A recovered revoked channel may retain its resolved mode
+            // without any stage or pending receipt. Revocation still fences it.
+            guard "channel_is_not_revoked" {
+                !self.live_revoked_execution_channels.contains(channel_id)
+                && self.live_execution_phase_by_channel.get_copied(channel_id)
+                    != Some(LiveExecutionChannelPhase::Revoked)
+            }
             guard "channel_binding_matches" {
                 self.live_active_channel_by_session.get_cloned(session_id) == Some(channel_id)
                 && self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
@@ -35049,6 +35110,15 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "channel_is_not_staged_experimental" {
                 !self.live_experimental_staged_runtime_by_channel.contains_key(channel_id)
+            }
+            // Close revocation removes the stage but retains the channel
+            // binding and opaque receipts until close finishes. That is not
+            // a fresh ordinary binding. Full-state recovery can also retain
+            // the explicit Revoked phase without the monotone marker.
+            guard "channel_is_not_revoked" {
+                !self.live_revoked_execution_channels.contains(channel_id)
+                && self.live_execution_phase_by_channel.get_copied(channel_id)
+                    != Some(LiveExecutionChannelPhase::Revoked)
             }
             update {
                 self.live_execution_runtime_id_by_channel.insert(channel_id, runtime_id);
@@ -35843,7 +35913,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     LiveDelegationReconciliation::MaterialConflict
                 );
                 self.live_abandoned_interactions.insert(interaction_id);
-                self.live_active_interaction_by_channel.remove(channel_id);
+                if self.live_active_interaction_by_channel.get_cloned(channel_id) == Some(interaction_id) {
+                    self.live_active_interaction_by_channel.remove(channel_id);
+                }
             }
             to Idle
             emit LiveDelegationTranscriptReconciled {
@@ -35909,7 +35981,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                     LiveDelegationReconciliation::Missing
                 );
                 self.live_abandoned_interactions.insert(interaction_id);
-                self.live_active_interaction_by_channel.remove(channel_id);
+                if self.live_active_interaction_by_channel.get_cloned(channel_id) == Some(interaction_id) {
+                    self.live_active_interaction_by_channel.remove(channel_id);
+                }
             }
             to Idle
             emit LiveDelegationTranscriptReconciled {
@@ -40968,8 +41042,11 @@ macro_rules! meerkat_catalog_machine_dsl {
             on input DeferLiveCloseSettlement { session_id, channel_id }
             guard "session_id_present" { session_id != "" }
             guard "channel_id_present" { channel_id != "" }
+            // Close and abandoned open both revoke the channel id.
+            // A never-opened id also lacks bindings and can still open.
             guard "channel_is_closed" {
-                !self.live_execution_runtime_id_by_channel.contains_key(channel_id)
+                self.live_revoked_execution_channels.contains(channel_id)
+                && !self.live_execution_runtime_id_by_channel.contains_key(channel_id)
                 && !self.live_channel_session_by_channel.contains_key(channel_id)
             }
             guard "not_already_deferred" {
@@ -48994,6 +49071,7 @@ mod live_close_classification_tests {
         "live_execution_profile_by_channel",
         "live_experimental_pending_receipt_by_channel",
         "live_function_bridge_capable_channels",
+        "live_media_fault_reopen_recommended_by_channel",
     ];
 
     fn transition_body(name: &str) -> &'static str {

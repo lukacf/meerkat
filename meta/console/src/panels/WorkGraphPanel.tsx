@@ -956,15 +956,15 @@ function ActivityStrip({
   );
 }
 
-/// The panel's measured content width, for the default view rule; null
-/// until measured (server render, jsdom).
+/// Null before layout, zero when the pane is hidden. Only a positive
+/// measurement can establish the default view.
 function useMeasuredWidth(ref: React.RefObject<HTMLElement | null>): number | null {
   const [width, setWidth] = React.useState<number | null>(null);
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return undefined;
     const apply = (next: number) => setWidth((current) => {
-      const value = next > 0 ? Math.round(next) : null;
+      const value = next > 0 ? Math.round(next) : 0;
       return current === value ? current : value;
     });
     apply(element.getBoundingClientRect().width);
@@ -1097,15 +1097,19 @@ export function WorkGraphPanel({
     [filterWork, applied, keptId, unheld],
   );
   const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  // Reopening a cached ledger only needs the pane width on the first
+  // layout pass. Avoid mounting an entire outline and pager before Graph.
+  const measuring = viewChoice === null && width === null && typeof window !== "undefined";
+  const showOutline = viewMode === "tree" && !measuring;
   const blockers = React.useMemo(
-    () => viewMode === "tree" ? workGraphBlockersOf(projection.items, projection.edges) : new Map<string, string[]>(),
-    [viewMode, projection],
+    () => showOutline ? workGraphBlockersOf(projection.items, projection.edges) : new Map<string, string[]>(),
+    [showOutline, projection],
   );
   // Pick a default once the pane is visible and has work. Crossing 720px
   // or hiding a dock tab must not discard an active trace or outline page.
   // Only an explicit choice carries over to another mount.
   React.useLayoutEffect(() => {
-    if (viewChoice === null && width !== null && shownView.inScope > 0) setViewChoice(viewMode);
+    if (viewChoice === null && width && shownView.inScope > 0) setViewChoice(viewMode);
   }, [viewChoice, width, shownView.inScope, viewMode]);
   const setViewMode = (mode: WorkGraphViewMode) => {
     workGraphViewModeMemory = mode;
@@ -1250,7 +1254,7 @@ export function WorkGraphPanel({
 
   const frameById = React.useMemo(() => new Map(model.frames.map(frame => [frame.id, frame])), [model]);
   const { pages, sections, otherTotal, goalTotal } = React.useMemo(() => {
-    if (viewMode !== "tree") return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
+    if (!showOutline) return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
     const rows = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map(row => ({
       item: model.items.get(row.id)!.item, itemId: row.id, depth: row.depth,
     }));
@@ -1281,7 +1285,7 @@ export function WorkGraphPanel({
       return { goals, looseItems, start };
     });
     return { pages, sections, otherTotal, goalTotal };
-  }, [viewMode, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
+  }, [showOutline, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const { goals, looseItems, start: otherStart } = sections[range.index] ?? { goals: [], looseItems: [], start: 0 };
@@ -1304,13 +1308,13 @@ export function WorkGraphPanel({
   // Follow links from another item's drawer or a Graph selection, including
   // on refresh if an item's new status moved it to another page.
   React.useLayoutEffect(() => {
-    if (!selected || viewMode !== "tree") return;
+    if (!selected || !showOutline) return;
     const contains = (page: OutlinePage) => page.groups.some(group =>
       group.root.itemId === selected || group.children.some(row => row.itemId === selected));
     if (currentPage && contains(currentPage)) return;
     const destination = pages.findIndex(contains);
     if (destination >= 0) setOutlinePage(destination);
-  }, [pages, selected, currentPage, viewMode]);
+  }, [pages, selected, currentPage, showOutline]);
 
   const counts = model.counts;
   // The unfinished items held. (While finished rows are not held the model
@@ -1556,6 +1560,8 @@ export function WorkGraphPanel({
         )}
       />
     );
+  } else if (measuring) {
+    content = null;
   } else if (viewMode === "graph") {
     content = (
       <WorkGraphGraphView
@@ -1735,7 +1741,7 @@ export function WorkGraphPanel({
         finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed.toLocaleString()} failed`, tone: "crit" } : null,
         counts.ready ? { key: "ready", text: `${counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
         // A single independent item does not explain how far the work is from done.
-        width !== null && width < 480 && chainLength >= 2
+        width && width < 480 && chainLength >= 2
           ? { key: "to-finish", text: plural(chainLength, "linked step") }
           : null,
       ];

@@ -871,6 +871,21 @@ describe("WorkGraph panel at colony scale", () => {
     edges: [], readyItemIds: [],
   });
 
+  it.each([390, 1200])("waits for the pane width before building a cached outline at %ipx", (width) => {
+    __workGraphPanelTest.resetPageMemory();
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    const rowsAtMeasurement: number[] = [];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (!this.classList.contains("workgraph__measure")) return rect.call(this);
+      rowsAtMeasurement.push(document.querySelectorAll(".workgraph-row").length);
+      return new DOMRect(0, 0, width, 0);
+    });
+    const view = panel(snapshot());
+    expect(rowsAtMeasurement[0]).toBe(0);
+    if (width === 390) expect(outlineIds(view).length).toBeGreaterThan(0);
+    else expect(view.getByTestId("workgraph-overview")).toBeTruthy();
+  });
+
   it("keeps the Impact ranking and starts on the first page of new search results", () => {
     const ledger = snapshot();
     ledger.items.slice(0, 400).forEach(row => { row.labels = ["Sprint"]; });

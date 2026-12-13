@@ -103487,7 +103487,7 @@ function useMeasuredWidth4(ref) {
     const element2 = ref.current;
     if (!element2) return void 0;
     const apply = (next) => setWidth((current) => {
-      const value = next > 0 ? Math.round(next) : null;
+      const value = next > 0 ? Math.round(next) : 0;
       return current === value ? current : value;
     });
     apply(element2.getBoundingClientRect().width);
@@ -103601,12 +103601,14 @@ function WorkGraphPanel({
     [filterWork2, applied, keptId, unheld]
   );
   const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  const measuring = viewChoice === null && width === null && typeof window !== "undefined";
+  const showOutline = viewMode === "tree" && !measuring;
   const blockers = import_react117.default.useMemo(
-    () => viewMode === "tree" ? workGraphBlockersOf(projection.items, projection.edges) : /* @__PURE__ */ new Map(),
-    [viewMode, projection]
+    () => showOutline ? workGraphBlockersOf(projection.items, projection.edges) : /* @__PURE__ */ new Map(),
+    [showOutline, projection]
   );
   import_react117.default.useLayoutEffect(() => {
-    if (viewChoice === null && width !== null && shownView.inScope > 0) setViewChoice(viewMode);
+    if (viewChoice === null && width && shownView.inScope > 0) setViewChoice(viewMode);
   }, [viewChoice, width, shownView.inScope, viewMode]);
   const setViewMode = (mode) => {
     workGraphViewModeMemory = mode;
@@ -103713,7 +103715,7 @@ function WorkGraphPanel({
   );
   const frameById = import_react117.default.useMemo(() => new Map(model.frames.map((frame2) => [frame2.id, frame2])), [model]);
   const { pages, sections, otherTotal, goalTotal } = import_react117.default.useMemo(() => {
-    if (viewMode !== "tree") return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
+    if (!showOutline) return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
     const rows2 = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map((row) => ({
       item: model.items.get(row.id).item,
       itemId: row.id,
@@ -103746,7 +103748,7 @@ function WorkGraphPanel({
       return { goals: goals2, looseItems: looseItems2, start: start2 };
     });
     return { pages: pages2, sections: sections2, otherTotal: otherTotal2, goalTotal: goalTotal2 };
-  }, [viewMode, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
+  }, [showOutline, model, visibleSet, contextSet, filter.showFinished, frameById, unfoldedGoals]);
   const range = groupedPageRange(pages, outlinePage);
   const currentPage = pages[range.index];
   const { goals, looseItems, start: otherStart } = sections[range.index] ?? { goals: [], looseItems: [], start: 0 };
@@ -103765,12 +103767,12 @@ function WorkGraphPanel({
     setJumpToGoal(null);
   }, [jumpToGoal]);
   import_react117.default.useLayoutEffect(() => {
-    if (!selected || viewMode !== "tree") return;
+    if (!selected || !showOutline) return;
     const contains = (page) => page.groups.some((group) => group.root.itemId === selected || group.children.some((row) => row.itemId === selected));
     if (currentPage && contains(currentPage)) return;
     const destination = pages.findIndex(contains);
     if (destination >= 0) setOutlinePage(destination);
-  }, [pages, selected, currentPage, viewMode]);
+  }, [pages, selected, currentPage, showOutline]);
   const counts = model.counts;
   const liveCount = counts.total - counts.completed - counts.cancelled - counts.failed;
   const onlyOpen = !finishedHeld || data.finishedHeld === true && !wantFinished;
@@ -103964,6 +103966,8 @@ function WorkGraphPanel({
         action: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
       }
     );
+  } else if (measuring) {
+    content3 = null;
   } else if (viewMode === "graph") {
     content3 = /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
       WorkGraphGraphView,
@@ -104122,7 +104126,7 @@ function WorkGraphPanel({
     finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed.toLocaleString(), " failed"), tone: "crit" } : null,
     counts.ready ? { key: "ready", text: "".concat(counts.ready.toLocaleString(), " ready"), tone: "ok" } : null,
     // A single independent item does not explain how far the work is from done.
-    width !== null && width < 480 && chainLength >= 2 ? { key: "to-finish", text: plural(chainLength, "linked step") } : null
+    width && width < 480 && chainLength >= 2 ? { key: "to-finish", text: plural(chainLength, "linked step") } : null
   ];
   const showPath = () => {
     const start2 = model.criticalPath.itemIds[chainLength > 2 ? 1 : 0];
@@ -116708,7 +116712,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "35a1fe3b5c9c".trim() : "";
+  const named = true ? "ed7dbe10c78e".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
 import { createTimeScale, placeAxisLabel, placeTickLabels, timeTicks } from "./time-axis";
+import { useChartWidth } from "./use-chart-width";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -89,25 +90,6 @@ function stackRuns(items: Item[], rowHeight: number): Item[] {
   });
 }
 
-function useLaneWidth(fallback: number): [RefObject<HTMLDivElement | null>, number] {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(fallback);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return undefined;
-    const measure = () => {
-      const next = Math.round(element.getBoundingClientRect().width);
-      if (next > 0) setWidth((current) => (current === next ? current : next));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width];
-}
-
 /** The axis labels: "now", "+6h", "+12h" ... over a day; local days over a week. */
 function axisTicks(start: number, end: number): Array<{ t: number; label: string; major: boolean }> {
   const span = end - start;
@@ -171,7 +153,7 @@ export function Agenda({
   className?: string;
   testId?: string;
 }) {
-  const [laneRef, laneWidth] = useLaneWidth(640);
+  const [laneRef, laneWidth] = useChartWidth(640);
   const width = laneWidth;
   const scale = useMemo(() => createTimeScale({ start, end, range: [EDGE_PX, width - EDGE_PX] }), [start, end, width]);
   const ticks = useMemo(() => axisTicks(start, end), [start, end]);

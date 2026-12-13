@@ -198,6 +198,4 @@
 }
 .roster__now > .cc-mark { margin-top: 4.5px; }
 /* Four short rows in the drawer: labels a step smaller than the cells' pitch. */
-.roster__drawer .cc-activity,
-.roster__drawer .cc-activity__svg { max-width: 100%; }
 .roster__drawer .cc-heat__label { font-size: 9.5px; }

@@ -3,6 +3,7 @@ import { useState, type KeyboardEvent, type PointerEvent } from "react";
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
 import { createTimeScale, formatTimeTick, placeAxisLabel, placeTickLabels } from "./time-axis";
+import { useChartWidth } from "./use-chart-width";
 
 const HOUR = 3_600_000;
 
@@ -17,7 +18,7 @@ export function ActivityBars({
   values,
   end,
   span = 24 * HOUR,
-  width = 300,
+  width: requestedWidth = 300,
   height = 44,
   live,
   label,
@@ -33,7 +34,8 @@ export function ActivityBars({
   end?: number;
   /** The whole window in ms (24 h by default). */
   span?: number;
-  width?: number;
+  /** Fit the containing section, including the axis and tooltip positions. */
+  width?: number | "auto";
   height?: number;
   live?: boolean;
   /** The numbers in words ("46 turns in the last 24 hours, most at 14:00"). */
@@ -46,6 +48,8 @@ export function ActivityBars({
   className?: string;
   testId?: string;
 }) {
+  const [root, measured] = useChartWidth<HTMLSpanElement>(300, requestedWidth === "auto");
+  const width = requestedWidth === "auto" ? measured : requestedWidth;
   const [hover, setHover] = useState<number | null>(null);
   const n = values.length;
   const stop = end ?? Date.now();
@@ -88,18 +92,18 @@ export function ActivityBars({
     const to = binStart(index + 1);
     const day = multiDay ? formatTimeTick(from, "day") : "";
     const endDay = multiDay ? formatTimeTick(to, "day") : "";
-    const name = values[index] === 1 && unit === "runs" ? "run" : unit;
+    const name = values[index] === 1 && ["events", "turns", "messages", "runs"].includes(unit) ? unit.slice(0, -1) : unit;
     return `${(values[index] ?? 0).toLocaleString()} ${name} · ${day && day + " "}${formatTimeTick(from, "clock")}–`
       + `${endDay === day ? "" : endDay + " "}${formatTimeTick(to, "clock")}`;
   }
   const tip = hover !== null && hover < n ? rangeTip(hover) : null;
   return (
-    <span className={cx("cc-activity", className)} data-testid={testId} style={{ width, height }}>
+    <span ref={root} className={cx("cc-activity", className)} data-testid={testId} style={{ width: requestedWidth === "auto" ? "100%" : width, height }}>
       <svg
         className="cc-activity__svg"
         width={width}
         height={height}
-        style={{ width, height }}
+        style={{ width, height, maxWidth: "100%" }}
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={tip ? `${label}. ${tip}` : label}

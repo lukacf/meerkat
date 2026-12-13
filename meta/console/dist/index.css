@@ -20611,12 +20611,6 @@ button.signal__event:hover .signal__event-label {
 .agent-details__now > .cc-mark {
   margin-top: 5px;
 }
-.agent-details__bars {
-  max-width: 100%;
-}
-.agent-details__bars-box {
-  height: 0;
-}
 .agent-details__muted {
   margin: 0;
   font-size: var(--_cc-panel-fs-meta);
@@ -21924,10 +21918,6 @@ button.agent-connections__peer:focus-visible {
 }
 .roster__now > .cc-mark {
   margin-top: 4.5px;
-}
-.roster__drawer .cc-activity,
-.roster__drawer .cc-activity__svg {
-  max-width: 100%;
 }
 .roster__drawer .cc-heat__label {
   font-size: 9.5px;

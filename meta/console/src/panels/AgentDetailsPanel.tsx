@@ -21,7 +21,6 @@ import { LifecycleConfirm, type ConfirmedLifecycleAction } from "./LifecycleConf
 import { ROSTER_LISTING_SUPERSEDED_NOTE, type AgentIdentityControls } from "../lib/identity-changes";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentChangePanel, type OpenAgentChange } from "./IdentityChangePanels";
-import { useMeasuredWidth } from "../lib/use-element-width";
 import {
   inboxCauseWords,
   type InboxDeliveredRow,
@@ -390,10 +389,6 @@ export function AgentDetailsPanel({
   const reachable = typeof view?.peer_reachable_count === "number" ? view.peer_reachable_count : null;
 
   const confirmAction = confirming ? actions[confirming] : undefined;
-  // The day's bars take the part's width (200 to 640 px), so they fit a narrow pane.
-  const [barsRef, barsMeasured] = useMeasuredWidth<HTMLDivElement>();
-  const barsWidth = barsMeasured > 0 ? Math.max(200, Math.min(640, barsMeasured)) : 480;
-
   return (
     <PanelShell className="agent-details" testId={`inspect-panel:${identity}`} showTechnicalIds={showIds}>
       <PanelHeader
@@ -545,16 +540,14 @@ export function AgentDetailsPanel({
                 </Notice>
               ) : null}
               <Part label="Activity · 24h" action={`${countWords(turnsToday, "turn")} today`} testId={`inspect-activity:${identity}`}>
-                <div ref={barsRef} className="agent-details__bars-box" />
                 <ActivityBars
                   values={activity.hourly}
                   end={activity.endMs}
-                  width={barsWidth}
+                  width="auto"
                   height={48}
                   live={working}
                   unit="events"
                   label={seriesWords(activity.hourly, activity.endMs, "event")}
-                  className="agent-details__bars"
                 />
               </Part>
               <Part

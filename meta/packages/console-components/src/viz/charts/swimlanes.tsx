@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -8,7 +7,6 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 
 import { NumberedName } from "../../panel-kit/numbered-name";
@@ -17,6 +15,7 @@ import { cx } from "../../panel-kit/cx";
 import { StatusMark } from "../../panel-kit/status-mark";
 import type { Tone } from "../../panel-kit/tone";
 import { createTimeScale, nowMarker } from "./time-axis";
+import { useChartWidth } from "./use-chart-width";
 import { groupLaneMarks, MESSAGES, MIN_BAR, needsMessageLane, toolTickXs, type Placed } from "./swimlane-layout";
 
 // Day swimlanes (console v2 spec B4): one lane per agent on a shared time
@@ -90,25 +89,6 @@ const AXIS_H = 20;
 const HIT_PX = 6;
 const NO_ITEMS = [] as const;
 
-function useElementWidth(fallback: number): [RefObject<HTMLDivElement | null>, number] {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(fallback);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return undefined;
-    const read = () => {
-      const next = Math.round(element.getBoundingClientRect().width);
-      if (next > 0) setWidth((current) => (Math.abs(current - next) >= 1 ? next : current));
-    };
-    read();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(read);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width];
-}
-
 function markPath(shape: SwimlaneMarkShape, x: number, y: number, size: number): string {
   const h = size / 2;
   switch (shape) {
@@ -177,7 +157,7 @@ export function Swimlanes({
   className?: string;
   testId?: string;
 }) {
-  const [rootRef, measured] = useElementWidth(defaultWidth);
+  const [rootRef, measured] = useChartWidth(defaultWidth);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const [focusId, setFocusId] = useState<string | null>(null);

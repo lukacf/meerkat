@@ -206,6 +206,7 @@ function AgentDrawer(props: TopologyDrawerProps & { agent: TopoAgent }): React.J
   const presentation = topologyStatusPresentation(status || { working: false });
   const nowLine = props.nowOf(agent);
   const activity = props.activityOf(agent);
+  const activityUnit = activity?.unit === "messages" ? "message" : "turn";
   const memory = props.memoryOf(agent);
   const memoryGivenAt = props.memoryGivenOf?.(agent) ?? null;
   const rows = connectionRows(graph, agent, props.window, management, Boolean(onRequestMutation));
@@ -263,13 +264,14 @@ function AgentDrawer(props: TopologyDrawerProps & { agent: TopoAgent }): React.J
             </DrawerSection>
           ) : null}
           {activity ? (
-            <DrawerSection label="Activity · 24h" action={<span className="topo-drawer__aside">{plural(activity.total, activity.unit === "messages" ? "message" : "turn")}</span>}>
+            <DrawerSection label="Activity · 24h" action={<span className="topo-drawer__aside">{plural(activity.total, activityUnit)}</span>}>
               <ActivityBars
                 values={activity.values}
                 end={now}
                 live={Boolean(status?.working)}
-                unit="turns"
-                label={`${agent.label}: ${plural(activity.total, "turn")} in the last 24 hours`}
+                width="auto"
+                unit={`${activityUnit}s`}
+                label={`${agent.label}: ${plural(activity.total, activityUnit)} in the last 24 hours`}
               />
             </DrawerSection>
           ) : null}

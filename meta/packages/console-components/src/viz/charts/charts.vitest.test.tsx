@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -110,6 +110,38 @@ describe("time axis", () => {
     check(start + 24 * HOUR, (x) => x > 300);
     expect(placeAxisLabel(2, "now", 320).labelX > 2).toBe(true);
     expect(placeAxisLabel(160, "now", 320).labelX).toBe(160);
+  });
+
+  it("fits an agent's activity to resizes, including when a hidden drawer returns", () => {
+    let report = (_width: number) => {};
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(send: (entries: { contentRect: { width: number } }[]) => void) {
+        report = width => send([{ contentRect: { width } }]);
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const view = render(<ActivityBars width="auto" values={[4, 1]} label="Activity" unit="turns" />);
+      const svg = view.getByRole("img");
+      for (const [width, plot] of [[908, 908], [0, 908], [170, 170]]) {
+        act(() => report(width));
+        expect(svg.getAttribute("width")).toBe(String(plot));
+        expect(svg.querySelector("line")?.getAttribute("x2")).toBe(String(plot));
+      }
+      fireEvent.focus(svg);
+      expect(svg.getAttribute("aria-label")).toContain("1 turn ·");
+      fireEvent.keyDown(svg, { key: "Home" });
+      expect(svg.getAttribute("aria-label")).toContain("4 turns ·");
+      view.rerender(<ActivityBars width={180} values={[4, 1]} label="Activity" />);
+      expect(disconnect).toHaveBeenCalled();
+      expect(svg.getAttribute("width")).toBe("180");
+      fireEvent.keyDown(svg, { key: "End" });
+      expect(svg.getAttribute("aria-label")).toContain("1 event ·");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("says now at the end of the activity bars only when the window ends now", () => {

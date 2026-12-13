@@ -1,16 +1,15 @@
 import {
-  useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type PointerEvent,
-  type RefObject,
 } from "react";
 
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
 import { brushRange, createTimeScale, formatTimeRange, nowMarker } from "./time-axis";
+import { useChartWidth } from "./use-chart-width";
 
 // The Logs severity strip (console v2 spec B5): events over the loaded
 // window in equal bins, each bin a stack of failures (the negative ink, at
@@ -36,25 +35,6 @@ export interface TimeRange {
 
 const DRAG_PX = 4;
 const AXIS_H = 13;
-
-function useElementWidth(fallback: number): [RefObject<HTMLDivElement | null>, number] {
-  const ref = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(fallback);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return undefined;
-    const read = () => {
-      const next = Math.round(element.getBoundingClientRect().width);
-      if (next > 0) setWidth((current) => (Math.abs(current - next) >= 1 ? next : current));
-    };
-    read();
-    if (typeof ResizeObserver === "undefined") return undefined;
-    const observer = new ResizeObserver(read);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, width];
-}
 
 function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`;
@@ -127,7 +107,7 @@ export function SeverityStrip({
   className?: string;
   testId?: string;
 }) {
-  const [rootRef, width] = useElementWidth(defaultWidth);
+  const [rootRef, width] = useChartWidth(defaultWidth);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [active, setActive] = useState<number | null>(null);
   const [focus, setFocus] = useState(Math.max(0, bins.length - 1));

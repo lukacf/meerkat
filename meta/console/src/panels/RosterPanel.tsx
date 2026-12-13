@@ -1155,7 +1155,7 @@ function RosterDrawer({
         <ActivityBars
           values={activity.hourly}
           end={activity.endMs}
-          width={300}
+          width="auto"
           height={48}
           live={entry.working}
           unit="events"

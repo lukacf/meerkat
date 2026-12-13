@@ -271,6 +271,33 @@ describe("WorkGraphGraphView movement", () => {
     expect(document.activeElement).toBe(goal());
   });
 
+  it("carries later tasks and both filtered frame titles to the same range of cards", () => {
+    sizeTheCanvas(900, 400);
+    const tasks = Array.from({ length: 520 }, (_, i) => item("task-" + i, i));
+    const nested = [item("project", -2), item("section", -1), ...tasks];
+    const under = [parent("section", "project"), ...tasks.map(task => parent(task.id!, "section"))];
+    const visible = new Set(nested.map(task => task.id!));
+    const context = new Set(["project", "section"]);
+    const view = render(<WorkGraphGraphView items={nested} visible={visible} context={context} edges={under} attention={[]} />);
+    const overview = view.getByTestId("workgraph-overview");
+    fireEvent.click(overview.querySelector<HTMLButtonElement>('[data-group="goal:project"]')!);
+    fireEvent.change(view.getByLabelText("Select range of group items"), { target: { value: "21" } });
+    const reading = [...overview.querySelectorAll("[data-item-id]")].map(node => node.getAttribute("data-item-id"));
+    expect(reading).toHaveLength(16);
+    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    const ranges = view.getByLabelText("Select range of cards in this group") as HTMLSelectElement;
+    expect(ranges.value).toBe("4");
+    const last = nodeIds(view.container);
+    expect(last).toHaveLength(42);
+    expect(last).toEqual(expect.arrayContaining(["project", "section", ...reading]));
+    fireEvent.change(ranges, { target: { value: "0" } });
+    const first = nodeIds(view.container);
+    expect(first).toHaveLength(122);
+    expect(first.filter(id => last.includes(id))).toEqual(["project", "section"]);
+    fireEvent.click(view.getByTestId("workgraph-show-overview"));
+    expect((view.getByLabelText("Select range of group items") as HTMLSelectElement).value).toBe("21");
+  });
+
   it("rechecks the holder on refresh and leaves the group when it disappears or the filter changes", () => {
     sizeTheCanvas();
     const tasks = (count: number) => Array.from({ length: 40 }, (_, i) => item("job-" + i, i, {

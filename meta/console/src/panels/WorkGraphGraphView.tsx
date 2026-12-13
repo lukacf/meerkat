@@ -1,5 +1,6 @@
 import React from "react";
-import { WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
+import { groupCardPage, WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
+import { RangePager } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { buildWorkGraphOverview, findWorkGroup, WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
 import { useRecordPages } from "./record-pages";
 import type { workPanelAssignees } from "../lib/work-panel-door";
@@ -1177,19 +1178,22 @@ export function WorkGraphGraphView({
   const overview = keepOverview && !focusId;
   // Only a switch from the overview has a return point. Keep its page,
   // trace and grouping state, without mounting a second set of work rows.
-  const [cardOrigin, setCardOrigin] = React.useState<{ key: string; group?: string } | null>(null);
+  const [cardOrigin, setCardOrigin] = React.useState<{
+    key: string; group?: string; anchor?: string; page?: number;
+  } | null>(null);
   const fromMap = !!(cards && canGroup && !revealRequest && cardOrigin?.key === key);
   const needMap = keepOverview || fromMap;
   const map = React.useMemo(() => needMap && visible
     ? buildWorkGraphOverview(model, visible, context, hiddenRelations, directory) : null,
     [needMap, visible, model, context, hiddenRelations, directory]);
-  // Use fresh membership after every refresh. Keep only the group key
+  // Use fresh membership after every refresh. Keep only navigation state
   // across a view switch, never a copy of the items or their permissions.
   const group = map && fromMap ? findWorkGroup(map, cardOrigin?.group) : undefined;
-  const groupIds = React.useMemo(() => group && new Set(group.items.map(item => item.id)), [group]);
-  const outsideGroup = !!(selectedId && groupIds && !groupIds.has(selectedId));
+  const groupPage = React.useMemo(() => group && groupCardPage(group, cardOrigin?.anchor, cardOrigin?.page),
+    [group, cardOrigin]);
+  const outsideGroup = !!(selectedId && groupPage && !groupPage.ids.has(selectedId));
   const cardGroup = !focusId && !outsideGroup ? group : undefined;
-  const cardIds = cardGroup ? groupIds : visible;
+  const page = cardGroup ? groupPage : undefined;
   React.useLayoutEffect(() => {
     if (!cardOrigin) return;
     if (!fromMap) setCardOrigin(null);
@@ -1223,13 +1227,13 @@ export function WorkGraphGraphView({
       directory,
       now: minute * 60_000,
       doneBy,
-      visible: cardIds,
-      context,
-      openedGoals,
+      visible: page?.ids ?? visible,
+      context: page?.context ?? context,
+      openedGoals: page?.headers ?? openedGoals,
       focusId,
       crossFrameLinks,
     }),
-    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, cardIds, context, openedGoals, focusId, crossFrameLinks],
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, page, visible, context, openedGoals, focusId, crossFrameLinks],
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
   const mainRef = React.useRef<HTMLDivElement>(null);
@@ -1239,8 +1243,8 @@ export function WorkGraphGraphView({
     switched.current = true;
     if (dependencies) setDetailCards(individual);
     else {
-      setCardOrigin(individual && overview ? { key, group } : null);
-      if (anchor && !selectedId) pendingReveal.current = anchor;
+      setCardOrigin(individual && overview ? { key, group, anchor } : null);
+      pendingReveal.current = individual ? selectedId ?? anchor ?? null : null;
       setCards(individual);
     }
   };
@@ -1308,16 +1312,16 @@ export function WorkGraphGraphView({
   // while a drawer that gave way lets the canvas take its room. Larger
   // sets already place the requested item in the middle of its links.
   const focusKey = graph.focus?.id ?? null;
-  const previousGroup = React.useRef(cardGroup?.key);
+  const previousPage = React.useRef(page?.range.index);
   const previousFilter = React.useRef(filterKey);
   React.useLayoutEffect(() => {
-    if (!focusKey && (filterKey !== previousFilter.current || (previousGroup.current && !cardGroup))) {
+    if (!focusKey && (filterKey !== previousFilter.current || (previousPage.current !== undefined && previousPage.current !== page?.range.index))) {
       pendingReveal.current = null;
       graphRef.current?.fit();
     }
     previousFilter.current = filterKey;
-    previousGroup.current = cardGroup?.key;
-  }, [filterKey, focusKey, cardGroup?.key]);
+    previousPage.current = page?.range.index;
+  }, [filterKey, focusKey, page?.range.index]);
   // Nothing was shown before the first render: a view that is built on one
   // item's dependencies (they were asked for in the Outline) opens them
   // whole as well.
@@ -1387,6 +1391,8 @@ export function WorkGraphGraphView({
       if (overview) {
         setCardOrigin({ key });
         setCards(true);
+      } else if (cardGroup && !page?.ids.has(itemId)) {
+        setCardOrigin({ key, group: cardGroup.key, anchor: itemId });
       }
       followed.current = itemId;
     }
@@ -1532,7 +1538,12 @@ export function WorkGraphGraphView({
       {cardGroup ? (
         <div className="workgraph-graph__focus is-group" data-testid="workgraph-card-group">
           <strong className="workgraph-graph__focus-title" title={cardGroup.name}><NumberedName>{cardGroup.name}</NumberedName></strong>
-          <span className="workgraph-graph__focus-counts">{plural(cardGroup.items.length, "item")}</span>
+          {page && page.range.total > 1 ? (
+            <RangePager range={page.range} label="cards in this group" onChange={index => {
+              if (selectedId) onSelect?.(null);
+              setCardOrigin({ key, group: cardGroup.key, page: index });
+            }} />
+          ) : <span className="workgraph-graph__focus-counts">{plural(cardGroup.items.length, "item")}</span>}
           <Button size="sm" data-testid="workgraph-all-cards" onClick={() => {
             setCardOrigin({ key });
             mainRef.current?.querySelector<HTMLButtonElement>('[data-testid="workgraph-show-overview"]')?.focus();

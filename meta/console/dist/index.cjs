@@ -100968,6 +100968,28 @@ function WorkGraphLinks(props) {
 
 // src/panels/WorkGraphOverview.tsx
 var import_jsx_runtime136 = require("react/jsx-runtime");
+var GROUP_PAGE_SIZE = 24;
+var GROUP_CARD_COUNT = GROUP_PAGE_SIZE * 5;
+function groupCardPage(group, anchor, requested = 0) {
+  const items = group.items.length > GROUP_CARD_COUNT ? orderedGroupItems(group) : group.items;
+  const at = anchor ? items.findIndex((item) => item.id === anchor) : -1;
+  const range = pageRange(items.length, GROUP_CARD_COUNT, at < 0 ? requested : Math.floor(at / GROUP_CARD_COUNT));
+  const ids = /* @__PURE__ */ new Set();
+  const headers = /* @__PURE__ */ new Set();
+  for (const item of items.slice(range.start, range.end)) {
+    ids.add(item.id);
+    if (item.goalId) {
+      headers.add(item.goalId);
+      if (item.frameId) headers.add(item.frameId);
+    }
+  }
+  const context = /* @__PURE__ */ new Set();
+  for (const id of headers) {
+    if (!ids.has(id)) context.add(id);
+    ids.add(id);
+  }
+  return { range, ids, context, headers };
+}
 function useMapCards({ model, context, selectedId, onSelect, returnTarget }, underGoal = false) {
   const directory = useAgentDirectory();
   return (item) => {
@@ -101148,7 +101170,7 @@ function WorkGraphOverview({
         return rect.bottom > bounds.top && rect.top < bounds.bottom;
       })?.dataset.itemId;
     }
-    onCards(group?.key, anchor);
+    onCards(group?.key, anchor ?? items[detail.start]?.id);
   };
   const page = (key, count3, size, label2) => {
     const range = pageRange(count3, size, pages[key] ?? 0);
@@ -101166,7 +101188,7 @@ function WorkGraphOverview({
   };
   const goals = page("goals", map4.goals.length, 12, "goals");
   const other = page(by, map4[by].length, 24, by === "status" ? "statuses" : "holders");
-  const detail = page("items", items.length, 24, "group items");
+  const detail = page("items", items.length, GROUP_PAGE_SIZE, "group items");
   const outside = page("outside", map4.outside.length, 12, "items outside these links");
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");
   const enter = (row) => {
@@ -102059,10 +102081,13 @@ function WorkGraphGraphView({
     [needMap, visible, model, context, hiddenRelations, directory]
   );
   const group = map4 && fromMap ? findWorkGroup(map4, cardOrigin?.group) : void 0;
-  const groupIds = import_react115.default.useMemo(() => group && new Set(group.items.map((item) => item.id)), [group]);
-  const outsideGroup = !!(selectedId && groupIds && !groupIds.has(selectedId));
+  const groupPage = import_react115.default.useMemo(
+    () => group && groupCardPage(group, cardOrigin?.anchor, cardOrigin?.page),
+    [group, cardOrigin]
+  );
+  const outsideGroup = !!(selectedId && groupPage && !groupPage.ids.has(selectedId));
   const cardGroup = !focusId && !outsideGroup ? group : void 0;
-  const cardIds = cardGroup ? groupIds : visible;
+  const page = cardGroup ? groupPage : void 0;
   import_react115.default.useLayoutEffect(() => {
     if (!cardOrigin) return;
     if (!fromMap) setCardOrigin(null);
@@ -102094,13 +102119,13 @@ function WorkGraphGraphView({
       directory,
       now: minute * 6e4,
       doneBy,
-      visible: cardIds,
-      context,
-      openedGoals,
+      visible: page?.ids ?? visible,
+      context: page?.context ?? context,
+      openedGoals: page?.headers ?? openedGoals,
       focusId,
       crossFrameLinks
     }),
-    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, cardIds, context, openedGoals, focusId, crossFrameLinks]
+    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, page, visible, context, openedGoals, focusId, crossFrameLinks]
   );
   const graphRef = import_react115.default.useRef(null);
   const mainRef = import_react115.default.useRef(null);
@@ -102110,8 +102135,8 @@ function WorkGraphGraphView({
     switched.current = true;
     if (dependencies) setDetailCards(individual);
     else {
-      setCardOrigin(individual && overview ? { key, group: group2 } : null);
-      if (anchor && !selectedId) pendingReveal.current = anchor;
+      setCardOrigin(individual && overview ? { key, group: group2, anchor } : null);
+      pendingReveal.current = individual ? selectedId ?? anchor ?? null : null;
       setCards(individual);
     }
   };
@@ -102166,16 +102191,16 @@ function WorkGraphGraphView({
     }
   };
   const focusKey = graph.focus?.id ?? null;
-  const previousGroup = import_react115.default.useRef(cardGroup?.key);
+  const previousPage = import_react115.default.useRef(page?.range.index);
   const previousFilter = import_react115.default.useRef(filterKey);
   import_react115.default.useLayoutEffect(() => {
-    if (!focusKey && (filterKey !== previousFilter.current || previousGroup.current && !cardGroup)) {
+    if (!focusKey && (filterKey !== previousFilter.current || previousPage.current !== void 0 && previousPage.current !== page?.range.index)) {
       pendingReveal.current = null;
       graphRef.current?.fit();
     }
     previousFilter.current = filterKey;
-    previousGroup.current = cardGroup?.key;
-  }, [filterKey, focusKey, cardGroup?.key]);
+    previousPage.current = page?.range.index;
+  }, [filterKey, focusKey, page?.range.index]);
   const shownFocus = import_react115.default.useRef(null);
   import_react115.default.useEffect(() => {
     if (shownFocus.current === focusKey) return void 0;
@@ -102224,6 +102249,8 @@ function WorkGraphGraphView({
       if (overview) {
         setCardOrigin({ key });
         setCards(true);
+      } else if (cardGroup && !page?.ids.has(itemId2)) {
+        setCardOrigin({ key, group: cardGroup.key, anchor: itemId2 });
       }
       followed.current = itemId2;
     }
@@ -102349,7 +102376,10 @@ function WorkGraphGraphView({
     ) : null,
     cardGroup ? /* @__PURE__ */ (0, import_jsx_runtime137.jsxs)("div", { className: "workgraph-graph__focus is-group", "data-testid": "workgraph-card-group", children: [
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("strong", { className: "workgraph-graph__focus-title", title: cardGroup.name, children: /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(NumberedName, { children: cardGroup.name }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "workgraph-graph__focus-counts", children: plural(cardGroup.items.length, "item") }),
+      page && page.range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(RangePager, { range: page.range, label: "cards in this group", onChange: (index3) => {
+        if (selectedId) onSelect?.(null);
+        setCardOrigin({ key, group: cardGroup.key, page: index3 });
+      } }) : /* @__PURE__ */ (0, import_jsx_runtime137.jsx)("span", { className: "workgraph-graph__focus-counts", children: plural(cardGroup.items.length, "item") }),
       /* @__PURE__ */ (0, import_jsx_runtime137.jsx)(Button, { size: "sm", "data-testid": "workgraph-all-cards", onClick: () => {
         setCardOrigin({ key });
         mainRef.current?.querySelector('[data-testid="workgraph-show-overview"]')?.focus();
@@ -115930,7 +115960,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "dfdd4f6b7a33".trim() : "";
+  const named = true ? "ae1d3b25b831".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

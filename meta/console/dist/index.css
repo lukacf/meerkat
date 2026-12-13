@@ -28022,9 +28022,23 @@ button.memory-flow__hit:focus-visible {
 .workgraph-graph__focus.is-group .workgraph-graph__focus-counts {
   flex: none;
 }
-.workgraph-graph__focus.is-group .cc-btn {
+.workgraph-graph__focus.is-group > .cc-btn {
   flex: none;
   margin-left: auto;
+}
+@container work-canvas (width < 490px) {
+  .workgraph-graph__focus.is-group:has(.cc-pages) {
+    flex-wrap: wrap;
+    gap: 2px 6px;
+  }
+  .workgraph-graph__focus.is-group:has(.cc-pages) .workgraph-graph__focus-title {
+    flex: 1 1 0;
+  }
+  .workgraph-graph__focus.is-group .cc-pages {
+    order: 2;
+    justify-content: center;
+    flex-basis: 100%;
+  }
 }
 @container work-canvas (width < 270px) {
   .workgraph-graph__focus.is-group .workgraph-graph__focus-counts {

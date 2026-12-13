@@ -11,6 +11,34 @@ import {
 } from "../lib/workgraph-overview";
 import type { WorkGroup, WorkGroupBy, WorkOverview } from "../lib/workgraph-overview";
 
+const GROUP_PAGE_SIZE = 24;
+// Five whole list pages, plus at most one nested goal per card and
+// the shared top goal, fit below the 300-node limit even on a deep tree.
+const GROUP_CARD_COUNT = GROUP_PAGE_SIZE * 5;
+
+export function groupCardPage(group: WorkGroup, anchor?: string, requested = 0) {
+  const items = group.items.length > GROUP_CARD_COUNT ? orderedGroupItems(group) : group.items;
+  const at = anchor ? items.findIndex(item => item.id === anchor) : -1;
+  const range = pageRange(items.length, GROUP_CARD_COUNT, at < 0 ? requested : Math.floor(at / GROUP_CARD_COUNT));
+  const ids = new Set<string>();
+  const headers = new Set<string>();
+  for (const item of items.slice(range.start, range.end)) {
+    ids.add(item.id);
+    if (item.goalId) {
+      headers.add(item.goalId);
+      if (item.frameId) headers.add(item.frameId);
+    }
+  }
+  // Bring the frame titles with their children, even when the titles
+  // match a different page or were added for context by the filters.
+  const context = new Set<string>();
+  for (const id of headers) {
+    if (!ids.has(id)) context.add(id);
+    ids.add(id);
+  }
+  return { range, ids, context, headers };
+}
+
 type WorkGraphOverviewProps = {
   filterKey?: string;
   model: WorkGraphModel;
@@ -196,7 +224,7 @@ export function WorkGraphOverview({
         return rect.bottom > bounds.top && rect.top < bounds.bottom;
       })?.dataset.itemId;
     }
-    onCards(group?.key, anchor);
+    onCards(group?.key, anchor ?? items[detail.start]?.id);
   };
 
   const page = (key: string, count: number, size: number, label: string) => {
@@ -215,7 +243,7 @@ export function WorkGraphOverview({
   };
   const goals = page("goals", map.goals.length, 12, "goals");
   const other = page(by, map[by].length, 24, by === "status" ? "statuses" : "holders");
-  const detail = page("items", items.length, 24, "group items");
+  const detail = page("items", items.length, GROUP_PAGE_SIZE, "group items");
   const outside = page("outside", map.outside.length, 12, "items outside these links");
 
   const card = useMapCards({ model, context, selectedId, returnTarget, onSelect }, group?.type === "goal");

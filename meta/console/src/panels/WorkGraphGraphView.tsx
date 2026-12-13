@@ -1406,11 +1406,12 @@ export function WorkGraphGraphView({
   React.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node) => node.id === id)) return undefined;
+    const align = !selectedId && cardOrigin?.anchor === id ? "start" : "nearest";
     const drawn = () => Array.from(canvasRef.current?.querySelectorAll('[data-testid="workgraph-graph-node"]') ?? [])
       .some((element) => element.getAttribute("data-item-id") === id);
     if (typeof requestAnimationFrame !== "function") {
       if (drawn()) {
-        graphRef.current?.reveal(id);
+        graphRef.current?.reveal(id, align);
         pendingReveal.current = null;
       }
       return undefined;
@@ -1420,7 +1421,7 @@ export function WorkGraphGraphView({
     let handle = 0;
     const step = () => {
       if (drawn()) {
-        graphRef.current?.reveal(id);
+        graphRef.current?.reveal(id, align);
         if (settled++ < 3) handle = requestAnimationFrame(step);
         else pendingReveal.current = null;
       } else if (waited++ < 60) {
@@ -1429,7 +1430,7 @@ export function WorkGraphGraphView({
     };
     step();
     return () => cancelAnimationFrame(handle);
-  }, [graph.nodes, revealRequest]);
+  }, [graph.nodes, revealRequest, selectedId, cardOrigin?.anchor]);
   const drawnItems = graph.nodes.filter((node) => node.kind === "item").length;
   const goals = graph.nodes.length - drawnItems;
   const ariaLabel = joinMeta(

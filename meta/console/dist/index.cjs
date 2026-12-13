@@ -57148,16 +57148,18 @@ function Minimap(props) {
     }
   ) });
 }
-function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, tone }) {
-  if (lines.length === 0) return null;
-  const below = y4 < 72;
-  const left = Math.max(8, Math.min(frameWidth - 8, x3));
+function GraphTooltip({ lines, x: x3, y: y4, gap, frameWidth, frameHeight, tone }) {
+  if (lines.length === 0 || frameHeight < 48 || frameWidth < 48) return null;
+  const inside = (offset, extent) => "clamp(8px, ".concat(offset, ", calc(").concat(extent - 8, "px - 100%))");
+  const left = inside("calc(".concat(x3, "px - 50%)"), frameWidth);
+  const top = inside(y4 < frameHeight / 2 ? "".concat(y4 + gap, "px") : "calc(".concat(y4 - gap, "px - 100%)"), frameHeight);
+  const maxLines = Math.floor((frameHeight - 30) / 17);
   return /* @__PURE__ */ (0, import_jsx_runtime82.jsxs)(
     "div",
     {
-      className: cx2("cc-viz-tooltip", below && "is-below"),
+      className: "cc-viz-tooltip",
       role: "tooltip",
-      style: { left, top: below ? y4 + gap : y4 - gap },
+      style: { transform: "translate(".concat(left, ", ").concat(top, ")"), WebkitLineClamp: maxLines },
       "data-tone": tone,
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime82.jsx)("div", { className: "cc-viz-tooltip__title", children: lines[0] }),
@@ -58752,6 +58754,11 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     return map4;
   }, [kind, layout]);
   const [hover, setHover] = import_react56.default.useState(null);
+  const hoverViewport = import_react56.default.useRef(viewport);
+  import_react56.default.useLayoutEffect(() => {
+    if (scrollable && hover && hoverViewport.current !== viewport) setHover(null);
+    hoverViewport.current = viewport;
+  }, [scrollable, hover, viewport]);
   const [focusedId, setFocusedId] = import_react56.default.useState(null);
   const [announcement, setAnnouncement] = import_react56.default.useState("");
   const highlight = import_react56.default.useMemo(() => {
@@ -59021,17 +59028,24 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
   const zoomBy = import_react56.default.useCallback((factor) => {
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
-  const reveal = import_react56.default.useCallback((id) => {
+  const reveal = import_react56.default.useCallback((id, align = "nearest") => {
     const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     const clearHeight = chromeHeight ? Math.max(size.height / 2, size.height - chromeHeight - 12) : size.height;
-    setViewport((current) => revealViewport(current, {
-      x: box.x,
-      y: box.y,
-      w: Math.max(box.w, 24 / current.scale),
-      h: Math.max(box.h, 24 / current.scale)
-    }, size.width, clearHeight), false);
-  }, [setViewport, size.width, size.height, chromeHeight]);
+    setViewport((current) => {
+      const shown = revealViewport(current, {
+        x: box.x,
+        y: box.y,
+        w: Math.max(box.w, 24 / current.scale),
+        h: Math.max(box.h, 24 / current.scale)
+      }, size.width, clearHeight);
+      const bounds = layoutRef.current.bounds;
+      if (align !== "start" || !scrollable || !graphScrollAxis(bounds.y, bounds.h, clearHeight, current.scale, fitPad)) return shown;
+      const ty = fitPad - (box.y - box.h / 2) * current.scale;
+      const aligned = constrainDocument({ ...shown, ty }, bounds, size.width, clearHeight, fitPad);
+      return aligned.tx === current.tx && aligned.ty === current.ty ? current : aligned;
+    }, false);
+  }, [setViewport, size.width, size.height, chromeHeight, scrollable, fitPad]);
   const selectedNode = selection.length === 1 ? selection[0] : null;
   import_react56.default.useLayoutEffect(() => {
     if (selectedNode && (kind === "lanes" || kind === "clusters")) reveal(selectedNode);
@@ -59199,7 +59213,9 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       }
       return;
     }
-    if (useCanvas) {
+    if (scrollable && !useCanvas) {
+      onPointerOver(event);
+    } else if (useCanvas) {
       const target = targetOf(event);
       setHover((current) => current?.node === target.node && !current?.edge ? current : target.node ? { node: target.node } : null);
     }
@@ -59256,14 +59272,16 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
     if (target.chrome) return;
     if (target.node) {
       cancelHoverClear();
-      setHover((current) => current?.node === target.node ? current : { node: target.node });
+      if (hover?.node === target.node) return;
+      setHover({ node: target.node });
     } else if (target.edge) {
       cancelHoverClear();
+      if (hover?.edge === target.edge) return;
       const rect = rootRect();
       const x3 = event.clientX - rect.left;
       const y4 = event.clientY - rect.top;
-      setHover((current) => current?.edge === target.edge ? current : { edge: target.edge, x: x3, y: y4 });
-    } else if (hoverClearRef.current === null) {
+      setHover({ edge: target.edge, x: x3, y: y4 });
+    } else if (hover && hoverClearRef.current === null) {
       hoverClearRef.current = setTimeout(() => {
         hoverClearRef.current = null;
         setHover((current) => current ? null : current);
@@ -59539,6 +59557,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
           y: box.y * viewport.scale + viewport.ty,
           gap,
           frameWidth: size.width,
+          frameHeight: size.height,
           tone: node2.live ? "live" : node2.tone
         }
       );
@@ -59553,7 +59572,8 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
           x: hover.x ?? 0,
           y: hover.y ?? 0,
           gap: 14,
-          frameWidth: size.width
+          frameWidth: size.width,
+          frameHeight: size.height
         }
       );
     }
@@ -59583,7 +59603,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
       "data-testid": rootTestId,
       "data-layout": kind,
       "data-renderer": useCanvas ? "canvas" : "svg",
-      "data-hovering": hovering ? "true" : void 0,
+      "data-hovering": highlight && (!cards || highlight.nodes.size > 1) ? "true" : void 0,
       ...props.rootAttributes ?? {},
       onPointerDown,
       onPointerMove,
@@ -59595,7 +59615,7 @@ var GraphView = import_react56.default.forwardRef(function GraphView2(props, ref
         const press = pressRef.current;
         if (press && (event.pointerId === press.id || event.pointerId === press.second?.id)) pressRef.current = null;
       },
-      onPointerOver,
+      onPointerOver: scrollable ? void 0 : onPointerOver,
       onPointerLeave,
       onDoubleClick,
       onKeyDown,
@@ -102264,10 +102284,11 @@ function WorkGraphGraphView({
   import_react115.default.useEffect(() => {
     const id = pendingReveal.current;
     if (!id || !graph.nodes.some((node2) => node2.id === id)) return void 0;
+    const align = !selectedId && cardOrigin?.anchor === id ? "start" : "nearest";
     const drawn = () => Array.from(canvasRef.current?.querySelectorAll('[data-testid="workgraph-graph-node"]') ?? []).some((element2) => element2.getAttribute("data-item-id") === id);
     if (typeof requestAnimationFrame !== "function") {
       if (drawn()) {
-        graphRef.current?.reveal(id);
+        graphRef.current?.reveal(id, align);
         pendingReveal.current = null;
       }
       return void 0;
@@ -102277,7 +102298,7 @@ function WorkGraphGraphView({
     let handle2 = 0;
     const step = () => {
       if (drawn()) {
-        graphRef.current?.reveal(id);
+        graphRef.current?.reveal(id, align);
         if (settled++ < 3) handle2 = requestAnimationFrame(step);
         else pendingReveal.current = null;
       } else if (waited++ < 60) {
@@ -102286,7 +102307,7 @@ function WorkGraphGraphView({
     };
     step();
     return () => cancelAnimationFrame(handle2);
-  }, [graph.nodes, revealRequest]);
+  }, [graph.nodes, revealRequest, selectedId, cardOrigin?.anchor]);
   const drawnItems = graph.nodes.filter((node2) => node2.kind === "item").length;
   const goals = graph.nodes.length - drawnItems;
   const ariaLabel = joinMeta(
@@ -115960,7 +115981,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "ae1d3b25b831".trim() : "";
+  const named = true ? "4b37522aedc7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

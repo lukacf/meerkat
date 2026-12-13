@@ -344,18 +344,23 @@ export interface TooltipProps {
   /** Space between the anchor and the tooltip. */
   gap: number;
   frameWidth: number;
+  frameHeight: number;
   tone?: string;
 }
 
-export function GraphTooltip({ lines, x, y, gap, frameWidth, tone }: TooltipProps): React.JSX.Element | null {
-  if (lines.length === 0) return null;
-  const below = y < 72;
-  const left = Math.max(8, Math.min(frameWidth - 8, x));
+export function GraphTooltip({ lines, x, y, gap, frameWidth, frameHeight, tone }: TooltipProps): React.JSX.Element | null {
+  if (lines.length === 0 || frameHeight < 48 || frameWidth < 48) return null;
+  // Translate percentages refer to the tip's own size. Keep it within
+  // the graph without measuring text on every pointer movement.
+  const inside = (offset: string, extent: number) => `clamp(8px, ${offset}, calc(${extent - 8}px - 100%))`;
+  const left = inside(`calc(${x}px - 50%)`, frameWidth);
+  const top = inside(y < frameHeight / 2 ? `${y + gap}px` : `calc(${y - gap}px - 100%)`, frameHeight);
+  const maxLines = Math.floor((frameHeight - 30) / 17);
   return (
     <div
-      className={cx("cc-viz-tooltip", below && "is-below")}
+      className="cc-viz-tooltip"
       role="tooltip"
-      style={{ left, top: below ? y + gap : y - gap }}
+      style={{ transform: `translate(${left}, ${top})`, WebkitLineClamp: maxLines }}
       data-tone={tone}
     >
       <div className="cc-viz-tooltip__title">{lines[0]}</div>

@@ -383,7 +383,8 @@ export interface GraphViewHandle {
   /** Zooms to show these nodes; a goal shows its whole frame (double-click a goal header). */
   fitTo(ids: readonly string[]): void;
   zoomBy(factor: number): void;
-  reveal(id: string): void;
+  /** A list opening in a scrollable card view can align its first row at the top. */
+  reveal(id: string, align?: "nearest" | "start"): void;
   /** Moves keyboard focus to the node (the drawer's Escape returns focus here). */
   focusNode(id: string): void;
   viewport(): VizViewport;

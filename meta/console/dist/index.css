@@ -8974,9 +8974,16 @@ button.topo-roletree__agent:focus-visible {
 .cc-viz-tooltip {
   position: absolute;
   z-index: 2;
-  max-width: 280px;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(280px, 100% - 16px);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+  overflow: hidden;
   padding: 6px 9px;
-  transform: translate(-50%, -100%);
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-md);
   background: var(--_cc-surface-raised);
@@ -8986,9 +8993,6 @@ button.topo-roletree__agent:focus-visible {
   line-height: 1.4;
   pointer-events: none;
   animation: cc-viz-enter var(--_cc-dur-fast, 120ms) var(--_cc-ease-out, ease-out);
-}
-.cc-viz-tooltip.is-below {
-  transform: translate(-50%, 0);
 }
 .cc-theme-scope[data-cc-theme=dark] .cc-viz-tooltip {
   background: var(--_cc-surface-hover);

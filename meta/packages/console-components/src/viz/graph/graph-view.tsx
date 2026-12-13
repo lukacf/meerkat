@@ -684,6 +684,13 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
 
   // Hover, focus and highlight.
   const [hover, setHover] = React.useState<Hover | null>(null);
+  // A scrollable document can move beneath a stationary pointer. Drop
+  // its old tooltip and let a real pointer move activate the next card.
+  const hoverViewport = React.useRef(viewport);
+  React.useLayoutEffect(() => {
+    if (scrollable && hover && hoverViewport.current !== viewport) setHover(null);
+    hoverViewport.current = viewport;
+  }, [scrollable, hover, viewport]);
   const [focusedId, setFocusedId] = React.useState<string | null>(null);
   const [announcement, setAnnouncement] = React.useState("");
   const highlight = React.useMemo<Highlight | null>(() => {
@@ -990,17 +997,24 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
   const zoomBy = React.useCallback((factor: number) => {
     setViewport((current) => zoomAt(current, factor, size.width / 2, size.height / 2), true);
   }, [setViewport, size.width, size.height]);
-  const reveal = React.useCallback((id: string) => {
+  const reveal = React.useCallback((id: string, align: "nearest" | "start" = "nearest") => {
     // Where the node is laid out, which is where it is drawn once a move to
     // a new picture has ended: a reveal made while the cards still move goes
     // to where the card will be, not to where it is on its way.
     const box = layoutRef.current.nodes.get(id) ?? boxesRef.current.get(id);
     if (!box || size.width <= 0) return;
     const clearHeight = chromeHeight ? Math.max(size.height / 2, size.height - chromeHeight - 12) : size.height;
-    setViewport((current) => revealViewport(current, {
-      x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale),
-    }, size.width, clearHeight), false);
-  }, [setViewport, size.width, size.height, chromeHeight]);
+    setViewport((current) => {
+      const shown = revealViewport(current, {
+        x: box.x, y: box.y, w: Math.max(box.w, 24 / current.scale), h: Math.max(box.h, 24 / current.scale),
+      }, size.width, clearHeight);
+      const bounds = layoutRef.current.bounds;
+      if (align !== "start" || !scrollable || !graphScrollAxis(bounds.y, bounds.h, clearHeight, current.scale, fitPad)) return shown;
+      const ty = fitPad - (box.y - box.h / 2) * current.scale;
+      const aligned = constrainDocument({ ...shown, ty }, bounds, size.width, clearHeight, fitPad);
+      return aligned.tx === current.tx && aligned.ty === current.ty ? current : aligned;
+    }, false);
+  }, [setViewport, size.width, size.height, chromeHeight, scrollable, fitPad]);
   // A finder can select a node while the drawer changes the frame.
   // Wait for that size too, keeping the selected mark in the visible area.
   const selectedNode = selection.length === 1 ? selection[0] : null;
@@ -1183,7 +1197,9 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       }
       return;
     }
-    if (useCanvas) {
+    if (scrollable && !useCanvas) {
+      onPointerOver(event);
+    } else if (useCanvas) {
       const target = targetOf(event);
       setHover((current) => (current?.node === target.node && !current?.edge ? current : target.node ? { node: target.node } : null));
     }
@@ -1242,14 +1258,16 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
     if (target.chrome) return;
     if (target.node) {
       cancelHoverClear();
-      setHover((current) => (current?.node === target.node ? current : { node: target.node }));
+      if (hover?.node === target.node) return;
+      setHover({ node: target.node });
     } else if (target.edge) {
       cancelHoverClear();
+      if (hover?.edge === target.edge) return;
       const rect = rootRect();
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
-      setHover((current) => (current?.edge === target.edge ? current : { edge: target.edge, x, y }));
-    } else if (hoverClearRef.current === null) {
+      setHover({ edge: target.edge, x, y });
+    } else if (hover && hoverClearRef.current === null) {
       // Between marks the highlight lingers a moment: moving from one node
       // to the next does not flash (and restyle) the whole picture.
       hoverClearRef.current = setTimeout(() => {
@@ -1569,6 +1587,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           y={box.y * viewport.scale + viewport.ty}
           gap={gap}
           frameWidth={size.width}
+          frameHeight={size.height}
           tone={node.live ? "live" : node.tone}
         />
       );
@@ -1583,6 +1602,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
           y={hover.y ?? 0}
           gap={14}
           frameWidth={size.width}
+          frameHeight={size.height}
         />
       );
     }
@@ -1613,7 +1633,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
       data-testid={rootTestId}
       data-layout={kind}
       data-renderer={useCanvas ? "canvas" : "svg"}
-      data-hovering={hovering ? "true" : undefined}
+      data-hovering={highlight && (!cards || highlight.nodes.size > 1) ? "true" : undefined}
       {...(props.rootAttributes ?? {})}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -1623,7 +1643,7 @@ export const GraphView = React.forwardRef<GraphViewHandle, GraphViewProps>(funct
         const press = pressRef.current;
         if (press && (event.pointerId === press.id || event.pointerId === press.second?.id)) pressRef.current = null;
       }}
-      onPointerOver={onPointerOver}
+      onPointerOver={scrollable ? undefined : onPointerOver}
       onPointerLeave={onPointerLeave}
       onDoubleClick={onDoubleClick}
       onKeyDown={onKeyDown}

@@ -143,6 +143,28 @@ describe("WorkGraphGraphView movement", () => {
     expect(scaleOf(transformOf(view)) > scaleOf(scrolled)).toBe(true);
   });
 
+  it("only highlights a chain on pointer movement and clears the tip while scrolling", () => {
+    sizeTheCanvas(800, 360);
+    const tasks = Array.from({ length: 60 }, (_, i) => item("task-" + i, i));
+    const links = [blocks("task-0", "task-1"), blocks("task-1", "task-2")];
+    const view = render(<WorkGraphGraphView items={tasks} edges={links} attention={[]} />);
+    const frame = view.getByTestId("workgraph-graph-frame");
+    const independent = node(view.container, "task-3");
+    fireEvent.pointerOver(independent);
+    expect(view.queryByRole("tooltip")).toBeNull();
+    fireEvent.pointerMove(independent);
+    expect(view.getByRole("tooltip").textContent).toContain("task-3");
+    expect(frame.hasAttribute("data-hovering")).toBe(false);
+    fireEvent.pointerMove(node(view.container, "task-1"));
+    expect(view.getByRole("tooltip").textContent).toContain("task-1");
+    expect(frame.hasAttribute("data-hovering")).toBe(true);
+    for (const id of ["task-0", "task-1", "task-2"]) expect(node(view.container, id).classList.contains("is-lit")).toBe(true);
+    expect(independent.classList.contains("is-lit")).toBe(false);
+    fireEvent.wheel(frame, { deltaY: 120 });
+    expect(view.queryByRole("tooltip")).toBeNull();
+    expect(frame.hasAttribute("data-hovering")).toBe(false);
+  });
+
   it("uses readable type for large card maps, with a second title line in comfortable density", () => {
     sizeTheCanvas(400, 360);
     const tasks = Array.from({ length: 64 }, (_, i) =>

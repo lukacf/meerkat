@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.24] - 2026-12-13
+
 ### Changed
 
 - **WorkGraph** opens a grouped overview when a graph is too large to

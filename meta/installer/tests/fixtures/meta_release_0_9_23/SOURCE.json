@@ -2,32 +2,32 @@
   "assets": {
     "checksums-trailing.sha256": {
       "bytes": 684,
-      "sha256": "80cefffbed54c8667e350f74db9f82f859306a70be14a90dad35e96f7a1183d1"
+      "sha256": "8af4044f38992ae17a66456c968d7223c62e81ba47105f8145c4db658296a320"
     },
     "checksums.sha256": {
       "bytes": 1062,
-      "sha256": "e28e42067bc6ccd2c583b3dd3173939b2035ab171128404944c839441e12fe56"
+      "sha256": "36c1c94d64f5194e8c58cdc3554db69e7095c363f68f6b63b0e67b3138cc7058"
     },
     "index-trailing.json": {
       "bytes": 468,
-      "sha256": "7461654e768f8d7828ecf5ccc49909b1d37a1c6d259399fe6aff9d5610cce9b1"
+      "sha256": "7f86410c24026abcbe32025e5b2d644a5a10f36e4c49bb50a37a672c9bb86ce7"
     },
     "index.json": {
       "bytes": 656,
-      "sha256": "45cf798233d50e0ff1a3c43fe81e95cc51d14320c765c4436ec4718a6cc55e79"
+      "sha256": "1b1c5e3d52aced492ce5cfcde2df77f0f20e2098eef42bf83481dbac2dff5a30"
     }
   },
   "binaries": {
     "x86_64-unknown-linux-gnu": {
-      "meta_gateway": 617759440,
-      "rpc_gateway": 635717184
+      "meta_gateway": 619471336,
+      "rpc_gateway": 637575216
     }
   },
-  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.22",
+  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.23",
   "storage_reports": {
     "cases": {
       "boot-apply": "the same directory, --apply",
-      "boot-dry": "after the first boot of the starter agent team package on the 0.9.22 runtime (rpc_gateway, meerkat-meta 0.9.22), before its --apply, dry run",
+      "boot-dry": "after the first boot of the starter agent team package on the 0.9.23 runtime (rpc_gateway, meerkat-meta 0.9.23), before its --apply, dry run",
       "boot-dry2": "the same directory after --apply, dry run",
       "empty-dry": "a new empty state directory, dry run",
       "predecessor-dry": "a directory holding an empty mobkit_metadata.sqlite3, dry run"
@@ -56,6 +56,6 @@
         "sha256": "c25adad12f29803f4c954f5bcc90843fc01d3d31f108be58b2b59834cb367264"
       }
     },
-    "tool": "meta_gateway 0.9.22 x86_64-unknown-linux-gnu from meta-gateway-0.9.22-x86_64-unknown-linux-gnu.tar.gz"
+    "tool": "meta_gateway 0.9.23 x86_64-unknown-linux-gnu from meta-gateway-0.9.23-x86_64-unknown-linux-gnu.tar.gz"
   }
 }

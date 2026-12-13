@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the week to see which jobs contribute to its count. The
   [console guide](docs/guides/console.mdx#layout) covers the updated
   navigation and keyboard controls.
+- New agent teams compiled from the Forge sources in this release use the
+  published Meta 0.9.23 runtime, its gateway archives and its model catalog.
+  Existing teams keep the runtime they were compiled for. This does not
+  change the published Forge package.
 
 ### Fixed
 

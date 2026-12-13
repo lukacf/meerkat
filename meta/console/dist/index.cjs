@@ -24320,6 +24320,12 @@ function formatCount(value) {
   return new Intl.NumberFormat("en-US").format(Number(value) || 0);
 }
 
+// ../packages/console-core/src/display-order.ts
+var compareDisplayNames = new Intl.Collator(void 0, {
+  numeric: true,
+  sensitivity: "base"
+}).compare;
+
 // ../packages/console-core/src/member-ref.ts
 var SEPARATOR = "/";
 function nestedMemberIdentity(mobId, name2) {
@@ -26887,7 +26893,6 @@ function mobStateTone(state) {
       return "warn";
   }
 }
-var MOB_NAME_COLLATOR = new Intl.Collator(void 0, { numeric: true, sensitivity: "base" });
 function mobCreatorNamer(agents, nestedMobs) {
   const byKey = /* @__PURE__ */ new Map();
   for (const agent of agents || []) {
@@ -26977,8 +26982,8 @@ function consoleMobTree(mobs, primaryMobId, options = {}) {
   const bySiblingOrder = (a2, b2) => {
     if (a2 === primary) return -1;
     if (b2 === primary) return 1;
-    const byName3 = MOB_NAME_COLLATOR.compare(names.get(a2), names.get(b2));
-    if (byName3 !== 0) return byName3;
+    const byName = compareDisplayNames(names.get(a2), names.get(b2));
+    if (byName !== 0) return byName;
     return byIdOrder(a2, b2);
   };
   const tree = [];
@@ -53999,15 +54004,14 @@ function boundsOf(boxes, pad4 = 0) {
   if (!Number.isFinite(x0)) return { x: 0, y: 0, w: 0, h: 0 };
   return { x: x0 - pad4, y: y0 - pad4, w: x1 - x0 + 2 * pad4, h: y1 - y0 + 2 * pad4 };
 }
-var LABELS = new Intl.Collator(void 0, { sensitivity: "base", numeric: true });
 function compareLabels(a2, b2) {
-  return LABELS.compare(a2, b2);
+  return compareDisplayNames(a2, b2);
 }
 function compareNodes(a2, b2) {
   const ao = a2.order ?? Number.POSITIVE_INFINITY;
   const bo = b2.order ?? Number.POSITIVE_INFINITY;
   if (ao !== bo) return ao < bo ? -1 : 1;
-  const byLabel = LABELS.compare(a2.label, b2.label);
+  const byLabel = compareLabels(a2.label, b2.label);
   if (byLabel !== 0) return byLabel;
   return a2.id < b2.id ? -1 : a2.id > b2.id ? 1 : 0;
 }
@@ -58862,11 +58866,11 @@ function graphListRows(nodes, edges, options = {}) {
     selected: selected.has(node2.id),
     connections: connections.get(node2.id)
   }));
-  const byName3 = (a2, b2) => compareLabels(a2.node.label, b2.node.label) || (a2.node.id < b2.node.id ? -1 : 1);
+  const byName = (a2, b2) => compareLabels(a2.node.label, b2.node.label) || (a2.node.id < b2.node.id ? -1 : 1);
   const sort = options.sortBy ?? "group";
   rows2.sort((a2, b2) => {
-    if (sort === "degree") return b2.degree - a2.degree || byName3(a2, b2);
-    if (sort === "messages") return b2.messages - a2.messages || byName3(a2, b2);
+    if (sort === "degree") return b2.degree - a2.degree || byName(a2, b2);
+    if (sort === "messages") return b2.messages - a2.messages || byName(a2, b2);
     if (sort === "group") {
       const ga = a2.node.lane !== void 0 ? laneIndex.get(a2.node.lane) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
       const gb = b2.node.lane !== void 0 ? laneIndex.get(b2.node.lane) ?? Number.MAX_SAFE_INTEGER : Number.MAX_SAFE_INTEGER;
@@ -58875,7 +58879,7 @@ function graphListRows(nodes, edges, options = {}) {
       const ob = b2.node.order ?? Number.POSITIVE_INFINITY;
       if (oa !== ob) return oa < ob ? -1 : 1;
     }
-    return byName3(a2, b2);
+    return byName(a2, b2);
   });
   return rows2;
 }
@@ -59364,7 +59368,7 @@ function buildTopologyView(graph, options) {
     const li = order2.indexOf(left);
     const ri = order2.indexOf(right);
     if (li !== ri) return (li === -1 ? Number.MAX_SAFE_INTEGER : li) - (ri === -1 ? Number.MAX_SAFE_INTEGER : ri);
-    return left.localeCompare(right);
+    return compareDisplayNames(left, right);
   });
   const lanes = [];
   if (showChannels && graph.sources.length > 0) lanes.push({ id: TOPOLOGY_LANE_CHANNELS, label: "Channels" });
@@ -59542,7 +59546,6 @@ function topologyConnectionCount(counts) {
 var import_jsx_runtime85 = require("react/jsx-runtime");
 var COLLAPSE_THRESHOLD = 12;
 var PAGE_SIZE = 48;
-var byName = new Intl.Collator(void 0, { numeric: true });
 function Chevron({ open }) {
   return /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("span", { className: "topo-roletree__chevron".concat(open ? " is-open" : ""), "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("svg", { viewBox: "0 0 12 12", width: "10", height: "10", children: /* @__PURE__ */ (0, import_jsx_runtime85.jsx)("path", { d: "M4 2.5 7.5 6 4 9.5", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round" }) }) });
 }
@@ -59565,8 +59568,8 @@ function RoleTree({
       if (list5) list5.push(agent);
       else byRole.set(agent.role, [agent]);
     }
-    for (const list5 of byRole.values()) list5.sort((left, right) => byName.compare(left.label, right.label));
-    return Array.from(byRole).sort(([left], [right]) => left.localeCompare(right));
+    for (const list5 of byRole.values()) list5.sort((left, right) => compareDisplayNames(left.label, right.label));
+    return Array.from(byRole).sort(([left], [right]) => compareDisplayNames(left, right));
   }, [agents]);
   const [rootOpen, setRootOpen] = import_react56.default.useState(true);
   const [expanded, setExpanded] = import_react56.default.useState(() => /* @__PURE__ */ new Map());
@@ -60110,13 +60113,13 @@ function buildGraph(nodes, agents, inputs = {}) {
     if (edge.failedDeliveries) edge.state = "failed";
     edges.set(edge.id, edge);
   }
-  const roles = Array.from(new Set(list5.map((agent) => agent.role))).sort((a2, b2) => a2.localeCompare(b2));
-  const groups = Array.from(new Set(list5.map((agent) => agent.group))).sort((a2, b2) => a2.localeCompare(b2));
+  const roles = Array.from(new Set(list5.map((agent) => agent.role))).sort(compareDisplayNames);
+  const groups = Array.from(new Set(list5.map((agent) => agent.group))).sort(compareDisplayNames);
   for (const agent of list5) agent.wiredTo.sort();
   const base = {
     agents: list5,
     byId,
-    sources: Array.from(sourceById.values()).sort((a2, b2) => a2.label.localeCompare(b2.label)),
+    sources: Array.from(sourceById.values()).sort((a2, b2) => compareDisplayNames(a2.label, b2.label)),
     stores: [...inputs.stores || []],
     edges: sortEdges(Array.from(edges.values())),
     degree: degreeOf(list5, edges.values()),
@@ -60494,7 +60497,7 @@ function connectionRows(graph, agent, window2, management, canMutate) {
   }
   return Array.from(rows2.values()).sort((left, right) => {
     const kind = (row) => row.edges.some((edge) => edge.relation === "wired" || edge.relation === "cross") ? 0 : row.peerKind === "source" ? 2 : 1;
-    return kind(left) - kind(right) || label(graph, left.peer).localeCompare(label(graph, right.peer));
+    return kind(left) - kind(right) || compareDisplayNames(label(graph, left.peer), label(graph, right.peer));
   });
 }
 function AgentDrawer(props) {
@@ -71853,7 +71856,7 @@ function orderSections(names, order2) {
   return Array.from(new Set(names)).sort((a2, b2) => {
     const ar = rank2.get(a2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     const br = rank2.get(b2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    return ar !== br ? ar - br : a2.localeCompare(b2);
+    return ar !== br ? ar - br : compareDisplayNames(a2, b2);
   });
 }
 function spawnChain(agent, parentOf) {
@@ -77125,7 +77128,7 @@ function laneData(input, previous3, current) {
   for (const agent of input.workingAgents ?? []) bump(agent, 0);
   const active = activity2.size;
   for (const agent of input.pinned ?? []) if (!activity2.has(agent)) activity2.set(agent, 0);
-  const ranked = [...activity2.entries()].sort(([a2, x3], [b2, y4]) => y4 - x3 || nameOf(a2).localeCompare(nameOf(b2))).map(([agent]) => agent);
+  const ranked = [...activity2.entries()].sort(([a2, x3], [b2, y4]) => y4 - x3 || compareDisplayNames(nameOf(a2), nameOf(b2))).map(([agent]) => agent);
   const pinned = new Set(input.pinned ?? []);
   if (input.page !== void 0 && pinned.size) {
     ranked.sort((a2, b2) => Number(pinned.has(b2)) - Number(pinned.has(a2)));
@@ -77392,7 +77395,6 @@ function HistoryCoverage({ coverage, words: words3, selected, nameOf }) {
 
 // src/panels/activity/agent-picker.tsx
 var import_jsx_runtime99 = require("react/jsx-runtime");
-var byName2 = new Intl.Collator(void 0, { numeric: true });
 function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused, coverage }) {
   const timeline = mode === "timeline";
   const choices = import_react71.default.useCallback(() => {
@@ -77407,7 +77409,7 @@ function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChan
       const label2 = nameOf(key);
       const group = agent?.group?.trim() || agent?.role?.trim() || "";
       return { key, label: label2, group, count: counts?.get(key), search: [label2, group, agent?.role, key].join(" ").toLowerCase() };
-    }).sort((a2, b2) => byName2.compare(a2.label, b2.label) || byName2.compare(a2.key, b2.key));
+    }).sort((a2, b2) => compareDisplayNames(a2.label, b2.label) || compareDisplayNames(a2.key, b2.key));
     return sorted.map((choice, i2) => ({
       ...choice,
       detail: [
@@ -82261,7 +82263,7 @@ function groupRecordsByScope(records) {
   return Array.from(byKey.values()).sort((a2, b2) => {
     const rankDelta = scopeGroupRank(a2.scope) - scopeGroupRank(b2.scope);
     if (rankDelta !== 0) return rankDelta;
-    return a2.label.localeCompare(b2.label);
+    return compareDisplayNames(a2.label, b2.label);
   });
 }
 function resolveRecordsSearchKey(text18, candidates) {
@@ -82855,7 +82857,7 @@ function sortOverviewScopes(scopes2) {
   return [...scopes2].sort((a2, b2) => {
     const delta = rank2(a2.scope_kind) - rank2(b2.scope_kind);
     if (delta !== 0) return delta;
-    return overviewScopeLabel(a2).localeCompare(overviewScopeLabel(b2));
+    return compareDisplayNames(overviewScopeLabel(a2), overviewScopeLabel(b2));
   });
 }
 function storeFloorVerdict(scopes2) {
@@ -85596,7 +85598,7 @@ function KnowledgeTab({
   const choices = import_react88.default.useCallback(() => identities.map((key) => {
     const label2 = nameOf(key) || key;
     return { key, label: label2, detail: key === label2 ? void 0 : key, search: "".concat(label2, " ").concat(key).toLowerCase() };
-  }).sort((a2, b2) => a2.label.localeCompare(b2.label, void 0, { numeric: true })), [identities, nameOf]);
+  }).sort((a2, b2) => compareDisplayNames(a2.label, b2.label)), [identities, nameOf]);
   const segments = import_react88.default.useMemo(
     () => selectedIdentity ? knowledgeComposition(records, selectedIdentity, overviewScopes) : [],
     [records, selectedIdentity, overviewScopes]
@@ -85631,7 +85633,7 @@ function KnowledgeTab({
       }
     }
     const selected = recent.delete(selectedIdentity);
-    const rest = Array.from(recent).sort((a2, b2) => nameOf(a2).localeCompare(nameOf(b2)));
+    const rest = Array.from(recent).sort((a2, b2) => compareDisplayNames(nameOf(a2), nameOf(b2)));
     return { givenAgents: selected ? [selectedIdentity, ...rest] : rest, range: ageRange(ages) };
   }, [history.visible, selectedIdentity, weekStart, now3, nameOf]);
   return /* @__PURE__ */ (0, import_jsx_runtime115.jsxs)("div", { className: "memory-tab memory-knowledge", "data-testid": "memory-knowledge", children: [
@@ -91584,7 +91586,6 @@ var AGENT_CHANGE_WORDS = {
   remove: "Remove"
 };
 var TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
-var parentOrder = new Intl.Collator(void 0, { numeric: true, sensitivity: "base" });
 var ROSTER_VIEW_CHOICES = ["auto", "cards", "list"];
 var ROSTER_CARDS_MIN_WIDTH = 720;
 function rosterActivity(agent) {
@@ -91830,7 +91831,7 @@ function RosterPanel({
       const label2 = parentName(key);
       const detail = label2 === key ? void 0 : key;
       return { key, label: label2, detail, count: count3, search: "".concat(label2, " ").concat(key, " ").concat(findPeer(key)?.member_id || "").toLowerCase() };
-    }).sort((a2, b2) => parentOrder.compare(a2.label, b2.label));
+    }).sort((a2, b2) => compareDisplayNames(a2.label, b2.label));
   }, [entries, findPeer, parentName]);
   const groups = [
     { id: "", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
@@ -93669,7 +93670,7 @@ function HealthPanel({
           nowMs
         })
       };
-    }).sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || left.name.localeCompare(right.name));
+    }).sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || compareDisplayNames(left.name, right.name));
   }, [identities, agents, ledger.version, nowMs, directory, stateLabel]);
   const count3 = (...kinds) => entries.filter((entry) => kinds.includes(entry.health.kind)).length;
   const healthy = count3("healthy");
@@ -93719,7 +93720,7 @@ function HealthPanel({
   const scale = import_react104.default.useMemo(() => hourly ? heatLevels(filtered.flatMap((entry) => entry.activity.hourly)) : void 0, [filtered, hourly]);
   const heat = import_react104.default.useMemo(() => {
     if (large && !hourly) return null;
-    const ranked = filtered.map((entry) => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) })).sort((left, right) => right.total - left.total || left.entry.name.localeCompare(right.entry.name)).slice(range.start, range.end);
+    const ranked = filtered.map((entry) => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) })).sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name)).slice(range.start, range.end);
     return {
       rows: ranked.map(({ entry }) => ({
         key: entry.identity,
@@ -95406,7 +95407,6 @@ function scheduleKey(identity, scheduleId) {
   return JSON.stringify([identity, scheduleId]);
 }
 var SCHEDULE_PAGE_SIZE = 24;
-var agentNames = new Intl.Collator(void 0, { numeric: true });
 function schedulePages(plans, nameOf, view) {
   const groups = /* @__PURE__ */ new Map();
   const first = /* @__PURE__ */ new Map();
@@ -95417,8 +95417,8 @@ function schedulePages(plans, nameOf, view) {
     else groups.set(id, [plan]);
     first.set(id, Math.min(first.get(id) ?? Infinity, plan.next ?? Infinity));
   }
-  const byName3 = (a2, b2) => agentNames.compare(nameOf(a2), nameOf(b2));
-  const sorted = [...groups].sort(([a2], [b2]) => view === "agenda" && first.get(a2) - first.get(b2) || byName3(a2, b2));
+  const byName = (a2, b2) => compareDisplayNames(nameOf(a2), nameOf(b2));
+  const sorted = [...groups].sort(([a2], [b2]) => view === "agenda" && first.get(a2) - first.get(b2) || byName(a2, b2));
   const pages = [];
   let end = 0;
   for (const [id, entries] of sorted) {
@@ -98369,7 +98369,7 @@ function applyWorkGraphFilter(model, filter, options = {}) {
     context.add(id);
     hold(id);
   }
-  const byCountThenLabel = (a2, b2) => b2.count - a2.count || (a2.label < b2.label ? -1 : a2.label > b2.label ? 1 : 0);
+  const byCountThenLabel = (a2, b2) => b2.count - a2.count || compareDisplayNames(a2.label, b2.label);
   return {
     matched,
     shown,
@@ -98536,7 +98536,7 @@ function buildWorkGraphOverview(model, visible, context, hiddenRelations, direct
     }
   }
   const rank2 = (group) => states.findIndex((state) => group.counts.has(state));
-  const sorted = (groups) => [...groups.values()].sort((a2, b2) => rank2(a2) - rank2(b2) || b2.items.length - a2.items.length || a2.name.localeCompare(b2.name));
+  const sorted = (groups) => [...groups.values()].sort((a2, b2) => rank2(a2) - rank2(b2) || b2.items.length - a2.items.length || compareDisplayNames(a2.name, b2.name));
   const endpoints = /* @__PURE__ */ new Set();
   const visibleLinks = model.links.filter((link3) => {
     if (hiddenRelations.includes(link3.relation) || !visible.has(link3.from) || !visible.has(link3.to) || context?.has(link3.from) && context.has(link3.to)) return false;
@@ -98938,7 +98938,7 @@ function ImpactPairs(props) {
           caption: selected ? caption(selected.key) : "All " + names,
           reset: { key: "", label: "All " + names },
           value: selected ? ":" + selected.key : "",
-          choices: () => Array.from(groups.values()).sort((a2, b2) => b2.count - a2.count || a2.label.localeCompare(b2.label)).map((entry) => ({ ...entry, key: ":" + entry.key, search: (entry.label + " " + entry.key).toLowerCase() })),
+          choices: () => Array.from(groups.values()).sort((a2, b2) => b2.count - a2.count || compareDisplayNames(a2.label, b2.label)).map((entry) => ({ ...entry, key: ":" + entry.key, search: (entry.label + " " + entry.key).toLowerCase() })),
           onChange: (value) => changeGroup({ by, filter: value ? value.slice(1) : void 0, page: 0 })
         }
       ),
@@ -102599,7 +102599,7 @@ function buildRoutingModel(data, options = {}) {
     foldable: list5.length > FOLD_ROUTES_OVER
   }));
   const rank2 = (group) => group.foldable ? 2 : group.channel === "*" ? 1 : 0;
-  groups.sort((a2, b2) => rank2(a2) - rank2(b2) || a2.label.localeCompare(b2.label));
+  groups.sort((a2, b2) => rank2(a2) - rank2(b2) || compareDisplayNames(a2.label, b2.label));
   const times = deliveries.map((view) => view.at).filter((at) => at > 0);
   let window2 = null;
   if (times.length) {
@@ -103935,7 +103935,7 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
     const newest = Math.max(entries[0].atMs, paused ? entries[0].atMs : Date.now());
     return { start: oldest, end: Math.max(newest, oldest + 6e4) };
   }, [entries, paused]);
-  const agentOptions = import_react118.default.useMemo(() => {
+  const activityCounts = import_react118.default.useMemo(() => {
     const seen = /* @__PURE__ */ new Map();
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
@@ -103943,10 +103943,15 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
       const actor = entry.actor;
       if (actor && actor !== key && actor !== "_system") seen.set(actor, (seen.get(actor) ?? 0) + 1);
     }
-    return [...seen.entries()].sort(([a2], [b2]) => nameOf(a2).localeCompare(nameOf(b2)));
-  }, [entries, nameOf]);
-  const activityKeys = import_react118.default.useMemo(() => agentOptions.map(([key]) => key), [agentOptions]);
-  const activityCounts = import_react118.default.useMemo(() => new Map(agentOptions), [agentOptions]);
+    return seen;
+  }, [entries]);
+  const searchAgents = Math.max(activityCounts.size, agents?.length ?? 0) > BACKFILL_AGENTS;
+  const activityKeys = import_react118.default.useMemo(() => {
+    const keys2 = Array.from(activityCounts.keys());
+    if (agent && !activityCounts.has(agent)) keys2.push(agent);
+    if (!searchAgents) keys2.sort((a2, b2) => compareDisplayNames(nameOf(a2), nameOf(b2)));
+    return keys2;
+  }, [activityCounts, agent, nameOf, searchAgents]);
   const needle = query.trim().toLowerCase();
   const search2 = import_react118.default.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
   const scoped = import_react118.default.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
@@ -104317,7 +104322,7 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
         className: "logs__toolbar",
         ariaLabel: "Filter logs",
         search: { label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" },
-        afterSearch: Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+        afterSearch: searchAgents ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
           ActivityAgentPicker,
           {
             agents,
@@ -104342,7 +104347,7 @@ var LogEvents = import_react118.default.memo(function LogEvents2({
             testId: "logs-agent-filter",
             options: [
               { value: "", label: "All agents" },
-              ...agentOptions.map(([key, count3]) => ({ value: key, label: "".concat(nameOf(key), " (").concat(count3, ")") }))
+              ...activityKeys.map((key) => ({ value: key, label: "".concat(nameOf(key), " (").concat(activityCounts.get(key) ?? 0, ")") }))
             ]
           }
         ),
@@ -105033,7 +105038,6 @@ function mobIndentPx(depth) {
 }
 var SIDEBAR_DRAG_EDGE_PX = 36;
 var SIDEBAR_DRAG_EDGE_MAX_STEP_PX = 14;
-var AGENT_NAME_COLLATOR = new Intl.Collator(void 0, { numeric: true, sensitivity: "base" });
 var EMPTY_ACTIVITY = /* @__PURE__ */ new Map();
 function localSidebarStorage() {
   if (typeof window === "undefined") return null;
@@ -105213,7 +105217,7 @@ function compareRows(host, orderSubgroups = false, order2, defaultRank) {
     if (orderSubgroups && a2.subgroup !== b2.subgroup) {
       if (!a2.subgroup) return 1;
       if (!b2.subgroup) return -1;
-      return a2.subgroup.localeCompare(b2.subgroup);
+      return compareDisplayNames(a2.subgroup, b2.subgroup);
     }
     const chosen = order2 ? compareBySidebarSort(order2, a2.agent, b2.agent) : 0;
     if (chosen !== 0) return chosen;
@@ -105226,7 +105230,7 @@ function compareRows(host, orderSubgroups = false, order2, defaultRank) {
       if (b2.agent.member_id === host.member_id) return 1;
     }
     if (a2.childOfHost !== b2.childOfHost) return a2.childOfHost ? -1 : 1;
-    return a2.agent.label.localeCompare(b2.agent.label);
+    return compareDisplayNames(a2.agent.label, b2.agent.label);
   };
 }
 function sidebarAgentOrderKey(agent) {
@@ -105241,8 +105245,8 @@ function sidebarAgentTitle(agent) {
   return title;
 }
 function compareAgentNames(a2, b2) {
-  const byName3 = AGENT_NAME_COLLATOR.compare(sidebarAgentTitle(a2), sidebarAgentTitle(b2));
-  if (byName3 !== 0) return byName3;
+  const byName = compareDisplayNames(sidebarAgentTitle(a2), sidebarAgentTitle(b2));
+  if (byName !== 0) return byName;
   const aKey = sidebarAgentOrderKey(a2);
   const bKey = sidebarAgentOrderKey(b2);
   return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
@@ -105507,7 +105511,7 @@ function orderedSectionNames(grouped, config2) {
     const ar = rank2.get(a2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     const br = rank2.get(b2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     if (ar !== br) return ar - br;
-    return a2.localeCompare(b2);
+    return compareDisplayNames(a2, b2);
   });
 }
 function sectionConfigFor(name2, config2) {
@@ -114242,7 +114246,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "d4136aaff131".trim() : "";
+  const named = true ? "d7fcbdf31891".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

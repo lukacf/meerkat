@@ -4,6 +4,7 @@
 // grouped by hour, and the lanes, spans, connectors and marks the
 // Swimlanes chart draws. Pure module (no React).
 
+import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import type { FrameFamily, FrameSeverity } from "../../lib/frame-classifier";
 import type { LedgerRunSpan, LedgerToolSpan } from "../../lib/activity-ledger";
 import type { Tone } from "../../../../packages/console-components/src/panel-kit/tone";
@@ -777,7 +778,7 @@ function laneData(input: LaneModelInput, previous?: Map<string, TurnSpan>, curre
   const active = activity.size;
   for (const agent of input.pinned ?? []) if (!activity.has(agent)) activity.set(agent, 0);
   const ranked = [...activity.entries()]
-    .sort(([a, x], [b, y]) => y - x || nameOf(a).localeCompare(nameOf(b)))
+    .sort(([a, x], [b, y]) => y - x || compareDisplayNames(nameOf(a), nameOf(b)))
     .map(([agent]) => agent);
   const pinned = new Set(input.pinned ?? []);
   // A directly located agent stays on the first page even as new

@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 import { AgentAvatar, Button, IconButton, KitGlyph, SegmentedControl, SelectField, plural, useAgentDirectory } from "../../../packages/console-components/src/panel-kit";
 import { PageControls, RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
@@ -206,7 +207,7 @@ function ImpactPairs(props: LinksProps & {
           caption={selected ? caption(selected.key) : "All " + names}
           reset={{ key: "", label: "All " + names }}
           value={selected ? ":" + selected.key : ""}
-          choices={() => Array.from(groups.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+          choices={() => Array.from(groups.values()).sort((a, b) => b.count - a.count || compareDisplayNames(a.label, b.label))
             .map(entry => ({ ...entry, key: ":" + entry.key, search: (entry.label + " " + entry.key).toLowerCase() }))}
           onChange={value => changeGroup({ by, filter: value ? value.slice(1) : undefined, page: 0 })} />
         <LinkPages range={range} label={`${by} pairs`} onChange={page => changeGroup({ by, filter, page })} />

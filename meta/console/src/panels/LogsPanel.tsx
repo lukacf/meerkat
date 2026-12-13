@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 import {
@@ -219,7 +220,7 @@ const LogEvents = React.memo(function LogEvents({
     return { start: oldest, end: Math.max(newest, oldest + 60_000) };
   }, [entries, paused]);
 
-  const agentOptions = React.useMemo(() => {
+  const activityCounts = React.useMemo(() => {
     const seen = new Map<string, number>();
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
@@ -227,11 +228,18 @@ const LogEvents = React.memo(function LogEvents({
       const actor = entry.actor;
       if (actor && actor !== key && actor !== "_system") seen.set(actor, (seen.get(actor) ?? 0) + 1);
     }
-    return [...seen.entries()].sort(([a], [b]) => nameOf(a).localeCompare(nameOf(b)));
-  }, [entries, nameOf]);
-
-  const activityKeys = React.useMemo(() => agentOptions.map(([key]) => key), [agentOptions]);
-  const activityCounts = React.useMemo(() => new Map(agentOptions), [agentOptions]);
+    return seen;
+  }, [entries]);
+  const searchAgents = Math.max(activityCounts.size, agents?.length ?? 0) > BACKFILL_AGENTS;
+  const activityKeys = React.useMemo(() => {
+    const keys = Array.from(activityCounts.keys());
+    // A selected agent can age out of the live window. Keep its zero
+    // count rather than letting a native select fall back to "All agents".
+    if (agent && !activityCounts.has(agent)) keys.push(agent);
+    // The large picker merges in the roster and sorts once, on opening.
+    if (!searchAgents) keys.sort((a, b) => compareDisplayNames(nameOf(a), nameOf(b)));
+    return keys;
+  }, [activityCounts, agent, nameOf, searchAgents]);
 
   // Filters before the level: the level chips count within them, and the
   // strip draws them.
@@ -612,7 +620,7 @@ const LogEvents = React.memo(function LogEvents({
         className="logs__toolbar"
         ariaLabel="Filter logs"
         search={{ label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" }}
-        afterSearch={Math.max(agentOptions.length, agents?.length ?? 0) > BACKFILL_AGENTS ? (
+        afterSearch={searchAgents ? (
           <ActivityAgentPicker agents={agents} identities={activityKeys} counts={activityCounts}
             nameOf={nameOf} value={agent} mode="logs" onChange={setAgent} paused={Boolean(paused)}
             coverage={history.coverage} />
@@ -627,7 +635,7 @@ const LogEvents = React.memo(function LogEvents({
             testId="logs-agent-filter"
             options={[
               { value: "", label: "All agents" },
-              ...agentOptions.map(([key, count]) => ({ value: key, label: `${nameOf(key)} (${count})` })),
+              ...activityKeys.map(key => ({ value: key, label: `${nameOf(key)} (${activityCounts.get(key) ?? 0})` })),
             ]}
           />
         )}

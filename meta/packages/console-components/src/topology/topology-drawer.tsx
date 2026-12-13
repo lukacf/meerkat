@@ -4,6 +4,7 @@
 // store. Connect to... turns the drawer into the connection editor for that
 // agent.
 
+import { compareDisplayNames } from "../../../console-core/src/display-order";
 import React from "react";
 
 import {
@@ -195,7 +196,7 @@ function connectionRows(
   }
   return Array.from(rows.values()).sort((left, right) => {
     const kind = (row: ConnectionRow) => row.edges.some((edge) => edge.relation === "wired" || edge.relation === "cross") ? 0 : row.peerKind === "source" ? 2 : 1;
-    return kind(left) - kind(right) || label(graph, left.peer).localeCompare(label(graph, right.peer));
+    return kind(left) - kind(right) || compareDisplayNames(label(graph, left.peer), label(graph, right.peer));
   });
 }
 

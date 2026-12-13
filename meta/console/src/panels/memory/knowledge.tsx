@@ -3,6 +3,7 @@
 // memory given to agents over the last week (one dot strip per agent, the
 // picked agent first), with each page of entries under its matching dots.
 
+import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import React from "react";
 
 import type { MemoryPanelRecord, MemoryScopeOverview } from "../../types";
@@ -181,7 +182,7 @@ export function KnowledgeTab({
   const choices = React.useCallback(() => identities.map(key => {
     const label = nameOf(key) || key;
     return { key, label, detail: key === label ? undefined : key, search: `${label} ${key}`.toLowerCase() };
-  }).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true })), [identities, nameOf]);
+  }).sort((a, b) => compareDisplayNames(a.label, b.label)), [identities, nameOf]);
   const segments = React.useMemo(
     () => selectedIdentity ? knowledgeComposition(records, selectedIdentity, overviewScopes) : [],
     [records, selectedIdentity, overviewScopes],
@@ -212,7 +213,7 @@ export function KnowledgeTab({
       }
     }
     const selected = recent.delete(selectedIdentity);
-    const rest = Array.from(recent).sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    const rest = Array.from(recent).sort((a, b) => compareDisplayNames(nameOf(a), nameOf(b)));
     return { givenAgents: selected ? [selectedIdentity, ...rest] : rest, range: ageRange(ages) };
   }, [history.visible, selectedIdentity, weekStart, now, nameOf]);
   return (

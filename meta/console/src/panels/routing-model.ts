@@ -10,6 +10,7 @@
 // matched to the routes with the same recipient, sink and module, and the
 // panel says so ("matched by recipient").
 
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { RoutingSectionView } from "@console-core";
 import { formatDuration } from "../../../packages/console-components/src/panel-kit/format";
 
@@ -360,7 +361,7 @@ export function buildRoutingModel(
     foldable: list.length > FOLD_ROUTES_OVER,
   }));
   const rank = (group: ChannelGroup) => (group.foldable ? 2 : group.channel === "*" ? 1 : 0);
-  groups.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
+  groups.sort((a, b) => rank(a) - rank(b) || compareDisplayNames(a.label, b.label));
 
   const times = deliveries.map((view) => view.at).filter((at) => at > 0);
   let window: RoutingModel["window"] = null;

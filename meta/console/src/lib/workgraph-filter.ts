@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { joinMeta, plural } from "../../../packages/console-components/src/panel-kit/format";
 import { isWorkGraphTerminal, workGraphItemOwner } from "./workgraph-layout";
@@ -253,7 +254,7 @@ export function applyWorkGraphFilter(
   }
 
   const byCountThenLabel = <Id extends string>(a: WorkGraphFacet<Id>, b: WorkGraphFacet<Id>) =>
-    b.count - a.count || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+    b.count - a.count || compareDisplayNames(a.label, b.label);
   return {
     matched,
     shown,

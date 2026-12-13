@@ -3,6 +3,7 @@
 // words; an agent is a chip with its status mark (shape, tone and, in the
 // tooltip, the word). It draws no edges. Large roles start collapsed.
 
+import { compareDisplayNames } from "../../../console-core/src/display-order";
 import React from "react";
 
 import { NumberedName } from "../panel-kit/numbered-name";
@@ -26,7 +27,6 @@ interface RoleTreeProps {
 
 const COLLAPSE_THRESHOLD = 12;
 const PAGE_SIZE = 48;
-const byName = new Intl.Collator(undefined, { numeric: true });
 
 function Chevron({ open }: { open: boolean }): React.JSX.Element {
   return (
@@ -55,8 +55,8 @@ export function RoleTree({
       if (list) list.push(agent);
       else byRole.set(agent.role, [agent]);
     }
-    for (const list of byRole.values()) list.sort((left, right) => byName.compare(left.label, right.label));
-    return Array.from(byRole).sort(([left], [right]) => left.localeCompare(right));
+    for (const list of byRole.values()) list.sort((left, right) => compareDisplayNames(left.label, right.label));
+    return Array.from(byRole).sort(([left], [right]) => compareDisplayNames(left, right));
   }, [agents]);
 
   const [rootOpen, setRootOpen] = React.useState(true);

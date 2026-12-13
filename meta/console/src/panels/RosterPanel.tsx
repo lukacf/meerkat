@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { RosterWindow } from "./roster-window";
@@ -142,7 +143,6 @@ const AGENT_CHANGE_WORDS: Record<OpenAgentChange, string> = {
 type Bucket = string;
 type Membership = "all" | "long-lived" | "helpers" | "retired";
 const TYPE_NAMES = { all: "All agents", "long-lived": "Long-lived", helpers: "Helpers", retired: "Retired" };
-const parentOrder = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 /** A glance figure's filter: who is working, idle, or needs attention. */
 type StateFilter = "working" | "idle" | "attention";
 export type RosterView = "cards" | "list";
@@ -470,7 +470,7 @@ export function RosterPanel({
       const label = parentName(key);
       const detail = label === key ? undefined : key;
       return { key, label, detail, count, search: `${label} ${key} ${findPeer(key)?.member_id || ""}`.toLowerCase() };
-    }).sort((a, b) => parentOrder.compare(a.label, b.label));
+    }).sort((a, b) => compareDisplayNames(a.label, b.label));
   }, [entries, findPeer, parentName]);
 
   const groups: SegmentOption<Bucket>[] = [

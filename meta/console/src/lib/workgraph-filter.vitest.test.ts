@@ -116,6 +116,21 @@ describe("the work ledger's default", () => {
 });
 
 describe("the work ledger's filters", () => {
+  it("keeps busy holders and labels first, then sorts unpadded numbers in reading order", () => {
+    const items = Array.from({ length: 520 }, (_, index) => {
+      const number = 520 - index;
+      return item(`job-${number}`, index, {
+        owner: owner(`worker-${number}`, `Worker ${number}`), labels: [`Batch ${number}`],
+      });
+    });
+    items.push({ ...items[0], id: "extra" });
+    const model = buildWorkGraphModel({ items, edges: [], now: NOW });
+    const view = applyWorkGraphFilter(model, WORKGRAPH_DEFAULT_FILTER);
+    const expected = [520, ...Array.from({ length: 519 }, (_, index) => index + 1)];
+    expect(view.holders.map(option => option.label)).toEqual(expected.map(n => `Worker ${n}`));
+    expect(view.labels.map(option => option.label)).toEqual(expected.map(n => `Batch ${n}`));
+  });
+
   it("narrows by status: in progress, blocked, ready, and the finished statuses once they are shown", () => {
     const of = (overrides: Partial<WorkGraphFilter>) => sorted(applyWorkGraphFilter(model(), filter(overrides)).matched);
     expect(of({ statuses: ["in_progress"] })).toEqual(["build", "ship"]);

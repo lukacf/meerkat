@@ -1,6 +1,7 @@
 // Layout model shared by every layout. Coordinates are layout space: CSS
 // pixels at zoom 1, y down. A placed node's x and y are its centre.
 
+import { compareDisplayNames } from "../../../../console-core/src/display-order";
 import type { VizLayoutKind, VizNodeBox, VizNodeKind, VizRelation } from "../graph/types";
 
 /** A node as the layouts see it: identity, grouping and the room it needs. */
@@ -205,11 +206,9 @@ export function unionBounds(a: LayoutBounds, b: LayoutBounds): LayoutBounds {
 }
 
 /** One collator: localeCompare with options builds one per call. */
-const LABELS = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
-
 /** Compares labels the way people read them ("Agent 2" before "Agent 10", case aside). */
 export function compareLabels(a: string, b: string): number {
-  return LABELS.compare(a, b);
+  return compareDisplayNames(a, b);
 }
 
 /** Manual order first, then the label, then the id: every layout sorts alike. */
@@ -217,7 +216,7 @@ export function compareNodes(a: LayoutNode, b: LayoutNode): number {
   const ao = a.order ?? Number.POSITIVE_INFINITY;
   const bo = b.order ?? Number.POSITIVE_INFINITY;
   if (ao !== bo) return ao < bo ? -1 : 1;
-  const byLabel = LABELS.compare(a.label, b.label);
+  const byLabel = compareLabels(a.label, b.label);
   if (byLabel !== 0) return byLabel;
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }

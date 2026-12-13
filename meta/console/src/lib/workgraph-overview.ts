@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import type { VizRelation } from "../../../packages/console-components/src/viz";
 import { workGraphHolderOf } from "./workgraph-filter";
@@ -80,7 +81,7 @@ export function buildWorkGraphOverview(
   }
   const rank = (group: WorkGroup) => states.findIndex(state => group.counts.has(state));
   const sorted = (groups: Map<string, WorkGroup>) => [...groups.values()].sort((a, b) =>
-    rank(a) - rank(b) || b.items.length - a.items.length || a.name.localeCompare(b.name));
+    rank(a) - rank(b) || b.items.length - a.items.length || compareDisplayNames(a.name, b.name));
 
   const endpoints = new Set<string>();
   const visibleLinks = model.links.filter(link => {

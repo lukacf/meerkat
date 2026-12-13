@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 import type { IdentityStatusRow, UnobservedFacts } from "@console-core";
 import {
@@ -211,7 +212,7 @@ export function HealthPanel({
           }),
         };
       })
-      .sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || left.name.localeCompare(right.name));
+      .sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || compareDisplayNames(left.name, right.name));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identities, agents, ledger.version, nowMs, directory, stateLabel]);
 
@@ -272,7 +273,7 @@ export function HealthPanel({
     if (large && !hourly) return null;
     const ranked = filtered
       .map(entry => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) }))
-      .sort((left, right) => right.total - left.total || left.entry.name.localeCompare(right.entry.name))
+      .sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name))
       .slice(range.start, range.end);
     return {
       rows: ranked.map(({ entry }) => ({

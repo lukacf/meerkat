@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 
 import { AUTOMATIC, type ConsoleRequestBy } from "../../../packages/console-core/src/mob-door";
@@ -134,7 +135,6 @@ type AgendaRange = "day" | "week";
 type PhaseFilter = "all" | "active" | "paused";
 
 const SCHEDULE_PAGE_SIZE = 24;
-const agentNames = new Intl.Collator(undefined, { numeric: true });
 
 type Group = { identity: string; plans: ScheduleRunPlan[]; offset: number; total: number };
 type SchedulePage = { start: number; end: number; groups: Group[] };
@@ -151,7 +151,7 @@ function schedulePages(plans: readonly ScheduleRunPlan[], nameOf: (identity: str
     else groups.set(id, [plan]);
     first.set(id, Math.min(first.get(id) ?? Infinity, plan.next ?? Infinity));
   }
-  const byName = (a: string, b: string) => agentNames.compare(nameOf(a), nameOf(b));
+  const byName = (a: string, b: string) => compareDisplayNames(nameOf(a), nameOf(b));
   const sorted = [...groups].sort(([a], [b]) =>
     (view === "agenda" && first.get(a)! - first.get(b)!) || byName(a, b));
   const pages: SchedulePage[] = [];

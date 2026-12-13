@@ -6,6 +6,7 @@
 // The rule is for display only: nothing but those three views reads its
 // answer, and it grants or refuses nothing.
 
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { ConsoleAgentListConfig } from "../types";
 
 /** The fields that file an agent: its group label, else its role or kind. */
@@ -168,7 +169,7 @@ export function orderSections(names: Iterable<string>, order: readonly string[])
   return Array.from(new Set(names)).sort((a, b) => {
     const ar = rank.get(a.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     const br = rank.get(b.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    return ar !== br ? ar - br : a.localeCompare(b);
+    return ar !== br ? ar - br : compareDisplayNames(a, b);
   });
 }
 

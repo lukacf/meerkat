@@ -52,6 +52,20 @@ describe("Logs v2", () => {
     expect(detail.textContent).toContain("interaction_complete");
   });
 
+  it("orders numbered agents by name and keeps an active filter when its entries leave the live window", () => {
+    const names = createAgentDirectory([{ id: "billing", label: "Worker 10" }, { id: "shipping", label: "Worker 2" }]);
+    const view = render(<LogsPanel frames={frames} agentDirectory={names} />);
+    const select = view.getByTestId("logs-agent-filter") as HTMLSelectElement;
+    expect(Array.from(select.options, option => option.value)).toEqual(["", "shipping", "billing"]);
+    fireEvent.change(select, { target: { value: "billing" } });
+    view.rerender(<LogsPanel frames={frames.filter(frame => frame.identity === "shipping")} agentDirectory={names} />);
+    expect(select.value).toBe("billing");
+    expect(select.selectedOptions[0].textContent).toBe("Worker 10 (0)");
+    expect(rows(view.container)).toHaveLength(0);
+    fireEvent.change(select, { target: { value: "" } });
+    expect(rows(view.container)).toHaveLength(2);
+  });
+
   it("filters by level, agent and a range picked from the strip", () => {
     const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
     fireEvent.click(view.getByTestId("logs-level:error"));

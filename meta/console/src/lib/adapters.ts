@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { operationFeedbackFromFrame } from "../../../packages/console-core/src/operation-feedback";
 import { mcpAppEntryFromFrame } from "../../../packages/console-core/src/mcp-app-projection";
 import { assistantPresenter, assistantToolOwnership, conversationPresentationRows, extendAssistantToolOwnership, type AssistantPresenterState } from "../../../packages/console-core/src/assistant-presentation";
@@ -352,13 +353,13 @@ export function buildSidebarViewState(args: {
     const bPinned = isAgentPinned(b, pinnedAgentIds) ? 0 : 1;
     if (aPinned !== bPinned) return aPinned - bPinned;
 
-    if (sortMode === "alpha") return a.label.localeCompare(b.label);
+    if (sortMode === "alpha") return compareDisplayNames(a.label, b.label);
     if (sortMode === "status") {
       const stateOrder = (s: string | undefined) => s === "running" ? 0 : s === "active" ? 1 : 2;
       const diff = stateOrder(a.state) - stateOrder(b.state);
       if (diff !== 0) return diff;
     }
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 
   const grouped = new Map<string, ConsoleAgent[]>();

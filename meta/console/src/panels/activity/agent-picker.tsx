@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import React from "react";
 import type { ConsoleAgent } from "../../types";
 import { historyHint } from "./history-coverage";
@@ -18,8 +19,6 @@ interface Props {
   coverage?: HistoryBackfill["coverage"];
 }
 
-const byName = new Intl.Collator(undefined, { numeric: true });
-
 /** The activity store can hold both live members and departed agents. */
 export function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChange, mode, paused, coverage }: Props) {
   const timeline = mode === "timeline";
@@ -35,7 +34,7 @@ export function ActivityAgentPicker({ agents, counts, identities, nameOf, value,
       const label = nameOf(key);
       const group = agent?.group?.trim() || agent?.role?.trim() || "";
       return { key, label, group, count: counts?.get(key), search: [label, group, agent?.role, key].join(" ").toLowerCase() };
-    }).sort((a, b) => byName.compare(a.label, b.label) || byName.compare(a.key, b.key));
+    }).sort((a, b) => compareDisplayNames(a.label, b.label) || compareDisplayNames(a.key, b.key));
     return sorted.map((choice, i) => ({
       ...choice,
       detail: [sorted[i - 1]?.label === choice.label || sorted[i + 1]?.label === choice.label ? choice.key : choice.group,

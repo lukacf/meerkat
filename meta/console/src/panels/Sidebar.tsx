@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { ApprovalAttention, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
@@ -381,7 +382,6 @@ function mobIndentPx(depth: number): number {
 /** A drag within this distance of the list's top or bottom edge scrolls the list. */
 const SIDEBAR_DRAG_EDGE_PX = 36;
 const SIDEBAR_DRAG_EDGE_MAX_STEP_PX = 14;
-const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const EMPTY_ACTIVITY: ReadonlyMap<string, number> = new Map();
 
 function localSidebarStorage(): ConsoleSidebarStorageLike | null {
@@ -689,7 +689,7 @@ function compareRows(
     if (orderSubgroups && a.subgroup !== b.subgroup) {
       if (!a.subgroup) return 1;
       if (!b.subgroup) return -1;
-      return a.subgroup.localeCompare(b.subgroup);
+      return compareDisplayNames(a.subgroup, b.subgroup);
     }
     const chosen = order ? compareBySidebarSort(order, a.agent, b.agent) : 0;
     if (chosen !== 0) return chosen;
@@ -703,7 +703,7 @@ function compareRows(
       if (b.agent.member_id === host.member_id) return 1;
     }
     if (a.childOfHost !== b.childOfHost) return a.childOfHost ? -1 : 1;
-    return a.agent.label.localeCompare(b.agent.label);
+    return compareDisplayNames(a.agent.label, b.agent.label);
   };
 }
 
@@ -724,7 +724,7 @@ function sidebarAgentTitle(agent: ConsoleAgent): string {
 }
 
 function compareAgentNames(a: ConsoleAgent, b: ConsoleAgent): number {
-  const byName = AGENT_NAME_COLLATOR.compare(sidebarAgentTitle(a), sidebarAgentTitle(b));
+  const byName = compareDisplayNames(sidebarAgentTitle(a), sidebarAgentTitle(b));
   if (byName !== 0) return byName;
   const aKey = sidebarAgentOrderKey(a);
   const bKey = sidebarAgentOrderKey(b);
@@ -1158,7 +1158,7 @@ function orderedSectionNames(grouped: Map<string, AgentRow[]>, config?: ConsoleA
     const ar = rank.get(a.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     const br = rank.get(b.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     if (ar !== br) return ar - br;
-    return a.localeCompare(b);
+    return compareDisplayNames(a, b);
   });
 }
 

@@ -3,6 +3,7 @@
 // store overview, the injection ledger, dream sheets, the biography and the
 // live strip. Pure module (no React), exercised by MemoryPanel.test.ts.
 
+import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import type { ConversationTimelineEntry } from "@console-core";
 import { jsonRpcErrorCode } from "../../lib/errors";
 import {
@@ -152,7 +153,7 @@ export function groupRecordsByScope(records: MemoryPanelRecord[]): MemoryScopeGr
   return Array.from(byKey.values()).sort((a, b) => {
     const rankDelta = scopeGroupRank(a.scope) - scopeGroupRank(b.scope);
     if (rankDelta !== 0) return rankDelta;
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 }
 
@@ -1159,7 +1160,7 @@ export function sortOverviewScopes(scopes: MemoryScopeOverview[]): MemoryScopeOv
   return [...scopes].sort((a, b) => {
     const delta = rank(a.scope_kind) - rank(b.scope_kind);
     if (delta !== 0) return delta;
-    return overviewScopeLabel(a).localeCompare(overviewScopeLabel(b));
+    return compareDisplayNames(overviewScopeLabel(a), overviewScopeLabel(b));
   });
 }
 

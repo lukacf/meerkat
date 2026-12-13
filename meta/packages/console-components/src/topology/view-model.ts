@@ -3,6 +3,7 @@
 // of the glance strip, the problems and the header's summary. Pure, so the
 // panel's words and counts are tested without a renderer.
 
+import { compareDisplayNames } from "../../../console-core/src/display-order";
 import type { Tone } from "../panel-kit/tone";
 import { formatRelativeTime, humanizeEnum, plural } from "../panel-kit/format";
 import type { VizEdge, VizLane, VizNode, VizNodeKind, VizTone } from "../viz/graph/types";
@@ -406,7 +407,7 @@ export function buildTopologyView(graph: TopoGraph, options: TopologyViewOptions
     const li = order.indexOf(left);
     const ri = order.indexOf(right);
     if (li !== ri) return (li === -1 ? Number.MAX_SAFE_INTEGER : li) - (ri === -1 ? Number.MAX_SAFE_INTEGER : ri);
-    return left.localeCompare(right);
+    return compareDisplayNames(left, right);
   });
   const lanes: VizLane[] = [];
   if (showChannels && graph.sources.length > 0) lanes.push({ id: TOPOLOGY_LANE_CHANNELS, label: "Channels" });

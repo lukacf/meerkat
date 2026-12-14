@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.24
+
 ### Changed
 
 - Match the paired Meta gateway release. No Python API changes.

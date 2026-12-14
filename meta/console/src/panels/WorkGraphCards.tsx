@@ -7,7 +7,7 @@ import {
   CARD_GROUPS, CARD_ORDERS, CARD_SIZES, GROUP_ORDERS, groupWorkCards, orderWorkCards, workCardRows,
   type CardGrouping, type CardOrder, type CardSize, type GroupOrder, type WorkCardGroup, type WorkCardRow,
 } from "../lib/workgraph-cards";
-import { workGraphAge, workGraphStatusWord, type WorkGraphModel } from "../lib/workgraph-layout";
+import { isWorkGraphTerminal, workGraphAge, workGraphStatusWord, type WorkGraphModel } from "../lib/workgraph-layout";
 import { workStateLabel } from "../lib/workgraph-overview";
 import { WorkCardList, type CardBookmark, type CardListHandle } from "./WorkCardList";
 
@@ -95,7 +95,7 @@ const Task = React.memo(function Task({ row, size, model, now, order }: {
   const updated = order === "updated" && Number.isFinite(Date.parse(item.updated_at ?? ""));
   const stamp = updated ? item.updated_at : item.created_at;
   const age = workGraphAge(stamp, now);
-  const waits = entry.unresolvedBlockerIds.length;
+  const waits = isWorkGraphTerminal(entry.status) ? 0 : entry.unresolvedBlockerIds.length;
   const priority = item.priority && (item.priority !== "medium" || order === "priority") ? humanizeEnum(item.priority) : null;
   const labels = item.labels ?? [];
   return (

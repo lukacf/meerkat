@@ -133,6 +133,42 @@ describe("WorkGraph panel over the working set", () => {
     expect(wants(onWantFinished)).toBe(false);
   });
 
+  it("never describes a partially loaded goal as complete after hiding finished work", () => {
+    const { view, update } = mount(workingSet());
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    const partial = workingSet({
+      items: [LIVE[0], FINISHED[0]], edges: [parent("notes", "ship")], readyItemIds: [],
+      finishedHeld: true, finishedCounts: { total: 2, failed: 1 }, truncated: true,
+      more: true, liveComplete: true, total: 3, liveTotal: 1,
+    });
+    update(partial);
+    expect(text(view, "workgraph-truncated")).toContain("1 failure is outside this page");
+    fireEvent.click(view.getByTestId("workgraph-show-finished"));
+    expect(view.queryByTestId("workgraph-load-more")).toBeNull();
+    expect(text(view, "workgraph-panel-item:ship")).not.toContain("1 of 1 done");
+    expect(text(view, "workgraph-goal-finished:ship")).toBe("Show finished items");
+    fireEvent.click(view.getByTestId("workgraph-goal-open:ship"));
+    expect(text(view, "workgraph-graph-detail")).not.toContain("1 of 1 done");
+    expect(text(view, "workgraph-drawer:progress")).not.toContain("1 done");
+    expect(text(view, "workgraph-drawer:progress")).toContain("history is incomplete");
+    // The same loaded rows now cover the whole ledger. The projection must
+    // invalidate even when no item's revision changed.
+    update({ ...partial, truncated: false, more: false, total: 2, finishedCounts: null });
+    expect(text(view, "workgraph-panel-item:ship")).toContain("1 of 1 done");
+    expect(text(view, "workgraph-graph-detail")).toContain("1 of 1 done");
+    rest(view);
+  });
+
+  it("shows a count, not currency, when work both finished today and failed", () => {
+    const { view } = mount(workingSet({
+      items: [...LIVE, { ...FINISHED[0], terminal_at: new Date().toISOString() }, item("fault", 16, { status: "failed" })],
+      finishedHeld: true, finishedCounts: null,
+    }));
+    expect(text(view, "workgraph-glance:done")).toContain("1 failed");
+    expect(text(view, "workgraph-glance:done")).toContain("+1 today");
+    rest(view);
+  });
+
   it("offers a goal's finished items without a count, and asks for the rows", () => {
     const { view, onWantFinished } = mount(workingSet());
     const offer = view.getByTestId("workgraph-goal-finished:ship");

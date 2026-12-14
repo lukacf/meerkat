@@ -182,6 +182,8 @@ export interface WorkGraphPanelData {
   /// The snapshot's ready_item_ids; null or absent on runtimes that do not
   /// send them (the panel then derives readiness itself).
   readyItemIds?: string[] | null;
+  /// Items kept open by id, outside the snapshot's readiness set.
+  outsideSnapshotIds?: string[];
   /// The read was cut: more items exist than `items` holds.
   truncated?: boolean;
   /// More snapshot pages are available, or the ledger moved during the read.
@@ -712,7 +714,7 @@ function GoalCard({
           <span className="workgraph-goal__progress">
             {/* How much of a goal is done is known only with its finished
                 items held: without them the card counts its open ones. */}
-            {model.finishedHeld ? (
+            {model.historyComplete ? (
               <ProgressRing
                 done={progress.completed}
                 inProgress={progress.inProgress}
@@ -721,7 +723,7 @@ function GoalCard({
                 size={16}
               />
             ) : null}
-            {model.finishedHeld
+            {model.historyComplete
               ? `${progress.completed.toLocaleString()} of ${progress.total.toLocaleString()} done`
               : `${workGraphProgressOpen(progress).toLocaleString()} open`}
           </span>
@@ -1027,11 +1029,14 @@ export function WorkGraphPanel({
       edges: data.edges,
       attention: data.attention,
       readyItemIds: data.readyItemIds,
+      outsideSnapshotIds: data.outsideSnapshotIds,
       capturedAt: data.capturedAt,
       finishedHeld,
+      truncated: data.truncated,
       liveComplete: data.liveComplete !== false,
     }),
-    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete],
+    [project, data.items, data.edges, data.attention, data.readyItemIds, data.outsideSnapshotIds,
+      data.capturedAt, finishedHeld, data.truncated, data.liveComplete],
   );
   const { model } = projection;
   const measureRef = React.useRef<HTMLDivElement | null>(null);
@@ -1468,9 +1473,10 @@ export function WorkGraphPanel({
     if (!frame) return null;
     const opened = openedGoals.has(goalId);
     const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
-    if (!finishedHeld) {
-      // No finished item anywhere: nothing to offer.
-      if (finishedFigures.known && finishedTotal === 0) return null;
+    if (!model.historyComplete && !filter.showFinished) {
+      // The gateway can count all finished rows, but a partial page cannot
+      // tell us how many of them belong to this goal.
+      if (data.finishedCounts?.total === 0) return null;
       return { hidden: null, opened, onToggle };
     }
     const finished = frame.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
@@ -2238,7 +2244,8 @@ export function WorkGraphPanel({
               <Button size="sm" variant="ghost" className="workgraph__show-failures" data-testid="workgraph-card-failures"
                 onClick={() => {
                   cardView.change({ group: undefined });
-                  setFilter({ ...workGraphFilterShowFinished(filter, true), statuses: ["failed"] });
+                  // The shortcut counts failures across the ledger, not just the current filters.
+                  setFilter({ ...workGraphFilterCleared(filter), showFinished: true, statuses: ["failed"] });
                 }}>View failed</Button>
             ) : null}
             {shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? (

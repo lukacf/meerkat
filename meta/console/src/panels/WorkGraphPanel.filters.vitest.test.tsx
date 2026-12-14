@@ -1139,6 +1139,46 @@ describe("WorkGraph card browser", () => {
     }
   });
 
+  it("does not infer a missing prerequisite for a card read outside the snapshot", () => {
+    const snapshot = data({ readyItemIds: ["tag"] });
+    const { view, tasks } = open({ ...snapshot, outsideSnapshotIds: ["triage"] });
+    const triage = () => tasks().find(task => task.dataset.itemId === "triage")!.textContent;
+    expect(triage()).toContain("Open");
+    expect(triage()).not.toContain("Waiting on unseen work");
+    view.rerender(<WorkGraphPanel data={snapshot} canManage={false} onRefresh={() => {}} />);
+    expect(triage()).toContain("Waiting on unseen work");
+  });
+
+  it("never calls a finished card waiting, but a failed source can still block open work", () => {
+    const { id, tasks } = open(data({ edges: [
+      ...EDGES,
+      { kind: "blocks", from_id: "build", to_id: "broken" },
+      { kind: "blocks", from_id: "build", to_id: "old-fix" },
+      { kind: "blocks", from_id: "build", to_id: "notes" },
+      { kind: "blocks", from_id: "broken", to_id: "sign" },
+    ] }));
+    fireEvent.click(id("show-finished"));
+    const card = (key: string) => tasks().find(task => task.dataset.itemId === key)!.textContent;
+    expect(card("sign")).toContain("Waiting on 2");
+    expect(card("broken")).toContain("Blocks 1");
+    expect(card("build")).toContain("Blocks 1");
+    for (const key of ["broken", "old-fix", "notes"]) expect(card(key)).not.toContain("Waiting on");
+  });
+
+  it("View failed clears a conflicting search and holder without changing how status chips combine", () => {
+    const { view, id, keys } = open();
+    choose(view, "holder", "agent:planner");
+    fireEvent.change(id("search"), { target: { value: "triage" } });
+    expect(keys()).toEqual(["triage"]);
+    fireEvent.click(id("card-failures"));
+    expect(keys()).toEqual(["broken"]);
+    expect((id("search") as HTMLInputElement).value).toBe("");
+    expect(scope(view)).toContain("Showing 1 of 12");
+    expect(pressed(view, "workgraph-filter:failed")).toBe(true);
+    fireEvent.click(id("filter:ready"));
+    expect(keys()).toEqual(["broken", "tag", "triage"]);
+  });
+
   it("steps through matching items inside the drawer and returns focus to the current card", () => {
     const { view, id, tasks, pick } = open();
     pick("order", "oldest");

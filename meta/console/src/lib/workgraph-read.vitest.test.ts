@@ -149,6 +149,58 @@ describe("readWorkGraphLedger", () => {
     expect(ledger.liveComplete).toBe(false);
   });
 
+  it("does not show an old Ready answer at a later mark that no longer has the open item", async () => {
+    const history = {
+      captured_at: AT, event_high_water_mark: 40, total_items: 3, truncated: true,
+      items: [item("A"), item("done", "completed")], ready_item_ids: ["A"],
+    };
+    const gateway = reader([history, {
+      captured_at: "2026-11-18T09:00:01Z", event_high_water_mark: 41, total_items: 0,
+      items: [], ready_item_ids: [], truncated: false,
+    }]);
+    const ledger = await readWorkGraphLedger(gateway.read, 2);
+    expect(ledger.capturedAt).toBe(AT);
+    expect(ledger.eventHighWaterMark).toBe(40);
+    expect(ledger.items).toEqual(history.items);
+    expect(ledger.readyItemIds).toEqual(["A"]);
+    expect(ledger).toMatchObject({ moved: true, liveComplete: false, liveTotal: null });
+    expect(workGraphLedgerNotice(ledger, 2, 1)).toContain("Refresh");
+    expect(gateway.calls).toHaveLength(2);
+  });
+
+  it("keeps a partial history at its own capture time if a missing open item's gate passes", async () => {
+    const at = "2026-11-18T09:00:01Z";
+    const history = {
+      captured_at: AT, event_high_water_mark: 40, total_items: 4, truncated: true,
+      items: [{ ...item("A"), not_before: at }], ready_item_ids: [],
+    };
+    const gateway = reader([history, {
+      captured_at: at, event_high_water_mark: 40, total_items: 3, truncated: true,
+      items: [item("B")], ready_item_ids: ["B"],
+    }]);
+    const ledger = await readWorkGraphLedger(gateway.read, 1);
+    expect(ledger.capturedAt).toBe(AT);
+    expect(ledger.items).toEqual(history.items);
+    expect(ledger.readyItemIds).toEqual([]);
+    expect(ledger).toMatchObject({ moved: true, liveComplete: false, liveTotal: null });
+    expect(buildWorkGraphModel(ledger).items.get("A")?.waitsUnseen).toBe(false);
+  });
+
+  it("joins history-only open rows when the partial working set is still in their window", async () => {
+    const gateway = reader([{
+      captured_at: AT, event_high_water_mark: 40, total_items: 4, truncated: true,
+      items: [{ ...item("A"), not_before: "2026-11-18T09:00:02Z" }], ready_item_ids: [],
+    }, {
+      captured_at: "2026-11-18T09:00:01Z", event_high_water_mark: 40, total_items: 3, truncated: true,
+      items: [item("B")], ready_item_ids: ["B"],
+    }]);
+    const ledger = await readWorkGraphLedger(gateway.read, 1);
+    expect(ledger.items.map(row => row.id)).toEqual(["A", "B"]);
+    expect(ledger.readyItemIds).toEqual(["B"]);
+    expect(ledger).toMatchObject({ moved: false, liveComplete: false, liveTotal: 3 });
+    expect(gateway.calls).toHaveLength(2);
+  });
+
   it("takes a full page from a runtime that reports no cut as one that may have more", async () => {
     const { read, calls } = reader([
       { captured_at: AT, items: [item("a"), item("b", "completed")], edges: [], ready_item_ids: ["a"] },
@@ -363,6 +415,28 @@ describe("readWorkGraphPanel, the item a person has open", () => {
     expect(calls.filter((call) => call.limit > 0)).toEqual([{ limit: 1000 }]);
     // The counts are the runtime's, the kept item among them.
     expect(result.finishedCounts).toEqual({ total: 2, failed: 0 });
+  });
+
+  it("does not infer readiness for a by-id item or its cached copy", async () => {
+    const ledger = [item("first"), item("outside")];
+    for (const ready_item_ids of [[], undefined]) {
+      const { read } = door(ledger);
+      const snapshot = async (params: Params) => ({ ...await read(params), ready_item_ids });
+      const options = { ...base, limit: 1, keep: ["outside"] };
+      const first = await readWorkGraphPanel(snapshot, {
+        ...options, previous: null, readItem: byId(ledger).readItem,
+      });
+      const later = await readWorkGraphPanel(snapshot, {
+        ...options, previous: first.memory, readItem: byId(ledger, { fail: true }).readItem,
+      });
+      expect(first.kept).toEqual(["outside"]);
+      expect(later.kept).toEqual([]);
+      for (const result of [first, later]) {
+        const model = buildWorkGraphModel(result.ledger);
+        expect(model.items.get("first")).toMatchObject({ ready: !ready_item_ids, waitsUnseen: !!ready_item_ids });
+        expect(model.items.get("outside")).toMatchObject({ ready: false, waitsUnseen: false });
+      }
+    }
   });
 
   it("reads nothing by id for an item the working set holds", async () => {
@@ -831,6 +905,106 @@ describe("WorkGraph snapshot cursors", () => {
     const denied = reader([new Error("refused")]);
     await expect(readWorkGraphPanel(denied.read, extend)).rejects.toThrow("refused");
     expect(denied.calls).toHaveLength(1);
+  });
+
+  it("does not give an earlier Ready result a later clock across a time gate", async () => {
+    for (const field of [
+      { not_before: gate }, { snoozed_until: gate }, { due_at: gate },
+      { status: "in_progress", claim: { lease_expires_at: gate } },
+    ]) {
+      const first = { ...openPages[0], items: [{ ...item("task-0"), ...field }], ready_item_ids: [] };
+      const second = { ...openPages[1], captured_at: gate };
+      const gateway = reader([first, second, first, second]);
+      const result = await readWorkGraphWorkingSet(gateway.read, 1);
+      expect(gateway.calls).toHaveLength(4);
+      expect(result.capturedAt).toBe(AT);
+      expect(result.items).toEqual(first.items);
+      expect(result.readyItemIds).toEqual([]);
+      expect(result.moved).toBe(true);
+      expect(result.more).toBe(false);
+      expect(result.liveComplete).toBe(false);
+    }
+  });
+
+  it("keeps paging when the server clock advances within the same readiness window", async () => {
+    const after = new Date(Date.parse(gate) + 1000).toISOString();
+    const first = { ...openPages[0], total_items: 2, items: [{ ...item("task-0"), not_before: after }], ready_item_ids: [] };
+    const second = { ...openPages[1], total_items: 2, captured_at: gate, truncated: false };
+    const gateway = reader([first, second]);
+    const result = await readWorkGraphWorkingSet(gateway.read, 1);
+    expect(gateway.calls).toHaveLength(2);
+    expect(result.readyItemIds).toEqual(["task-1"]);
+    expect(result.capturedAt).toBe(gate);
+    expect(result.liveComplete).toBe(true);
+    expect(result.moved).toBe(false);
+  });
+
+  it("checks every earlier page, not just the first or the most recent", async () => {
+    const before = new Date(Date.parse(gate) - 1000).toISOString();
+    const second = { ...openPages[1], items: [{ ...item("task-1"), not_before: gate }], ready_item_ids: [] };
+    const third = { ...openPages[2], captured_at: before };
+    const attempt = [openPages[0], second, third, { ...openPages[3], captured_at: gate }];
+    const gateway = reader([...attempt, ...attempt]);
+    const result = await readWorkGraphWorkingSet(gateway.read, 1, 4);
+    expect(result.items.map(row => row.id)).toEqual(["task-0", "task-1", "task-2"]);
+    expect(result.capturedAt).toBe(before);
+    expect(result.readyItemIds).toEqual(["task-0", "task-2"]);
+    expect(result.moved).toBe(true);
+    expect(gateway.calls).toHaveLength(8);
+  });
+
+  it("does not redate a history-only open item when the open walk stops at another gate", async () => {
+    const at = (seconds: number) => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+    const timed = (id: string, seconds: number) => ({ ...item(id), not_before: at(seconds) });
+    const newest = { ...openPages[0], items: [timed("B", 4), timed("C", 6)], ready_item_ids: [] };
+    const older = { ...openPages[1], items: [timed("A", 2), timed("D", 9)], ready_item_ids: [], captured_at: at(1), edges: [] };
+    // B opens on the first walk, C on the retry. A only occurs on the
+    // discarded second pages. Its answer in history is still from t1.
+    const gateway = reader([
+      newest, older,
+      { ...newest, total_items: 4, captured_at: at(3) },
+      { ...older, total_items: 4, captured_at: at(4), truncated: false, ready_item_ids: ["A"] },
+      { ...newest, total_items: 4, captured_at: at(5), ready_item_ids: ["B"] },
+      { ...older, total_items: 4, captured_at: at(6), truncated: false, ready_item_ids: ["A"] },
+    ]);
+    const result = await readWorkGraphLedger(gateway.read, 2);
+    expect(gateway.calls).toHaveLength(6);
+    expect(result.capturedAt).toBe(at(1));
+    expect(result.items.map(row => row.id)).toEqual(["B", "C", "A", "D"]);
+    expect(result.readyItemIds).toEqual([]);
+    expect(buildWorkGraphModel(result).items.get("A")?.waitsUnseen).toBe(false);
+    expect(result.liveComplete).toBe(false);
+    expect(result.moved).toBe(true);
+    expect(result.more).not.toBe(true);
+  });
+
+  it("does not invent a wait for a selection kept outside the snapshot after two clock changes", async () => {
+    const at = (seconds: number) => new Date(Date.parse(AT) + seconds * 1000).toISOString();
+    const history = (i: number) => ({
+      ...openPages[i], captured_at: at(i), total_items: 10, edges: [], ready_item_ids: [],
+      items: [1, 2, 3].map(n => item(`done-${i}-${n}`, "completed")),
+    });
+    const live = {
+      ...openPages[0], total_items: 4, captured_at: at(3), ready_item_ids: ["A"],
+      items: [item("A"), { ...item("B"), not_before: at(4) }, { ...item("C"), not_before: at(6) }],
+    };
+    const tail = {
+      ...openPages[1], total_items: 4, truncated: false, next_cursor: undefined,
+      items: [item("D")], edges: [], ready_item_ids: ["D"],
+    };
+    const gateway = reader([
+      history(0), history(1), live, { ...tail, captured_at: at(4) },
+      { ...live, captured_at: at(5), ready_item_ids: ["A", "B"] }, { ...tail, captured_at: at(6) },
+    ]);
+    const { ledger, kept } = await readWorkGraphPanel(gateway.read, {
+      ...openRead, finished: true, limit: 3, maxPages: 2, keep: ["A"], readItem: async id => item(id),
+    });
+    expect(gateway.calls).toHaveLength(6);
+    expect(ledger.moved).toBe(true);
+    expect(ledger.capturedAt).toBe(at(1));
+    expect(ledger.readyItemIds).toEqual([]);
+    expect(kept).toEqual(["A"]);
+    expect(buildWorkGraphModel(ledger).items.get("A")).toMatchObject({ ready: false, waitsUnseen: false });
   });
 
   it("still asks for older open work if the mixed window remains incomplete", async () => {

@@ -5249,6 +5249,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
         readyItemIds: ledger?.readyItemIds ?? null,
+        outsideSnapshotIds: ledger?.outsideSnapshotIds,
         // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
         // guess from a full page.

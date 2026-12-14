@@ -31,6 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A long conversation keeps the turn you are reading in view while new
   output arrives. Narrow panes keep the composer and its send control
   within reach.
+- **WorkGraph** no longer shows a partially loaded goal as complete or
+  reports a missing prerequisite for an item opened outside the current
+  snapshot. **Cards** stops showing finished work as waiting. **View
+  failed** clears conflicting filters so it can show the failed items.
 - Switching teams while **Memory** or **WorkGraph** is loading no longer
   leaves the new view waiting for an earlier request. A late reply cannot
   replace the selected team's results. **Approvals** clears the previous

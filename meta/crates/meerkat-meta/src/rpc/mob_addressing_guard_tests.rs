@@ -1926,7 +1926,7 @@ fn router_mounts(text: &str) -> usize {
 /// a route added to any of them changes its count here, and is given the
 /// mob it serves in the same change.
 const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
-    ("http_console.rs", 22),
+    ("http_console.rs", 23),
     ("http_flow_editor.rs", 9),
     ("http_sse.rs", 4),
     ("rpc_gateway.rs", 1),

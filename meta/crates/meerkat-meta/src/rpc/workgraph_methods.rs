@@ -699,7 +699,10 @@ impl WorkgraphReadAudience<'_> {
         stored_mob: Option<&meerkat_mob::MobId>,
         event: &crate::types::ModuleEvent,
     ) -> Result<bool, JsonRpcError> {
-        let named = NamedInAnswer::collect(runtime.mob_id(), &event.payload);
+        // Resolve references against the graph whose admission authority
+        // judges them, just as withheld_in does for a pull.
+        let admission = runtime.workgraph_admission();
+        let named = NamedInAnswer::collect(&admission.mob_handle().definition().id, &event.payload);
         if named.is_empty() {
             return Ok(true);
         }
@@ -712,9 +715,7 @@ impl WorkgraphReadAudience<'_> {
             stored_mob,
         )
         .await;
-        Ok(withheld_names(&runtime.workgraph_admission(), self, named)
-            .await?
-            .is_empty())
+        Ok(withheld_names(&admission, self, named).await?.is_empty())
     }
 }
 

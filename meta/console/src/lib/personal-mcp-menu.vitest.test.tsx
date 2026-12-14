@@ -37,12 +37,14 @@ describe("stock Console personal MCP menu", () => {
     fireEvent.click(within(chip).getByRole("button"));
     fireEvent.click(await screen.findByRole("button", { name: "Personal MCP token" }));
     fireEvent.click(await screen.findByRole("button", { name: "Generate token" }));
-    expect(await screen.findByLabelText("Personal MCP token")).toHaveValue(secret);
+    const input = await screen.findByLabelText("Personal MCP token");
+    expect(input).toHaveValue(secret);
+    expect(input).toHaveFocus();
     expect(requests).toEqual([
       { action: "status", expected_caller_scope: "caller-operator" },
       { action: "issue", expected_caller_scope: "caller-operator" },
     ]);
-    fireEvent.keyDown(screen.getByTestId("identity-popover"), { key: "Escape" });
+    fireEvent.keyDown(input, { key: "Escape" });
     expect(screen.queryByDisplayValue(secret)).toBeNull();
   });
 });

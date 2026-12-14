@@ -67,7 +67,7 @@ export function PersonalMcpToken({ baseUrl, callerScope }: McpTokenOwner): React
           : <span>Valid for up to one hour, while signed in.</span>}
         {grant.token ? <>
           <label>Copy now. Closing hides this token.
-            <input aria-label="Personal MCP token" autoComplete="off" spellCheck={false} readOnly value={grant.token} onFocus={(event) => event.currentTarget.select()} />
+            <input aria-label="Personal MCP token" autoFocus autoComplete="off" spellCheck={false} readOnly value={grant.token} onFocus={(event) => event.currentTarget.select()} />
           </label>
           <Button size="sm" onClick={() => setGrant({ expires_at: grant.expires_at })}>Hide token</Button>
         </> : null}

@@ -108348,7 +108348,7 @@ function PersonalMcpToken({ baseUrl, callerScope }) {
     grant.token ? /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)(import_jsx_runtime147.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime147.jsxs)("label", { children: [
         "Copy now. Closing hides this token.",
-        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("input", { "aria-label": "Personal MCP token", autoComplete: "off", spellCheck: false, readOnly: true, value: grant.token, onFocus: (event) => event.currentTarget.select() })
+        /* @__PURE__ */ (0, import_jsx_runtime147.jsx)("input", { "aria-label": "Personal MCP token", autoFocus: true, autoComplete: "off", spellCheck: false, readOnly: true, value: grant.token, onFocus: (event) => event.currentTarget.select() })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(Button, { size: "sm", onClick: () => setGrant({ expires_at: grant.expires_at }), children: "Hide token" })
     ] }) : null,
@@ -118480,7 +118480,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "dc7d477a2958".trim() : "";
+  const named = true ? "d9375721f152".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

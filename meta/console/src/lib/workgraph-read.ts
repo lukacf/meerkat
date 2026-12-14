@@ -37,6 +37,8 @@ export interface WorkGraphLedgerRead {
   /// The runtime's ready ids; null when it sends none (the panel derives
   /// readiness itself).
   readyItemIds: string[] | null;
+  /// Read by id or retained after a failed refresh, without snapshot readiness.
+  outsideSnapshotIds?: string[];
   capturedAt: string | null;
   eventHighWaterMark: number | null | undefined;
   /// The read was cut. With finished rows held: the page of every status was
@@ -111,6 +113,15 @@ function nextReadinessChange(page: WorkGraphSnapshotResult, capturedAt: number):
     }
   }
   return earliest;
+}
+
+function sameReadinessWindow(items: WorkGraphWireItem[], from?: string, to?: string): boolean {
+  const captured = Date.parse(from ?? "");
+  const next = nextReadinessChange({ items }, captured);
+  if (next === null) return false;
+  if (from == null && to == null) return true; // Legacy gateway without time gates.
+  const at = Date.parse(to ?? "");
+  return captured <= at && at < next;
 }
 
 function sameScope(first: WorkGraphLedgerRead["scope"], page: WorkGraphSnapshotResult): boolean {
@@ -271,16 +282,23 @@ async function ledgerFrom(
   // The working set: the snapshot leaves terminal rows out unless asked.
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
-  if (live && !sameScope(first ?? undefined, live)) {
+  const liveItems = live?.items ?? [];
+  const liveIds = idsOf(liveItems);
+  // An item both reads hold is the later read's. An open item found only
+  // in history can survive a partial read, but not a changed ledger, a
+  // crossed time gate or a complete working set that no longer lists it.
+  const historyOnly = items.filter(item => !item.id || !liveIds.has(item.id));
+  const liveComplete = !cutOf(live, limit);
+  const markChanged = first?.event_high_water_mark !== live?.event_high_water_mark;
+  if (!live || working.moved || !sameScope(first ?? undefined, live)
+    || (historyOnly.some(item => !FINISHED.has(item.status || "open"))
+      && (liveComplete || markChanged || !sameReadinessWindow(historyOnly, first?.captured_at, live.captured_at)))) {
     return {
       ...base, items, edges: first?.edges ?? [], attention: first?.attention ?? [],
       readyItemIds: first?.ready_item_ids ?? null, liveTotal: null, liveComplete: false, moved: true,
     };
   }
-  const liveItems = live?.items ?? [];
-  const liveIds = new Set(liveItems.map((item) => item.id).filter((id): id is string => typeof id === "string" && id !== ""));
-  // An item both reads hold is the later read's.
-  const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
+  const joined = [...historyOnly, ...liveItems];
   const edgeKey = (edge: WorkGraphWireEdge) => `${edge.kind ?? ""}\u0000${edge.from_id ?? ""}\u0000${edge.to_id ?? ""}`;
   const edges = new Map<string, WorkGraphWireEdge>();
   for (const edge of [...(first?.edges ?? []), ...(live?.edges ?? [])]) edges.set(edgeKey(edge), edge);
@@ -301,13 +319,12 @@ async function ledgerFrom(
     edges: [...edges.values()],
     attention: [...attention.values()],
     readyItemIds,
-    capturedAt: live?.captured_at ?? base.capturedAt,
-    eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
-    liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
-    liveComplete: !cutOf(live, limit),
+    capturedAt: live.captured_at ?? base.capturedAt,
+    eventHighWaterMark: live.event_high_water_mark ?? base.eventHighWaterMark,
+    liveTotal: live.total_items ?? null,
+    liveComplete,
     more: all.more || working.more,
-    moved: all.moved || working.moved || (first?.event_high_water_mark != null
-      && live?.event_high_water_mark != null && first.event_high_water_mark !== live.event_high_water_mark),
+    moved: all.moved || (first?.event_high_water_mark != null && live.event_high_water_mark != null && markChanged),
   };
 }
 
@@ -488,7 +505,11 @@ async function keepItems(
     }
   }
   return {
-    ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger,
+    ledger: extra.length ? {
+      ...ledger,
+      items: [...ledger.items, ...extra],
+      outsideSnapshotIds: [...keptItems.keys()],
+    } : ledger,
     kept,
     unreadable,
     keptItems,

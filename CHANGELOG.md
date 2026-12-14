@@ -35,6 +35,15 @@ them.
 
 ## [Unreleased]
 
+## [0.9.24] - 2026-12-14
+
+### Changed
+
+- Core and its SDKs advance together for the paired Meta Console release.
+  WorkGraph opens large lists of independent tasks in Cards and shows
+  large dependency graphs as a grouped overview. See the
+  [Meta changelog](meta/CHANGELOG.md) for the Console changes.
+
 ## [0.9.23] - 2026-12-12
 
 ### Breaking
@@ -63620,7 +63629,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.23...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.24...HEAD
+[0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22
 [0.9.21]: https://github.com/lukacf/meerkat/compare/v0.9.20...v0.9.21

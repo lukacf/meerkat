@@ -60,6 +60,17 @@ describe("WorkGraph projection across refreshes", () => {
     expect(read(19).model.items.get("a")?.waitsUnseen).toBe(false);
   });
 
+  it("rejudges an unchanged item when it enters or leaves the snapshot", () => {
+    const project = createWorkGraphProjection();
+    const input = { items: [{ id: "a", status: "open" }], edges: [], readyItemIds: [], capturedAt: at(10) };
+    const retained = { ...input, outsideSnapshotIds: ["a"] };
+    const first = project(retained);
+    expect(first.model.items.get("a")?.waitsUnseen).toBe(false);
+    expect(project({ ...input, outsideSnapshotIds: ["a"] })).toBe(first);
+    expect(project(input).model.items.get("a")?.waitsUnseen).toBe(true);
+    expect(project(retained).model.items.get("a")?.waitsUnseen).toBe(false);
+  });
+
   it("uses local time for legacy readiness and checks the lease boundary", () => {
     const project = createWorkGraphProjection();
     const read = (now: number) => project({

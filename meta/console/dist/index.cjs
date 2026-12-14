@@ -64225,6 +64225,7 @@ function buildWorkGraphModel(input) {
     frameOf.set(id, goal || isNestedGoal(id) ? id : inherited ?? (hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null));
   }
   const readySet = Array.isArray(input.readyItemIds) ? new Set(input.readyItemIds) : null;
+  const outside = input.outsideSnapshotIds?.length ? new Set(input.outsideSnapshotIds) : null;
   const critical = workGraphCriticalPath(order2, byId, input.edges);
   const criticalSet = new Set(critical.itemIds);
   const items = /* @__PURE__ */ new Map();
@@ -64238,8 +64239,9 @@ function buildWorkGraphModel(input) {
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId ? byId.get(parentId)?.title || "Untitled work item" : null;
-    const ready = readySet ? (status === "open" || status === "in_progress") && readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3);
-    const waitsUnseen = readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
+    const inSnapshot = !outside?.has(id);
+    const ready = inSnapshot && (readySet ? (status === "open" || status === "in_progress") && readySet.has(id) && unresolvedBlockerIds.length === 0 : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), now3));
+    const waitsUnseen = inSnapshot && readySet !== null && status === "open" && !readySet.has(id) && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)), readAt);
     items.set(id, {
       id,
       item,
@@ -64386,6 +64388,7 @@ function buildWorkGraphModel(input) {
     readySource: readySet ? "server" : "client",
     invalidCount,
     finishedHeld: input.finishedHeld !== false,
+    historyComplete: input.finishedHeld !== false && !input.truncated && input.liveComplete !== false,
     liveComplete: input.liveComplete !== false
   };
 }
@@ -64434,8 +64437,8 @@ function hoverText(entry, ownerName, links = 0) {
 function workGraphProgressOpen(progress) {
   return Math.max(0, progress.total - progress.completed - progress.failed);
 }
-function workGraphProgressText(progress, finishedHeld = true) {
-  if (!finishedHeld) {
+function workGraphProgressText(progress, historyComplete = true) {
+  if (!historyComplete) {
     const open = workGraphProgressOpen(progress);
     return open > 0 ? "".concat(open, " open") : "No open items";
   }
@@ -64689,7 +64692,7 @@ function buildWorkGraphGraph(model, options = {}) {
     return {
       // The ring says how much of a goal is done: only with the finished
       // items held.
-      ...progress && progress.total > 0 && model.finishedHeld ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
+      ...progress && progress.total > 0 && model.historyComplete ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } } : {},
       ...trailing ? { trailing } : {},
       // Kept only to place a selected item: quiet.
       ...options.context?.has(entry.id) && entry.id !== selectedId ? { dim: true } : {},
@@ -64720,7 +64723,7 @@ function buildWorkGraphGraph(model, options = {}) {
       id: frame2.id,
       label: frame2.label,
       meta: joinMeta(
-        workGraphProgressText(frame2.progress, model.finishedHeld),
+        workGraphProgressText(frame2.progress, model.historyComplete),
         hidden > 0 ? "".concat(hidden, " not drawn") : "",
         // A folded goal says so: double-click its header to open it.
         collapsedFrames.has(frame2.id) ? "collapsed" : ""
@@ -72282,6 +72285,14 @@ function nextReadinessChange(page, capturedAt) {
   }
   return earliest;
 }
+function sameReadinessWindow(items, from, to) {
+  const captured = Date.parse(from ?? "");
+  const next = nextReadinessChange({ items }, captured);
+  if (next === null) return false;
+  if (from == null && to == null) return true;
+  const at = Date.parse(to ?? "");
+  return captured <= at && at < next;
+}
 function sameScope(first, page) {
   return first?.realm_id === page.realm_id && first?.namespace === page.namespace && Boolean(first?.all_namespaces) === Boolean(page.all_namespaces);
 }
@@ -72395,7 +72406,12 @@ async function ledgerFrom(all2, read, limit, maxPages) {
   }
   const working = await snapshotWindow(read, { limit }, maxPages);
   const live = working.result;
-  if (live && !sameScope(first ?? void 0, live)) {
+  const liveItems = live?.items ?? [];
+  const liveIds = idsOf(liveItems);
+  const historyOnly = items.filter((item) => !item.id || !liveIds.has(item.id));
+  const liveComplete = !cutOf(live, limit);
+  const markChanged = first?.event_high_water_mark !== live?.event_high_water_mark;
+  if (!live || working.moved || !sameScope(first ?? void 0, live) || historyOnly.some((item) => !FINISHED.has(item.status || "open")) && (liveComplete || markChanged || !sameReadinessWindow(historyOnly, first?.captured_at, live.captured_at))) {
     return {
       ...base,
       items,
@@ -72407,9 +72423,7 @@ async function ledgerFrom(all2, read, limit, maxPages) {
       moved: true
     };
   }
-  const liveItems = live?.items ?? [];
-  const liveIds = new Set(liveItems.map((item) => item.id).filter((id) => typeof id === "string" && id !== ""));
-  const joined = [...items.filter((item) => !item.id || !liveIds.has(item.id)), ...liveItems];
+  const joined = [...historyOnly, ...liveItems];
   const edgeKey3 = (edge) => "".concat(edge.kind ?? "", "\0").concat(edge.from_id ?? "", "\0").concat(edge.to_id ?? "");
   const edges = /* @__PURE__ */ new Map();
   for (const edge of [...first?.edges ?? [], ...live?.edges ?? []]) edges.set(edgeKey3(edge), edge);
@@ -72427,12 +72441,12 @@ async function ledgerFrom(all2, read, limit, maxPages) {
     edges: [...edges.values()],
     attention: [...attention2.values()],
     readyItemIds,
-    capturedAt: live?.captured_at ?? base.capturedAt,
-    eventHighWaterMark: typeof live?.event_high_water_mark === "number" ? live.event_high_water_mark : base.eventHighWaterMark,
-    liveTotal: typeof live?.total_items === "number" ? live.total_items : null,
-    liveComplete: !cutOf(live, limit),
+    capturedAt: live.captured_at ?? base.capturedAt,
+    eventHighWaterMark: live.event_high_water_mark ?? base.eventHighWaterMark,
+    liveTotal: live.total_items ?? null,
+    liveComplete,
     more: all2.more || working.more,
-    moved: all2.moved || working.moved || first?.event_high_water_mark != null && live?.event_high_water_mark != null && first.event_high_water_mark !== live.event_high_water_mark
+    moved: all2.moved || first?.event_high_water_mark != null && live.event_high_water_mark != null && markChanged
   };
 }
 async function readWorkGraphFinishedCounts(read, liveTotal) {
@@ -72487,7 +72501,11 @@ async function keepItems(ledger, options) {
     }
   }
   return {
-    ledger: extra.length ? { ...ledger, items: [...ledger.items, ...extra] } : ledger,
+    ledger: extra.length ? {
+      ...ledger,
+      items: [...ledger.items, ...extra],
+      outsideSnapshotIds: [...keptItems.keys()]
+    } : ledger,
     kept,
     unreadable,
     keptItems
@@ -100732,7 +100750,7 @@ function createWorkGraphProjection() {
     const at = Number.isFinite(captured) ? captured : now3;
     if (previous3) {
       const old = previous3.input;
-      if (old.items.length === input.items.length && old.edges.length === input.edges.length && old.finishedHeld === input.finishedHeld && old.liveComplete === input.liveComplete && sameValue(old.readyItemIds, input.readyItemIds) && sameValue(old.attention, input.attention) && sameValue(old.items, input.items) && sameValue(old.edges, input.edges) && !crossedGate(input, previous3.at, at)) {
+      if (old.items.length === input.items.length && old.edges.length === input.edges.length && old.finishedHeld === input.finishedHeld && old.liveComplete === input.liveComplete && old.truncated === input.truncated && sameValue(old.outsideSnapshotIds, input.outsideSnapshotIds) && sameValue(old.readyItemIds, input.readyItemIds) && sameValue(old.attention, input.attention) && sameValue(old.items, input.items) && sameValue(old.edges, input.edges) && !crossedGate(input, previous3.at, at)) {
         return previous3.result;
       }
     }
@@ -101728,7 +101746,7 @@ var Task = import_react115.default.memo(function Task2({ row, size, model, now: 
   const updated = order2 === "updated" && Number.isFinite(Date.parse(item.updated_at ?? ""));
   const stamp = updated ? item.updated_at : item.created_at;
   const age = workGraphAge(stamp, now3);
-  const waits = entry.unresolvedBlockerIds.length;
+  const waits = isWorkGraphTerminal(entry.status) ? 0 : entry.unresolvedBlockerIds.length;
   const priority = item.priority && (item.priority !== "medium" || order2 === "priority") ? humanizeEnum(item.priority) : null;
   const labels2 = item.labels ?? [];
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
@@ -103492,7 +103510,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
   const priority = priorityTone(item?.priority);
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
-  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.finishedHeld)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
+  const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.historyComplete)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
   const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
   const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
@@ -103523,7 +103541,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
         item?.description ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "workgraph-graph__detail-description", children: item.description }) : null,
         goal ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(DrawerSection, { label: "Progress", testId: "workgraph-drawer:progress", children: [
           /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "workgraph-drawer__progress", children: [
-            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
+            model.historyComplete ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
               ProgressRing,
               {
                 done: goal.progress.completed,
@@ -103535,14 +103553,14 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
             ) : null,
             /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { children: [
               joinMeta(
-                model.finishedHeld ? "".concat(goal.progress.completed, " done") : "",
+                model.historyComplete ? "".concat(goal.progress.completed, " done") : "",
                 goal.progress.inProgress ? "".concat(goal.progress.inProgress, " in progress") : "",
                 goal.progress.blocked ? "".concat(goal.progress.blocked, " blocked") : "",
-                goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
+                model.historyComplete && goal.progress.failed ? "".concat(goal.progress.failed, " failed") : "",
                 goal.progress.open ? "".concat(goal.progress.open, " open") : "",
-                goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
+                model.historyComplete && goal.progress.cancelled ? "".concat(goal.progress.cancelled, " cancelled") : ""
               ) || "No open items",
-              model.finishedHeld ? null : " \xB7 finished items are not shown"
+              model.historyComplete ? null : model.finishedHeld ? " \xB7 history is incomplete" : " \xB7 finished items are not shown"
             ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("p", { className: "workgraph-drawer__policy", children: [
@@ -104624,7 +104642,7 @@ function GoalCard({
             ) })
           ] }),
           progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "workgraph-goal__progress", children: [
-            model.finishedHeld ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+            model.historyComplete ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
               ProgressRing,
               {
                 done: progress.completed,
@@ -104634,7 +104652,7 @@ function GoalCard({
                 size: 16
               }
             ) : null,
-            model.finishedHeld ? "".concat(progress.completed.toLocaleString(), " of ").concat(progress.total.toLocaleString(), " done") : "".concat(workGraphProgressOpen(progress).toLocaleString(), " open")
+            model.historyComplete ? "".concat(progress.completed.toLocaleString(), " of ").concat(progress.total.toLocaleString(), " done") : "".concat(workGraphProgressOpen(progress).toLocaleString(), " open")
           ] }) : null,
           group.part ? /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("span", { className: "workgraph-goal__part", children: [
             "Items ",
@@ -104896,11 +104914,24 @@ function WorkGraphPanel({
       edges: data.edges,
       attention: data.attention,
       readyItemIds: data.readyItemIds,
+      outsideSnapshotIds: data.outsideSnapshotIds,
       capturedAt: data.capturedAt,
       finishedHeld,
+      truncated: data.truncated,
       liveComplete: data.liveComplete !== false
     }),
-    [project, data.items, data.edges, data.attention, data.readyItemIds, data.capturedAt, finishedHeld, data.liveComplete]
+    [
+      project,
+      data.items,
+      data.edges,
+      data.attention,
+      data.readyItemIds,
+      data.outsideSnapshotIds,
+      data.capturedAt,
+      finishedHeld,
+      data.truncated,
+      data.liveComplete
+    ]
   );
   const { model } = projection;
   const measureRef = import_react120.default.useRef(null);
@@ -105235,8 +105266,8 @@ function WorkGraphPanel({
     if (!frame2) return null;
     const opened = openedGoals.has(goalId);
     const onToggle = () => setFilter(workGraphFilterToggle(filter, "openedGoals", goalId, !opened));
-    if (!finishedHeld) {
-      if (finishedFigures.known && finishedTotal === 0) return null;
+    if (!model.historyComplete && !filter.showFinished) {
+      if (data.finishedCounts?.total === 0) return null;
       return { hidden: null, opened, onToggle };
     }
     const finished = frame2.allItemIds.filter((id) => isWorkGraphTerminal(model.items.get(id)?.status ?? "open")).length;
@@ -106015,7 +106046,7 @@ function WorkGraphPanel({
             "data-testid": "workgraph-card-failures",
             onClick: () => {
               cardView.change({ group: void 0 });
-              setFilter({ ...workGraphFilterShowFinished(filter, true), statuses: ["failed"] });
+              setFilter({ ...workGraphFilterCleared(filter), showFinished: true, statuses: ["failed"] });
             },
             children: "View failed"
           }
@@ -118176,7 +118207,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a04a410876a9".trim() : "";
+  const named = true ? "c45f260e1df0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -123562,6 +123593,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // The server's readiness (open, unblocked, children done, time
         // window open); absent on older runtimes, where the panel derives it.
         readyItemIds: ledger?.readyItemIds ?? null,
+        outsideSnapshotIds: ledger?.outsideSnapshotIds,
         // The server says whether it cut the read and how many items match;
         // only a runtime that predates those fields leaves the console to
         // guess from a full page.

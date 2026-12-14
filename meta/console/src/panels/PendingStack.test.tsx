@@ -1,6 +1,6 @@
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ACCEPTANCE_NOTICE_GRACE_MS, PendingStack, type PendingItem } from "./PendingStack";
+import { ACCEPTANCE_NOTICE_GRACE_MS, PendingStack, removeReviewedMessages, type PendingItem } from "./PendingStack";
 import {
   beginConsoleSendAttempt,
   createConsoleSendAttempt,
@@ -97,5 +97,75 @@ describe("PendingStack acceptance notice grace", () => {
     expect(vi.getTimerCount()).toBeGreaterThan(0);
     view.unmount();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("Queue controls", () => {
+  it("only clears reviewed messages, protecting hidden, edited and newly added attempts", () => {
+    const hidden = attempting(draft("in-flight"));
+    const first = draft("first");
+    const second = draft("second");
+    const clear = vi.fn();
+    const view = render(<PendingStack items={[hidden, first, second]} agentLabel="Reviewer" agentBusy {...handlers} onClearAll={clear} />);
+    const open = view.getByRole("button", { name: "Clear all queued messages" });
+    open.focus();
+    fireEvent.click(open);
+    const cancel = view.getByTestId("queue-confirm-cancel");
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.keyDown(cancel, { key: "Escape" });
+    expect(document.activeElement).toBe(open);
+    expect(clear).not.toHaveBeenCalled();
+    fireEvent.click(open);
+    fireEvent.click(view.getByTestId("queue-confirm-apply"));
+    expect(clear).toHaveBeenCalledWith([first, second]);
+
+    const changed = { ...first, text: "Edited elsewhere" };
+    const added = draft("third");
+    expect(removeReviewedMessages([hidden, changed, { ...second }, added], [first, second])).toEqual([hidden, changed, added]);
+    expect(removeReviewedMessages([attempting(first)], [first])).toHaveLength(1);
+  });
+
+  it("closes confirmation if another message has become visible", () => {
+    const { view } = mount([draft("one"), attempting(draft("two"))]);
+    fireEvent.click(view.getByRole("button", { name: "Clear all queued messages" }));
+    expect(view.getByRole("alertdialog")).toBeTruthy();
+    advance(ACCEPTANCE_NOTICE_GRACE_MS + 1);
+    expect(view.queryByRole("alertdialog")).toBeNull();
+    expect(view.getByText("Sending")).toBeTruthy();
+  });
+
+  it("moves only a draft by one row and ignores deletion shortcuts from child controls", () => {
+    const items = [draft("one"), draft("two"), rejected(attempting(draft("three")))];
+    const onReorder = vi.fn();
+    const onTrash = vi.fn();
+    const view = render(<PendingStack items={items} agentLabel="Reviewer" agentBusy {...handlers} onReorder={onReorder} onTrash={onTrash} />);
+    const second = view.getByTestId("pending-item:two");
+    fireEvent.keyDown(second, { altKey: true, key: "ArrowUp" });
+    expect(onReorder).toHaveBeenCalledWith("two", "one", "above");
+    const down = within(second).getByRole("button", { name: "Move message down" });
+    fireEvent.click(down);
+    expect(onReorder).toHaveBeenCalledWith("two", "three", "below");
+    fireEvent.keyDown(view.getByTestId("pending-item:three"), { altKey: true, key: "ArrowUp" });
+    expect(onReorder).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(down, { key: "Delete", ctrlKey: true });
+    expect(onTrash).not.toHaveBeenCalled();
+    fireEvent.keyDown(second, { key: "Delete", ctrlKey: true });
+    expect(onTrash).toHaveBeenCalledWith("two");
+  });
+
+  it("does not commit whitespace or an unfinished input sequence", () => {
+    const item = { ...draft(), editing: true };
+    const onCommitEdit = vi.fn();
+    const view = render(<PendingStack items={[item]} agentLabel="Reviewer" agentBusy {...handlers} onCommitEdit={onCommitEdit} />);
+    const input = view.getByRole("textbox", { name: "Edit queued message" });
+    fireEvent.change(input, { target: { value: "   " } });
+    expect(view.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "Friday" } });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(onCommitEdit).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onCommitEdit).toHaveBeenCalledWith(item.id, "Friday");
   });
 });

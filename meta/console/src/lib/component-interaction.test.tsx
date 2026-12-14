@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as React from "react";
 import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
 import { JSDOM } from "jsdom";
 
 import {
@@ -29,6 +28,24 @@ import { Sidebar } from "../panels/Sidebar";
 import { MemoryLiveStrip, MemoryPanel } from "../panels/MemoryPanel";
 import { WorkGraphPanel, type WorkGraphPanelData } from "../panels/WorkGraphPanel";
 import type { ConsoleAgent, ConsoleFrame, MemoryPanelRecord, MemoryPanelRecordsResult } from "../types";
+
+// React detects input event support once, when the client module loads.
+// Import it with a DOM so focusing a text field in any of the isolated
+// test documents follows the same event path as a modern browser.
+const { createRoot } = await (async () => {
+  const dom = new JSDOM();
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  try {
+    globalThis.window = dom.window as unknown as Window & typeof globalThis;
+    globalThis.document = dom.window.document;
+    return await import("react-dom/client");
+  } finally {
+    globalThis.window = previousWindow;
+    globalThis.document = previousDocument;
+    dom.window.close();
+  }
+})();
 
 test("ConversationRichContent preserves its rendered nodes when streaming becomes final", () => {
   const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>");
@@ -1322,6 +1339,7 @@ test("WorkGraphPanel attention actions split CAS tokens the same way and gate re
     clickByLabel(coordRow, "Reassign");
     const input = dom.window.document.querySelector("[data-testid='workgraph-panel-reassign-input:b-coord']");
     assert.ok(input, "reassign popover opens for coordinate bindings");
+    assert.equal(dom.window.document.activeElement, input, "focus moves into the reassignment editor");
     const submit = dom.window.document.querySelector(
       "[data-testid='workgraph-panel-reassign-submit:b-coord']",
     ) as HTMLButtonElement | null;

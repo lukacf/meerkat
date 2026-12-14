@@ -11,6 +11,30 @@
   padding: 4px 0 8px;
   border-bottom: 1px solid var(--_cc-border-soft);
 }
+.sidebar__nav-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.sidebar__nav-pager {
+  display: flex;
+  flex: none;
+  padding-right: 6px;
+}
+.sidebar__nav-pager .cc-btn[aria-disabled="true"] { opacity: .4; cursor: default; }
+.sidebar__nav-pager .cc-btn:first-child .cc-glyph { transform: rotate(-90deg); }
+.sidebar__nav-pager .cc-btn:last-child .cc-glyph { transform: rotate(90deg); }
+.sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__nav-head {
+  min-width: 0;
+  width: auto;
+  flex: 1;
+  padding-right: 4px;
+}
+.sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__sec-spacer { display: none; }
+@container cc-sidebar (max-width: 200px) {
+  .sidebar__nav-bar:has(.sidebar__nav-pager) .sidebar__nav-head { padding-left: 8px; gap: 2px; }
+  .sidebar__nav-pager { padding-right: 2px; }
+}
 .sidebar__sec-head.sidebar__nav-head {
   height: 28px;
   padding: 0 10px 0 14px;
@@ -144,6 +168,8 @@
    ══════════════════════════════════════════════════════════════ */
 
 .sidebar {
+  container: cc-sidebar / size;
+  --_nav-row: 28px;
   background: var(--_cc-surface-soft);
   border-right: 1px solid var(--_cc-border-soft);
   overflow: hidden;
@@ -160,7 +186,7 @@
 /* ── The roster mast (spec A5): "Roster", the count and, when the view
    is not the default, its summary and a reset; the view options trigger
    at the right shows on hover or focus of the mast or the search, and
-   always while the view is customised (it then wears the accent dot). ── */
+   stays visible for mixed rosters or a customised view. ──────────── */
 .sidebar__head {
   flex: none;
   border-bottom: 1px solid var(--_cc-border-soft);
@@ -193,6 +219,31 @@
   white-space: nowrap;
 }
 .sidebar__mast-count { flex: none; }
+.sidebar__view-choice { display: flex; align-items: center; min-width: 0; }
+
+/* Two lines at any width. Move the count next to Roster to give an
+   active filter the whole second line, including its reset button. */
+@container cc-sidebar (max-width: 276px) {
+  .sidebar__mast-text[data-filtered] {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 1px 7px;
+    align-items: center;
+  }
+  .sidebar__mast-text[data-filtered] .sidebar__mast-sub { display: contents; }
+  .sidebar__mast-text[data-filtered] .sidebar__mast-count { overflow: hidden; text-overflow: ellipsis; }
+  .sidebar__view-choice { grid-column: 1 / -1; }
+  .sidebar__view-sep { display: none; }
+}
+@container cc-sidebar (max-width: 224px) {
+  .sidebar__mast-text[data-filtered] .sidebar__mast-unit {
+    position: absolute;
+    width: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
 .sidebar__view-summary {
   flex: 0 1 auto;
   min-width: 0;
@@ -210,22 +261,18 @@
 }
 .sidebar__view-summary:hover { color: var(--_cc-foreground-muted); text-decoration: underline; text-underline-offset: 2px; }
 .sidebar__view-summary:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 1px; }
-/* The reset: a small x after the summary, a 24 px target that does not
-   grow the line. */
+/* Keep the reset reachable without changing either line’s height. */
 .sidebar__view-reset.cc-btn--icon.cc-btn--sm {
   flex: none;
-  width: 20px;
-  height: 20px;
-  margin: -1px -4px -1px 0;
+  width: 24px;
+  height: 24px;
+  margin: -3px -4px -3px 0;
 }
 .sidebar__view-reset .cc-btn__icon .cc-glyph { width: 11px; height: 11px; }
 .sidebar__view-trigger { flex: none; margin-top: -2px; }
 .sidebar__view-trigger .cc-btn__badge { box-shadow: 0 0 0 1.5px var(--_cc-surface-soft); }
 
-/* Collapsed sidebar - content is fully replaced by a thin vertical
-   "grip" bar centered in the rail. The actual collapse toggle lives
-   in the topbar; this is just a visual signal that the column has
-   content waiting behind it. */
+/* Collapsed navigation can be reopened along its entire edge. */
 .sidebar--collapsed {
   padding: 0;
   overflow: hidden;
@@ -478,7 +525,9 @@
   left: 0;
   right: 0;
   overflow: hidden;
-  will-change: transform;
+  /* The list scrolls as a unit. Isolate row updates without asking the
+     browser to composite every visible and overscanned row separately. */
+  contain: layout paint;
 }
 
 .sidebar__virtual-row--section {
@@ -677,6 +726,8 @@
   padding-top: 12px;
 }
 .sidebar__empty-clear {
+  min-height: 24px;
+  text-align: left;
   padding: 0;
   border: 0;
   background: transparent;
@@ -693,15 +744,30 @@
    own column without sitting inside the button. The first column includes
    the button's left padding. */
 .agent-row {
+  --row-gap-x: 9px;
+  --indent-step: 24px;
+  --root-mark: 20px;
+  --child-mark: calc(30px + var(--row-gap-x) + 4px);
+  --grandchild-mark: calc(var(--child-mark) + var(--indent-step));
   display: grid;
-  grid-template-columns: 14px 1fr auto auto;
-  column-gap: 9px;
+  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+  column-gap: var(--row-gap-x);
   align-items: center;
   position: relative;
 }
-.agent-row--child { grid-template-columns: 30px 8px 1fr auto auto; }
-.agent-row--child[data-depth="2"] { grid-template-columns: 54px 8px 1fr auto auto; }
-.agent-row--child[data-depth="3"] { grid-template-columns: 78px 8px 1fr auto auto; }
+.agent-row--child {
+  --branch: 30px;
+  --parent-mark: var(--root-mark);
+  grid-template-columns: var(--branch) 8px minmax(0, 1fr) auto auto;
+}
+.agent-row--child[data-depth="2"] {
+  --branch: calc(30px + var(--indent-step));
+  --parent-mark: var(--child-mark);
+}
+.agent-row--child[data-depth="3"] {
+  --branch: calc(30px + 2 * var(--indent-step));
+  --parent-mark: var(--grandchild-mark);
+}
 .agent-row > .agent__actions { grid-row: 1; grid-column: -3; }
 .agent {
   display: grid;
@@ -709,7 +775,7 @@
   grid-column: 1 / -1;
   grid-template-columns: subgrid;
   align-items: center;
-  column-gap: 9px;
+  column-gap: var(--row-gap-x);
   box-sizing: border-box;
   padding: 0 12px 0 12px;
   cursor: pointer;
@@ -738,7 +804,7 @@
 /* A spawned helper or side chat hangs from its parent by a hairline. */
 .agent--child::before {
   content: "";
-  width: 10px;
+  width: calc(var(--branch) - var(--parent-mark));
   height: 50%;
   border-left: 1px solid var(--_cc-border-strong);
   border-bottom: 1px solid var(--_cc-border-strong);
@@ -746,16 +812,30 @@
   justify-self: end;
   align-self: start;
 }
-.agent--child[data-depth="2"]::before,
-.agent--child[data-depth="3"]::before {
-  width: 24px;
+.agent__branch {
+  position: absolute;
+  pointer-events: none;
+  inset-block: 0;
+  left: var(--root-mark);
+  width: 1px;
+  background: var(--_cc-border-strong);
 }
+.agent__branch[data-level="1"] { left: var(--child-mark); }
+.agent__branch[data-level="2"] { left: var(--grandchild-mark); }
+.agent__branch[data-start] { top: calc(50% + 9px); }
 .agent--child .agent__mark,
 .agent--child .agent__dot { grid-column: 2; }
 .agent--child .agent__body { grid-column: 3; }
 /* The status mark (A2.4 shape and tone; live pulses), from the shared
    agent-status rule. The words are the detail line's. */
 .agent__mark { justify-self: center; }
+
+/* Keep the orange halo on a busy roster. Reserve motion for the
+   selected agent and the row under the pointer or keyboard focus. */
+.sidebar__virtual-space[data-many-live] .agent-row:not(:hover, :focus-within) .agent:not(.is-active) .agent__mark[data-tone="live"]::after {
+  animation: none;
+  opacity: .38;
+}
 .agent__dot {
   width: 7px; height: 7px; border-radius: 50%;
   background: var(--_cc-viz-mid);
@@ -764,6 +844,7 @@
 [data-cc-variant="terminal"] .agent__dot { border-radius: 0; width: 6px; height: 6px; }
 
 .agent__body {
+  container: agent-body / inline-size;
   display: flex; flex-direction: column; min-width: 0;
   gap: 1px;
 }
@@ -794,9 +875,17 @@
   color: var(--_cc-foreground-meta);
   white-space: nowrap;
 }
-.agent__detail-kind { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent__detail-kind { flex: 0 12 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .agent__detail-separator { flex: none; white-space: pre; }
-.agent__detail-status { flex: none; }
+.agent__detail-status { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+/* Drop a competing label before cutting both halves of the detail. */
+@container agent-body (max-width: 144px) {
+  .agent[data-live] .agent__detail-kind:has(~ .agent__detail-status),
+  .agent[data-live] .agent__detail-separator { display: none; }
+}
+@container agent-body (max-width: 108px) {
+  .agent__detail-kind:has(~ .agent__detail-status), .agent__detail-separator { display: none; }
+}
 /* Manual order: a grip on hover or focus, and a line where the row lands. */
 /* The 6-dot grip (A5): two columns of three dots in the row's left gutter,
    on a 12 x 24 hit area. */
@@ -922,6 +1011,20 @@
   align-items: center;
   justify-content: flex-end;
 }
+.agent__actions--menu {
+  width: 36px;
+  justify-content: center;
+  height: 100%;
+}
+.agent__actions--menu .agent__more { width: 100%; height: 100%; }
+.agent__actions--menu[data-pinned] .agent__more { color: var(--_cc-member-accent); }
+.agent__actions--menu .agent__inbox {
+  position: absolute;
+  top: calc(50% - 15px);
+  pointer-events: none;
+  z-index: 1;
+}
+.agent__actions--menu:has(.agent__inbox) .agent__more { padding: 14px 0 0; }
 .agent__pin {
   width: 24px;
   height: 24px;
@@ -937,6 +1040,7 @@
   transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background 120ms ease;
 }
 .agent-row:hover .agent__pin,
+.agent__pin[data-active="true"],
 .agent__pin:focus-visible {
   opacity: 1;
 }
@@ -960,11 +1064,22 @@
   fill: none;
   stroke-width: 1.8;
 }
-/* The copy action shows just left of the pin while the pointer is on the
-   row's actions (the pin, or the copy action itself) or the row has keyboard
-   focus. It sits over the end of the name, so it moves nothing and covers
-   neither the pin nor the pulse and inbox count, and a click on the row's
-   name, even in a narrow roster, never lands on it. */
+/* The 44px row has room for actions on its second line. Keep the pin
+   clear of the headline, even on hover and keyboard focus. The compact
+   row still reserves a column alongside its one line of text. */
+@media (pointer: fine) {
+  .agent-row:has(.agent__copy):has(.agent:focus-visible, .agent__actions:hover, .agent__copy:focus-within) {
+    --copy-space: 22px;
+  }
+  .agent__body { padding-inline-end: var(--copy-space, 0px); }
+  .sidebar:not([data-density="compact"]) .sidebar__virtual-row--agent .agent-row:has(.agent__pin):has(.agent__detail) {
+    .agent__actions { align-self: end; }
+    .agent__body { padding: 3px 0 0; gap: 5px; align-self: stretch; }
+    .agent__name { line-height: 16px; }
+    .agent__title-line { margin-inline-end: calc(-24px - var(--row-gap-x)); }
+    .agent__detail { padding-inline-end: var(--copy-space, 0px); }
+  }
+}
 .agent__copy {
   position: absolute;
   right: 100%;
@@ -1016,13 +1131,14 @@
   align-items: baseline;
   gap: 8px;
 }
-.sidebar[data-density="compact"] .agent__title-line { flex: 0 1 auto; }
+.sidebar[data-density="compact"] .agent__title-line { flex: none; max-width: 100%; }
 .sidebar[data-density="compact"] .agent__detail { flex: 1 1 0; }
 .sidebar[data-density="compact"] .agent__detail-kind,
 .sidebar[data-density="compact"] .agent__detail-separator { display: none; }
 .sidebar[data-density="compact"] .agent__detail-status { overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
 .sidebar[data-density="compact"] .agent__spark,
-.sidebar[data-density="compact"] .agent__badges { display: none; }
+.sidebar[data-density="compact"] .agent__badges,
+.sidebar[data-density="compact"] .agent__inbox + .agent__time { display: none; }
 [data-cc-variant="terminal"] .agent__inbox { border-radius: 0; }
 
 
@@ -1075,3 +1191,84 @@
 .sidebar .cc-approval-attention:is([data-state="stale"], [data-state="unavailable"]) .cc-approval-attention__count {
   color: var(--_cc-warning-ink);
 }
+
+/* Long lists of host views and short windows must leave a reachable roster. */
+.sidebar:not(.sidebar--collapsed) { overflow-y: auto; overscroll-behavior: contain; }
+.sidebar__navlist {
+  --_nav-limit: min(45dvh, 480px, 100cqh - 310px);
+  max-height: var(--_nav-limit);
+  max-height: round(down, var(--_nav-limit), var(--_nav-row));
+  scroll-snap-type: y mandatory;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  /* Local covers move away at either edge to reveal a scroll cue, even
+     with an overlay scrollbar. No scroll listeners or extra layout. */
+  background:
+    linear-gradient(var(--_cc-surface-soft) 40%, transparent) top / 100% 20px local no-repeat,
+    linear-gradient(to top, var(--_cc-surface-soft) 40%, transparent) bottom / 100% 20px local no-repeat,
+    linear-gradient(var(--_cc-border-soft), transparent) top / 100% 8px scroll no-repeat,
+    linear-gradient(to top, var(--_cc-border-soft), transparent) bottom / 100% 8px scroll no-repeat;
+}
+.sidebar__navitem { flex: none; scroll-snap-align: start; }
+/* Reserve space for Needs you, search and at least one full agent row.
+   The available height excludes the top bar and any connection notice.
+   A page of Workbench views always ends on a row boundary. */
+@media (pointer: coarse) {
+  .sidebar { --_nav-row: 36px; }
+}
+@container cc-sidebar (max-height: 500px) {
+  .sidebar__section.sidebar__section--nav { padding-block: 0; }
+  .sidebar__navlist { --_nav-limit: clamp(var(--_nav-row), 100cqh - 246px, 180px); }
+  .sidebar__mast { padding-block: 5px 0; }
+  .sidebar__search { padding-block: 4px 5px; }
+  .sidebar .cc-approval-attention { padding-block: 0; }
+}
+/* Share rows in a phone drawer and in short landscape windows. */
+@container cc-sidebar (min-width: 240px) and (max-height: 500px) {
+  .sidebar__navlist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sidebar__navitem { gap: 5px; padding-inline: 8px 4px; }
+  .sidebar__navbadge { padding-inline: 4px; }
+}
+@container cc-sidebar (min-width: 264px) and (height > 500px) {
+  .shell[data-layout="phone"] .sidebar__navlist {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    --_nav-limit: min(52dvh, 480px, 100cqh - 326px);
+  }
+  .shell[data-layout="phone"] .sidebar__navitem { gap: 6px; padding-inline: 10px 6px; }
+  .shell[data-layout="phone"] .sidebar__navbadge { padding-inline: 4px; }
+}
+/* At the shortest heights keep search and its view menu side by side. */
+@container cc-sidebar (max-height: 276px) {
+  .sidebar__head { display: grid; grid-template-columns: minmax(0, 1fr) 40px; align-items: center; }
+  .sidebar__mast { display: contents; }
+  .sidebar__mast .sidebar__mast-text { display: none; }
+  .sidebar__head .sidebar__view-trigger { grid-area: 1 / 2; opacity: 1; margin: 0; }
+  .sidebar__search { grid-area: 1 / 1; padding-inline-end: 6px; }
+}
+/* Align the elbow with the parent's mark as the indents tighten. The
+   activity column keeps one width even when unread counts reach 1,000. */
+@container cc-sidebar (max-width: 320px) {
+  .agent-row { --row-gap-x: 5px; --indent-step: 14px; }
+  .agent { padding-inline-end: 8px; }
+  .agent__meta-line { flex-direction: column; align-items: flex-end; gap: 2px; }
+  .agent__meta:has(.agent__inbox) .agent__spark { display: none; }
+}
+@container cc-sidebar (max-width: 239px) {
+  .agent-row { --row-gap-x: 4px; --indent-step: 11px; }
+  .agent { padding-inline-end: 4px; }
+  .agent__actions--menu { width: 32px; }
+  .agent__actions--menu .agent__inbox { padding-inline: 4px; }
+  .agent--child[data-depth] { padding-inline-start: 10px; }
+  .agent__meta { min-width: 0; }
+  .agent__spark, .agent__time, .agent__meta:not(:has(.agent__inbox)) { display: none; }
+}
+/* Reserve room for the six-character identity even when both the
+   group and the worker are three levels deep. */
+@container cc-sidebar (max-width: 260px) {
+  .sidebar__virtual-row--agent .agent-row {
+    padding-left: min(var(--sidebar-mob-indent, 0px), max(0px, 100cqi - 180px));
+  }
+}
+.sidebar__virtual-list { min-height: 80px; }
+.sidebar__empty--filtered + .sidebar__virtual-space { min-height: 0; }

@@ -1,9 +1,11 @@
 import React from "react";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import type { IdentityInspectViewState } from "@console-core";
 import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
-import { memberReferenceKeys, nestedMobIdsOfMembers } from "../../../packages/console-core/src/member-ref";
-import { agentHealth, isAgentWorking, type AgentHealth } from "../lib/agent-status";
+import { peerDirectory, type FindPeer } from "../lib/agent-peers";
+import { AgentConnections } from "./AgentConnections";
+import { agentHealth, agentStateWord, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type LedgerRunSpan } from "../lib/activity-ledger";
 import {
   DAY_MS,
@@ -19,7 +21,6 @@ import { LifecycleConfirm, type ConfirmedLifecycleAction } from "./LifecycleConf
 import { ROSTER_LISTING_SUPERSEDED_NOTE, type AgentIdentityControls } from "../lib/identity-changes";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentChangePanel, type OpenAgentChange } from "./IdentityChangePanels";
-import { useMeasuredWidth } from "../lib/use-element-width";
 import {
   inboxCauseWords,
   type InboxDeliveredRow,
@@ -41,6 +42,7 @@ import {
   EntityRow,
   FigureTile,
   GlanceStrip,
+  IconButton,
   KeyValueList,
   LoadingState,
   Notice,
@@ -54,6 +56,7 @@ import {
   TechnicalDetails,
   TechnicalId,
   agentDisplayName,
+  agentOpenable,
   formatClockTime,
   humanizeEnum,
   plural,
@@ -99,6 +102,17 @@ export type ConsoleInspectView = IdentityInspectViewState & {
   roster_listing_superseded?: boolean;
 };
 
+/** Newer inspection records can give just availability. An ordinary
+ * "active" default must not hide a member that has stopped or failed. */
+function inspectedMemberState(label: string | null, agent: ConsoleAgent | null | undefined): string {
+  const inspected = label?.trim().toLowerCase() ?? "";
+  if (inspected === "needs repair") return "needs_repair";
+  if (agent && (!inspected || inspected === "active" || inspected === "running" || inspected === "ready")) {
+    return agentStateWord(agent) || inspected;
+  }
+  return inspected;
+}
+
 /** Status words and tone for an identity: the repair hold and health problems
  * outrank the lifecycle state; a busy agent whose health the team cannot
  * judge reads Working, never Unknown. */
@@ -108,16 +122,18 @@ export function agentStatusChip(
   working = false,
 ): { label: string; tone: Tone } {
   const state = stateLabel.trim().toLowerCase();
-  if (state === "needs repair") return { label: "Needs repair", tone: "warn" };
-  if (state === "retired" || state === "retiring" || state === "stopped") {
+  if (state === "needs repair" || state === "needs_repair") return { label: "Needs repair", tone: "warn" };
+  if (state === "retired" || state === "retiring" || state === "stopped" || state === "completed") {
     return { label: humanizeEnum(state), tone: "neutral" };
   }
   if (state === "broken") return { label: "Broken", tone: "crit" };
   if (health === "wedged") return { label: "Stalled", tone: "crit" };
   if (health === "degraded") return { label: "Degraded", tone: "warn" };
   if (working) return { label: "Working", tone: "live" };
+  if (state === "dormant") return { label: "Dormant", tone: "neutral" };
   if (health === "healthy") return { label: "Healthy", tone: "ok" };
   if (health === "unknown") return { label: "Not observed", tone: "locked" };
+  if (state === "running") return { label: "Active", tone: "ok" };
   return { label: humanizeEnum(state || "unknown"), tone: statusTone(state) };
 }
 
@@ -160,23 +176,6 @@ function peerKey(peer: unknown): string {
   return "";
 }
 
-/**
- * The roster's agent a peer key names: by the key itself, else by its last
- * path segment ("team/role/member"). A key that starts with a listed nested
- * mob names that mob's member only, never a member of the same name in
- * another mob.
- */
-function findAgent(agents: readonly ConsoleAgent[] | undefined, key: string): ConsoleAgent | undefined {
-  if (!agents) return undefined;
-  const exact = agents.find((agent) => agent.identity === key || agent.member_id === key || agent.agent_id === key);
-  if (exact) return exact;
-  for (const candidate of memberReferenceKeys(key, nestedMobIdsOfMembers(agents)).keys) {
-    const found = agents.find((agent) => agent.identity === candidate || agent.member_id === candidate);
-    if (found) return found;
-  }
-  return undefined;
-}
-
 /** A finished, failed or open run in words: "Finished in 4.2s · 3 tool calls". */
 export function runWords(run: LedgerRunSpan, nowMs: number): { words: string; tone: Tone } {
   const tools = run.toolCalls ? ` · ${countWords(run.toolCalls, "tool call")}` : "";
@@ -217,6 +216,7 @@ export function AgentDetailsPanel({
   onOpenChat,
   openChatLabel = "Open chat",
   onRefresh,
+  readAt,
   agents,
   work,
   spawnedBy,
@@ -237,7 +237,9 @@ export function AgentDetailsPanel({
   onOpenChat?: () => void;
   openChatLabel?: string;
   /** Reads the agent's details again. */
-  onRefresh?: () => void;
+  onRefresh?: () => void | Promise<void>;
+  /** Time the gateway supplied this inspection, including after a tab switch. */
+  readAt?: number;
   /** The roster: names, roles and live state of the agent's peers. */
   agents?: ConsoleAgent[];
   /** The work items it owns or has claimed, when the console has read them. */
@@ -279,7 +281,17 @@ export function AgentDetailsPanel({
   // archived or removed agent leaves the roster, and its outcome still
   // names it as it was asked for.
   const [changing, setChangingState] = React.useState<{ change: OpenAgentChange; identity: string; displayName: string } | null>(null);
+  const [refreshing, setRefreshing] = React.useState(false);
   const view = inspect as ConsoleInspectView | undefined | null;
+  const refreshDisabled = refreshing || (view === undefined && (asleepTeam === undefined || teamUnavailable));
+  function refresh() {
+    if (!onRefresh || refreshDisabled) return;
+    const read = onRefresh();
+    if (!read) return;
+    setRefreshing(true);
+    const done = () => setRefreshing(false);
+    void read.then(done, done);
+  }
   // Named the way the sidebar names the agent.
   const name = agent
     ? agentDisplayTitle({ ...agent, label: agent.label || view?.display_name || "" })
@@ -288,7 +300,6 @@ export function AgentDetailsPanel({
   const role = view?.role || agent?.role;
   // The gateway's inspect payload carries no progress; the roster row does.
   const progress = view?.progress ?? agent?.progress;
-  const health = progress?.health;
   const activity = agentActivity(ledger, {
     identity: agent?.identity || identity,
     member_id: agent?.member_id || identity,
@@ -297,7 +308,7 @@ export function AgentDetailsPanel({
     progress,
   }, nowMs);
   const statusFields = {
-    state: agent?.state ?? stateLabel ?? undefined,
+    state: inspectedMemberState(stateLabel, agent),
     response_phase: view?.response_phase !== undefined ? view.response_phase : agent?.response_phase,
     progress,
     labels: agent?.labels ?? view?.labels,
@@ -305,13 +316,15 @@ export function AgentDetailsPanel({
   };
   const working = isAgentWorking(statusFields, { openRun: activity.openRun });
   const fullHealth: AgentHealth = agentHealth(statusFields, { openRun: activity.openRun });
-  const status = stateLabel !== null ? agentStatusChip(stateLabel, health, working) : null;
+  const health = fullHealth.kind === "degraded" ? "degraded" : fullHealth.kind === "unobserved" ? "unknown" : progress?.health;
+  const status = stateLabel !== null ? agentStatusChip(statusFields.state, health, working) : null;
   const nowLine = agent
-    ? agentNowLine({ ...agent, progress, response_phase: statusFields.response_phase }, activity, nowMs)
+    ? agentNowLine({ ...agent, ...statusFields }, activity, nowMs)
     : working
       ? { text: "Working", live: true }
       : { text: fullHealth.word, live: false };
   const repair = view?.session_repair;
+  const findPeer = React.useMemo(() => peerDirectory(agents ?? []), [agents]);
   const peers = React.useMemo(() => {
     const keys = new Set<string>();
     for (const peer of view?.topology_peers || []) if (peer) keys.add(peer);
@@ -319,12 +332,14 @@ export function AgentDetailsPanel({
       const key = peerKey(peer);
       if (key) keys.add(key);
     }
+    keys.delete(identity);
     return [...keys];
-  }, [view?.topology_peers, agent?.wired_to]);
+  }, [view?.topology_peers, agent?.wired_to, identity]);
   const lastActivity = view?.last_activity_ms && view.last_activity_ms > 0
     ? view.last_activity_ms
     : activity.lastActivityMs;
-  const roleGroup = [humanizeEnum(role || ""), agent?.group ? humanizeEnum(agent.group) : ""].filter(Boolean).join(" · ");
+  const roleWords = humanizeEnum(role || "");
+  const roleGroup = [roleWords, distinctAgentGroup(roleWords, humanizeEnum(agent?.group || ""))].filter(Boolean).join(" · ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
 
   const menuItems: MenuEntry[] = [];
@@ -356,7 +371,7 @@ export function AgentDetailsPanel({
     menuItems.push({ kind: "separator", id: "record" });
   }
   menuItems.push({ kind: "checkbox", id: "technical-ids", label: "Show technical IDs", checked: showIds, onChange: setShowIds, testId: "inspect-menu:technical-ids" });
-  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: onRefresh, testId: "inspect-menu:refresh" });
+  if (onRefresh) menuItems.push({ kind: "item", id: "refresh", label: "Refresh now", glyph: "refresh", onSelect: refresh, disabled: refreshDisabled, testId: "inspect-menu:refresh" });
 
   const summary: Array<SummaryFact | null> = [
     roleGroup ? { key: "role", text: roleGroup, announce: false } : null,
@@ -374,22 +389,27 @@ export function AgentDetailsPanel({
   const reachable = typeof view?.peer_reachable_count === "number" ? view.peer_reachable_count : null;
 
   const confirmAction = confirming ? actions[confirming] : undefined;
-  // The day's bars take the part's width (200 to 640 px), so they fit a narrow pane.
-  const [barsRef, barsMeasured] = useMeasuredWidth<HTMLDivElement>();
-  const barsWidth = barsMeasured > 0 ? Math.max(200, Math.min(640, barsMeasured)) : 480;
-
   return (
     <PanelShell className="agent-details" testId={`inspect-panel:${identity}`} showTechnicalIds={showIds}>
       <PanelHeader
         className="agent-details__head"
         lead={<AgentAvatar name={name} size={36} live={working} />}
-        title={<span title={identity}>{name}</span>}
+        title={<span title={identity}><NumberedName>{name}</NumberedName></span>}
         summary={summary}
         summaryTestId={`inspect-summary:${identity}`}
+        freshness={{ at: view ? readAt : undefined, updating: refreshing, testId: `inspect-freshness:${identity}` }}
+        refreshing={refreshing}
+        tools={onRefresh && view ? (
+          <IconButton label="Refresh agent details" glyph="refresh" onClick={refresh} disabled={refreshing} data-testid={`inspect-refresh:${identity}`} />
+        ) : undefined}
         actions={
           <>
             {status ? <StatusPill tone={status.tone} testId={`inspect-status:${identity}`}>{status.label}</StatusPill> : null}
-            {onOpenChat ? <Button variant="primary" onClick={onOpenChat} data-testid={`inspect-chat:${identity}`}>{openChatLabel}</Button> : null}
+            {onOpenChat ? (
+              <Button variant="primary" className="agent-details__chat" onClick={onOpenChat} title={openChatLabel} data-testid={`inspect-chat:${identity}`}>
+                {openChatLabel}
+              </Button>
+            ) : null}
           </>
         }
         menu={{ label: `More actions for ${name}`, items: menuItems, triggerTestId: `inspect-menu:${identity}` }}
@@ -461,7 +481,7 @@ export function AgentDetailsPanel({
               kind="unavailable"
               title={`${asleepTeam || "This agent's team"} is asleep`}
               body="Nothing was read for this agent, so its team stays asleep. Reading its details wakes the team."
-              action={onRefresh ? <Button size="sm" onClick={onRefresh}>Wake and read details</Button> : undefined}
+              action={onRefresh ? <Button size="sm" onClick={refresh} disabled={refreshing}>{refreshing ? "Waking…" : "Wake and read details"}</Button> : undefined}
               testId={`inspect-asleep:${identity}`}
             />
           )
@@ -472,7 +492,7 @@ export function AgentDetailsPanel({
             kind="error"
             title="Couldn't load this agent's details"
             body="The gateway's answer could not be read. Try again in a moment."
-            action={onRefresh ? <Button size="sm" onClick={onRefresh}>Retry</Button> : undefined}
+            action={onRefresh ? <Button size="sm" onClick={refresh} disabled={refreshing}>{refreshing ? "Retrying…" : "Retry"}</Button> : undefined}
           />
         ) : (
           <>
@@ -520,16 +540,14 @@ export function AgentDetailsPanel({
                 </Notice>
               ) : null}
               <Part label="Activity · 24h" action={`${countWords(turnsToday, "turn")} today`} testId={`inspect-activity:${identity}`}>
-                <div ref={barsRef} className="agent-details__bars-box" />
                 <ActivityBars
                   values={activity.hourly}
                   end={activity.endMs}
-                  width={barsWidth}
+                  width="auto"
                   height={48}
                   live={working}
                   unit="events"
                   label={seriesWords(activity.hourly, activity.endMs, "event")}
-                  className="agent-details__bars"
                 />
               </Part>
               <Part
@@ -542,25 +560,32 @@ export function AgentDetailsPanel({
                 testId={`inspect-connections:${identity}`}
               >
                 {peers.length ? (
-                  <>
-                    <EgoGraph
-                      identity={identity}
-                      name={name}
-                      working={working}
-                      peers={peers}
-                      parent={spawnedBy || sideChatOf || undefined}
-                      agents={agents}
-                      ledgerWorking={(key) => ledger.hasOpenRun(key)}
-                      onOpenPeer={navigation?.openAgent ? (peer) => navigation.openAgent?.(peer, "details") : undefined}
-                    />
-                    <span className="cc-chips agent-details__peers" aria-label="Connected to">
-                      {peers.map((peer) => (
-                        <span className="agent-details__peer" key={peer}>
-                          <AgentName id={peer} avatar={18} link />
-                        </span>
-                      ))}
-                    </span>
-                  </>
+                  <AgentConnections
+                    key={identity}
+                    peers={peers}
+                    findPeer={findPeer}
+                    map={(shown, subset) => {
+                      const parent = spawnedBy || sideChatOf || undefined;
+                      return (
+                        <EgoGraph
+                          identity={identity}
+                          name={name}
+                          working={working}
+                          peers={shown}
+                          parent={parent && (!subset || shown.includes(parent)) ? parent : undefined}
+                          findPeer={findPeer}
+                          ledgerWorking={key => ledger.hasOpenRun(key)}
+                          onOpenPeer={navigation?.openAgent ? peer => {
+                            const target = findPeer(peer);
+                            const id = target?.identity || target?.member_id || peer;
+                            if (!agentOpenable(id, directory)) return;
+                            const opened = directory.opensKnownOnly ? directory.lookup(id)?.id ?? id : id;
+                            navigation.openAgent?.(opened, "details");
+                          } : undefined}
+                        />
+                      );
+                    }}
+                  />
                 ) : (
                   <p className="agent-details__muted">Nobody yet. Wire this agent to others in Topology.</p>
                 )}
@@ -881,7 +906,7 @@ function EgoGraph({
   working,
   peers: wiredPeers,
   parent,
-  agents,
+  findPeer,
   ledgerWorking,
   onOpenPeer,
 }: {
@@ -891,7 +916,7 @@ function EgoGraph({
   peers: string[];
   /** The agent that started this one: a lineage edge from it. */
   parent?: string;
-  agents?: ConsoleAgent[];
+  findPeer: FindPeer;
   ledgerWorking: (key: string) => boolean;
   onOpenPeer?: (identity: string) => void;
 }) {
@@ -910,7 +935,7 @@ function EgoGraph({
       size: "lg",
     };
     const peerNodes: VizNode[] = peers.map((peer) => {
-      const peerAgent = findAgent(agents, peer);
+      const peerAgent = findPeer(peer);
       const label = peerAgent ? agentDisplayTitle(peerAgent) : agentDisplayName(peer, directory) || peer;
       const roleWord = (peerAgent?.role || "").toLowerCase();
       const helper = Boolean(peerAgent?.side_chat_of || peerAgent?.labels?.side_chat_of || peerAgent?.labels?.spawned_by);
@@ -930,7 +955,7 @@ function EgoGraph({
     const peerEdges: VizEdge[] = wiredPeers.map((peer) => ({ id: `${identity}->${peer}`, from: identity, to: peer, relation: "wired" }));
     if (parent) peerEdges.push({ id: `${parent}=>${identity}`, from: parent, to: identity, relation: "lineage", directed: true, title: "started this agent" });
     return { nodes: [centre, ...peerNodes], edges: peerEdges };
-  }, [identity, name, working, peers, wiredPeers, parent, agents, directory, ledgerWorking]);
+  }, [identity, name, working, peers, wiredPeers, parent, findPeer, directory, ledgerWorking]);
   return (
     <div className="agent-details__ego">
       <GraphView

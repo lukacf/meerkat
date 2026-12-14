@@ -52,26 +52,139 @@ describe("Logs v2", () => {
     expect(detail.textContent).toContain("interaction_complete");
   });
 
+  it("orders numbered agents by name and keeps an active filter when its entries leave the live window", () => {
+    const names = createAgentDirectory([{ id: "billing", label: "Worker 10" }, { id: "shipping", label: "Worker 2" }]);
+    const view = render(<LogsPanel frames={frames} agentDirectory={names} />);
+    const select = view.getByTestId("logs-agent-filter") as HTMLSelectElement;
+    expect(Array.from(select.options, option => option.value)).toEqual(["", "shipping", "billing"]);
+    fireEvent.change(select, { target: { value: "billing" } });
+    view.rerender(<LogsPanel frames={frames.filter(frame => frame.identity === "shipping")} agentDirectory={names} />);
+    expect(select.value).toBe("billing");
+    expect(select.selectedOptions[0].textContent).toBe("Worker 10 (0)");
+    expect(rows(view.container)).toHaveLength(0);
+    fireEvent.change(select, { target: { value: "" } });
+    expect(rows(view.container)).toHaveLength(2);
+  });
+
   it("filters by level, agent and a range picked from the strip", () => {
     const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
     fireEvent.click(view.getByTestId("logs-level:error"));
     expect(rows(view.container).map((row) => row.getAttribute("data-testid"))).toEqual(["log-line:failed"]);
+    expect(view.getByTestId("logs-severity-strip").querySelector("svg")?.getAttribute("aria-label"))
+      .toMatch(/1 event over .*0 warnings, 1 error/);
     fireEvent.click(view.getByTestId("logs-level:all"));
     const agent = view.getByTestId("logs-agent-filter");
     expect(agent.tagName).toBe("SELECT");
     fireEvent.change(agent, { target: { value: "billing" } });
     expect(rows(view.container).length).toBe(2);
+    expect(view.getByTestId("logs-summary").textContent).toContain("2 of 4 events");
+    expect(view.getByTestId("logs-summary").textContent).not.toMatch(/warning|error/);
     fireEvent.change(agent, { target: { value: "" } });
+    const toggle = view.getByRole("button", { name: "Show chart" });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     // Keyboard on the strip: Space picks the focused bin as the range.
     const strip = view.getByTestId("logs-severity-strip").querySelector("svg")!;
     fireEvent.focus(strip);
     fireEvent.keyDown(strip, { key: "Home" });
     fireEvent.keyDown(strip, { key: " " });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(view.getByTestId("logs-range")).toBeTruthy();
     expect(rows(view.container).length).toBe(1);
-    fireEvent.click(within(view.getByTestId("logs-range")).getByRole("button", { name: "Clear the time range" }));
+    fireEvent.click(view.getByRole("button", { name: /Clear the time range/ }));
     expect(view.queryByTestId("logs-range")).toBeNull();
     expect(rows(view.container).length).toBe(4);
+  });
+
+  it("matches the selected bin at internal boundaries and includes the end of the last bin", () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    const events = [0, 1, 59, 60].map((second): ConsoleFrame => ({
+      id: String(second), identity: "billing", event: "interaction_complete",
+      timestampMs: at(60 - second), data: { result: String(second) },
+    })).reverse();
+    try {
+      const view = render(<LogsPanel frames={events} agentDirectory={directory} />);
+      const strip = view.getByTestId("logs-severity-strip").querySelector("svg")!;
+      const selected = () => rows(view.container).map(row => row.getAttribute("data-testid"));
+      fireEvent.keyDown(strip, { key: "Home" });
+      fireEvent.keyDown(strip, { key: " " });
+      expect(selected()).toEqual(["log-line:0"]);
+      const range = view.getByTestId("logs-range");
+      expect(range.title).toBe(`Clear the time range ${range.textContent}`);
+      expect(range.textContent).toMatch(/\d\d:\d\d:\d\d-\d\d:\d\d:\d\d/);
+      fireEvent.keyDown(strip, { key: "End" });
+      fireEvent.keyDown(strip, { key: " " });
+      expect(selected()).toEqual(["log-line:60", "log-line:59"]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("counts late arrivals once while paused, holds the same row, and jumps back to live", () => {
+    const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
+    const stream = view.container.querySelector<HTMLElement>(".logs__stream")!;
+    stream.scrollTop = 470;
+    fireEvent.scroll(stream);
+    fireEvent.click(view.getByTestId("logs-follow"));
+    const updated = { ...frames[0], frameVersion: 3, timestampMs: at(1) };
+    const arrival = (id: string, time: number): ConsoleFrame => ({
+      id, identity: "shipping", event: "interaction_complete", runId: id, interactionId: id,
+      timestampMs: time, data: { result: id },
+    });
+    const late = arrival("late", at(175));
+    const same = arrival("same", frames[0].timestampMs!);
+    view.rerender(<LogsPanel frames={[same, updated, late, ...frames]} historyFrames={[late]} agentDirectory={directory} />);
+    expect(view.getByTestId("logs-follow").textContent).toContain("2 new");
+    expect(view.queryByTestId("log-line:late")).toBeNull();
+    expect(view.queryByTestId("log-line:same")).toBeNull();
+    expect(stream.scrollTop).toBe(470);
+    const jump = view.getByRole("button", { name: "Resume live updates, 2 new events" });
+    jump.focus();
+    fireEvent.click(jump);
+    expect(document.activeElement).toBe(view.getByTestId("logs-follow"));
+    expect(stream.scrollTop).toBe(0);
+    expect(view.getByTestId("log-line:late")).toBeTruthy();
+    expect(view.getByTestId("log-line:same")).toBeTruthy();
+    expect(view.queryByTestId("logs-new")).toBeNull();
+  });
+
+  it("offers a jump for new matching events while reading older rows in the live list", () => {
+    const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
+    fireEvent.click(view.getByTestId("logs-level:error"));
+    const stream = view.container.querySelector<HTMLElement>(".logs__stream")!;
+    stream.scrollTop = 260;
+    fireEvent.scroll(stream);
+    const additional = frames.slice(0, 3).map((frame, i) => ({
+      ...frame, id: "new-" + i, runId: "new-" + i, interactionId: "new-" + i, timestampMs: at(1),
+    }));
+    view.rerender(<LogsPanel frames={[...additional, ...frames]} agentDirectory={directory} />);
+    expect(view.getByTestId("logs-new").getAttribute("aria-label")).toBe("Jump to latest, 1 new event");
+    expect(view.getByTestId("logs-follow").textContent).toBe("Pause");
+    view.getByTestId("logs-new").focus();
+    fireEvent.click(view.getByTestId("logs-new"));
+    expect(document.activeElement).toBe(view.getByTestId("logs-follow"));
+    expect(stream.scrollTop).toBe(0);
+    expect(view.queryByTestId("logs-new")).toBeNull();
+  });
+
+  it("keeps the complete snapshot at pause time when the internal filter changes", () => {
+    const token = (id: string): ConsoleFrame => ({
+      id, identity: "billing", event: "text_delta", timestampMs: at(1), data: { delta: id },
+    });
+    let detailed = [...frames, token("before")];
+    const historyFrames = (include: boolean) => include ? detailed : frames;
+    const view = render(<LogsPanel frames={[]} historyFrames={historyFrames} agentDirectory={directory} />);
+    expect(view.queryByTestId("log-line:before")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Pause live updates" }));
+    detailed = [...detailed, token("after")];
+    fireEvent.click(view.getByTestId("logs-menu"));
+    fireEvent.click(view.getByTestId("logs-menu:internal"));
+    expect(view.getByTestId("log-line:before")).toBeTruthy();
+    expect(view.queryByTestId("log-line:after")).toBeNull();
+    fireEvent.click(view.getByRole("button", { name: /^Resume live updates/ }));
+    expect(view.getByTestId("log-line:after")).toBeTruthy();
+    window.localStorage.removeItem("meta-console-logs-internal:default");
   });
 
   it("groups a turn's events by interaction", () => {

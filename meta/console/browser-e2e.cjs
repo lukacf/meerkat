@@ -261,6 +261,7 @@ function startMockConsoleServer(options = {}) {
   // The open question sets agents asked (null: this gateway has no question
   // sets). A decide that names one of them takes it off the list, as the
   // gateway does once a person answered or dismissed it.
+  let privateReplies = options.privateReplies?.slice();
   let openQuestionSets = Array.isArray(options.questionSets) ? [...options.questionSets] : null;
   const collapseWorkersSection = options.collapseWorkersSection === true;
   const extraSidebarAgents = Array.isArray(options.extraSidebarAgents) ? options.extraSidebarAgents : [];
@@ -550,6 +551,8 @@ function startMockConsoleServer(options = {}) {
               }] : []),
             ],
           },
+          ...(options.workGraphSnapshot ? { workgraph: { available: true, can_view: true, can_manage: false } } : {}),
+          ...(options.healthSnapshot ? { health_overview: { live_snapshot: options.healthSnapshot } } : {}),
           ...(topologySnapshot ? {
             topology: {
               panel_id: "console.topology",
@@ -596,7 +599,12 @@ function startMockConsoleServer(options = {}) {
                 "meta/gating/pending",
                 "meta/gating/audit",
                 "meta/gating/decide",
+                ...(privateReplies ? ["meta/console/attention", "meta/console/attention/dismiss"] : []),
+                ...(options.heldDecisions ? ["meta/decisions/list", "meta/decisions/rendering"] : []),
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
+                ...(options.alerts ? ["meta/gating/alerts"] : []),
+                ...(options.workGraphSnapshot ? ["meta/workgraph/snapshot", "meta/workgraph/events"] : []),
+                ...(options.schedules ? ["list", "create", "pause", "resume", "update", "delete"].map(name => `meta/schedule/${name}`) : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
                 ...(identityFamily ? identityFamily.methods : []),
               ],
@@ -621,6 +629,13 @@ function startMockConsoleServer(options = {}) {
             }));
             return;
           }
+        }
+        if (payload.method === "meta/schedule/list" && options.schedules) {
+          const identity = payload.params.identity;
+          const schedules = options.schedules.filter(row => row.identity === identity);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { identity, schedules } }));
+          return;
         }
         if (payload.method === "meta/topology/query" && topologyControl) {
           res.writeHead(200, { "content-type": "application/json" });
@@ -707,7 +722,7 @@ function startMockConsoleServer(options = {}) {
           res.end(JSON.stringify({
             jsonrpc: "2.0",
             id: rpcId,
-            result: { identity: payload.params.identity, peers: [] },
+            result: options.inspectByIdentity?.[payload.params.identity] ?? { identity: payload.params.identity, peers: [] },
           }));
           return;
         }
@@ -728,13 +743,24 @@ function startMockConsoleServer(options = {}) {
           }));
           return;
         }
+        if (options.workGraphSnapshot && ["meta/workgraph/snapshot", "meta/workgraph/events"].includes(payload.method)) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0", id: rpcId,
+            result: payload.method === "meta/workgraph/events"
+              ? { events: options.workGraphEvents ?? [], truncated: false }
+              : typeof options.workGraphSnapshot === "function"
+                ? options.workGraphSnapshot(payload.params ?? {}) : options.workGraphSnapshot,
+          }));
+          return;
+        }
         if (payload.method === "meta/routing/routes/list") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              routes: [{
+              routes: options.routingRoutes ?? [{
                 route_key: "route-control-1",
                 recipient: "identity:luka",
                 channel: "identity",
@@ -754,7 +780,7 @@ function startMockConsoleServer(options = {}) {
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              deliveries: [{
+              deliveries: options.routingDeliveries ?? [{
                 delivery_id: "delivery-control-1",
                 route_id: "route-control-1",
                 recipient: "identity:luka",
@@ -769,13 +795,47 @@ function startMockConsoleServer(options = {}) {
           }));
           return;
         }
+        if (privateReplies && payload.method === "meta/console/attention") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { items: privateReplies } }));
+          return;
+        }
+        if (privateReplies && payload.method === "meta/console/attention/dismiss") {
+          const id = payload.params.item_id;
+          const before = privateReplies.length;
+          privateReplies = privateReplies.filter(item => item.id !== id);
+          const result = { item_id: id, dismissed: privateReplies.length < before };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
+          return;
+        }
+        if (options.heldDecisions && payload.method === "meta/decisions/list") {
+          const { limit, after } = payload.params;
+          const all = options.heldDecisions;
+          const start = after ? all.findIndex(row => row.decision_id === after) + 1 : 0;
+          const rows = all.slice(start, start + limit);
+          const result = {
+            decisions: rows.filter(row => row.approver_id),
+            statuses: rows.filter(row => !row.approver_id),
+            next_after: start + rows.length < all.length ? rows.at(-1)?.decision_id : undefined,
+          };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
+          return;
+        }
+        if (options.heldDecisions && payload.method === "meta/decisions/rendering") {
+          const result = { rendering: "Dispatch " + payload.params.decision_id };
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }));
+          return;
+        }
         if (payload.method === "meta/gating/pending") {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
             jsonrpc: "2.0",
             id: rpcId,
             result: {
-              pending: [{
+              pending: options.pendingApprovals ?? [{
                 pending_id: "gate-control-1",
                 action_id: "deploy-preview",
                 identity: "identity:luka",
@@ -807,6 +867,11 @@ function startMockConsoleServer(options = {}) {
               }],
             },
           }));
+          return;
+        }
+        if (options.alerts && payload.method === "meta/gating/alerts") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { alerts: options.alerts } }));
           return;
         }
         if (openQuestionSets && payload.method === "meta/gating/questions") {
@@ -894,8 +959,8 @@ function startMockConsoleServer(options = {}) {
             res.end(sendResponse);
             emitStreamFramesForIdentity(identity, timelineStreamFramesAfterSendByIdentity, "after-send");
           };
-          if (options.consoleSendResponseDelayMs) {
-            setTimeout(writeSendResponse, options.consoleSendResponseDelayMs);
+          if (options.consoleSendResponse) {
+            options.consoleSendResponse.then(writeSendResponse);
           } else {
             writeSendResponse();
           }
@@ -1152,6 +1217,36 @@ async function runReferenceBrowserProof() {
     }
     await stopBackend(backend);
   }
+}
+
+// Exercise the production CSS and focus behavior at actual pane sizes. These
+// boundaries don't exist in the component suite's simulated document.
+async function withWorkbench(viewport, options, run, pageOptions = {}) {
+  const server = await startMockConsoleServer(options);
+  let browser;
+  try {
+    browser = await launchBrowser();
+    const page = await browser.newPage({ ...pageOptions, viewport });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await gotoConsole(page, `${server.baseUrl}/console`);
+    await page.getByTestId("mkdock").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    await run(page, server);
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+}
+
+// Share the mock server and its browser helpers without making the
+// scenario modules import this runner.
+function bindWorkbench(scenario) {
+  return {
+    ...scenario,
+    run: () => scenario.run({ withWorkbench, openSidebarAgentChat, rpcMethodsFromRequests }),
+  };
 }
 
 async function runCanonicalSendBrowserProof() {
@@ -2008,7 +2103,12 @@ async function runSidebarManualAgentOrderProof() {
       const copyBox = await adaCopy.boundingBox();
       const pinBox = await page.getByTestId("sidebar-agent-pin:team-ada").boundingBox();
       const metaBox = await adaRow.locator(".agent__meta").boundingBox();
-      assert(copyBox && pinBox && metaBox, `${label}: the copy action, the pin and the pulse are on screen`);
+      const titleBox = await adaRow.locator(".agent__title-line").boundingBox();
+      assert(copyBox && pinBox && metaBox && titleBox, `${label}: the title, copy action, pin and pulse are on screen`);
+      assert(titleBox.x + titleBox.width >= pinBox.x + pinBox.width - 1,
+        `${label}: names can use the whole space above the pin`);
+      assert(titleBox.y + titleBox.height <= Math.min(pinBox.y, copyBox.y),
+        `${label}: the end of the name remains clickable above both actions`);
       assert(copyBox.x + copyBox.width <= pinBox.x && copyBox.x + copyBox.width <= metaBox.x,
         `${label}: the copy action stays left of the pin and the pulse: ${JSON.stringify({ copyBox, pinBox, metaBox })}`);
     };
@@ -2162,6 +2262,22 @@ async function runSidebarLongRosterOrderProof() {
     await list.evaluate((node) => { node.scrollTop = node.scrollHeight; });
     await eventually(() => inView("sidebar-agent:team-small"), "Small Planner is on screen", 5_000);
     assert.equal(await inView("sidebar-agent:team-big"), false, "Big Planner is off screen above");
+    // A pin moves the agent across the virtual window and changes its
+    // container. Both the narrow menu and the direct button follow it.
+    const action = page.getByTestId("sidebar-agent-menu:team-small");
+    const pin = page.getByTestId("sidebar-agent-pin:team-small");
+    const resize = page.getByTestId("resize:sidebar");
+    await resize.press("Home");
+    await action.press("Enter");
+    await page.getByRole("menuitem", { name: "Pin agent", exact: true }).press("Enter");
+    await eventually(async () => await inView("sidebar-agent:team-small")
+      && await action.evaluate(node => node === document.activeElement) && await scrollTop() < 100,
+    "the menu moves into Pinned with its agent", 5_000);
+    await resize.press("End");
+    await pin.press("Enter");
+    await eventually(async () => await inView("sidebar-agent:team-small")
+      && await pin.evaluate(node => node === document.activeElement) && await scrollTop() > 200,
+    "unpin returns focus to the same worker below the fold", 5_000);
     await page.getByTestId("sidebar-agent:team-small").focus();
     await page.keyboard.press("Alt+ArrowUp");
     await eventually(async () => (await announcement()) === "Moved Small Planner above Big Planner.", "the move is announced", 5_000);
@@ -2337,6 +2453,7 @@ async function runChatPaneTurnRailProof() {
     browser = await launchBrowser();
     const page = await browser.newPage({ viewport: { width: 520, height: 540 } });
     await gotoConsole(page, `${server.baseUrl}/console`);
+    await page.getByRole("button", { name: "Expand sidebar" }).click();
     await page.waitForSelector('.agent[role="button"], .cc-sidebar-row', { timeout: 30_000 });
     await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: "Person Worker Alpha" }).click();
 
@@ -3143,6 +3260,30 @@ async function runChatPaneOlderHistoryDemandPagingProof() {
     const pane = page.locator('[data-testid="chat-pane:person-worker-alpha"]');
     await pane.getByText("Older-demand worker line 250").waitFor({ timeout: 10_000 });
     await assertNoText(page, "Older-demand worker line 42");
+    const composer = pane.getByTestId("chat-composer:person-worker-alpha");
+    await composer.fill("Draft for the worker");
+    await pane.getByTestId("chat-find-open:person-worker-alpha").click();
+    const search = pane.getByTestId("chat-find:person-worker-alpha");
+    await search.fill("worker line 42");
+    await pane.getByText("No matches here").waitFor();
+    const earlier = pane.getByRole("button", { name: "Search earlier messages" });
+    await earlier.click();
+    const history = page.getByRole("dialog", { name: /Earlier history/ });
+    await history.getByText("1 of 1").waitFor();
+    await page.waitForFunction(() => {
+      const match = CSS.highlights.get("transcript-find")?.values().next().value;
+      const body = document.querySelector(".conv-history__body");
+      if (!body || !match || !body.contains(match.startContainer)) return false;
+      const rect = match.getBoundingClientRect();
+      const bounds = body.getBoundingClientRect();
+      return match.toString() === "worker line 42" && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+    });
+    await page.keyboard.press("Escape");
+    await history.waitFor({ state: "detached" });
+    assert.ok(await earlier.evaluate(node => document.activeElement === node));
+    assert.equal(await composer.inputValue(), "Draft for the worker");
+    await assertNoText(page, "Older-demand worker line 42");
+    await search.press("Escape");
     await clickLoadOlderHistory(pane);
     await pane.getByText("Older-demand worker line 42").waitFor({ timeout: 10_000 });
     const body = pane.locator(".conv__body");
@@ -3499,7 +3640,25 @@ async function runChatPaneReplayRecoveryReplacesStaleLocalLogProof() {
   }
 }
 
+// Hold the RPC reply until the streamed user row has actually rendered. A
+// fixed delay could miss a duplicate that disappears when the reply arrives.
+function holdSendUntilEcho() {
+  let release;
+  const response = new Promise(resolve => { release = resolve; });
+  return {
+    response,
+    release,
+    async check(transcript, frameId, prompt) {
+      await transcript.locator(`[data-quote-message-id="${frameId}"]`).getByText(prompt, { exact: true })
+        .waitFor({ timeout: 10_000 });
+      assert.equal(await transcript.getByText(prompt, { exact: true }).count(), 1, "duplicate prompt before the send response");
+      release();
+    },
+  };
+}
+
 async function runRunStartedClearsOptimisticPromptProof() {
+  const echo = holdSendUntilEcho();
   const prompt = "ORDER_PROOF send this once and keep the transcript chronological.";
   const baseTs = Date.parse("2026-05-23T20:45:00.000Z");
   const orderProofComplete = {
@@ -3515,7 +3674,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
     // Reproduce the send/SSE race: run_started arrives on the live stream
     // while the console send RPC is still in flight, before the optimistic
     // entry has the interaction id from the response.
-    consoleSendResponseDelayMs: 400,
+    consoleSendResponse: echo.response,
     timelineStreamFramesDuringSendByIdentity: {
       "identity:luka": [
         {
@@ -3561,10 +3720,10 @@ async function runRunStartedClearsOptimisticPromptProof() {
     await fillComposer(page, prompt);
     await clickSend(page);
 
-    const pane = page.locator('[data-testid="chat-pane:identity:luka"]');
-    await pane.getByText("ORDER_PROOF_FINAL").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(600);
-    const bodyText = await pane.innerText();
+    const transcript = page.getByTestId("chat-pane:identity:luka").getByLabel("Conversation transcript");
+    await echo.check(transcript, "order-proof-run-started", prompt);
+    await transcript.getByText("ORDER_PROOF_FINAL").waitFor({ timeout: 10_000 });
+    const bodyText = await transcript.innerText();
     const promptMatches = bodyText.match(/ORDER_PROOF send this once/g) || [];
     assert.equal(
       promptMatches.length,
@@ -3582,6 +3741,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
 
     process.stdout.write("browser run_started optimistic cleanup ok\n");
   } finally {
+    echo.release();
     if (browser) {
       await browser.close();
     }
@@ -3590,6 +3750,7 @@ async function runRunStartedClearsOptimisticPromptProof() {
 }
 
 async function runUserInputEchoClearsOptimisticPromptProof() {
+  const echo = holdSendUntilEcho();
   const prompt = "USER_INPUT_ECHO_PROOF should render once after the send race.";
   const baseTs = Date.parse("2026-05-23T21:20:00.000Z");
   const userInputEchoComplete = {
@@ -3606,7 +3767,7 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
     // echo. This is distinct from run_started: the echoed frame already has
     // an interaction id, but the optimistic entry may not yet have received
     // that id from the still-in-flight send RPC.
-    consoleSendResponseDelayMs: 400,
+    consoleSendResponse: echo.response,
     timelineStreamFramesDuringSendByIdentity: {
       "identity:luka": [
         {
@@ -3654,10 +3815,10 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
     await fillComposer(page, prompt);
     await clickSend(page);
 
-    const pane = page.locator('[data-testid="chat-pane:identity:luka"]');
-    await pane.getByText("USER_INPUT_ECHO_FINAL").waitFor({ timeout: 10_000 });
-    await page.waitForTimeout(600);
-    const bodyText = await pane.innerText();
+    const transcript = page.getByTestId("chat-pane:identity:luka").getByLabel("Conversation transcript");
+    await echo.check(transcript, "user-input-echo-proof", prompt);
+    await transcript.getByText("USER_INPUT_ECHO_FINAL").waitFor({ timeout: 10_000 });
+    const bodyText = await transcript.innerText();
     const promptMatches = bodyText.match(/USER_INPUT_ECHO_PROOF/g) || [];
     assert.equal(
       promptMatches.length,
@@ -3667,6 +3828,7 @@ async function runUserInputEchoClearsOptimisticPromptProof() {
 
     process.stdout.write("browser user_input optimistic cleanup ok\n");
   } finally {
+    echo.release();
     if (browser) {
       await browser.close();
     }
@@ -3879,6 +4041,23 @@ async function runGatingAuditRefreshErrorProof() {
     await error.waitFor({ timeout: 10_000 });
     assert.match(await error.innerText(), /Couldn't refresh the approval records/);
     assert.equal(await error.getAttribute("role"), "alert");
+    await page.setViewportSize({ width: 320, height: 550 });
+    const details = page.getByRole("button", { name: "Show refresh error details" });
+    // The clipped text and its icon share the same activation target.
+    const box = await error.boundingBox();
+    await page.mouse.click(box.x + 5, box.y + box.height / 2);
+    const message = page.getByRole("region", { name: "Error message" });
+    await message.waitFor();
+    assert.equal(await message.textContent(), await error.textContent());
+    assert.ok(await message.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await page.keyboard.press("Escape");
+    assert.ok(await details.evaluate(node => node === document.activeElement));
+    await page.getByRole("button", { name: "Move error to panel menu" }).click();
+    await error.waitFor({ state: "detached" });
+    await page.getByTestId("gating-menu").click();
+    await page.getByRole("menuitem", { name: "Show refresh error" }).click();
+    await error.waitFor();
+    assert.ok(await details.evaluate(node => node === document.activeElement));
     process.stdout.write("browser gating audit refresh error ok\n");
   } finally {
     if (browser) await browser.close();
@@ -6041,6 +6220,7 @@ async function runSidebarMobsProof() {
     // controls reserve no width, and the name has room.
     for (const width of [760, 480]) {
       await page.setViewportSize({ width, height: 900 });
+      if (width === 480) await page.getByRole("button", { name: "Expand sidebar", exact: true }).click();
       await page.getByTestId("sidebar-agent-list").waitFor({ timeout: 10_000 });
       await scrollToMob("claims-index-east-vault");
       const rootBox = await sidebar.boundingBox();
@@ -6177,6 +6357,13 @@ async function runIdentityChangesStoryProof() {
       await page.getByTestId("identity-field-error:name").textContent(),
       "This name is taken. Choose another; a removed agent's name is never free again.",
     );
+    assert.ok(await form.getByTestId("identity-field:name").evaluate(input => {
+      const field = input.closest("[data-field]");
+      const error = field.querySelector('[role="alert"]');
+      const box = field.closest(".cc-drawer__body").getBoundingClientRect();
+      return document.activeElement === input && input.getBoundingClientRect().top >= box.top
+        && error.getBoundingClientRect().bottom <= box.bottom;
+    }), "a refused field and its error are visible even when the form was submitted from the bottom");
     const gatewayWords = form.getByTestId("identity-refusal-details");
     assert.equal(await gatewayWords.locator(".identity-refusal__gateway").isVisible(), false);
     await gatewayWords.locator("summary").click();
@@ -6394,6 +6581,11 @@ const allScenarios = [
     { id: "sidebar-mobs-and-mob-choice", family: "console", backend: "mock", run: runSidebarMobsProof },
     ...require("./scenarios/hosted-mobs.cjs").scenarios,
     { id: "question-set-answered-placement", family: "console", backend: "mock", run: runQuestionSetAnsweredPlacementProof },
+    ...require("./scenarios/workspace.cjs").scenarios.map(bindWorkbench),
+    ...require("./scenarios/chat-interactions.cjs").scenarios.map(bindWorkbench),
+    ...require("./scenarios/large-inbox.cjs").scenarios.map(bindWorkbench),
+    ...require("./scenarios/large-colony.cjs").scenarios.map(bindWorkbench),
+    ...require("./scenarios/large-workgraph.cjs").scenarios.map(bindWorkbench),
   ];
 
 module.exports = { scenarios: allScenarios };

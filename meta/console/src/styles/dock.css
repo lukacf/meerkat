@@ -67,23 +67,32 @@
 }
 
 /* Workspace tabs: the panel-tab underline, a pane count, close on hover. */
-.wstabs {
+/* Keep the add control in reach while the tabs scroll independently. */
+.workspace-bar {
   display: flex;
   align-items: stretch;
-  gap: 2px;
+  min-width: 0;
+  flex: none;
+  min-height: 36px;
   padding: 0 8px;
   background: var(--_cc-surface-canvas);
   border-bottom: 1px solid var(--_cc-border-soft);
-  overflow-x: auto;
-  flex-shrink: 0;
-  min-height: 36px;
+}
+.cc-tabs.wstabs {
+  flex: 0 1 auto;
+  align-items: stretch;
+  gap: 2px;
+  padding: 0;
+  border: none;
+  overscroll-behavior-x: contain;
 }
 .wstab {
   display: flex;
   align-items: center;
   gap: 2px;
-  max-width: 220px;
+  max-width: min(220px, 100%);
   min-width: 0;
+  flex: none;
   position: relative;
   padding-right: 2px;
 }
@@ -92,7 +101,7 @@
   position: absolute;
   left: 6px;
   right: 6px;
-  bottom: -1px;
+  bottom: 0;
   height: 2px;
   background: transparent;
   transition: background var(--_cc-dur-base) ease;
@@ -140,7 +149,7 @@
   color: var(--_cc-foreground-meta);
   line-height: 16px;
 }
-.wstab__close.cc-btn--icon.cc-btn--sm { width: 20px; height: 20px; flex: none; color: var(--_cc-foreground-meta); }
+.wstab__close.cc-btn--icon.cc-btn--sm { width: 24px; height: 24px; flex: none; color: var(--_cc-foreground-meta); }
 .wstab__close .cc-btn__icon .cc-glyph { width: 12px; height: 12px; }
 .wstab__close:hover:not(:disabled) { color: var(--_cc-negative-ink); }
 .wstab__add { align-self: center; margin-left: 2px; color: var(--_cc-foreground-meta); }
@@ -154,22 +163,33 @@
   background: var(--_cc-surface-canvas);
   display: flex;
   position: relative;
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
-.dock > * { flex: 1; min-width: 0; min-height: 0; }
-
+/* A single surface keeps each live pane mounted while splits change.
+   Leave room for a header and composer even with a phone keyboard open. */
+.dock__surface {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 238px;
+}
+.dock__slot { position: absolute; inset: 0; display: flex; }
+.dock__slot > .pane { flex: 1; }
 .split {
+  position: absolute;
   display: grid;
-  width: 100%; height: 100%;
-  min-width: 0; min-height: 0;
+  pointer-events: none;
 }
-.split--h { grid-template-rows: 1fr; }
-.split--v { grid-template-columns: 1fr; }
+.split--h > .split__handle { grid-column: 2; }
+.split--v > .split__handle { grid-row: 2; }
 
 .split__handle {
+  pointer-events: auto;
   background: transparent;
   position: relative;
   z-index: 2;
+  touch-action: none;
 }
 .split__handle--h { cursor: col-resize; }
 .split__handle--v { cursor: row-resize; }
@@ -181,6 +201,8 @@
 }
 .split__handle--h::after { top: 0; bottom: 0; left: 2px; right: 2px; }
 .split__handle--v::after { left: 0; right: 0; top: 2px; bottom: 2px; }
+.split__handle:focus-visible { outline: none; }
+.split__handle:focus-visible::after { background: var(--_cc-focus-ring); }
 .split__handle:hover::after,
 .split__handle:active::after { background: var(--_cc-border-strong); }
 
@@ -267,10 +289,41 @@
 .pane__close:hover:not(:disabled) { color: var(--_cc-negative-ink); }
 
 .pane__body {
+  container: cc-pane / size;
   flex: 1; min-height: 0;
   display: flex; flex-direction: column;
   overflow: hidden;
   background: var(--_cc-surface-card);
+}
+
+/* Toolbar space is already reserved. Make primary actions discoverable
+   before the pointer enters the header, even in an unfocused split. */
+.pane__body .cc-panel-head__tools.cc-reveal,
+.pane__body .cc-panel-head__tools > .cc-reveal { opacity: 1; }
+.pane__body .cc-panel-head__tools > .cc-reveal:disabled { opacity: 0.45; }
+.pane__body .cc-panel-head__tools > .cc-btn--icon:not(:hover, :focus-visible, [aria-expanded="true"], [aria-pressed="true"]) {
+  color: var(--_cc-foreground-meta);
+}
+
+/* The panel scrolls as a whole only when its fixed controls would
+   crowd out the scrolling list, detail, or canvas. Preserve a usable
+   viewport for virtualized content even at high zoom. */
+.pane__body .cc-panel { overflow: auto; }
+.pane__body .cc-panel > :is(
+  .cc-panel__body, .cc-drawer-layout, .access-panel__workspace,
+  .logs__body, .routing__body, .memory-stage, .schedules__frame, .work-orders
+) { min-height: 176px; }
+.pane__body .cc-panel > :is(.today__body, .workgraph__body, .memory-stage) { min-height: 240px; }
+/* Let a deliberately opened map scroll with the panel. Keep part of the
+   pane available to scroll by touch even though the graph captures drags. */
+.pane__body .topo__frame > .topo__body:has(.topo__map) {
+  min-height: clamp(176px, 100cqh - 48px, 400px);
+}
+.pane__body .topo__frame > .topo__body:has(.topo-groups__content) { min-height: 310px; }
+@container cc-pane (max-height: 460px) {
+  .pane__body .cc-panel > .today__body { min-height: clamp(96px, 100cqh - 106px, 240px); }
+  .today .today__filters { position: relative; }
+  .cc-panel .cc-panel-head--v2 { padding-block: 7px; }
 }
 
 /* The pane menu (B16): a kit popover with a search field and one list of
@@ -365,7 +418,7 @@
 .pane-menu__id {
   display: inline-flex;
   justify-self: end;
-  min-width: 0; max-width: 140px;
+  min-width: 0; max-width: min(140px, 36vw);
   overflow: hidden; white-space: nowrap;
   font-family: var(--_cc-font-mono); font-size: 10.5px; font-weight: 400;
   color: var(--_cc-foreground-meta);
@@ -373,8 +426,139 @@
 .pane-menu__id-head { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pane-menu__id-tail { flex: none; white-space: nowrap; }
 .pane-menu__empty {
+  overflow-wrap: anywhere;
   padding: 14px 10px;
   font-family: var(--_cc-font-display);
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
+}
+
+/* Keep the split and its drafts mounted on a phone. Only the focused pane
+   takes up space until the user's saved arrangement fits again. */
+.mkdock[data-maximized] .workspace-bar { display: none; }
+.mkdock[data-maximized] .dock { padding: 0; }
+.mkdock[data-maximized] .pane { margin: 0; border: 0; border-radius: 0; }
+.mkdock[data-maximized] .pane__maximize { color: var(--_cc-member-accent); }
+.dock[data-compact-split] .split,
+.dock[data-compact-split] .pane:not(.is-focused) { display: none; }
+.dock[data-compact-split] .dock__slot { display: contents; }
+.dock[data-compact-split] .pane.is-focused { position: absolute; inset: 0; }
+.pane-switcher {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  margin-left: auto;
+  padding-left: 4px;
+  border-left: 1px solid var(--_cc-border-soft);
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  font-variant-numeric: tabular-nums;
+}
+.pane-switcher button:first-child svg { transform: rotate(90deg); }
+.pane-switcher button:last-child svg { transform: rotate(-90deg); }
+/* Make room for all three tools beside a narrow view switch. */
+@container cc-pane (max-height: 460px) and (max-width: 359px) {
+  :is(.workgraph, .today, .schedules, .roster, .logs) {
+    --_cc-glance-width: 74px;
+    & .cc-glance-toggle__verb {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+    & .cc-glance-toggle { text-transform: capitalize; }
+    & > :is(.cc-panel-head, .cc-glance-toggle) { --_cc-panel-pad-x: 7px; }
+  }
+}
+
+/* The pane bar already names the active panel. In a short split, give
+   that second title's column to the summary disclosure. Keep the same
+   button, reading order, page position and keyboard state across resizes.
+   This applies only to a leading header immediately followed by a strip.
+   A scope picker or agent profile needs its own row. */
+@container cc-pane (max-height: 360px) or ((max-height: 460px) and (max-width: 720px)) {
+  .pane__body .cc-panel { position: relative; }
+  .pane__body .cc-panel > .cc-panel-head--v2:is(:first-child, .roster__measure + *):not(:has(.cc-panel-head__lead, .cc-panel-head__scope)):has(+ .cc-glance-toggle) {
+    display: grid;
+    grid-template-columns: var(--_cc-glance-width, 102px) minmax(0, 1fr);
+    gap: 4px 6px;
+    min-height: 40px;
+    padding-block: 5px;
+    align-items: center;
+    & .cc-panel-head__text { display: contents; }
+    & .cc-panel-head__title,
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub:not(:has(.activity-history__trigger)),
+    .logs > & .cc-panel-head__sub:not(:has(.activity-history__trigger)),
+    &:has(+ .cc-glance-toggle[aria-expanded="false"]) .cc-panel-head__sub:has(.activity-history__trigger) .cc-panel-head__part:not(:first-child, :has(.activity-history__trigger)),
+    .logs > & .cc-panel-head__sub:has(.activity-history__trigger) .cc-panel-head__part:not(:first-child, :has(.activity-history__trigger)) {
+      position: absolute;
+      clip-path: inset(50%);
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+    }
+    & .cc-panel-head__actions {
+      display: flex;
+      grid-area: 1 / 2;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      max-width: 100%;
+      gap: 4px;
+    }
+    & .cc-panel-head__view { margin-right: 0; }
+    /* Let the four-way Topology switch keep its own full-width row. */
+    @container cc-panel (max-width: 479px) {
+      &:has(.topo__view-option) {
+        grid-template-columns: minmax(0, 1fr) auto auto;
+        & .cc-panel-head__actions { display: contents; }
+      }
+    }
+    & .cc-panel-head__sub { grid-area: 2 / 1 / auto / -1; margin: 0; }
+    & + .cc-glance-toggle {
+      position: absolute;
+      inset: 5px auto auto var(--_cc-panel-pad-x);
+      height: 28px;
+      width: var(--_cc-glance-width, 102px);
+      padding: 0 2px;
+      border: none;
+      border-radius: var(--_cc-radius-sm);
+      white-space: nowrap;
+      color: var(--_cc-foreground-muted);
+      font-weight: 500;
+    }
+  }
+}
+
+/* When details replace the list, give the toolbar the space vacated
+   by the summary disclosure. If there's no view switch, keep the live
+   counts beside Refresh. Leave interactive summaries and scopes alone. */
+@container cc-panel (max-width: 599px) {
+  .pane__body .cc-panel:has(.cc-drawer-layout.has-drawer) > .cc-panel-head--v2:is(:first-child, .roster__measure + *) {
+    &:has(.cc-panel-head__actions):not(:has(.cc-panel-head__lead, .cc-panel-head__scope, .cc-panel-head__sub :is(button, a))) {
+      display: flex;
+      align-items: center;
+      min-height: 40px;
+      padding-block: 5px;
+      & .cc-panel-head__text { display: block; flex: 1 1 0; }
+      & .cc-panel-head__title,
+      &:has(.cc-panel-head__view) .cc-panel-head__text {
+        position: absolute;
+        clip-path: inset(50%);
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+      }
+      & .cc-panel-head__actions {
+        flex: 0 1 auto;
+        max-width: 100%;
+        margin: 0 0 0 auto;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+      }
+      & .cc-panel-head__actions:has(.cc-panel-head__view) { flex-grow: 1; }
+      & .cc-panel-head__view { margin-right: auto; }
+    }
+  }
 }

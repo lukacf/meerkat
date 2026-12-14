@@ -342,10 +342,15 @@ async function assertVoiceLayout(page) {
   const layout = await page.getByTestId("voice-bar").evaluate((bar) => {
     const bounds = bar.getBoundingClientRect();
     const controls = bar.querySelector(".voice-bar__controls").getBoundingClientRect();
+    const composer = bar.closest(".composer");
+    const composerBounds = composer.getBoundingClientRect();
+    const send = composer.querySelector(".composer__send").getBoundingClientRect();
     return {
       width: bounds.width,
       right: bounds.right,
       viewport: window.innerWidth,
+      clipped: bounds.top < Math.max(composerBounds.top, 0) - 1 ||
+        send.bottom > Math.min(composerBounds.bottom, window.innerHeight) + 1,
       overflowingControls: [...bar.querySelectorAll("button")].filter((button) => {
         const rect = button.getBoundingClientRect();
         return rect.left < bounds.left || rect.right > bounds.right;
@@ -362,6 +367,7 @@ async function assertVoiceLayout(page) {
     };
   });
   assert.ok(layout.width > 0 && layout.right <= layout.viewport, JSON.stringify(layout));
+  assert.equal(layout.clipped, false, "Voice controls and Send must be visible together");
   assert.deepEqual(layout.overflowingControls, [], JSON.stringify(layout));
   assert.deepEqual(layout.overflowingText, [], JSON.stringify(layout));
   assert.deepEqual(layout.overlappingHeaderText, [], JSON.stringify(layout));
@@ -579,10 +585,17 @@ async function main() {
       await fs.mkdir(process.env.VOICE_SCREENSHOT_DIR, { recursive: true });
       await page.screenshot({ path: path.join(process.env.VOICE_SCREENSHOT_DIR, "voice-desktop.png") });
     }
-    await page.setViewportSize({ width: 390, height: 844 });
-    await assertVoiceLayout(page);
-    if (process.env.VOICE_SCREENSHOT_DIR) {
-      await page.screenshot({ path: path.join(process.env.VOICE_SCREENSHOT_DIR, "voice-mobile.png") });
+    const smallScreens = [
+      ["mobile", { width: 390, height: 844 }],
+      ["narrow", { width: 320, height: 550 }],
+      ["landscape", { width: 785, height: 392 }],
+    ];
+    for (const [name, viewport] of smallScreens) {
+      await page.setViewportSize(viewport);
+      await assertVoiceLayout(page);
+      if (process.env.VOICE_SCREENSHOT_DIR) {
+        await page.screenshot({ path: path.join(process.env.VOICE_SCREENSHOT_DIR, `voice-${name}.png`) });
+      }
     }
     await page.setViewportSize({ width: 1280, height: 900 });
 
@@ -592,7 +605,7 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "Unmute microphone" }).isEnabled(), true);
     for (const [name, viewport] of [
       ["desktop", { width: 1280, height: 900 }],
-      ["mobile", { width: 390, height: 844 }],
+      ...smallScreens,
     ]) {
       await page.setViewportSize(viewport);
       await assertVoiceLayout(page);

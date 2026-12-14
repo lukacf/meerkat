@@ -161,7 +161,7 @@ export function ConsoleConversationPanel({
 
   function submitComposer() {
     const content = draft.trim();
-    if (!content) {
+    if (!content || sending) {
       return;
     }
     void onSend(content);
@@ -201,9 +201,10 @@ export function ConsoleConversationPanel({
               getToolbarButtonProps={getToolbarButtonProps}
               onChange={onDraftChange}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
-                  submitComposer();
+                  if (!event.repeat) submitComposer();
                 }
               }}
               onSubmit={submitComposer}

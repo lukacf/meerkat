@@ -157,12 +157,13 @@ function StackItem({
   }, [item.text, item.editing]);
 
   const handleEditKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onCancelEdit(item.id);
     } else if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      onCommitEdit(item.id, draft);
+      if (!e.repeat) onCommitEdit(item.id, draft);
     }
   };
 
@@ -212,7 +213,7 @@ function StackItem({
       {item.editing ? (
         <div className="stk-item__edit">
           <textarea
-            ref={taRef}
+            ref={taRef} aria-label="Edit queued message"
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value);

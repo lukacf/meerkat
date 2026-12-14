@@ -3,7 +3,7 @@
 // inner padding. Pure functions; GraphView owns the state. This is the one
 // zoom-pan module the console's graphs share.
 
-import type { LayoutBounds } from "../layout/types";
+import type { GraphLayout, LayoutBounds, LayoutPoint } from "../layout/types";
 import type { VizViewport } from "./types";
 
 export const ZOOM = {
@@ -22,6 +22,114 @@ export function clampScale(scale: number, min: number = ZOOM.min, max: number = 
   return Math.min(max, Math.max(min, scale));
 }
 
+/** Offsets in screen pixels. Leave the same gutter at either end as
+ * the initial fit. Ignore rounding when a card grid fills the width. */
+export function graphScrollAxis(start: number, length: number, extent: number, scale: number, pad: number) {
+  const size = length * scale;
+  if (extent <= 0 || size <= 0 || size + pad <= extent + 1) return null;
+  const max = Math.ceil(size + 2 * pad - extent);
+  return { origin: pad - start * scale, max, extent };
+}
+
+/** Allow some space beside a scrollable document, but keep the work
+ * reachable when a trackpad coasts far past its first or last row. */
+export function constrainDocument(
+  viewport: VizViewport,
+  bounds: LayoutBounds,
+  width: number,
+  height: number,
+  pad: number = ZOOM.pad,
+): VizViewport {
+  const { scale } = viewport;
+  const axis = (shift: number, start: number, length: number, extent: number) => {
+    if (extent <= 0 || length <= 0) return shift;
+    const range = graphScrollAxis(start, length, extent, scale, pad);
+    if (range) return Math.max(range.origin - range.max, Math.min(shift, range.origin));
+    const visible = Math.min(length * scale / 2, extent * 0.75);
+    return Math.max(visible - (start + length) * scale, Math.min(shift, extent - visible - start * scale));
+  };
+  const tx = axis(viewport.tx, bounds.x, bounds.w, width);
+  const ty = axis(viewport.ty, bounds.y, bounds.h, height);
+  return tx === viewport.tx && ty === viewport.ty ? viewport : { tx, ty, scale };
+}
+
+/** A long link can leave whole stretches of the graph empty. Keep a
+ * scroll on its chosen axis. For zoom, keep the point under the cursor
+ * unless all the cards would disappear. */
+export function followCardScroll(
+  viewport: VizViewport,
+  cards: readonly RevealBox[],
+  width: number,
+  height: number,
+  axis: "x" | "y" | "zoom",
+): VizViewport {
+  if (width <= 0 || height <= 0) return viewport;
+  let nearest: RevealBox | undefined;
+  let distance = Infinity;
+  for (const card of cards) {
+    const dx = Math.abs(card.x * viewport.scale + viewport.tx - width / 2);
+    const dy = Math.abs(card.y * viewport.scale + viewport.ty - height / 2);
+    const across = dx < width / 2;
+    const down = dy < height / 2;
+    if (across && down) return viewport;
+    if (axis === "zoom") {
+      // A wide card can fill the window even with its centre outside.
+      const halfW = card.w * viewport.scale / 2;
+      const halfH = card.h * viewport.scale / 2;
+      if (dx < width / 2 + halfW - Math.min(halfW, 64, width / 3)
+        && dy < height / 2 + halfH - Math.min(halfH, 24, height / 3)) return viewport;
+    } else if (axis === "x" ? !across : !down) continue;
+    const score = dx / width + dy / height;
+    if (score < distance) {
+      nearest = card;
+      distance = score;
+    }
+  }
+  if (!nearest) return viewport;
+  if (axis === "zoom") return revealViewport(viewport, nearest, width, height, Math.min(24, width / 4, height / 4));
+  return axis === "x"
+    ? { ...viewport, ty: height / 2 - nearest.y * viewport.scale }
+    : { ...viewport, tx: width / 2 - nearest.x * viewport.scale };
+}
+
+/** Keep the card under the zoom gesture on the same line when an
+ * independent grid gains or loses columns. If a whole axis fits, show
+ * it all. The document clamp handles the first and last scroll stops. */
+export function reflowCardViewport(
+  viewport: VizViewport,
+  previous: GraphLayout,
+  next: GraphLayout,
+  size: { width: number; height: number },
+  pad: number,
+  pivot: LayoutPoint | null,
+): VizViewport {
+  const { width, height } = size;
+  const { scale, tx, ty } = viewport;
+  const x = ((pivot?.x ?? width / 2) - tx) / scale;
+  const y = ((pivot?.y ?? height / 2) - ty) / scale;
+  let distance = Infinity;
+  let top = ty;
+  let left = tx;
+  for (const box of previous.nodes.values()) {
+    const dx = Math.max(0, Math.abs(box.x - x) - box.w / 2);
+    const dy = Math.max(0, Math.abs(box.y - y) - box.h / 2);
+    const score = dx * dx + dy * dy;
+    if (score >= distance) continue;
+    const target = next.nodes.get(box.id);
+    if (!target) continue;
+    distance = score;
+    top = ty + (box.y - target.y) * scale;
+    left = tx + (box.x - target.x) * scale;
+    if (!score) break;
+  }
+  const bounds = next.bounds;
+  if (!graphScrollAxis(bounds.x, bounds.w, width, scale, pad)) left = (width - bounds.w * scale) / 2 - bounds.x * scale;
+  if (previous.bounds.y * scale + ty >= 0 || !graphScrollAxis(bounds.y, bounds.h, height, scale, pad)) {
+    top = pad - bounds.y * scale;
+  }
+  return { tx: left, ty: top, scale };
+}
+
 /** Zoom by `factor` keeping the screen point (px, py) over the same world point. */
 export function zoomAt(viewport: VizViewport, factor: number, px: number, py: number): VizViewport {
   const scale = clampScale(viewport.scale * factor);
@@ -29,6 +137,27 @@ export function zoomAt(viewport: VizViewport, factor: number, px: number, py: nu
   const wx = (px - viewport.tx) / viewport.scale;
   const wy = (py - viewport.ty) / viewport.scale;
   return { scale, tx: px - wx * scale, ty: py - wy * scale };
+}
+
+/** One finger moved while the other held still. Scale around the old
+ * midpoint and move that point to the new midpoint, also at zoom limits. */
+export function pinchAt(
+  viewport: VizViewport,
+  pivotX: number,
+  pivotY: number,
+  fromX: number,
+  fromY: number,
+  dx: number,
+  dy: number,
+): VizViewport {
+  const x = fromX - pivotX;
+  const y = fromY - pivotY;
+  const before = Math.hypot(x, y);
+  const after = Math.hypot(x + dx, y + dy);
+  // When the fingers meet, the direction and ratio are undefined.
+  const scaled = Math.min(before, after) < 2 ? viewport
+    : zoomAt(viewport, after / before, pivotX + x / 2, pivotY + y / 2);
+  return { ...scaled, tx: scaled.tx + dx / 2, ty: scaled.ty + dy / 2 };
 }
 
 /** Zoom to an exact scale around the screen point (px, py). */

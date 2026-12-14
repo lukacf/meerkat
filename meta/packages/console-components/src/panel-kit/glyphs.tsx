@@ -60,6 +60,14 @@ const PATHS = {
       <path d="M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4" />
     </>
   ),
+  cards: (
+    <>
+      <rect x="3" y="4" width="8" height="7" rx="1.5" />
+      <rect x="14" y="4" width="7" height="7" rx="1.5" />
+      <rect x="3" y="14" width="8" height="6" rx="1.5" />
+      <rect x="14" y="14" width="7" height="6" rx="1.5" />
+    </>
+  ),
   graph: (
     <>
       <circle cx="6" cy="6" r="2.2" />

@@ -338,32 +338,42 @@ the design.
 
 ## Layout
 
-The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:
+Choose an agent in the left sidebar to open a chat in the dock. **Workbench**
+in the same sidebar opens other views as tabs. The **Signals** rail on the
+right follows activity across agents. On a small screen, use the buttons at
+the ends of the top bar to open either side.
 
-```
-┌─────────────┬──────────────────────────┬────────────────┐
-│  Sidebar    │  Dock (chat panels)      │  Activity Rail │
-│  (agents)   │  ┌────┐ ┌────┐          │  (events)      │
-│             │  │tab1│ │tab2│  +        │                │
-│  + Spawn    │  ├────┴─┴────┴──────────┤│  Events        │
-│  ↻ Reconcile│  │                      ││  • text_delta  │
-│             │  │   Conversation        ││  • run_started │
-│  Agents + ≡ │  │                      ││  • ...         │
-│  ┌ Domain 3 │  │   [Message Billing]  ││                │
-│  │ Billing  │  │   ↑                  ││                │
-│  │ Delivery │  │                      ││                │
-│  │ Support  │  │  To: Billing  lead   ││                │
-│  ├ Internal │  └──────────────────────┘│                │
-│  │ Gate     │                          │                │
-│  └ Coord. 2 │                          │                │
-│    Router   │                          │                │
-│    Triage   │                          │                │
-└─────────────┴──────────────────────────┴────────────────┘
-```
+| What you want to do | Where to start |
+| --- | --- |
+| Answer a request | Open **Needs you** for the [Approvals inbox](#approvals). Choose **Review** on a signal to jump straight to that request. |
+| Find a temporary worker | In **Roster**, select **Helpers** and choose the parent agent. Use **Topology** to follow the worker’s connections. |
+| Find what’s holding up other work | In **WorkGraph**, open [Graph](#graph) and choose **Impact**. Select a bar to trace the dependencies. |
+| Investigate a burst of activity | Select a mark in [Today](#today-and-logs-in-a-large-colony) for the events behind it. Use **Logs** to search the loaded events. |
+| Check delivery failures | Open [Routing](#routing-in-a-large-colony) and choose **Failing** to see routes with recent failures. |
+| Inspect overlapping jobs | Open [Schedules](#schedules) and select an hour in **Week** to see the jobs behind the count. |
+
+When the gateway supplies a shared list of teams, **WorkGraph**, **Memory**
+and **Work orders** follow the same **Team** selection. Open the picker to
+read a full team name. If only **Work orders** lists hosted teams, switching
+teams there affects just that panel.
 
 ### Sidebar - controls and roster
 
-The left column is navigation. It can show stock controls such as topology, roster, logs, health, and approvals, plus app-defined buttons. Clicking an agent opens chat; details and profile-style data belong in roster surfaces.
+The **Workbench** in the left sidebar lists views such as Topology, Roster, Logs, Health and Approvals, plus any views your app adds. When space is tight, use the arrows beside **Workbench** to page through the views. With a view focused, use the arrow keys to move, **Home** or **End** to jump to either end and **Enter** to open it. Collapse **Workbench** to leave more room for agents.
+
+Select an agent in the sidebar to chat. Open **Roster** in the Workbench to inspect its details.
+
+Search the sidebar or Roster using any combination of words from an agent's name, role, group or ID. For example, `transfer 519` finds Transfer worker 519. The Roster header shows the match count alongside the team totals. If the group buttons would take up too much space, open **All groups** and type part of a group name.
+
+In the sidebar, open **Roster view options** (the three dots beside **Roster** or the search field). When the team includes helpers or retired agents, **Agent type** lets you show just **Long-lived** agents, **Helpers** (including side chats), or **Retired** agents. Combine it with **Working** to jump to a busy helper. If your search only matches agents hidden by these filters, you can reveal the matches without retyping the search.
+
+In the Roster panel, choose **Long-lived** to see the core team during a burst of work. To follow one agent’s temporary workers or side chats, choose **Helpers** and select the **Parent agent** by name or ID. On a narrow screen both choices are under **All agents**. In a short pane, open **Filters** first. Combine them with a group, a search or a status like **Working**. **Clear** restores the full roster.
+
+Helper cards show the parent below the name. Open the card for the full role and connections. In **List**, turn on **Show technical IDs** from the Roster menu to copy a complete identity, including any part shortened on screen.
+
+Both **Cards** and **List** let you scroll through the whole roster. With an agent name focused, use the arrow keys to move between agents, **Home** or **End** to jump to the first or last match, **Enter** to inspect an agent and **Escape** to return to that agent.
+
+To follow a connection, choose a name under **Connected to** in the roster drawer or **Connections** in agent details. Search longer lists by name, group, role or ID. For more than 16 peers, choose a range or search across all pages, then use the map button in agent details to see just those results.
 
 Agents can be grouped by configured selectors. The default useful pattern is labels first, then structural fallbacks:
 
@@ -377,6 +387,30 @@ fallback_subgroup = "Other"
 default_pinned_agent_ids = ["identity:ops-lead"]
 collapse_single_subgroup = true
 ```
+
+#### Finding people in Topology
+
+**Find agent** searches names, roles, groups and IDs. In **Clusters**, **Lanes** or **List**, choosing a result shows its connections in the inspector. In **Roles**, it expands the role and focuses the matching agent without starting a chat. Large roles have Previous and Next buttons.
+
+A crowded map opens in **Clusters**. Each ring groups the members of a section. Hover over a member or select it to trace its connections.
+
+When there are many groups or links between groups, **Clusters** opens a searchable overview. Choose a group to see its members or follow a connection to the individual links. Search by agent name to go straight to matching members. **Esc** takes you back one level. Use **Full map** and **Browse groups** to switch between views. On a busy map, select a group name or use **Focus group** to trace just its links. Choose **Inspect group** to see the connections in detail, or turn on **All links** to see every linked pair on the map.
+
+Switch to **Lanes** for the individual relationships, or **List** for a table you can sort by name, group or connection count. In the list, use **Home**, **End** and the up and down arrows to move between names. On a phone, the default is **List** and **Sort by** appears above the names.
+
+#### Checking a large team's health
+
+Health lists the agents most in need of attention first. Choose a status to
+filter the cards, then choose it again to see every status. For teams with
+more than eight agents, press **/** in the panel to search by name, identity,
+role or status. **Clear** removes both filters.
+
+Above 24 agents the cards and **By hour** have separate views. Select the
+range between the arrows to jump to any page. **By hour** ranks matching
+agents by activity over the last 24 hours and uses the same color scale
+across pages. Select a name to open details where available. With the chart
+focused, use the arrow keys to inspect cells, Home or End to reach the
+first or last hour, and Enter to open the focused agent.
 
 #### Which section an agent is listed in
 
@@ -419,10 +453,13 @@ Each agent row shows:
 - A second line with what the agent is (its role, else its group) and what it
   is doing in words, or how long ago it was last active, for example
   `Router · working` or `Router · active 3 min ago`
-- A pin action on hover, and beside it, when you point at the pin or reach the
-  row with the keyboard, a copy action: pinned agents move to a Pinned section
-  at the top, and the copy action copies the agent's identity, which the row's
-  tooltip also shows
+- A pin button on hover. Point at the pin or focus the row with the keyboard
+  to reveal **Copy identity**. On a touchscreen both controls are visible.
+  Narrow rosters put both actions in the **…** menu. Focus follows the
+  agent into **Pinned** and back to its original group when you unpin it.
+- A chart of recent activity when events are available. In a narrow row,
+  the current status takes priority over the role, and the worker number
+  stays visible even when the name is shortened.
 
 #### Ordering and grouping the roster
 
@@ -557,8 +594,32 @@ does not say whether the mob runs; a stopped mob's dot is red.
 ### Approvals
 
 Open **Approvals** from the sidebar or **Needs you** to inspect current requests.
+The earliest approval deadlines come first. When several queues are busy,
+use the links below **Pending** to jump to alerts, questions, approvals,
+decisions, private replies or host requests. Each long list has its own search. Select the numbered
+range to jump to a page. Searching one list leaves the others in place.
+On a narrow screen, **Jump to section** gives you the same shortcuts
+when there are too many to fit.
+
+Search approval requests by agent, action, risk level or request ID.
+**Review** in Signals opens the page containing that request and highlights
+its card, even after a search. **Audit** and **Auto** each search the records
+already loaded for that tab.
+
+The update time and **Refresh approvals** button refer to the current tab.
+On **Pending**, refresh checks for outstanding requests. On **Auto** and
+**Audit**, it reads the decision history. If the connection drops, the
+console keeps the records already on screen. Use **Retry** to check again.
+If the gateway denies access or no longer offers the history, the console
+clears the records.
+
+When a chat turn has more than three approval requests, the chat shows a
+searchable list with the earliest deadlines first. Select **Review** to see
+the full card. **Back to requests** or **Esc** returns to the same result.
+Opening or leaving a card sends no decision.
+
 **Needs you** also counts host-provided attention items when the console configuration
-names `[[attention.sources]]`. The inbox lists them after the approvals, as cards with one
+names `[[attention.sources]]`. You can search by source, title or the details shown on the card. The inbox lists them after the approvals, as cards with one
 **Open** link to the host's page, which owns the decision. A source that cannot be read is
 named and hides nothing else (see [host-provided attention items](/reference/configuration#host-provided-attention-items)).
 A source with a `decide_href` gives a read-only console a **Decide in** link on each pending approval, in the inbox and in an agent's chat, to the host page that decides it.
@@ -626,6 +687,13 @@ stdio gateways, see [`gating_config_path`](/reference/configuration#sdk-and-gate
 That option does not configure unrelated HTTP or library entrypoints.
 
 ### Decisions held for a person
+
+For a long list, use **Decisions** under **Pending**. Search the loaded
+decisions by kind, ID, requester or approver. Each page shows up to five
+cards. **Load more decisions** extends your search to the next set from the
+gateway. The console reads the contents of a decision only when it shows
+the card and you have access. Searching uses the details on the list and
+skips the contents.
 
 A change that a host rule holds for a person's decision shows under
 **Approvals** as a card of its own kind: a created agent under a
@@ -709,6 +777,12 @@ once the approvals were read, never beside approvals that were not. The
 **Approvals** badge and the Pending tab's count hold the same question sets:
 those of a list that was read. A list that may be out of date keeps its
 cards on the tab and is not counted until it is read again.
+
+In a long list, search by agent, title, prompt, choice or request ID.
+Search skips your draft answers. Changing pages or checking another
+Approvals tab keeps an unfinished reply in that pane while the request
+stays open. The chat and the inbox keep separate drafts. Closing the pane
+or switching viewers discards the draft.
 
 The card names the set (its title, or "Questions from" the agent), who asked,
 its status and its deadline, and says what to do: "Pick one choice per
@@ -816,6 +890,9 @@ alerts, 1 question set"); with an alert waiting, **Needs you** opens the
 Pending list. As for question sets, only the alerts of a list that was read
 are counted.
 
+When many alerts arrive, search their text, the agent or the alert ID
+across pages. Opening a result leaves the alert pending.
+
 The card is titled "Alert from" the agent, names who raised it, its status
 and its deadline, and shows the alert's words as plain text with their line
 breaks. It has one button, **Acknowledge**, and says what pressing it does:
@@ -849,27 +926,166 @@ the page is visible and again after each acknowledgement. A person who may
 not view the raising agent is shown no alert of it and no count. A gateway
 older than alerts (no `meta/gating/alerts`) shows no cards and no error.
 
+### Routing in a large colony
+
+Expand a channel to see individual routes, or enter words from a route,
+channel or recipient in **Filter routes**. Searching includes folded
+channels and every page. **Failing** limits the list to routes with a
+recent failure. The number beside it counts routes, so it can be smaller
+than the number of failed deliveries in the header.
+
+Choose a dot to inspect that delivery. The details open on the right page
+and highlight the matching entry. Use the range selector to jump to
+another page or narrow the history to failed deliveries. When the gateway
+can only match by recipient, the details tell you that the list may
+include deliveries from other routes.
+
+### Memory in a large colony
+
+Open **Memory** and look under **Holdings** for **Where memory lives**.
+Search a long list by agent, team, space or ID. Enter `near limit` to see
+scopes close to their storage limit. The bars keep the same scale across
+pages. Choose a scope to see its **Records** in that space. Returning to
+**Holdings** keeps the search and page.
+
+**Needs review** takes you to the first review queue in **Pipeline**.
+When the gateway supplies totals, the quarantine count covers the records
+you can read across all scopes. The queue lists recent entries. Choose
+**Browse all in Records** to work through older quarantined records with the
+status filter already applied.
+
+In **Records**, the agent, scope, status and space filters query the
+gateway. The text field, record kinds and trust levels search records
+already read by the console. Use the range selector to move among loaded
+results, or **Search more records** to extend that search. **Refresh**
+starts the current query again from its first page.
+
+### Today and Logs in a large colony
+
+**Today** opens on the current day. Choose **3h** or **1h** for a rolling
+window. The activity chart puts the busiest agents first. In a long list,
+use the page arrows or **Find agent** to bring an agent to the first row.
+The last row combines the agents on other pages. A handoff can show a
+recipient before that agent acts. These quiet recipients don’t increase
+the active count. The working count covers the whole list. Collapse
+**Agent activity** to leave more room for the story.
+
+In a short pane, **Show summary** reveals the totals. If the chart starts
+folded, choose **Agent activity** to open it. Your choice stays in effect
+when you resize the pane. In the shortest panes, **Event type** combines
+the filter buttons and their counts into one menu.
+
+When the marks occupy only a small part of the window, **Fit time** zooms
+the chart to that activity. The time range appears above the agent names.
+The totals, filters and story still cover the original window. **Reset** or
+a change of time window restores the full axis.
+
+When handoffs crowd the chart, the **Messages** row shows how many arrived
+in each interval. Point to a mark or focus it to trace a handoff. The arrow
+keys move among events. Click a mark or press Enter to inspect it. When
+several events share a mark, use the arrows or the list at the top of the
+details to choose one. For a large burst, open the event count in the details
+to search by position, agent or text shown on the mark. Press Enter to open
+the first match. A red stripe flags a failed turn among other turns.
+
+**Logs** lets you search the loaded events, choose an agent and narrow the
+results by severity and time. In a short pane, **Show chart** opens the
+time selector. Scroll back through a live list and it keeps the row you’re
+reading in place. The **new** button counts matching arrivals and takes you
+back to the top. **Pause** holds the displayed events. **Resume** shows
+how many events arrived across the log, including delayed ones, and
+returns to the latest results with your filters intact.
+
+Both views count live events and history loaded in this console. The
+**History** button beside the event count shows how many agents have had
+a successful history check. For example, 520 agents can have live activity
+while only 24 have recent history loaded. Select **History** to check
+another batch or retry failed requests. The button appears for large
+rosters and when a check is limited or unsuccessful.
+
+The two views share up to four requests at a time. They start with the
+24 most recently active agents and request up to 1,000 recent records
+per agent. Choosing another agent checks that agent’s history too.
+Refresh checks the initial group and the selected agent again. Paused
+Logs keeps the snapshot you were reading until you resume.
+
+The activity ledger keeps up to 500 run spans and 1,000 tool spans per
+agent for 24 hours. As new work arrives it drops the oldest closed spans
+first. An agent’s totals can therefore cover more work than the timeline
+can draw individually.
+
 ### Dock — Chat panels
 
-The center area is a multi-panel tabbed workspace. Each panel contains a `ConversationPane` with a `ConsoleComposer`.
+A workspace can hold several panes. Choose **New workspace** (`+`) for a
+blank tab. Select the pane title, or press <kbd>Ctrl</kbd>+<kbd>K</kbd>
+(<kbd>⌘</kbd>+<kbd>K</kbd> on Mac) outside a text field, to search views,
+configured panels and agents. Use the arrow keys to choose a result,
+<kbd>Enter</kbd> to open it in that pane, or <kbd>Escape</kbd> to go back.
 
-**Tab strip** at the top:
-- Click a tab to switch panels
-- `+` to create a new empty tab
-- `×` to close a tab
+**Arrange the workspace.** Use **Split right** or **Split down** in a
+pane header. Your current view stays open, including its search and
+filters. Closing the new pane returns focus to the control that opened it
+when that control is still available. Drag a divider to resize, or focus
+it and press the arrow keys. Hold <kbd>Shift</kbd> for larger steps. Double-click to reset the
+divider. If the panes no longer fit, **Previous pane** and **Next pane**
+switch between them. The split returns when there is room again.
+Use **Maximize pane** to fill the workspace while keeping other panes
+and drafts open. **Restore layout** brings the split and side panels back.
+With focus on a pane control, press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd>
+to toggle this view. On a Mac use <kbd>Command</kbd> in place of <kbd>Ctrl</kbd>.
 
-**Split panels** — click the split controls (← → ↑ ↓, visible on hover) to divide a panel. This lets you chat with multiple agents side-by-side.
+With a workspace tab focused, the left and right arrows switch tabs,
+<kbd>Home</kbd> and <kbd>End</kbd> jump to either end, and
+<kbd>Delete</kbd> closes that tab when another remains.
 
-**Composer** at the bottom of each panel:
-- Textarea with `Message {agent}...` placeholder
-- The textarea is two lines tall, and one line taller for each further line
-  of the draft, up to ten lines; a longer draft scrolls inside it. A line that
-  wraps at the textarea's width counts as one that a line break starts. The
-  height follows the draft as it is typed, pasted and deleted, and is two
-  lines again once a send has emptied it. Every chat panel has this composer:
-  a docked chat, each panel of a split and a side chat.
-- Send button (↑) — also supports Enter to send, Shift+Enter for newline
-- Footer shows: target agent, member ID, profile, and status
+On small screens, use the buttons at the ends of the top bar to open
+navigation and signals. Select a destination or press <kbd>Escape</kbd>
+to dismiss an open drawer. These drawers leave your desktop layout intact.
+Select the team name for the full team, state and environment.
+
+**Check a refresh error.** If the gateway cannot update a panel,
+select the error message to read or copy it. Where available, the
+notice shows when the data was last read. Choose **Retry** to update
+it, or use **Move error to panel menu** to uncover the rows below.
+The menu gets a red dot. Choose **Show refresh error** to reopen the
+notice. A successful refresh clears it.
+
+**Jump between turns.** The marks beside the transcript follow the
+turns in view. Hover over a mark to preview a turn or select it to jump
+there. In long chats the arrows at each end reveal earlier or later
+turns. With a mark focused, use the up and down arrow keys to browse,
+<kbd>Home</kbd> or <kbd>End</kbd> to reach either edge, and
+<kbd>Enter</kbd> to jump.
+
+**Find earlier messages.** Choose **Find in transcript** in a chat header
+to search the loaded conversation, including messages outside the visible
+area. The count is in messages. <kbd>Enter</kbd> goes to the next match
+and <kbd>Shift</kbd>+<kbd>Enter</kbd> goes to the previous one. A new
+reply leaves the selected match in place.
+
+If more history is available, choose **Search earlier** to check up to five
+earlier pages. The search stops at the first page with a match. Edit the
+query to search the current page or choose **Search earlier** again to
+continue. **Stop search** ends a search in progress. **Older** and **Newer**
+move one page at a time. **Back to live chat** returns to the original
+search and your draft.
+
+To read earlier messages in the chat itself, close Find and scroll up or
+choose **Load older history**. Once the live view reaches its history
+limit, **Browse earlier history** opens the same read-only pages.
+
+**Write a message.** Each chat, including a side chat, has its own composer.
+Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a
+new line. The input starts at two lines and grows with the draft, including
+wrapped lines, up to ten lines. Short panes leave more space for the
+conversation. Longer drafts scroll inside the input. When the model accepts
+images, choose **Attach images** or paste or drop them into the composer.
+
+**Review queued messages.** Expand **Queue** above the input to edit,
+reorder or remove drafts. Use the move buttons, drag the grip, or focus a
+draft and press <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Alt</kbd>+<kbd>↓</kbd>.
+**Clear queue** asks for confirmation before removing the listed messages
+from this browser. Messages the gateway already accepted can still arrive.
 
 The runtime's record of the reasoning effort a request was sent with
 (`request_reasoning_effort_resolved`) is not shown as a notice in a chat.
@@ -1018,7 +1234,7 @@ shared conversation:
 The console counts the person's items in **Needs you** and lists them in its
 inbox after the approvals. Each names the agent that answered and opens the
 chat it answers, and **Dismiss** takes it off the list (a read-only console
-offers no Dismiss). A reply whose text a payload policy hid reads
+offers no Dismiss). On a long list, search by agent or by words in the reply. A reply whose text a payload policy hid reads
 **Content hidden by policy** and is dismissed the same way. A reply in the
 person's own conversation reads there as the agent's message.
 
@@ -1067,11 +1283,29 @@ message. Ids show with **Show technical IDs**.
 
 ### Schedules
 
-An agent's details pane (**Details** in the roster, or **Inspect agent** in
-its conversation's header) lists the agent's **schedules**: messages the
-Console sends to the agent later, as the person who defined them. A viewer
-who may message the agent adds one with **New schedule**: the message, an
-optional name, and when to send it, either once at a date and time,
+Open **Schedules** in the workbench to see upcoming messages across agents.
+**Agenda** shows the next 24 hours or seven days. Pick a schedule name or a
+run to see its details. Frequent repeats share a dashed line. With a mark
+focused, use the arrow keys to move between times and schedules, then
+Enter to inspect a run. **List** groups the same schedules by agent and
+offers editing actions. Both views show up to 24 schedules per page.
+Search and the **Active** and **Paused** filters apply across pages.
+**Week** counts all matching active schedules by local hour from now
+through the end of the seventh calendar day, including today. The list
+below the chart starts at the busiest hour. Pick a cell, or use the arrow
+keys and press Enter, to see which schedules run then and how often.
+The arrows beside the time skip hours with no runs. Pick a schedule to
+open its details.
+
+You can also find an agent's schedules in **Details** in the roster or
+**Inspect agent** in its conversation's header. When the strip is too busy
+to show individual runs, each bar counts six hours of upcoming runs. Hover
+or focus the chart and use the arrow keys to see the count and time range.
+
+Each scheduled message is sent as the person who defined it. If you have
+permission to change
+schedules, choose **New schedule** and select the agent. Enter the message,
+an optional name and when to send it, either once at a date and time,
 repeating every so many minutes, hours or days (the first send one interval
 from now unless you set a start), or daily at a time of day, on the
 weekdays you pick, in a named time zone. Each schedule shows when it sends,
@@ -1318,6 +1552,14 @@ the limits:
 A profile gives every agent of it the same tools. The Tools section of
 New agent and Edit lets one agent have more than that, one tool at a
 time.
+
+With more than 12 tools, **Find tool** searches across families.
+Search for a name, a family or a status such as **Can add**. Selecting
+a result opens its page and focuses the matching tool. Your choices
+stay in the form while you browse. Use the range under a family to jump
+through 12 tools at a time. If the gateway refuses a choice, the editor
+shows the affected tool. After switching pages, choose **Review** to
+return to it.
 
 - **Add a tool.** A person can add a single tool to this one agent,
   beyond what its profile gives. The tool is chosen from the tools the
@@ -1638,7 +1880,12 @@ work orders, with their own tools: the panel has no form to offer work.
 - **Filters.** **Waiting for an answer**, **In progress** and **Ended**
   filter the list by how an order stands, each with its count. **Mine**,
   offered where every order of the team is listed, shows your own orders
-  only.
+  only. On small screens, **Filters** opens these choices.
+- **Search work orders** checks the titles, parties, statuses and IDs of
+  all loaded orders, including items on other pages. Choose a range or
+  use the arrows to move through groups of 24. When **Load more** appears,
+  the gateway has more orders available. Select it to fetch the next
+  batch without losing your search.
 - **The detail view** adds how the order stands in words (what was offered,
   and what became of it), the holder's
   result where the order was closed as completed (their own report, not a
@@ -1654,7 +1901,10 @@ work orders, with their own tools: the panel has no form to offer work.
   holder is gone, and can do nothing else to such an order. Ending an order
   cannot be taken back, so the panel asks first. Every request names the
   version of the order the panel showed, and the panel says what the gateway
-  answered.
+  answered. If the order changes while you edit, review the updated terms
+  before choosing **Keep draft for this version**. This keeps your edits.
+  Sending the response remains a separate action. **Escape** in the form
+  cancels the draft and returns focus to the action that opened it.
 - **Nothing to show.** A team without orders says so in the list's place, as
   does a filter that shows none. A list that could not be read says why and
   offers **Retry**; a team whose mob has no work ledger says that it keeps
@@ -1691,6 +1941,19 @@ read as an operator.
 ### Signals rail - event feed
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
+
+The bars at the top count events by minute, including the current minute.
+Hover over a bar or focus the chart and use the arrow keys to inspect an
+individual minute. Home and End go to the first and last minute. The filters
+below count signals, which can group several events or include a pending
+approval from earlier.
+
+In a busy rail, search by agent, action, risk level or words from a signal.
+Filter counts follow your search. Use the down arrow from the search field to
+reach the first result. The arrow keys move between signals, and Home and End
+jump to the newest and oldest results. While you read an older signal, new
+arrivals appear above it. **Back to latest** returns to the top. **Review**
+opens the corresponding request in Approvals.
 
 **A member's kickoff.** A member's kickoff is the first turn its mob runs
 for it when it is spawned; it needs no first message ([Create and
@@ -1746,146 +2009,324 @@ record among them, each once: a kickoff recorded before the reader began is
 not lost to it. A kickoff that lies further back than that in a journal such
 a reader meets has no frame.
 
-### WorkGraph panel - Outline and Graph views
+### WorkGraph panel
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a
-WorkGraph service) shows the shared work ledger in two views, switched by the
-Graph | Outline toggle in the panel head. Both views show the same items.
+Open **WorkGraph** in the sidebar to see the shared ledger. This entry
+appears when the runtime offers WorkGraph. **Graph**, **Cards** and **Outline**
+share filters. With more than 32 items, the panel opens in Cards if
+most work is independent. Otherwise it opens in Graph for panes at
+least 720 pixels wide with three or more items, or Outline for smaller
+sets and narrower panes. Resizing keeps your view and page.
 
-**What is shown.** The panel opens on open work: items that are open, in
-progress or blocked. Completed, cancelled and failed items are hidden, and
-the panel does not read them: the gateway counts them. The line under the
-filters says how many items are shown, how many finished ones are hidden and
-how many of those failed ("7 finished items hidden (1 failed)"), and **Show
-finished** reads and shows them, then counted by status (**Hide finished**
-hides them again). The choice holds while the page is open; a reload starts
-from the default. "Show finished items" on a goal's card reads the finished
-items too and opens that goal's in place. The figures in the strip above the
-filters count the whole ledger, whatever is shown: in progress, blocked,
-ready, to finish, and first "Finished N of M" while finished items are
-hidden (the gateway says how many finished, not how each one ended) or
-"Done N of M" with them shown. While finished items are hidden, a goal's card
-and frame say how many of its items are open ("3 open"); with them shown
-they say how many are done ("1 of 4 done"). An item is ready when the gateway
-calls it ready at the read, unless a link among the items read shows it as
-still blocked; the blocker count an item stores, which the runtime writes
-when it checks that item, is not read.
+#### Reading the totals
 
-While finished items are hidden the panel holds none of them, and three
-things read differently than with them shown. An open item that waits on a
-failed or cancelled item, which still holds it back, cannot name that item:
-its row, card and drawer say "Waits on an item that is not shown". The panel
-says so for an open item the gateway did not call ready when nothing it holds
-says why (no blocker among the items, every child done, its time window open
-at the time of the read); it does not say it for an item in
-progress or one whose own status is blocked. The item it waits on is most
-often a failed or cancelled one, and may also be one the signed-in person is
-not shown, or one beyond a read that was cut: the drawer names the likely
-cause as likely. An unfinished
-item under a finished goal is listed without that goal, among the other
-work. And "To finish" counts unfinished steps only, where a failed item on
-the way counted as a step. **Show finished** brings all three back. The item
-a person has open is the exception: it stays in its drawer when it finishes,
-and a link from another panel to a finished item opens it, because the panel
-reads that one item by its ID.
+The panel starts with open, in-progress and blocked work. Use **Filters**
+in a narrow or short pane to see the status, priority, holder and label controls.
+The line below them shows how many items match, how many finished items
+are hidden and how many of those failed. Filtering changes the list and
+graph. The figures above the filters still describe the work the panel
+has loaded. Check the notice above the results if only part of the ledger
+has loaded.
 
-**Filters.** The filter row narrows both views: a search over title,
-description, label, holder name and item ID; status chips with counts (In
-progress, Blocked and Ready, and Completed, Cancelled and Failed once
-finished items are shown); a Holder menu by name, with Unassigned; and a
-Label menu. Filters combine, and Clear removes them. When an item matches and
-its goal does not, the goal stays in view as a quiet context row. While
-finished items are shown, a goal whose every item is finished is listed by
-its card alone (the Graph draws its header) until it is opened; while a
-filter is set it is listed open, so that a match under it is on screen.
-Items under no goal are never folded, in either view. A filter
-only narrows what the gateway answered for the signed-in person: it cannot
-show an item that person was not given.
+- **Finished** counts completed, cancelled and failed work. The gateway
+  can provide this total and the number of failures without sending the
+  finished items. If the total is unavailable, the first figure says **Open**.
+  Once the panel has the individual items, **Done** counts completions.
+- **Ready** includes items the gateway says you can reclaim after a lease
+  expires. These also count as **In progress** until their status changes.
+  For example, seven ready open items and two reclaimable items make nine.
+  The panel checks the dependencies it has loaded before listing an item
+  as ready. It ignores the stored blocker count, which can be out of date.
+- **Longest chain** counts linked steps in the loaded work. One step
+  means there is no longer dependency chain. Showing finished work can
+  reveal a failed step on the path.
 
-**Outline.** Goals are cards, the ones in progress first, then blocked, open
-and (when shown) finished ones. Under a goal its items are listed by status
-and then age. A row reads the item's title, what it waits on, its priority,
-who holds it (or Unassigned), its status and its age. A row, or a goal's
-title, opens the item's drawer beside the list: its description, what blocks
-it and what it unblocks, its holder and timing, evidence, activity and
-actions. Claim and Done are on the rows too; the agents on a goal and the
-activity have their own sections. The Outline lists 200 rows and
-offers the rest with "Show all".
+Choose **Show finished** to load completed, cancelled and failed items.
+Goal headings switch from the open count to progress against the total.
+Use **Show finished items** on a goal to open its finished work in place.
+**Hide finished** returns to open work. Reloading the page resets the choice.
 
-**Graph.** Each goal is a frame holding its items. Items that depend on one
-another read left to right along their `blocks` links; items with no
-dependency wrap in rows across the pane. A link between items of two goals
-is not drawn until one of them is selected: the number on a card's corner
-counts such links, and "Draw every link between goals" in the panel menu
-draws them all. Selecting a card opens the same drawer. A link in the drawer
-to another item opens that item and brings its card into view, at the same
-zoom. **Show its
-dependencies** in the drawer (from either view) redraws the picture as that
-one item with everything that blocks it and everything it blocks, across
-goals. That picture opens as Fit shows it.
-On a pane too narrow to hold the drawer beside it (under 900 px) the drawer
-closes as the picture opens; on a wider pane the drawer stays beside the
-picture. An item that finishes while its picture is shown with the drawer
-closed is hidden with the finished items, and the picture ends at the next
-refresh; where its drawer is open the item stays, and the picture with it.
-**Back to all work** returns, with the item brought back into view.
-The keyboard focus follows each way: to the item's card, or to the drawer
-where one opens with the picture. A click on a card, or Enter on it, opens
-that item's drawer again. The wheel scrolls the picture, Ctrl
-or Cmd with the wheel zooms, dragging the background pans, and Fit shows the
-whole picture down to a quarter of full size (of a picture taller than that,
-its top). The Graph draws at most 300 cards: when more are shown it
-draws the most pressing first (in progress, blocked, the critical path,
-ready) and says how many it left out, and the filters bring the rest within
-reach.
+If a goal is hidden, the panel lists its unfinished items under **Other work**.
+An item open in a drawer stays available when it finishes. You can also
+follow a link to a finished item from another panel.
 
-**Activity.** The ledger's events are read on request, never with the items.
-**Show activity** (under the Graph, and in the Outline's Activity section)
-reads the newest 200 events and shows a week of created and closed items,
-the latest events and the full list; **Read again** reads them anew, and so
-does a person's own refresh (the refresh button, a change made in the panel,
-docking the panel) once activity was asked for. Opening an item
-reads them for its drawer, unless they were read in the last 30 seconds. When
-the gateway cuts a page of events, the panel follows it for up to four pages
-and otherwise says that newer activity may exist; a read that was cut is
-never shown as "No activity yet". A read that found no event says "No
-activity in the recent window." unless it began at the start of the ledger:
-the window is the newest 200 sequence numbers, and those also count events
-the panel does not list.
+**Waits on an item that is not shown** means the gateway did not mark
+an open item ready, even though its visible dependencies, children and
+time window allow it to start. Try **Show finished** to look for a failed
+or cancelled prerequisite. If only part of the ledger has loaded, try
+**Load more**. You may also lack permission to see the prerequisite.
 
-**What the panel reads, and when.** By default: the unfinished items
-(`meta/workgraph/snapshot`, up to 1,000), and the number of all items and of
-failed ones in two reads that return no item (each read is a pass over the
-ledger on the gateway, which is why there are two and not one for each
-status). The counts
-are read again when an item joined or left the unfinished ones, and for a
-person's own refresh: the refresh button, a change they make in the panel,
-docking the panel. An item that is created and finished between two reads
-never joins the unfinished ones as the panel sees them: it is counted with the
-next count. While signals that the ledger changed keep coming, the finished
-items are counted again once the last count is a minute old; the refresh
-button counts at once. A change of the layout while the panel stays on screen
-reads the unfinished items once. With finished items shown: the 1,000 most recently updated
-items of every status and, when the ledger holds more, the unfinished items
-in a second read, so that open work is never left out for a long history; a
-notice then says which finished items the panel holds. Hiding finished items
-again, or closing the last WorkGraph pane, reads nothing: the rows that are
-held are hidden, and the next refresh reads the unfinished items. An item a person has
-open that the read does not hold is read by its ID (`meta/workgraph/get`) at
-each refresh while it is open. When the WorkGraph answers that read with its
-own error the drawer closes: the gateway answers an ID no item holds, an item
-the signed-in person is not shown and a fault of the WorkGraph's store alike.
-When the read fails without the WorkGraph's answer, the item stays as an
-earlier read by its ID gave it; where no such read was made yet (the item
-finished while it was open) the drawer closes until a read gives the item,
-and then opens again by itself. When more than 1,000
-items are open the panel says that it shows a part of them. While the panel
-is docked, a change of the ledger (a WorkGraph frame, a completed WorkGraph
-tool call) reads the items again a quarter of a second later, with at most
-one read under way and one owed, and at least 2 seconds, or four times as
-long as the last read took, between two. Other activity in the Console owes
-the panel a read at most every 15 seconds. The refresh button and a
-person's own change read at once.
+#### Finding an item
+
+Search by title, description, label, holder name or item ID. A search such
+as “manifest Ada” can match the title and holder together.
+
+Select **In progress**, **Blocked** or **Ready** on a figure or a filter
+chip. Choose the failure count to show finished work and select **Failed**.
+Showing finished work adds Completed, Cancelled and Failed to the available
+filters.
+
+**Holder** includes Unassigned and **Label** lists tags. When work has
+different priorities, choose **Priority** to narrow the results. Long menus
+have a search box. Press Enter or tap an option to toggle it, then choose
+**Done** to return to the list. Filters combine and **Clear** removes them.
+
+If a matching item belongs to a goal that falls outside the filter, the
+panel keeps the goal heading for context. A finished goal with no open
+items stays folded until you open it or one of its items matches a filter.
+Search covers the items the gateway has returned for your account.
+
+#### Cards
+
+Choose **Cards** to find work across the entire loaded ledger. At
+**25% · Compact**, the most urgent items appear first. Read the title,
+holder, status and age, then select an item to inspect it. Use the
+arrows above the details to move through the results in order. **Escape**
+closes the drawer and returns to the current card.
+
+- **Group by** shows the workload by holder, goal, status or priority.
+  Each item belongs to one group. For example, an expired claim appears
+  under **Ready to reclaim**. Bars compare each group with the largest
+  one. Sort holders or goals by size, by the work that needs attention,
+  or by name. When only one group remains, cards use the full width.
+  Choose a group to focus on its work, or **None** to hide the groups.
+- Open **All work** to search groups by name or ID. This also works in a
+  narrow pane where the groups appear only in the picker. Clear the
+  selected group to see all matches again. Opening **Cards** from a
+  group in Graph keeps its scope. If you came from **Other work**,
+  remove **No goal** to include the group's work under goals too.
+- **Attention first** puts blocked and failed items first, then work
+  ready to reclaim or start. **Most blocking** ranks items by how many
+  unfinished tasks they directly hold up. You can also sort by priority,
+  title, creation date or latest update.
+- Use the size control below the cards to switch between **Compact**,
+  **Standard** and **Detailed**. Detailed cards add a description when
+  available. Changing size keeps the current work in view.
+- Use the arrow keys to move, **Home** or **End** to jump and **Enter**
+  to open a card. In the drawer, use the up and down arrows on the title
+  to step through adjacent results. When you follow a dependency
+  outside the group, **Show all cards** puts it back in context.
+
+To see the summary figures above the cards, turn on **Summary figures**
+in the panel menu. In a short or narrow pane, select **Show summary**.
+
+#### Outline
+
+The outline lists goals in progress first, followed by blocked, open and
+finished goals. Within a goal, items appear by status and then age. Each
+row shows the title, dependencies, priority, holder, status and age.
+Select a row or a goal title to inspect its description, dependencies,
+holder, timing, evidence, activity and available actions. You can also
+use **Claim** and **Done** directly on a row.
+
+Use the arrows to turn pages or select a range to jump to it. Pages hold
+up to 48 rows. A goal stays with its items when they fit on a page. Larger
+goals repeat the heading with the range of items on that page.
+**Other work** shows its own range and total across the outline. Use
+**Goals** to jump to the beginning of a goal by title, holder or ID. Search covers
+all loaded pages. Choose **View path** under Longest chain to open Graph
+at the start of the critical path.
+
+The drawer includes a separate search for each long list of agents,
+items, dependencies or evidence. Use the range next to a search to jump
+to the end of the list. When you follow an item link, the drawer opens
+at the top of that item. Press **Escape** to return to its row in the
+outline. Under **Item details**, **Copy all** includes the IDs on every
+page.
+
+**Changing a goal’s coordinator.** If you can manage the goal, choose
+**Reassign** beside its coordinator. Enter an agent ID or use **Browse**
+to search the team by name, group, role or ID. Check the exact ID under
+**New agent**, especially when two agents use the same display name.
+Choose **Assign** to send the change or **Cancel** to leave it alone.
+If the assignment changes while you’re choosing, reopen **Reassign**
+to review it before continuing.
+
+#### Graph
+
+With more than 32 items, Graph opens on an overview. With
+9–32 items, it checks whether the cards fit legibly in the pane and
+opens the overview if they would be too small.
+**Linked work** shows both ends of a link, including links across goals.
+On a busy graph, **Trace** centers an item and shows its immediate
+neighbors. Use **Find item** to center any linked item by title, holder
+or ID. Use a neighbor’s graph icon to follow its links, then **Back**
+to retrace your steps. The critical path slider appears when all steps
+of a chain of three or more are visible and highlighted. Drag it, use
+the arrow keys or type a step number to jump along the chain. Marks on
+the slider indicate blocked or failed steps. Select the corresponding
+count to jump to the next one, wrapping back to the first. **Back**
+returns to your previous item. Narrow panes show the selected item
+above its incoming and outgoing links. **List** shows pairs of linked
+items, with the critical path first.
+
+Choose **Impact** to rank blockers in a busy graph. **Downstream**
+counts each open item reached by following visible dependencies once,
+even when two paths reach it. **Direct** counts just the first step.
+**Only blocker** counts direct dependents with no other known blocker.
+This check includes blockers outside the filter. An item can still have
+other requirements before it becomes ready. Select a bar to trace the
+links or the item beside it to open the details. **Back** from a trace
+returns to the same ranking and page.
+
+If a dependency crosses holders or goals, **Impact** also offers
+**Holders** or **Goals**. The arrow runs from blocking work to waiting
+work. Rows with more waiting items come first. Three prerequisites for
+one task count as three links and one waiting item. Choose a holder
+or goal to see dependencies in both directions. Select a row to inspect
+the links behind it. Press **Escape** or use **Back** to return to the
+same row. Switch to **Items** to include dependencies within a group.
+
+Select an item to inspect it. Each item
+counts once in the groups below, even if it has several links. A goal
+includes its own item and its descendants. Group work outside goals by
+**Holder** or **Status**. For a single holder or more than 24 holders, the
+overview starts with statuses. Items ready to reclaim have their own
+status here so the totals add up. Select a group to browse its items.
+Press **Escape** or select **Overview** to return to the group.
+When only some items have visible links, **Work outside these links**
+lets you browse the rest without losing your place in the trace. It
+lists blocked and failed items first and respects the current filters.
+
+#### Diagram
+
+In Graph, **Diagram** shows individual items on a canvas. Small graphs open
+here directly, as do links to specific items. From an open group, **Diagram**
+shows that group's work. Groups with more than 120 items open at the
+range containing the row you were reading. Use the arrows or select a
+range to move between cards. Goal headings stay with their tasks.
+**All cards** widens the view to the current filters. **Back to group**
+or **Escape** returns to the page you were reading. On a large graph,
+choose **Overview** or **Fit** to return to the groups. When only a few
+groups have work and there are no links, previews show up to five items
+per group.
+
+Each goal in the diagram is a frame holding its items. On wide screens,
+neighboring goals with one item can share a row. Follow `blocks` links
+from left to right. Independent items wrap across the pane. With
+**Comfortable** density, long titles can take two lines. **Compact**
+keeps one title line even on a wide screen. Large maps start at 100%
+when they would take more than two screens to read.
+
+The number on a card's corner counts links to other goals. Select one end
+of a link to draw it or choose **Draw every link between goals** in the
+panel menu. Links that continue offscreen are fainter so you can follow
+the critical path. Selecting a card opens its drawer. Follow a link in
+the drawer to bring the next card into view at the same zoom.
+
+Choose **Show its dependencies** in either drawer to focus on one item
+and the work it blocks or waits on, even across goals. For more than four
+items, the panel opens **Trace** so you can follow the full chain beyond
+the 300-card canvas limit. **Diagram** switches to the canvas. **Fit**
+returns to the trace.
+
+In panes narrower than 900 pixels, opening the dependency view closes
+the drawer and moves focus to the item's card. In wider panes, the drawer
+stays open beside the graph. If the item finishes while its drawer is
+closed and finished work is hidden, the dependency view ends on the next
+refresh. Keeping the drawer open also keeps the item in view.
+
+Use **Back to all work** to return to the item. Click a card or press
+**Enter** to reopen its drawer.
+
+Drag the background to pan or use the scroll
+controls at the edges to jump across the graph. Focus a scroll control
+and press **Page Up**, **Page Down**, **Home** or **End** to move by
+keyboard. On a card, **Home** and **End** reach the first and last cards.
+**Page Up** and **Page Down** move focus by a screen of rows, or along a
+wide chain. When both directions scroll, hold **Shift** to page sideways.
+The wheel follows a wide chain if its height fits. A tall grid
+that fits across the pane scrolls vertically. When both directions are
+available, **Shift** with the wheel moves sideways.
+**Ctrl** or **Cmd** with the wheel zooms. If a zoom would leave the
+canvas empty, it brings the nearest card into view.
+**Fit** keeps cards readable. When needed, it returns to **Overview** or
+**Trace**. On a small graph it keeps the selected item in view.
+When most cards are independent, zooming out on a long map fits more
+columns across the pane. Rows adjust once you stop zooming. Short goals
+can share a row, and dependencies still run from left to right. Zooming
+out below 50% on a diagram with more than eight items opens compact
+Cards. Select **Graph** to return to the diagram. After a search, the
+graph refits to its matches. A background refresh preserves the zoom.
+
+The diagram prioritizes goal headers, work in progress, blocked items and
+the critical path. At the 300-card limit the graph says how many items
+it left out, both overall and under each affected goal. Choose the
+**Outline** button beside that count to browse the list, or narrow the
+graph with filters.
+
+#### WorkGraph activity
+
+The panel reads events separately from work items.
+Choose **Show activity** below Graph or Cards, or in Outline's Activity section
+to see up to 200 recent events. Graph and Cards open the list in a drawer. Search
+activity by title, agent or action in the event descriptions. The page
+selector jumps through 20 events at a time. Open a row with an arrow to
+inspect the item, then press Escape to return to the same event. When space
+permits, the graph footer charts created and closed items from this window
+over the past week and shows the latest two events.
+
+Choose **Read again** to refresh the list. After you first request
+activity, refreshing the panel, making a change or docking the panel
+also updates it. Opening an item reads activity for the drawer unless
+the panel read it within the last 30 seconds.
+
+The panel looks at the latest 200 sequence numbers. Some belong to events
+the panel does not display. **No activity in the recent window** means
+the list is empty for that period. Earlier events may still exist.
+The panel follows up to four pages of events. If it cannot reach the end,
+it warns you that newer activity may be missing.
+
+#### Loading more work
+
+The panel requests open work first.
+Each `meta/workgraph/snapshot` page holds up to 1,000 items. On gateways
+that support cursors, the panel follows a second page automatically,
+including links between pages. **Load more** extends the window by two
+pages at a time. Showing or hiding finished work keeps the window size
+you chose for this team. Refreshes start from the first page. If a scheduled start, due time, snooze or lease expires
+between pages, the panel reads the window again to check which items
+are ready. If readiness changes again or the ledger moves during
+paging, the panel keeps the verified pages and asks you to refresh.
+Older gateways can return only the first page. When a notice says that part of the
+ledger is loaded, search and status counts cover the loaded items.
+
+Two additional requests with a zero limit count all items and failures.
+When a history has more pages, the panel uses the failure count to flag
+failures outside the loaded window. Select **Failed** to request those
+items directly. The same page limit applies to this request. Use **Load
+more** to include the rest of the history and its cross-page links.
+
+With finished work visible, the panel requests all statuses together,
+most recently updated first. If the result is partial, it also requests
+open work separately so recent completions cannot crowd it out. Hiding
+finished items or closing the last WorkGraph pane sends no extra request.
+The next refresh requests open work.
+
+#### When WorkGraph refreshes
+
+- **Refresh** and changes you make in the panel request an immediate update.
+  Changing the layout while WorkGraph stays on screen updates the open items
+  once.
+- A ledger event or completed WorkGraph tool call schedules an update after
+  250 milliseconds. The panel combines further signals into one pending
+  update. It waits at least two seconds after the last request, or four
+  times the duration of that request, whichever is longer. Other console
+  activity can trigger an update at most once every 15 seconds.
+- The panel updates the finished and failed counts when you refresh, make
+  a change or dock the panel. It also checks for changes to the set of
+  open items and updates the counts when items enter or leave that set.
+  When ledger events keep arriving, it also updates counts once the last
+  count is a minute old. This catches items created and finished between
+  reads.
+
+When the item open in a drawer falls outside the current results,
+the panel requests it by ID (`meta/workgraph/get`) on each refresh.
+A WorkGraph error closes the drawer. The same error can indicate a missing
+item, a permission change or a storage fault. If the request fails before
+WorkGraph responds, the panel keeps the last copy it retrieved by ID.
+Without a previous copy, the drawer closes until a later refresh succeeds,
+then reopens automatically.
 
 ## Agent grouping
 
@@ -1967,6 +2408,12 @@ someone signs in again. While a listed gateway is shown the page asks its
 own gateway nothing: it finds out that its own sign-in has ended, or that
 its host's list has changed, when you choose the first entry again.
 
+Choose **Find gateway** to search by name, address, ID or status. On a
+narrow screen, swipe the strip to browse one gateway at a time. With the
+keyboard, use Left and Right or Home and End to move between entries.
+Press Enter or Space to switch. In the search field, use Up and Down to
+highlight a result and Enter to choose it.
+
 Choose an entry to show that gateway. The whole console is then that
 gateway's, as it shows itself to you: its roster and topology, its chats,
 timeline and logs, its approvals, schedules and work. Every request goes to
@@ -1981,11 +2428,11 @@ own gateway. A product that embeds the console and gives it another gateway
 (another `baseUrl`) starts it over: the console shows that gateway, with the
 list that gateway names.
 
-A listed gateway that asks for a sign-in offers **Sign in at** its name,
-which opens that gateway's own console in a new tab. Sign in there and come
-back: the page reads the gateway again. This page never holds another
+When a gateway asks you to sign in, check its address and choose **Sign in**
+to open its console in a new tab. When you return to this tab, the page
+reads the gateway again. This page never holds another
 gateway's credentials and signs nobody in. A gateway that cannot be read
-offers the same new tab and **Try again**, and one whose access control is
+offers **Open gateway** and **Try again**, and one whose access control is
 off says so and shows nothing of it. A listed gateway whose access control
 is switched off while the page shows it ends the page's stream; the page
 says so at once and, once it is switched on, shows it again when you ask or
@@ -2483,8 +2930,24 @@ authorizes mob-level observation but does not grant `agent.view` for every
 agent. To observe everything, a principal needs both `mob.observe` and an
 applicable `agent.view` grant.
 
-In **Console access**, open **Groups** and choose **Inspect access** beside a
-member to prefill that exact subject in **Preview**. Select an action and
+In **Console access**, **Who can do what** summarizes the current rules for
+admins, each group, people named by a rule and everyone. Search by name
+or group. Use arrow keys to navigate, Page Up or Page Down to move by a
+page, and Ctrl+Home or Ctrl+End to jump to the first or last match.
+Select a cell to check the permissions with the runtime. The drawer
+shows the exact person and agent used for that check. Use **Check again**
+for a fresh answer.
+
+In **Groups**, search large lists by group name, description or member.
+Choose **Edit members** to edit the entire group, including anyone outside
+the search results. Enter one member per line or separate names with commas.
+
+In **Rules**, search large policies by description, ID, effect, person,
+group, agent, team, role, label, permission or tool. Use **Browse all** to
+inspect a long list on a rule. The explanation of overlapping permissions
+uses every rule, including rules outside the current search or page.
+
+Choose **Inspect access** on a member to prefill that exact subject in **Preview**. Select an action and
 optional agent, then choose **Evaluate** to ask the access controller. The
 shortcut does not evaluate automatically or change policy, and remains
 available to authorized administrators on a read-only connection. A preview is

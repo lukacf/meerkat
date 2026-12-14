@@ -4,6 +4,7 @@
 // and one place everywhere. Pure, with no runtime imports, so every test
 // bundle can include it by a relative path.
 
+import { compareDisplayNames } from "./display-order";
 import { agentDisplayTitle, identityDisplayTitle, isOpaqueIdPart, type AgentTitleSource } from "./agent-title";
 import type { ConsoleSidebarStorageLike } from "./sidebar-preferences";
 
@@ -211,8 +212,6 @@ export function mobStateTone(state: string | null | undefined): ConsoleMobTone {
   }
 }
 
-const MOB_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-
 /** A roster row a mob's creator is named from. */
 export type ConsoleMobCreatorRow = AgentTitleSource;
 
@@ -349,7 +348,7 @@ export function consoleMobTree(
   const bySiblingOrder = (a: string, b: string): number => {
     if (a === primary) return -1;
     if (b === primary) return 1;
-    const byName = MOB_NAME_COLLATOR.compare(names.get(a)!, names.get(b)!);
+    const byName = compareDisplayNames(names.get(a)!, names.get(b)!);
     if (byName !== 0) return byName;
     return byIdOrder(a, b);
   };

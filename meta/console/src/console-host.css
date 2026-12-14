@@ -17,6 +17,7 @@
 @import url("./styles/chat.css");
 @import url("./styles/operator.css");
 @import url("./styles/agent-details.css");
+@import url("./styles/agent-connections.css");
 @import url("./styles/schedules.css");
 @import url("./styles/roster.css");
 @import url("./styles/identity-changes.css");
@@ -28,9 +29,12 @@
 @import url("./styles/access.css");
 @import url("./styles/memory.css");
 @import url("./styles/workgraph.css");
+@import url("./styles/workgraph-map.css");
+@import url("./styles/workgraph-cards.css");
 @import url("./styles/work-orders.css");
 @import url("./styles/health.css");
 @import url("./styles/voice.css");
+@import url("./styles/touch.css");
 
 /* Topology: styled by the shared topology.css (console-components). */
 

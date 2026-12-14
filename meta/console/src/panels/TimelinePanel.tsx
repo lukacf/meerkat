@@ -1,4 +1,6 @@
 import React from "react";
+import { PageControls } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { classifyFrame } from "../lib/frame-classifier";
 import { agentHealth, isAgentWorking } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
@@ -22,9 +24,11 @@ import {
   PanelHeader,
   PanelShell,
   RelativeTime,
+  SelectField,
   StatusMark,
   StatusPill,
   agentDisplayName,
+  cx,
   formatAbsoluteTime,
   formatClockTime,
   formatDuration,
@@ -38,31 +42,36 @@ import {
 } from "../../../packages/console-components/src/panel-kit";
 import { Swimlanes, type SwimlaneItem } from "../../../packages/console-components/src/viz/charts/swimlanes";
 import {
-  buildActivityEntries,
+  createActivityProjection,
+  createEntrySearch,
   entrySentence,
   isProblem,
-  mergeFrameSources,
   type ActivityEntry,
 } from "./activity/activity-model";
 import {
   STORY_FILTERS,
-  buildLaneModel,
-  buildStory,
+  createLaneProjection,
+  createActivityWindow,
+  createStoryProjection,
   filterCounts,
+  fitLaneTime,
   foldFacts,
-  inWindow,
   rowEntries,
+  startOfLocalDay,
   todayBins,
   todayWindow,
   turnFacts,
+  turnForSpan,
   turnOutcomeWords,
   type StoryFilter,
   type StoryFold,
   type StoryRow,
   type TodayView,
 } from "./activity/story-model";
-import { useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
-import { useVirtualRows } from "./activity/use-virtual-rows";
+import { ActivityAgentPicker } from "./activity/agent-picker";
+import { historyFact, historyHint } from "./activity/history-coverage";
+import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
+import { VirtualRows } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
 
 interface TimelinePanelProps {
@@ -78,6 +87,8 @@ interface TimelinePanelProps {
   loadHistory?: HistoryLoader;
   /** A value that changes when the set of loaded mobs does: an agent not read while its mob was not loaded is asked again then. */
   loadedMobs?: string;
+  /** Start in this pane directly from a quiet day's activity. */
+  onBrowseAgents?: () => void;
   /** Fallbacks while the console provides no navigation context. */
   onOpenAgent?: (identity: string, how: "details" | "chat") => void;
   onOpenApproval?: (pendingId: string) => void;
@@ -116,15 +127,62 @@ const VIEW_OPTIONS: ReadonlyArray<{ id: TodayView; label: string; testId: string
 ];
 const ROW_ESTIMATE = { comfortable: 46, compact: 34 } as const;
 const HOUR_ESTIMATE = 30;
+const needsSingleFilter = (height: number) => height > 0 && height < 240;
 
 type StoryItem =
   | { kind: "hour"; key: string; startMs: number; count: number }
   | { kind: "row"; key: string; row: StoryRow; depth: 0 | 1 };
 
-type Selection =
+type Selection = (
   | { kind: "row"; key: string }
   | { kind: "span"; id: string; agent: string; interactionId?: string; runId?: string }
-  | { kind: "entry"; key: string };
+  | { kind: "entry"; key: string }
+) & { group?: { items: readonly SwimlaneItem[]; index: number } };
+
+function markerLabel(item: SwimlaneItem): string {
+  if (item.kind === "span") return item.span.label;
+  if (item.kind === "link") return item.link.label;
+  return item.mark.label;
+}
+
+/** Multiple messages or turns can fall on a single mark at this zoom.
+ * Keep a native menu for short lists. A burst across a whole colony
+ * needs search and should only build its choices when opened. */
+function NearbyMarks({ group: { items, index }, onSelect }: {
+  group: NonNullable<Selection["group"]>;
+  onSelect: (item: SwimlaneItem, group: readonly SwimlaneItem[]) => void;
+}) {
+  const kind = items[0].kind;
+  const noun = kind === "span" ? "turn" : kind === "link" ? "message" : kind === "problem" ? "problem" : "event";
+  const label = `Select ${noun} at this time`;
+  const caption = `${noun[0].toUpperCase() + noun.slice(1)} ${(index + 1).toLocaleString()} of ${items.length.toLocaleString()}`;
+  const move = (position: number) => onSelect(items[position], items);
+  const choices = React.useCallback(() => items.map((item, i) => ({
+    key: String(i + 1), label: `${i + 1}. ${markerLabel(item)}`,
+  })), [items]);
+
+  return (
+    <div className="today__nearby">
+      <PageControls index={index} total={items.length} label={noun} onChange={move}>
+        {items.length > 24 ? (
+          <SearchPicker
+            noun={noun} label={`${label}, ${caption}`} caption={caption} choices={choices} value={String(index + 1)}
+            onChange={key => move(Number(key) - 1)} searchIcon
+            className="today__find-mark" testId="timeline-nearby-picker"
+          />
+        ) : (
+          <label>
+            {caption}
+            <KitGlyph name="chevron" />
+            <select aria-label={label} value={index} onChange={event => move(Number(event.target.value))}>
+              {items.map((item, i) => <option key={item.id} value={i}>{i + 1}. {markerLabel(item)}</option>)}
+            </select>
+          </label>
+        )}
+      </PageControls>
+    </div>
+  );
+}
 
 function severityMarkTone(row: StoryRow): Tone {
   if (row.severity === "crit") return "crit";
@@ -165,13 +223,18 @@ function Sentence({ entry, link }: { entry: Pick<ActivityEntry, "segments">; lin
   );
 }
 
-export function TimelinePanel({
+// Typing in the story, expanding a turn and paging through a drawer
+// should leave the chart and its keyboard selection alone.
+const ActivityChart = React.memo(Swimlanes);
+
+export const TimelinePanel = React.memo(function TimelinePanel({
   frames,
   historyFrames,
   agents,
   approvals,
   loadHistory,
   loadedMobs,
+  onBrowseAgents,
   onOpenAgent,
   onOpenApproval,
 }: TimelinePanelProps): React.JSX.Element {
@@ -192,31 +255,66 @@ export function TimelinePanel({
   const nowMs = ledger.nowMs;
 
   // Load the day's history of the most active agents, four at a time.
-  const history = useHistoryBackfill(agents, loadHistory, loadedMobs);
+  const [located, setLocated] = React.useState("");
+  const history = useHistoryBackfill(agents, loadHistory, loadedMobs, located);
   const loading = history.loading;
   const loadedOnce = history.loaded;
+  // Refresh rereads the recent agents. Loading an older batch in the
+  // background should leave this action available.
+  const refreshing = loading && !loadedOnce;
 
-  const merged = React.useMemo(() => mergeFrameSources(frames, historyFrames), [frames, historyFrames]);
+  const project = React.useMemo(() => createActivityProjection({ directory }), [directory]);
+  const activity = React.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  // A tick can make a deadline overdue. Keep every other clock update
+  // from synthesizing a new copy of each outstanding approval.
+  const expiredThrough = (approvals ?? []).reduce((last, approval) => {
+    const at = approval.deadlineAtMs;
+    return at !== undefined && at < nowMs ? Math.max(last, at) : last;
+  }, -Infinity);
+  const pending = React.useMemo(() =>
+    (approvals ?? []).flatMap(approval => approvalEntry(approval, expiredThrough)).sort((a, b) => b.atMs - a.atMs),
+  [approvals, expiredThrough]);
   const allEntries = React.useMemo(() => {
-    const entries = buildActivityEntries(merged, { directory });
-    const approvalEntries = (approvals ?? []).flatMap((approval) => approvalEntry(approval, nowMs));
-    return approvalEntries.length ? [...approvalEntries, ...entries].sort((a, b) => b.atMs - a.atMs) : entries;
-  }, [merged, directory, approvals, nowMs]);
+    if (!pending.length) return activity;
+    // Both lists are newest first. As before, approvals win timestamp ties.
+    const merged: ActivityEntry[] = [];
+    let i = 0;
+    for (const entry of activity) {
+      while (i < pending.length && pending[i].atMs >= entry.atMs) merged.push(pending[i++]);
+      merged.push(entry);
+    }
+    while (i < pending.length) merged.push(pending[i++]);
+    return merged;
+  }, [activity, pending]);
   // The day ends now, or at its newest event when a clock runs ahead.
-  const newestMs = allEntries[0]?.atMs;
+  const newestMs = view === "day" ? allEntries[0]?.atMs : undefined;
   const range = React.useMemo(() => {
     const base = todayWindow(view, nowMs);
-    if (view === "day" && newestMs !== undefined && newestMs > base.end && newestMs < base.start + 24 * 3_600_000) {
+    if (newestMs !== undefined && newestMs > base.end && startOfLocalDay(newestMs) === base.start) {
       return { start: base.start, end: newestMs };
     }
     return base;
   }, [view, nowMs, newestMs]);
-  const entries = React.useMemo(() => allEntries.filter((entry) => inWindow(entry.atMs, range)), [allEntries, range]);
+  const selectWindow = React.useMemo(createActivityWindow, []);
+  const entries = React.useMemo(() => selectWindow(allEntries, range), [selectWindow, allEntries, range]);
   const updatedAt = React.useRef<{ entries: ActivityEntry[]; at: number } | null>(null);
   if (updatedAt.current?.entries !== allEntries) updatedAt.current = { entries: allEntries, at: Date.now() };
 
   const runs = React.useMemo(() => ledger.runSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
-  const tools = React.useMemo(() => ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }), [ledger, range]);
+  const [bodyHeight, setBodyHeight] = React.useState(0);
+  // A full chart (two event bands, three named lanes and the rest of the
+  // team) and two lines of filters still need to leave a readable event.
+  // An explicit choice, including locating an agent, survives resizes.
+  const [chartChoice, setChartChoice] = React.useState<boolean | null>(null);
+  const chartOpen = chartChoice ?? (!bodyHeight || bodyHeight >= 400);
+  const short = needsSingleFilter(bodyHeight);
+  const restoreFilter = React.useRef(false);
+  const [fitTime, setFitTime] = React.useState(false);
+  // A mark's drawer can remain open when the chart is folded. Keep its
+  // neighbours available until that drawer closes.
+  const summaryOnly = !chartOpen && selection?.kind !== "span" && !selection?.group;
+  const tools = React.useMemo(() => summaryOnly ? [] : ledger.toolSpans(null, { sinceMs: range.start, untilMs: range.end }),
+    [ledger, range, summaryOnly]);
   const agentsByKey = React.useMemo(() => {
     const map = new Map<string, ConsoleAgent>();
     for (const agent of agents ?? []) {
@@ -230,10 +328,49 @@ export function TimelinePanel({
     const openRun = ledger.hasOpenRun(identity);
     return agent ? isAgentWorking(agent, { openRun }) : openRun;
   }, [agentsByKey, directory, ledger]);
+  const [lanePage, setLanePage] = React.useState(0);
+  const chartId = React.useId();
+  const reposition = React.useRef(true);
+  const laneHeight = density === "compact" ? 22 : bodyHeight && bodyHeight < 520 ? 24 : 28;
+  // Leave room for the filters and a story row even on a short screen.
+  // Reserve one more lane for agents on the other pages.
+  const rowSpace = Math.min(bodyHeight * 0.43, bodyHeight - 300);
+  const laneLimit = bodyHeight ? Math.max(3, Math.min(12, Math.floor(rowSpace / laneHeight) - 1)) : 12;
+  React.useLayoutEffect(() => {
+    // When the chips and the native selector trade places, continue at the
+    // currently applied filter unless the user has already moved elsewhere.
+    if (!restoreFilter.current) return;
+    restoreFilter.current = false;
+    const main = storyRef.current?.parentElement;
+    if (!main || main.ownerDocument.activeElement !== main.ownerDocument.body) return;
+    main.querySelector<HTMLElement>('.today__filters :is(select, .cc-filter-chip[aria-pressed="true"])')
+      ?.focus({ preventScroll: true });
+  }, [short]);
+
+  const workingAgents = React.useMemo(() => (agents ?? []).flatMap(agent => {
+    const id = agent.identity || agent.member_id;
+    return id && isAgentWorking(agent) ? [id] : [];
+  }), [agents]);
+  const projectLanes = React.useMemo(createLaneProjection, []);
   const lanes = React.useMemo(
-    () => buildLaneModel({ entries, runs, tools, window: range, nameOf, isLive }),
-    [entries, runs, tools, range, nameOf, isLive],
+    () => projectLanes({ entries, runs, tools, summaryOnly, window: range, nameOf, isLive, workingAgents,
+      pinned: located ? [located] : undefined, maxLanes: laneLimit, page: lanePage }),
+    [projectLanes, entries, runs, tools, summaryOnly, range, nameOf, isLive, workingAgents, located, laneLimit, lanePage],
   );
+  const extent = React.useMemo(() => chartOpen ? fitLaneTime(lanes, range) : null, [chartOpen, lanes, range]);
+  // Only offer the zoom when at least half the chart would be empty.
+  // Keep the reset available as new events arrive and extend the axis.
+  const offerFit = chartOpen && (fitTime || (extent && extent.end - extent.start <= (range.end - range.start) / 2));
+  const axis = fitTime && extent ? extent : range;
+  const axisLabel = fitTime ? `${formatClockTime(axis.start)}–${formatClockTime(axis.end)}` : "";
+  const firstLane = lanes.page * laneLimit + 1;
+  const lastLane = firstLane + lanes.ranked.length - lanes.quieter.length - 1;
+  const showPager = lanes.pages > 1;
+  const showPicker = showPager || Boolean(located) || (agents?.length ?? 0) > BACKFILL_AGENTS;
+  const movePage = React.useCallback((page: number) => {
+    setLanePage(page);
+    setChartChoice(true);
+  }, []);
 
   // Glance figures: the ledger counts turns, tools and messages (once per
   // message); the entries count problems.
@@ -245,15 +382,26 @@ export function TimelinePanel({
   );
   const traffic = React.useMemo(() => ledger.traffic({ sinceMs: range.start, untilMs: range.end }), [ledger, range]);
   const messageCount = traffic.reduce((sum, pair) => sum + pair.count, 0);
-  const crit = entries.filter((entry) => entry.severity === "crit");
-  const warn = entries.filter((entry) => entry.severity === "warn");
-  const failedTurns = crit.filter((entry) => entry.family === "turn").length;
-  const activeAgents = new Set(entries.map((entry) => entry.actor).filter(Boolean)).size;
-  const workingNow = lanes.lanes.filter((lane) => lane.live).length;
-  const toolProblems = entries.filter((entry) => (entry.family === "tool" || entry.family === "workgraph") && isProblem(entry)).length;
-  const counts = React.useMemo(() => filterCounts(entries), [entries]);
+  const activeAgents = lanes.active;
+  const workingNow = lanes.working;
+  const { crit, warn, failedTurns, toolProblems, counts } = React.useMemo(() => {
+    let crit = 0;
+    let warn = 0;
+    let failedTurns = 0;
+    let toolProblems = 0;
+    for (const entry of entries) {
+      if (entry.severity === "crit") {
+        crit++;
+        if (entry.family === "turn") failedTurns++;
+      } else if (entry.severity === "warn") warn++;
+      if ((entry.family === "tool" || entry.family === "workgraph") && isProblem(entry)) toolProblems++;
+    }
+    return { crit, warn, failedTurns, toolProblems, counts: filterCounts(entries) };
+  }, [entries]);
 
-  const story = React.useMemo(() => buildStory(entries, { filter, query, nameOf }), [entries, filter, query, nameOf]);
+  const search = React.useMemo(() => createEntrySearch(nameOf), [nameOf]);
+  const projectStory = React.useMemo(createStoryProjection, []);
+  const story = React.useMemo(() => projectStory(entries, { filter, query, nameOf, search }), [projectStory, entries, filter, query, nameOf, search]);
   const items = React.useMemo<StoryItem[]>(() => {
     const list: StoryItem[] = [];
     for (const hour of story) {
@@ -271,22 +419,37 @@ export function TimelinePanel({
   React.useLayoutEffect(() => {
     scrollRef.current = storyRef.current?.closest<HTMLElement>(".cc-drawer-layout__main") ?? null;
   });
-  const virtual = useVirtualRows({
-    count: items.length,
-    keyAt: (index) => items[index].key,
-    estimate: (index) => (items[index].kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density]),
-    scrollRef,
-    listRef: storyRef,
-  });
+  const estimate = React.useCallback((item: StoryItem) =>
+    item.kind === "hour" ? HOUR_ESTIMATE : ROW_ESTIMATE[density], [density]);
+  const searching = filter !== "all" || Boolean(query);
+  React.useLayoutEffect(() => {
+    reposition.current = true;
+  }, [searching, filter, view, density, chartOpen, laneLimit]);
+  React.useLayoutEffect(() => {
+    // When filtering a long story, bring the newest match just below
+    // the sticky filters. Leave the chart visible if it was in view.
+    const scroller = scrollRef.current;
+    const list = storyRef.current;
+    if (!scroller || !list || !reposition.current) return;
+    // Keep an aligned viewport until it moves. Reading layout on every
+    // character otherwise forces a synchronous reflow of the results.
+    reposition.current = false;
+    if (!scroller.scrollTop && !searching) return;
+    const inset = list.previousElementSibling?.getBoundingClientRect().height ?? 0;
+    const top = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    if (top < inset || (searching && top + HOUR_ESTIMATE + ROW_ESTIMATE[density] > scroller.clientHeight)) {
+      scroller.scrollTop += top - inset;
+    }
+  }, [filter, query, view, density, searching]);
 
   const openChat = (identity: string) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "chat");
     else onOpenAgent?.(identity, "chat");
   };
-  const openDetails = (identity: string) => {
+  const openDetails = React.useCallback((identity: string) => {
     if (navigation?.openAgent) navigation.openAgent(identity, "details");
     else onOpenAgent?.(identity, "details");
-  };
+  }, [navigation, onOpenAgent]);
   const openApproval = (pendingId: string) => {
     if (navigation?.openApproval) navigation.openApproval(pendingId);
     else onOpenApproval?.(pendingId);
@@ -294,43 +457,48 @@ export function TimelinePanel({
   const canOpenAgent = Boolean(navigation?.openAgent || onOpenAgent);
   const canOpenApproval = Boolean(navigation?.openApproval || onOpenApproval);
 
-  const rowByKey = React.useMemo(() => {
-    const map = new Map<string, StoryRow>();
-    for (const hour of story) {
-      for (const row of hour.rows) {
-        map.set(row.key, row);
-        if (row.kind === "fold") for (const child of row.rows) map.set(child.key, child);
-      }
-    }
-    return map;
-  }, [story]);
-  const entryByKey = React.useMemo(() => new Map(allEntries.map((entry) => [entry.key, entry])), [allEntries]);
-
-  const onLaneSelect = (item: SwimlaneItem) => {
+  const onLaneSelect = React.useCallback((item: SwimlaneItem, groupItems?: readonly SwimlaneItem[]) => {
+    const group = groupItems ? { items: groupItems, index: groupItems.indexOf(item) } : undefined;
     if (item.kind === "span") {
       const span = lanes.spans.find((candidate) => candidate.id === item.id);
-      if (span) setSelection({ kind: "span", id: span.id, agent: span.agent, interactionId: span.interactionId, runId: span.runId });
+      if (span) setSelection({ kind: "span", id: span.id, agent: span.agent, interactionId: span.interactionId, runId: span.runId, group });
       return;
     }
     const key = item.kind === "link"
       ? lanes.links.find((link) => link.id === item.id)?.entryKey
       : [...lanes.marks, ...lanes.problems].find((mark) => mark.id === item.id)?.entryKey;
-    if (key) setSelection({ kind: "entry", key });
-  };
+    if (key) setSelection({ kind: "entry", key, group });
+  }, [lanes]);
 
-  const selectedRow: StoryRow | undefined = (() => {
+  const laneRows = React.useMemo(() => lanes.lanes.map((lane) => ({
+    id: lane.id,
+    label: lane.label,
+    title: lane.agents ? `${lane.label} · ${lane.agents.slice(0, 5).map(nameOf).join(", ")}${lane.agents.length > 5 ? "…" : ""}` : lane.label,
+    ...(lane.agents ? { onActivate: () => movePage((lanes.page + 1) % lanes.pages), activateLabel: "Show other agents" } : {}),
+    live: lane.live,
+    highlighted: lane.id === located,
+    folded: Boolean(lane.agents),
+    ...(lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent!), activateLabel: `Open ${lane.label}'s details` } : {}),
+  })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
+
+  const selectedRow = React.useMemo<StoryRow | undefined>(() => {
     if (!selection) return undefined;
-    if (selection.kind === "row") return rowByKey.get(selection.key);
-    if (selection.kind === "span") {
-      const turn = buildStory(entries.filter((entry) => entry.actor === selection.agent && (!selection.interactionId || entry.interactionId === selection.interactionId)), { nameOf })
-        .flatMap((hour) => hour.rows)
-        .flatMap((row) => (row.kind === "fold" ? row.rows : [row]))
-        .find((row) => row.kind === "turn" && (!selection.interactionId || row.interactionId === selection.interactionId));
-      return turn;
+    if (selection.kind === "row") {
+      for (const hour of story) {
+        for (const row of hour.rows) {
+          if (row.key === selection.key) return row;
+          if (row.kind === "fold") {
+            const child = row.rows.find(item => item.key === selection.key);
+            if (child) return child;
+          }
+        }
+      }
+      return undefined;
     }
-    const entry = entryByKey.get(selection.key);
+    if (selection.kind === "span") return turnForSpan(entries, selection);
+    const entry = allEntries.find(item => item.key === selection.key);
     return entry ? { kind: "event", key: `event:${entry.key}`, entry, actor: entry.actor, atMs: entry.atMs, severity: entry.severity } : undefined;
-  })();
+  }, [selection, story, entries, allEntries]);
   const selectedSpan = selection?.kind === "span" ? lanes.spans.find((span) => span.id === selection.id) : undefined;
   // The lane mark of what the drawer shows: a span, or an event's mark.
   const selectedLaneId = (() => {
@@ -362,20 +530,63 @@ export function TimelinePanel({
       interaction_id: entry.interactionId ?? null,
     })),
     onRefresh: loadHistory ? history.refresh : undefined,
+    refreshing,
     testIdPrefix: "timeline",
   });
 
   const windowWords = view === "day" ? "today" : view === "3h" ? "in the last 3 hours" : "in the last hour";
   const summary = [
     { key: "events", text: plural(entries.length, "event") + (view === "day" ? "" : view === "3h" ? " in 3h" : " in 1h") },
+    historyFact(history.coverage, located, nameOf),
     { key: "agents", text: `${plural(activeAgents, "agent")} active` },
     workingNow ? { key: "working", text: `${workingNow} working now`, tone: "live" as const, announce: false } : null,
     failedTurns ? { key: "failed", text: plural(failedTurns, "failed turn"), tone: "crit" as const } : null,
   ];
 
   const oldestLoaded = allEntries.length ? allEntries[allEntries.length - 1].atMs : null;
+  const locatedHint = located && historyHint(history.coverage?.states.get(located));
   const partial = Boolean(oldestLoaded && oldestLoaded > range.start + 5 * 60_000 && !loadHistory);
   const firstLoad = loading && !loadedOnce && entries.length === 0;
+  const hasChart = lanes.lanes.length > 0 || firstLoad;
+  const hasLanes = hasChart || showPicker;
+  const storyInset = React.useRef<number | null>(null);
+  // A large roster must leave space to reach the story and its filters.
+  // The drawer's main scrollport is independent of the chart height.
+  React.useLayoutEffect(() => {
+    const story = storyRef.current;
+    const target = story?.closest<HTMLElement>(".cc-drawer-layout__main");
+    const filters = story?.previousElementSibling;
+    if (!target || !story || !filters || typeof ResizeObserver === "undefined") return;
+    const moved = () => { reposition.current = true; };
+    target.addEventListener("scroll", moved, { passive: true });
+    const observer = new ResizeObserver(() => {
+      const height = target.clientHeight;
+      if (!height) return;
+      moved();
+      // VirtualRows covers changes inside the list. Keep the same reading
+      // position when controls above it change height, too. Sticky controls
+      // occupy the top of the viewport even after scrolling past the chart.
+      const inset = getComputedStyle(filters).position === "sticky" ? filters.getBoundingClientRect().height : 0;
+      const before = storyInset.current;
+      const top = target.scrollTop;
+      const after = Math.round(story.getBoundingClientRect().top - target.getBoundingClientRect().top + top - inset);
+      storyInset.current = after;
+      if (before !== null && before !== after && top > Math.max(before, after) + 1) target.scrollTop += after - before;
+      const focus = target.ownerDocument.activeElement;
+      if (focus?.matches(".today__filters :is(.cc-filter-chip, select)") && target.contains(focus)) {
+        restoreFilter.current = focus.matches("select") !== needsSingleFilter(height);
+      }
+      setBodyHeight(height);
+    });
+    observer.observe(target);
+    for (let control = story.previousElementSibling; control; control = control.previousElementSibling) {
+      observer.observe(control);
+    }
+    return () => {
+      observer.disconnect();
+      target.removeEventListener("scroll", moved);
+    };
+  }, [hasLanes, partial]);
 
   const toggleOpen = (key: string) => setOpen((prev) => {
     const next = new Set(prev);
@@ -384,7 +595,7 @@ export function TimelinePanel({
     return next;
   });
 
-  const renderStoryRow = (item: Extract<StoryItem, { kind: "row" }>) => {
+  const renderStoryRow = (item: Extract<StoryItem, { kind: "row" }>, measure: React.RefCallback<HTMLElement>) => {
     const { row, depth } = item;
     const selected = selection?.kind === "row" && selection.key === row.key;
     const markTone = severityMarkTone(row);
@@ -436,7 +647,7 @@ export function TimelinePanel({
     return (
       <div
         key={item.key}
-        ref={virtual.measureRef(item.key)}
+        ref={measure}
         className={[
           "today__row",
           `today__row--${row.kind}`,
@@ -501,6 +712,7 @@ export function TimelinePanel({
 
   const drawer = selection ? (
     <TodayDrawer
+      nearby={selection.group && <NearbyMarks group={selection.group} onSelect={onLaneSelect} />}
       row={selectedRow}
       span={selectedSpan}
       nameOf={nameOf}
@@ -515,35 +727,62 @@ export function TimelinePanel({
   ) : null;
 
   const main = (
-    <div className="today__main">
-      {lanes.lanes.length || firstLoad ? (
+    <div className={cx("today__main", short && "is-short", short && !chartOpen && !partial && hasChart && "is-inline")}>
+      {hasLanes ? (
       <section className="today__lanes" aria-label="Day lanes">
-        {lanes.lanes.length ? (
-          <Swimlanes
-            lanes={lanes.lanes.map((lane) => ({
-              id: lane.id,
-              label: lane.label,
-              title: lane.agents ? `${lane.label}: ${lane.agents.map(nameOf).join(", ")}` : lane.label,
-              live: lane.live,
-              folded: Boolean(lane.agents),
-              ...(lane.agent && canOpenAgent ? { onActivate: () => openDetails(lane.agent!), activateLabel: `Open ${lane.label}'s details` } : {}),
-            }))}
-            spans={lanes.spans}
-            links={lanes.links}
-            marks={lanes.marks}
-            problems={lanes.problems}
-            start={range.start}
-            end={range.end}
-            now={nowMs}
-            laneHeight={density === "compact" ? 22 : 28}
-            label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}`}
-            onSelect={onLaneSelect}
-            selectedId={selectedLaneId}
-            testIdPrefix="timeline"
-          />
-        ) : (
-          <LoadingState variant="timeline" label="Loading today's activity" />
-        )}
+        <div className={cx("today__lane-controls", !showPicker && !offerFit && chartOpen && lanes.lanes.length > 0 && "is-inline")}>
+          {hasChart ? (
+            <button type="button" aria-label="Agent activity" aria-expanded={chartOpen} aria-controls={chartId}
+              onClick={() => setChartChoice(!chartOpen)}>
+              <KitGlyph name="chevron" /> <span><span className="today__lane-prefix">Agent </span>activity</span>
+            </button>
+          ) : <span>Agent activity</span>}
+          {offerFit && (
+            <button type="button" className="today__fit-time" data-testid="timeline-fit-time"
+              aria-controls={chartId} aria-pressed={fitTime} aria-label={fitTime ? `Reset chart time, showing ${axisLabel}` : "Fit time to activity"}
+              title={fitTime ? `${axisLabel} · Show full time range` : "Zoom the chart to fit activity"}
+              onClick={() => { setChartChoice(true); setFitTime(current => !current); }}>
+              <KitGlyph name={fitTime ? "zoom-out" : "zoom-in"} />
+              <span>{fitTime ? "Reset" : "Fit time"}</span>
+            </button>
+          )}
+          {showPicker && (
+            <ActivityAgentPicker
+              agents={agents} identities={lanes.ranked} nameOf={nameOf} value={located} mode="timeline"
+              coverage={history.coverage}
+              onChange={agent => { setLocated(agent); movePage(0); }}
+            />
+          )}
+          {showPager && chartOpen && (
+            <PageControls index={lanes.page} total={lanes.pages} label="agents" onChange={movePage}>
+              {firstLane}–{lastLane} of {lanes.ranked.length}
+            </PageControls>
+          )}
+        </div>
+        <div id={chartId} className="today__lane-chart" hidden={!chartOpen || !hasChart} onFocusCapture={() => setChartChoice(true)}>
+          {fitTime && chartOpen && <span className="today__fit-range" aria-hidden="true">{axisLabel}</span>}
+          {chartOpen && lanes.lanes.length ? (
+            <ActivityChart
+              lanes={laneRows}
+              spans={lanes.spans}
+              links={lanes.links}
+              marks={lanes.marks}
+              problems={lanes.problems}
+              start={axis.start}
+              end={axis.end}
+              now={nowMs}
+              laneHeight={laneHeight}
+              labelWidth="auto"
+              label={`${plural(lanes.lanes.length, "lane")}, ${plural(lanes.spans.length, "turn")}, ${plural(lanes.links.length, "message")} and ${plural(lanes.problems.length, "problem")} ${windowWords}${fitTime ? `, chart ${axisLabel}` : ""}`}
+              onSelect={onLaneSelect}
+              onSelectGroup={onLaneSelect}
+              selectedId={selectedLaneId}
+              testIdPrefix="timeline"
+            />
+          ) : chartOpen && firstLoad ? (
+            <LoadingState variant="timeline" label="Loading today's activity" />
+          ) : null}
+        </div>
       </section>
       ) : null}
       {partial ? (
@@ -554,8 +793,18 @@ export function TimelinePanel({
       <FilterBar
         className="today__filters"
         ariaLabel="Filter today"
-        search={{ label: "Search today", value: query, onChange: setQuery, placeholder: "Search today", testId: "timeline-search" }}
-        chips={STORY_FILTERS.map((option) => ({
+        search={{ label: "Search today", value: query, onChange: setQuery, placeholder: short ? "Search" : "Search today", testId: "timeline-search" }}
+        afterSearch={short && (
+          <SelectField
+            label="Event type" variant="chip" showLabel={false} value={filter}
+            className={cx("today__event-type", filter !== "all" && "is-pressed")} testId="timeline-event-type"
+            options={STORY_FILTERS.map(option => ({
+              value: option.id, label: `${option.label} (${counts[option.id].toLocaleString()})`,
+            }))}
+            onChange={value => setFilter(value as StoryFilter)}
+          />
+        )}
+        chips={short ? undefined : STORY_FILTERS.map((option) => ({
           label: option.label,
           count: counts[option.id],
           pressed: filter === option.id,
@@ -569,20 +818,24 @@ export function TimelinePanel({
           setQuery("");
         }}
       />
-      <div className="today__story" ref={storyRef} role="list" aria-label="The day's events, newest first">
+      <div className="today__story" ref={storyRef}>
         {items.length ? (
-          <>
-            <div style={{ height: virtual.padTop }} aria-hidden="true" />
-            {items.slice(virtual.start, virtual.end).map((item) =>
-              item.kind === "hour" ? (
-                <div key={item.key} ref={virtual.measureRef(item.key)} className="today__hour" role="presentation" data-testid={`timeline-hour:${item.startMs}`}>
-                  <span className="today__hour-label">{formatClockTime(item.startMs)}</span>
-                  <span className="today__hour-count">{plural(item.count, "event")}</span>
-                </div>
-              ) : renderStoryRow(item),
+          <VirtualRows items={items} estimate={estimate} density={density} scrollRef={scrollRef} listRef={storyRef} preserveAnchor>
+            {({ start, end, padTop, padBottom, minHeight, measureRef }) => (
+              <div role="list" aria-label="The day's events, newest first" style={{ minHeight }}>
+                <div style={{ height: padTop }} aria-hidden="true" />
+                {items.slice(start, end).map((item) =>
+                  item.kind === "hour" ? (
+                    <div key={item.key} ref={measureRef(item.key)} className="today__hour" role="presentation" data-testid={`timeline-hour:${item.startMs}`}>
+                      <span className="today__hour-label">{formatClockTime(item.startMs)}</span>
+                      <span className="today__hour-count">{plural(item.count, "event")}</span>
+                    </div>
+                  ) : renderStoryRow(item, measureRef(item.key)),
+                )}
+                <div style={{ height: padBottom }} aria-hidden="true" />
+              </div>
             )}
-            <div style={{ height: virtual.padBottom }} aria-hidden="true" />
-          </>
+          </VirtualRows>
         ) : firstLoad ? (
           <LoadingState variant="rows" rows={6} label="Loading today's activity" />
         ) : entries.length ? (
@@ -596,8 +849,15 @@ export function TimelinePanel({
         ) : (
           <EmptyState
             illustration="timeline"
-            title={view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
-            body="Turns, approvals, messages and changes to the team appear here as they happen."
+            title={history.coverage && history.coverage.read < history.coverage.total
+              ? `No events loaded ${windowWords}`
+              : view === "day" ? "Nothing has happened yet today" : `Nothing has happened ${windowWords}`}
+            body={locatedHint ? `${nameOf(located)} · ${locatedHint}` : "Turns, approvals, messages and changes to the team appear here as they happen."}
+            action={view !== "day" ? (
+              <Button size="sm" onClick={() => { setView("day"); setFitTime(false); }}>Show full day</Button>
+            ) : onBrowseAgents && agents?.length ? (
+              <Button size="sm" onClick={onBrowseAgents}>Browse agents</Button>
+            ) : undefined}
             testId="timeline-empty"
           />
         )}
@@ -613,19 +873,19 @@ export function TimelinePanel({
         summaryTestId="timeline-summary"
         freshness={{ at: updatedAt.current.at, updating: loading }}
         refreshing={loading}
-        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: setView, testId: "timeline-view" }}
+        view={{ ariaLabel: "Time span", options: VIEW_OPTIONS, value: view, onChange: next => { setView(next); setFitTime(false); setLanePage(0); }, testId: "timeline-view" }}
         tools={loadHistory ? (
-          <IconButton label="Refresh today" glyph="refresh" onClick={history.refresh} data-testid="timeline-refresh" />
+          <IconButton label="Refresh today" glyph="refresh" busy={refreshing} onClick={history.refresh} data-testid="timeline-refresh" />
         ) : undefined}
         menu={{ label: "More actions for Today", items: menuItems, triggerTestId: "timeline-menu" }}
       />
       <GlanceStrip ariaLabel="Today at a glance" testId="timeline-glance" className="today__glance">
         <FigureTile
-          label="Turns"
+          label="Turns started"
           value={totals.turnsStarted}
           trend={turnTrend}
           trendLive={workingNow > 0}
-          trendLabel={`Turns per ${bins.binMs >= 3_600_000 ? plural(bins.binMs / 3_600_000, "hour") : `${bins.binMs / 60_000} minutes`} ${windowWords}`}
+          trendLabel={`Turns started per ${bins.binMs >= 3_600_000 ? plural(bins.binMs / 3_600_000, "hour") : `${bins.binMs / 60_000} minutes`} ${windowWords}`}
           foot={workingNow ? `${workingNow} working now` : `${plural(totals.turnsFinished, "turn")} finished`}
           testId="timeline-glance:turns"
         />
@@ -643,10 +903,10 @@ export function TimelinePanel({
         />
         <FigureTile
           label="Problems"
-          tone={crit.length ? "crit" : warn.length ? "warn" : undefined}
-          value={crit.length + warn.length}
-          foot={crit.length + warn.length
-            ? joinWords([crit.length ? plural(crit.length, "failure") : null, warn.length ? plural(warn.length, "warning") : null])
+          tone={crit ? "crit" : warn ? "warn" : undefined}
+          value={crit + warn}
+          foot={crit + warn
+            ? joinWords([crit ? plural(crit, "failure") : null, warn ? plural(warn, "warning") : null])
             : "nothing went wrong"}
           onActivate={() => setFilter(filter === "problems" ? "all" : "problems")}
           pressed={filter === "problems"}
@@ -667,10 +927,10 @@ export function TimelinePanel({
       </PanelBody>
     </PanelShell>
   );
-}
+});
 
 /** A pending approval as a Today event: the agent asked, a person decides. */
-function approvalEntry(approval: PendingApprovalLike, nowMs: number): ActivityEntry[] {
+function approvalEntry(approval: PendingApprovalLike, expiredThrough: number): ActivityEntry[] {
   if (approval.status && approval.status !== "pending") return [];
   const atMs = approval.createdAtMs;
   if (!atMs) return [];
@@ -683,7 +943,7 @@ function approvalEntry(approval: PendingApprovalLike, nowMs: number): ActivityEn
     timestampMs: atMs,
     data: { pending_id: approval.pendingId, action: approval.action, deadline_at_ms: approval.deadlineAtMs, risk_tier: approval.riskTier },
   };
-  const overdue = approval.deadlineAtMs !== undefined && approval.deadlineAtMs < nowMs;
+  const overdue = approval.deadlineAtMs !== undefined && approval.deadlineAtMs <= expiredThrough;
   const classified = classifyFrame(frame);
   return [{
     key: `approval:${approval.pendingId}`,
@@ -716,6 +976,7 @@ function spanStateWords(state: string | undefined): { word: string; tone: Tone }
 /** The day's detail drawer: a turn (its request, what it did, how it
  * ended), an event, or a folded run of events. */
 function TodayDrawer({
+  nearby,
   row,
   span,
   nameOf,
@@ -727,6 +988,7 @@ function TodayDrawer({
   onOpenDetails,
   onOpenApproval,
 }: {
+  nearby?: React.ReactNode;
   row?: StoryRow;
   span?: { id: string; agent: string; start: number; end?: number; state: string; ticks: number[]; runId?: string; interactionId?: string };
   nameOf: (key: string) => string;
@@ -758,8 +1020,8 @@ function TodayDrawer({
     const status = span ? spanStateWords(span.state) : turn?.outcome
       ? turn.outcome.severity === "crit" ? { word: "Failed", tone: "crit" as Tone } : { word: outcome?.text === "replied" ? "Finished" : outcome?.text ?? "Finished", tone: (outcome?.tone ?? "ok") as Tone }
       : live ? { word: "Working", tone: "live" as Tone } : { word: "No reply yet", tone: "neutral" as Tone };
-    const start = turn?.startMs ?? span?.start ?? 0;
-    const end = turn?.outcome?.atMs ?? span?.end;
+    const start = span?.start ?? turn?.startMs ?? 0;
+    const end = span?.end ?? turn?.outcome?.atMs;
     const name = actor ? nameOf(actor) : "System";
     return (
       <DetailDrawer
@@ -781,6 +1043,7 @@ function TodayDrawer({
         ]}
         testId="timeline-drawer"
       >
+        {nearby}
         {turn?.request ? (
           <DrawerSection label="Request">
             <p className="today__drawer-text"><Sentence entry={turn.request} link={canLink} /></p>
@@ -874,6 +1137,7 @@ function TodayDrawer({
         ]}
         testId="timeline-drawer"
       >
+        {nearby}
         <DrawerSection label="What happened">
           <p className="today__drawer-text"><Sentence entry={entry} link={canLink} /></p>
           {entry.snippet ? <p className="today__drawer-quote">{entry.snippet}</p> : null}
@@ -893,6 +1157,7 @@ function TodayDrawer({
 
   return (
     <DetailDrawer title="Not in view" onClose={onClose} testId="timeline-drawer">
+      {nearby}
       <p className="today__drawer-text">This event is outside the time span shown.</p>
     </DetailDrawer>
   );

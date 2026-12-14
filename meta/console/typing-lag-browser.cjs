@@ -494,7 +494,7 @@ async function measureSize(browser, baseUrl, turns) {
           details.open = true;
           count += 1;
         }
-        for (const header of document.querySelectorAll('.conv__body [role="button"][aria-expanded="false"]')) {
+        for (const header of document.querySelectorAll('.conv__body :is([role="button"], button.cc-tool-call__header)[aria-expanded="false"]')) {
           header.click();
           count += 1;
         }
@@ -1051,7 +1051,11 @@ async function equivalence(browser, baseUrl, turns) {
     }
     if (Math.abs(a.scrollTop - b.scrollTop) > 0.5) failures.push(`${where}: scrollTop ${a.scrollTop} != ${b.scrollTop}`);
     if (JSON.stringify(a.rows) !== JSON.stringify(b.rows)) failures.push(`${where}: visible rows differ: ${JSON.stringify(a.rows).slice(0, 300)} vs ${JSON.stringify(b.rows).slice(0, 300)}`);
-    if (a.railActive !== b.railActive) failures.push(`${where}: turn rail differs`);
+    if (a.railActive !== b.railActive) {
+      const active = rail => rail.split("|").filter(label => label.endsWith(":true"))
+        .map(label => label.match(/^Jump to turn (\d+)\b/)?.[1] ?? label).join(", ");
+      failures.push(`${where}: turn rail differs (windowed [${active(a.railActive)}], unwindowed [${active(b.railActive)}])`);
+    }
     // Glyph anti-aliasing bleeds one column into the gutter and is not
     // deterministic there even between two identical unwindowed pages, so the
     // pixels compared start at the content edge; the gutter's rail is
@@ -1073,8 +1077,15 @@ async function equivalence(browser, baseUrl, turns) {
   }
   failures.push(...await findBand(windowed, oracle, turns));
   failures.push(...await pinning(windowed, turns));
-  failures.push(...await feedNavigation(windowed, turns));
-  failures.push(...await inAppFind(windowed, turns));
+  // A full identity log can retain a suffix of the generated history.
+  // Read the expected feed length and unique fourth-turn query from the
+  // unwindowed copy, independently of what the window has mounted.
+  const needle = await oracle.evaluate(() => {
+    const fourth = document.querySelector('.conv__body > [data-chat-turn-index="3"]');
+    return fourth?.textContent.match(/\(request \d+\)|Question \d+:/)?.[0];
+  });
+  failures.push(...await feedNavigation(windowed, turns, base.mountedTurns));
+  failures.push(...await inAppFind(windowed, turns, needle));
   process.stdout.write(`[typing-lag-browser] equivalence turns=${turns}: ${checked} scroll positions, windowed elements<=${maxElements} mounted turns=${(await transcriptState(windowed)).mountedTurns} vs unwindowed elements=${base.elements} turns=${base.mountedTurns}; pixels differing ${differing.any} (max channel delta ${differing.maxDelta}); ${waitWords(waits)}\n`);
   if (MAX_MOUNTED_ELEMENTS !== null && maxElements > MAX_MOUNTED_ELEMENTS) failures.push(`turns=${turns}: windowed transcript mounted ${maxElements} elements > ${MAX_MOUNTED_ELEMENTS}`);
   await windowed.context().close();
@@ -1135,12 +1146,12 @@ async function findBand(windowed, oracle, turns) {
 /// window takes to park a turn, to mount one and to bring it into view depends
 /// on the runner. A reading that never comes ends its wait at FACT_BOUND_MS
 /// and says what the page showed then.
-async function inAppFind(page, turns) {
+async function inAppFind(page, turns, needle) {
+  if (!needle) return [`turns=${turns}: the unwindowed fourth turn has no unique request to find`];
   const failures = [];
   await page.evaluate(() => { const body = document.querySelector(".conv__body"); body.scrollTop = body.scrollHeight; });
   // A pause for the page to take the scroll in; nothing is judged on it.
   await settled(page);
-  const needle = "(request 3)";
   // The check proves something only when the match's turn is not shown before
   // the find: with the transcript at its live edge the window keeps it parked
   // or out of the DOM.
@@ -1176,7 +1187,7 @@ async function inAppFind(page, turns) {
 
 /// The WAI-ARIA feed pattern: from the first turn, PageDown moves keyboard
 /// focus through every loaded turn in order, mounting each as it goes.
-async function feedNavigation(page, turns) {
+async function feedNavigation(page, turns, total) {
   const failures = [];
   await page.evaluate(() => { document.querySelector(".conv__body").scrollTop = 0; });
   await settled(page); await settled(page);
@@ -1185,11 +1196,20 @@ async function feedNavigation(page, turns) {
     const first = document.querySelector('.conv__body > [data-chat-turn-index="0"]');
     if (!first) return null;
     first.focus();
-    return { role: body.getAttribute("role"), setsize: Number(first.getAttribute("aria-setsize")), article: first.getAttribute("role") };
+    return {
+      role: body.getAttribute("role"), setsize: Number(first.getAttribute("aria-setsize")), article: first.getAttribute("role"),
+      earlier: body.querySelector("button.conv__history")?.textContent === "Browse earlier history",
+    };
   });
   if (!setup) return [`turns=${turns}: the first turn is not mounted at the top of the feed`];
   if (setup.role !== "feed" || setup.article !== "article") failures.push(`turns=${turns}: transcript is not a feed of articles`);
-  const total = setup.setsize > 0 ? setup.setsize : turns;
+  // An unknown set size is correct only when the rest is accessible
+  // separately. An unexpectedly short or mislabelled feed must still fail.
+  if (total < turns) {
+    if (setup.setsize !== -1 || !setup.earlier) failures.push(`turns=${turns}: only ${total} turns loaded without a feed of unknown size and access to earlier history`);
+  } else if (setup.setsize !== total || total !== turns) {
+    failures.push(`turns=${turns}: feed set size ${setup.setsize}, unwindowed turns ${total}`);
+  }
   const visited = [];
   for (let step = 0; step < total; step += 1) {
     if (step > 0) { await page.keyboard.press("PageDown"); await settled(page); }
@@ -1273,7 +1293,7 @@ async function pinning(page, turns) {
   }
   await scrollTo(0.5);
   const opened = await page.evaluate(() => {
-    const header = document.querySelector('.conv__body > [data-chat-turn-index]:not([hidden]) [role="button"][aria-expanded="false"]');
+    const header = document.querySelector('.conv__body > [data-chat-turn-index]:not([hidden]) :is([role="button"], button.cc-tool-call__header)[aria-expanded="false"]');
     if (!header) return null;
     const row = header.closest("[data-conversation-row-id]")?.dataset.conversationRowId;
     header.click();
@@ -1284,7 +1304,7 @@ async function pinning(page, turns) {
     await scrollTo(0.5);
     const still = await page.evaluate((row) => {
       const element = [...document.querySelectorAll("[data-conversation-row-id]")].find((candidate) => candidate.dataset.conversationRowId === row);
-      return element ? element.querySelector('[role="button"][aria-expanded="true"]') !== null : null;
+      return element ? element.querySelector(':is([role="button"], button.cc-tool-call__header)[aria-expanded="true"]') !== null : null;
     }, opened);
     if (still === false) failures.push(`turns=${turns}: an opened tool call closed after its turn scrolled out and back`);
   }

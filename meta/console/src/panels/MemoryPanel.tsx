@@ -132,6 +132,7 @@ export const __memoryTest = {
   storeTotals: viz.storeTotals,
   loadedTotals: viz.loadedTotals,
   dreamTimeline: viz.dreamTimeline,
+  groupDreamBars: viz.groupDreamBars,
   dreamDecisions: viz.dreamDecisions,
   injectionDots: viz.injectionDots,
   mergeReadRecords: viz.mergeReadRecords,

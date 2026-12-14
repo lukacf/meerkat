@@ -5,12 +5,15 @@
 import React from "react";
 
 import type { MemoryPanelRecord, MemoryRecordKind } from "../../types";
+import { useRecordPages } from "../record-pages";
 import {
   AgentName,
   Chip,
+  EmptyState,
   EntityRow,
   KitGlyph,
   RelativeTime,
+  RowList,
   Sparkline,
   StatusPill,
   TechnicalId,
@@ -78,6 +81,26 @@ export function FluidSparkline({
 export function useNameOf(): NameOf {
   const directory = useAgentDirectory();
   return React.useCallback((key: string) => agentDisplayName(key, directory), [directory]);
+}
+
+/** Page each list locally. Searching the queue should leave the proposal
+ * list above it and the audit trail below it exactly as they were. */
+export function MemoryRows<T>({ items, label, testId, describe, children }: {
+  items: readonly T[];
+  label: string;
+  testId: string;
+  describe: (item: T) => string;
+  children: (item: T, index: number) => React.ReactNode;
+}) {
+  const pages = useRecordPages(items, describe, { size: 12, label, testId });
+  return (
+    <div className="record-pages" ref={pages.section}>
+      {pages.filters}
+      {!pages.visible.length
+        ? <EmptyState inline title={`No matching ${label}.`} />
+        : <RowList>{pages.visible.map(children)}</RowList>}
+    </div>
+  );
 }
 
 /// Parts of a meta line joined with the middle dot, skipping empty ones.
@@ -205,7 +228,7 @@ export function RecordLink({
       type="button"
       className={className ? `memory-link ${className}` : "memory-link"}
       data-testid={testId}
-      title={title ? id : undefined}
+      title={title ? `${title} · ${id}` : id}
       onClick={() => onOpen(realm, id)}
     >
       {title ?? <TechnicalId value={id} copy={false} />}
@@ -306,7 +329,7 @@ export function MemoryRecordRow({
           <Highlight text={title} query={query} />
         </span>
       }
-      activateLabel={title}
+      activateLabel={status && status !== "active" ? `${title}, ${statusWord(record.status)}` : title}
       subtitle={
         <span className="memory-record-row__sub">
           <span className="memory-facts__kind">{kindLabel(record.kind)}</span>
@@ -322,11 +345,12 @@ export function MemoryRecordRow({
               <Highlight text={record.description} query={query} />
             </span>
           ) : null}
-          {tagHits.map((tag) => (
+          {tagHits.slice(0, 2).map((tag) => (
             <span className="memory-tag" key={tag}>
               <Highlight text={tag} query={query} />
             </span>
           ))}
+          {tagHits.length > 2 ? <span>+{tagHits.length - 2} more tags</span> : null}
           {utilityMode ? <span className="memory-record-row__utility">{utilityDisplay(record)}</span> : null}
         </span>
       }

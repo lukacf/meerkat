@@ -1,3 +1,5 @@
+import type { SingleFlight } from "./single-flight";
+
 /// When the docked WorkGraph panel reads the ledger again.
 ///
 /// Agents at work send signals that the ledger changed many times a second,
@@ -163,5 +165,29 @@ export function createWorkGraphRefreshSchedule(options: WorkGraphRefreshSchedule
         timer = null;
       }
     },
+  };
+}
+
+export type WorkGraphReadMode = "person" | "owed" | "more";
+
+/** A slow snapshot can collect several requests for the next read. Use the
+ * newest reader, but keep the strongest request. A manual refresh includes
+ * counts and activity. A signal needs a new snapshot. Only a page extension
+ * on its own can reuse the previous cursor. Page limits are already updated
+ * when the read starts. */
+export function createWorkGraphReadQueue(run: SingleFlight, runtimeKey: string) {
+  let manual = false;
+  let restart = false;
+  let ledger = false;
+  return (mode: WorkGraphReadMode, changed: boolean, read: (by: WorkGraphReadMode, signal: boolean) => Promise<void>) => {
+    manual ||= mode === "person";
+    restart ||= mode !== "more";
+    ledger ||= changed;
+    return run(`workgraph:${runtimeKey}`, () => {
+      const by = manual ? "person" : restart ? "owed" : "more";
+      const signal = ledger;
+      manual = restart = ledger = false;
+      return read(by, signal);
+    });
   };
 }

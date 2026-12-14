@@ -4,7 +4,7 @@
 // the title truncates first, then the meta goes, then the trailer.
 
 import type { TextMeasure } from "../layout/geometry";
-import { fitText } from "./labels";
+import { fitGroupLabel } from "./labels";
 import type { GoalHeaderLayout } from "./svg-layers";
 import type { VizProgress } from "./types";
 
@@ -45,7 +45,7 @@ export function layoutGoalHeader(
   const titleRoom = () => room - (showTrailing ? trailingWidth : 0) - ringWidth - (showMeta ? metaWidth : 0);
   if (titleWidth > titleRoom() && titleRoom() < GOAL_HEADER.minTitle && showMeta) showMeta = false;
   if (titleWidth > titleRoom() && titleRoom() < GOAL_HEADER.minTitle && showTrailing) showTrailing = false;
-  const title = fitText(input.title, Math.max(24, titleRoom()), measures.title);
+  const title = fitGroupLabel(input.title, Math.max(24, titleRoom()), measures.title);
   const titleEnd = GOAL_HEADER.titleX + measures.title(title);
   const layout: GoalHeaderLayout = { title, titleX: GOAL_HEADER.titleX, collapsed: input.collapsed };
   let cursor = titleEnd;

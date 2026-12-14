@@ -3,6 +3,7 @@ import { QuoteContextChips } from "../../../packages/console-components/src/conv
 import { RelativeTime, StatusMark, type Tone } from "../../../packages/console-components/src/panel-kit";
 import { describeConsolePendingRow, type ConsoleSendAttempt, type ConsoleSendAttemptState } from "../../../packages/console-core/src/send-attempt";
 import { Icon } from "../icon";
+import { ConfirmAction } from "./ConfirmAction";
 
 /// One row in the per-identity pending-message stack. Lives entirely
 /// in the browser until either auto-drain (busy → idle), explicit
@@ -13,6 +14,22 @@ export interface PendingItem extends ConsoleSendAttempt {
   /** Written by consoles up to 0.8.44; never rendered (see PendingCheckView). */
   checkResult?: string;
   status?: "entering" | "promoting" | "trashing" | "draining" | null;
+}
+
+// A storage lock can bring in new or edited messages from another tab
+// after the operator reviews the queue. Never discard such a change.
+function sameMessage(a: PendingItem, b: PendingItem) {
+  return a === b || (a.id === b.id && a.scope === b.scope && a.destination === b.destination
+    && a.idempotencyKey === b.idempotencyKey && a.state === b.state && a.text === b.text
+    && a.envelopeJson === b.envelopeJson && JSON.stringify(a.contexts) === JSON.stringify(b.contexts));
+}
+
+export function removeReviewedMessages(current: PendingItem[], reviewed: readonly PendingItem[]): PendingItem[] {
+  const snapshot = new Map(reviewed.map(item => [item.id, item]));
+  return current.filter(item => {
+    const previous = snapshot.get(item.id);
+    return !previous || !sameMessage(previous, item);
+  });
 }
 
 /// View state of an explicit Check on one row. It is not part of the saved
@@ -114,6 +131,7 @@ interface PendingStackProps {
   onRetry: (id: string) => void;
   onReconcile: (id: string) => void;
   onRemoveContext: (id: string, contextId: string) => void;
+  onEditContextStart?: (id: string) => () => void;
   onEditContext?: (id: string, contextId: string, quote: string) => void | Promise<void>;
   onReorderContext: (id: string, contextId: string, direction: "up" | "down") => void;
   onTrash: (id: string) => void;
@@ -121,13 +139,14 @@ interface PendingStackProps {
   onCommitEdit: (id: string, text: string) => void;
   onCancelEdit: (id: string) => void;
   onReorder: (dragId: string, dropId: string, where: DropWhere) => void;
-  onClearAll: () => void;
+  onClearAll: (reviewed: readonly PendingItem[]) => void;
   onToggleExpand: (id: string) => void;
 }
 
 interface StackHeadProps {
   count: number;
   agentBusy: boolean;
+  needsAttention: number;
   collapsed: boolean;
   onToggleCollapsed: () => void;
   onClear: () => void;
@@ -136,6 +155,7 @@ interface StackHeadProps {
 function StackHead({
   count,
   agentBusy,
+  needsAttention,
   collapsed,
   onToggleCollapsed,
   onClear,
@@ -151,17 +171,24 @@ function StackHead({
         title={collapsed ? "Expand queue" : "Collapse queue"}
       >
         <span className="stack__head-chev" aria-hidden="true"><Icon name="i-chevron" /></span>
+        <span className="stack__head-title">Queue</span>
+        <span className="stack__head-count">{count}</span>
       </button>
-      <span className="stack__head-title">Queue</span>
-      <span className="stack__head-count">{count}</span>
       {!collapsed && count > 1 && (
         <span className="stack__head-hint">· sends top to bottom</span>
       )}
       <span className="stack__head-spacer" />
-      <span className={`stack__head-phase ${agentBusy ? "" : "is-idle"}`}>
-        <StatusMark tone={agentBusy ? "live" : "neutral"} />
-        {agentBusy ? "Agent busy" : "Agent idle"}
-      </span>
+      {collapsed && needsAttention > 0 ? (
+        <span className="stack__head-phase" role="status">
+          <StatusMark tone="warn" />
+          {needsAttention} to review
+        </span>
+      ) : (
+        <span className={`stack__head-phase ${agentBusy ? "" : "is-idle"}`}>
+          <StatusMark tone={agentBusy ? "live" : "neutral"} />
+          {agentBusy ? "Agent busy" : "Agent idle"}
+        </span>
+      )}
       {count > 0 && (
         <button
           type="button"
@@ -183,13 +210,16 @@ interface StackItemProps {
   hostLabel?: string;
   resendUncertain: boolean;
   check?: PendingCheckView;
-  isHead: boolean;
+  position: number;
+  count: number;
+  onMove: (direction: -1 | 1) => void;
   dragging: boolean;
   dropHint: DropWhere | null;
   onSteer: (id: string) => void;
   onRetry: (id: string) => void;
   onReconcile: (id: string) => void;
   onRemoveContext: (id: string, contextId: string) => void;
+  onEditContextStart?: (id: string) => () => void;
   onEditContext?: (id: string, contextId: string, quote: string) => void | Promise<void>;
   onReorderContext: (id: string, contextId: string, direction: "up" | "down") => void;
   onTrash: (id: string) => void;
@@ -210,13 +240,16 @@ function StackItem({
   hostLabel,
   resendUncertain,
   check,
-  isHead,
+  position,
+  count,
+  onMove,
   dragging,
   dropHint,
   onSteer,
   onRetry,
   onReconcile,
   onRemoveContext,
+  onEditContextStart,
   onEditContext,
   onReorderContext,
   onTrash,
@@ -230,17 +263,39 @@ function StackItem({
   onDrop,
   onDragEnd,
 }: StackItemProps): React.JSX.Element {
+  const isHead = position === 0;
+  const row = React.useRef<HTMLLIElement>(null);
   const taRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const editButton = React.useRef<HTMLButtonElement>(null);
+  const wasEditing = React.useRef(false);
+  const moveFrom = React.useRef<number | null>(null);
   const [draft, setDraft] = React.useState(item.text);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    if (moveFrom.current !== null && moveFrom.current !== position) {
+      moveFrom.current = null;
+      row.current?.focus({ preventScroll: true });
+      row.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [position]);
+  const move = (direction: -1 | 1) => {
+    if (item.state !== "draft" || position + direction < 0 || position + direction >= count) return;
+    moveFrom.current = position;
+    onMove(direction);
+  };
+
+  React.useLayoutEffect(() => {
     if (item.editing && taRef.current) {
       taRef.current.focus();
       const len = taRef.current.value.length;
       taRef.current.setSelectionRange(len, len);
       taRef.current.style.height = "auto";
       taRef.current.style.height = taRef.current.scrollHeight + "px";
+      row.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (wasEditing.current && document.activeElement === document.body) {
+      editButton.current?.focus();
     }
+    wasEditing.current = Boolean(item.editing);
   }, [item.editing]);
 
   React.useEffect(() => {
@@ -248,12 +303,14 @@ function StackItem({
   }, [item.text, item.editing]);
 
   const handleEditKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       onCancelEdit(item.id);
     } else if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      onCommitEdit(item.id, draft);
+      if (!e.repeat && draft.trim()) onCommitEdit(item.id, draft);
     }
   };
 
@@ -294,7 +351,11 @@ function StackItem({
   return (
     <li
       className={cls}
+      ref={row}
       role="listitem"
+      aria-posinset={position + 1}
+      aria-setsize={count}
+      aria-keyshortcuts={isDraft && count > 1 ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
       tabIndex={0}
       data-id={item.id}
       data-state={item.state}
@@ -306,7 +367,13 @@ function StackItem({
       onDrop={(e) => onDrop(e, item.id)}
       onDragEnd={onDragEnd}
       onKeyDown={(e) => {
-        if (item.editing) return;
+        if (item.editing || e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (isDraft && e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+          e.preventDefault();
+          if (!e.repeat) move(e.key === "ArrowUp" ? -1 : 1);
+          return;
+        }
+        if (e.target !== e.currentTarget || e.repeat) return;
         if ((e.key === "Delete" || e.key === "Backspace") && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           onTrash(item.id);
@@ -314,7 +381,7 @@ function StackItem({
       }}
     >
       <div className="stk-item__lead">
-        {isDraft && <span className="stk-item__grip" aria-label="Drag to reorder" title="Drag to reorder">
+        {isDraft && <span className="stk-item__grip" aria-hidden="true" title="Drag to reorder">
           <span /><span /><span /><span /><span /><span />
         </span>}
         <StatusMark tone={tone} size="md" className="stk-item__mark" />
@@ -323,7 +390,7 @@ function StackItem({
       {item.editing ? (
         <div className="stk-item__edit">
           <textarea
-            ref={taRef}
+            ref={taRef} aria-label="Edit queued message"
             value={draft}
             onChange={(e) => {
               setDraft(e.target.value);
@@ -349,6 +416,7 @@ function StackItem({
             <button
               type="button"
               className="stk-btn stk-btn--save"
+              disabled={!draft.trim()}
               onClick={() => onCommitEdit(item.id, draft)}
             >
               Save
@@ -374,6 +442,7 @@ function StackItem({
             {item.text}
           </div>
           {item.expanded && <QuoteContextChips records={item.contexts} destinationLabel={item.destination}
+            onEditSession={onEditContextStart ? () => onEditContextStart(item.id) : undefined}
             onEdit={item.state === "draft" && !item.envelopeJson && onEditContext ? (contextId, quote) => onEditContext(item.id, contextId, quote) : undefined}
             onRemove={item.state === "draft" ? (contextId) => onRemoveContext(item.id, contextId) : undefined}
             onReorder={item.state === "draft" ? (contextId, direction) => onReorderContext(item.id, contextId, direction) : undefined} />}
@@ -390,6 +459,19 @@ function StackItem({
           {needsAcceptance && <button type="button" className="stk-btn stk-btn--primary" disabled={checking} onClick={() => onReconcile(item.id)}>Check</button>}
           {canResend && <button type="button" className="stk-btn" disabled={checking} onClick={() => onRetry(item.id)}>Send again</button>}
           {longText && <button type="button" className="stk-btn stk-btn--expand" aria-expanded={Boolean(item.expanded)} aria-controls={previewId} onClick={() => onToggleExpand(item.id)}>{item.expanded ? "Hide saved message" : "Show saved message"}</button>}
+          {isDraft && count > 1 && ([-1, 1] as const).map(direction => (
+            <button
+              key={direction}
+              type="button"
+              className={direction < 0 ? "stk-btn stk-btn--icon stk-btn--up" : "stk-btn stk-btn--icon stk-btn--down"}
+              onClick={() => move(direction)}
+              disabled={position + direction < 0 || position + direction >= count}
+              aria-label={direction < 0 ? "Move message up" : "Move message down"}
+              title={direction < 0 ? "Move up (Alt+↑)" : "Move down (Alt+↓)"}
+            >
+              <span className="stk-btn__glyph" aria-hidden="true"><Icon name="i-arrow-right" /></span>
+            </button>
+          ))}
           {isDraft && <button
             type="button"
             className="stk-btn stk-btn--steer"
@@ -404,6 +486,7 @@ function StackItem({
             type="button"
             className="stk-btn stk-btn--icon"
             onClick={() => onEdit(item.id)}
+            ref={editButton}
             aria-label="Edit message"
             title="Edit message"
             data-testid={`pending-edit:${item.id}`}
@@ -447,6 +530,7 @@ export function PendingStack({
   onRetry,
   onReconcile,
   onRemoveContext,
+  onEditContextStart,
   onEditContext,
   onReorderContext,
   onTrash,
@@ -459,7 +543,11 @@ export function PendingStack({
 }: PendingStackProps): React.JSX.Element | null {
   const [dragId, setDragId] = React.useState<string | null>(null);
   const [dropTarget, setDropTarget] = React.useState<DropTarget>({ id: null, where: null });
-  const [collapsed, setCollapsed] = React.useState(false);
+  const root = React.useRef<HTMLElement>(null);
+  const [compact, setCompact] = React.useState(false);
+  const [collapsedChoice, setCollapsed] = React.useState<boolean | null>(null);
+  const collapsed = collapsedChoice ?? compact;
+  const [review, setReview] = React.useState<PendingItem[] | null>(null);
 
   // A send in flight stays out of the stack for ACCEPTANCE_NOTICE_GRACE_MS
   // (see there); one timer re-renders at the earliest deadline and is
@@ -475,13 +563,56 @@ export function PendingStack({
   }, [nextReveal]);
   const visibleItems = graceDeadlines.size > 0 ? items.filter((item) => !graceDeadlines.has(item.id)) : items;
 
-  // Auto-expand whenever the stack grows. Designer requirement: fresh
-  // items pull the user's attention back to the queue.
+  // A short split or an open phone keyboard has room for the queue
+  // count and composer. Keep the queue available without displacing Send.
+  const hasRows = visibleItems.length > 0;
+  React.useLayoutEffect(() => {
+    const stack = root.current;
+    const pane = stack?.closest(".conv");
+    if (!stack || !pane || !hasRows) return;
+    const resize = typeof ResizeObserver === "function" ? new ResizeObserver(([{ contentRect }]) => {
+      if (!contentRect.height) return;
+      const tight = contentRect.height < 550;
+      setCompact(tight);
+      if (tight && stack.contains(stack.ownerDocument.activeElement)) setCollapsed(false);
+    }) : null;
+    resize?.observe(pane);
+    return () => {
+      resize?.disconnect();
+      // Removing the final message also removes its focused controls.
+      const doc = stack.ownerDocument;
+      const input = pane.querySelector<HTMLTextAreaElement>(".composer textarea");
+      if (input && stack.contains(doc.activeElement)) {
+        doc.defaultView?.requestAnimationFrame?.(() => {
+          if (input.isConnected && doc.activeElement === doc.body) input.focus();
+        });
+      }
+    };
+  }, [hasRows]);
+
+  // New messages reveal the queue unless the composer needs that space.
   const lastCount = React.useRef(0);
-  React.useEffect(() => {
-    if (visibleItems.length > lastCount.current) setCollapsed(false);
+  React.useLayoutEffect(() => {
+    if (visibleItems.length > lastCount.current && !root.current?.contains(document.activeElement)) {
+      setCollapsed(null);
+    }
     lastCount.current = visibleItems.length;
   }, [visibleItems.length]);
+
+  React.useLayoutEffect(() => {
+    if (compact && !collapsed) root.current?.scrollIntoView?.({ block: "nearest" });
+  }, [compact, collapsed]);
+
+  const toggleQueue = () => {
+    setCollapsed(!collapsed);
+    if (!collapsed) root.current?.querySelector<HTMLButtonElement>(".stack__toggle")?.focus({ preventScroll: true });
+  };
+
+  const reviewCurrent = review && review.length === visibleItems.length
+    && review.every((item, index) => sameMessage(item, visibleItems[index]));
+  React.useEffect(() => {
+    if (review && !reviewCurrent) setReview(null);
+  }, [review, reviewCurrent]);
 
   const notices = delivered ?? [];
   if (visibleItems.length === 0 && notices.length === 0) return null;
@@ -522,20 +653,38 @@ export function PendingStack({
   return (
     <section
       className={`stack stack--console ${collapsed ? "is-collapsed" : ""} ${reducedMotion ? "reduced-motion" : ""}`}
+      ref={root}
+      onKeyDown={event => {
+        if (collapsed || event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+          || (event.target as Element).closest("textarea, input, [role=dialog], dialog")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggleQueue();
+      }}
       aria-label="Pending message queue"
       data-testid="pending-stack"
     >
       {visibleItems.length > 0 && <StackHead
         count={visibleItems.length}
         agentBusy={agentBusy}
+        needsAttention={visibleItems.filter(item => item.state !== "draft" && item.state !== "accepted").length}
         collapsed={collapsed}
-        onToggleCollapsed={() => setCollapsed((c) => !c)}
-        onClear={onClearAll}
+        onToggleCollapsed={toggleQueue}
+        onClear={() => setReview(visibleItems)}
       />}
+      {review && reviewCurrent && (
+        <ConfirmAction
+          title="Clear queue"
+          description={`Remove ${review.length === 1 ? "the saved message" : `these ${review.length} saved messages`} for ${agentLabel} from this browser? This cannot be undone.${review.some(item => item.state !== "draft") ? " Messages already accepted by the gateway may still be delivered." : ""}`}
+          testId="queue-confirm"
+          onCancel={() => setReview(null)}
+          onConfirm={() => { setReview(null); onClearAll(review); }}
+        />
+      )}
       {notices.length > 0 && <ul className="stack__delivered" aria-label="Delivered messages">
-        {notices.map((notice) => <li key={notice.id} className="stack__delivered-item" role="status" data-testid={`pending-delivered:${notice.id}`}>
+        {notices.map((notice) => <li key={notice.id} className="stack__delivered-item" data-testid={`pending-delivered:${notice.id}`}>
           <StatusMark tone="ok" size="md" className="stk-item__mark" />
-          <span className="stack__delivered-text">{notice.text}</span>
+          <span className="stack__delivered-text" role="status">{notice.text}</span>
           {onDismissDelivered && <button type="button" className="stk-btn stk-btn--icon" aria-label="Dismiss" onClick={() => onDismissDelivered(notice.id)}>
             <span className="stk-btn__glyph" aria-hidden="true"><Icon name="i-close" /></span>
           </button>}
@@ -550,13 +699,16 @@ export function PendingStack({
             hostLabel={hostLabel}
             resendUncertain={resendUncertain}
             check={checks?.[item.id]}
-            isHead={i === 0}
+            position={i}
+            count={visibleItems.length}
+            onMove={direction => onReorder(item.id, visibleItems[i + direction].id, direction < 0 ? "above" : "below")}
             dragging={dragId === item.id}
             dropHint={dropTarget.id === item.id ? dropTarget.where : null}
             onSteer={onSteer}
             onRetry={onRetry}
             onReconcile={onReconcile}
             onRemoveContext={onRemoveContext}
+            onEditContextStart={onEditContextStart}
             onEditContext={onEditContext}
             onReorderContext={onReorderContext}
             onTrash={onTrash}

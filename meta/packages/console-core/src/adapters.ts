@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "./display-order";
 import { agentDisplayTitle, identityDisplayTitle } from "./agent-title";
 import { memberNameInMob, nestedMobIdsOfMembers } from "./member-ref";
 import { operationFeedbackFromFrame } from "./operation-feedback";
@@ -282,13 +283,13 @@ export function buildSidebarViewState(args: {
     const bPinned = isAgentPinned(b, pinnedAgentIds) ? 0 : 1;
     if (aPinned !== bPinned) return aPinned - bPinned;
 
-    if (sortMode === "alpha") return a.label.localeCompare(b.label);
+    if (sortMode === "alpha") return compareDisplayNames(a.label, b.label);
     if (sortMode === "status") {
       const stateOrder = (s: string | undefined) => s === "running" ? 0 : s === "active" ? 1 : 2;
       const diff = stateOrder(a.state) - stateOrder(b.state);
       if (diff !== 0) return diff;
     }
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 
   const grouped = new Map<string, ConsoleAgent[]>();

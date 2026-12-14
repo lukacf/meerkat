@@ -32,7 +32,7 @@ interface Harness extends MetaConsoleTransport {
  * is what the gateway answers the details read of an agent. */
 function transport(
   family: Family,
-  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> } = {},
+  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> | Promise<Record<string, unknown>> } = {},
 ): Harness {
   const harness: Harness = {
     commands: [],
@@ -67,7 +67,7 @@ function transport(
       }
       // The details of an agent: its status, as the gateway answers it.
       if (method === CONSOLE_RPC_METHODS.inspectIdentity && inspect) {
-        return { command: input.command, accepted: true, result: inspect() } as never;
+        return { command: input.command, accepted: true, result: await inspect() } as never;
       }
       const answer = family.handle(method, params);
       if (!answer) return { command: input.command, accepted: true, result: {} } as never;
@@ -531,6 +531,7 @@ describe("long-term agents in the console", () => {
     // A name that is taken: the console's sentence, at the name, and the
     // gateway's own behind Details.
     setField(form, "identity-field:name", "warden");
+    within(form).getByTestId("identity-submit").focus();
     fireEvent.submit(form);
     const atName = await find(view, "identity-field-error:name");
     expect(atName.textContent).toBe("This name is taken. Choose another; a removed agent's name is never free again.");
@@ -538,6 +539,9 @@ describe("long-term agents in the console", () => {
       .toBe("The name is taken: choose another. A removed agent's name is never available again.");
     expect(form.querySelector("[data-field='name']")?.getAttribute("data-invalid")).toBe("true");
     expect(within(form).getByTestId("identity-field:name").getAttribute("aria-invalid")).toBe("true");
+    const rejected = within(form).getByTestId("identity-field:name");
+    expect(document.activeElement).toBe(rejected);
+    expect(rejected.getAttribute("aria-describedby")?.split(" ")).toContain(atName.id);
     expect(form.textContent).not.toContain("name_taken");
     expect(present(view, "identity-notice")).toBe(false);
     // Changing the field takes its refusal away.
@@ -1381,7 +1385,10 @@ describe("long-term agents in the console", () => {
     fireEvent.click(within(again).getByTestId("identity-profile:worker"));
     setField(again, "identity-field:name", "warden");
     fireEvent.submit(again);
+    const other = view.getByTestId("wstab-add");
+    other.focus();
     await find(view, "identity-field-error:name");
+    expect(document.activeElement).toBe(other);
     setField(again, "identity-field:name", "sentry");
     fireEvent.submit(again);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("sentry is created"), { timeout: 5_000 });
@@ -2002,6 +2009,108 @@ describe("long-term agents in the console", () => {
     expect(present(view, "roster-waiting:porter")).toBe(false);
     expect(view.getByTestId("roster-archived").textContent).not.toContain("Waiting for their host");
     view.unmount();
+  }, 60_000);
+
+  it("reads Details once when opened from chat and retries a refused first read", async () => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let reads = 0;
+    let failed = true;
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => {
+        reads++;
+        if (failed) throw new Error("temporarily unavailable");
+        return { identity: { identity: "warden", health: "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await find(view, "conv-action:details"));
+    await find(view, "inspect-panel:warden");
+    await settle(100);
+    expect(reads).toBe(1);
+    const retry = await view.findByRole("button", { name: "Retry" });
+    failed = false;
+    fireEvent.click(retry);
+    await find(view, "inspect-state:warden");
+    expect(reads).toBe(2);
+  });
+
+  it.each([false, true])("drops a closed Details pane’s record even if it is still arriving (%s)", async delayed => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let count = 0;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: async () => {
+        const old = ++count === 1;
+        if (old && delayed) await first;
+        if (!old) await second;
+        return { identity: { identity: "warden", health: old ? "needs_repair" : "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    try {
+      fireEvent.click(await find(view, "conv-action:details"));
+      await waitFor(() => expect(count).toBe(1));
+      if (!delayed) expect((await find(view, "inspect-state:warden")).textContent).toBe("Needs repair");
+      fireEvent.click(await find(view, "sidebar-agent:warden"));
+      await gone(view, "inspect-panel:warden");
+      fireEvent.click(await find(view, "conv-action:details"));
+      await find(view, "inspect-panel:warden");
+      await waitFor(() => expect(count).toBe(2));
+      releaseFirst();
+      await settle(60);
+      expect(present(view, "inspect-state:warden")).toBe(false);
+      releaseSecond();
+      expect((await find(view, "inspect-state:warden")).textContent).toBe("Active");
+    } finally {
+      releaseFirst();
+      releaseSecond();
+    }
+  });
+
+  it("refreshes the roster behind a member's health together with Details", async () => {
+    seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+    let state = "broken";
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => ({ identity: { identity: "warden", health: "ready", addressable: true } }),
+    });
+    const load = harness.loadExperience;
+    harness.loadExperience = async () => ({
+      ...await load(), identity_status: { rows: [
+        { identity: "warden", state, display_name: "The warden", addressability: "addressable", labels: {} },
+      ] },
+    } as never);
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    expect((await find(view, "inspect-state:warden")).textContent).toBe("Broken");
+    state = "active";
+    fireEvent.click(view.getByTestId("inspect-menu:warden"));
+    fireEvent.click(await find(view, "inspect-menu:refresh"));
+    await waitFor(() => expect(view.getByTestId("inspect-state:warden").textContent).toBe("Active"));
+  });
+
+  it("reads a nested inspection record’s member state and offers only supplied repair instructions", async () => {
+    const family = createScriptedIdentityFamily();
+    const hold = { session_id: "s1", hold: "repair", diagnose_command: "diagnose s1", apply_command: "repair s1" };
+    for (const [health, label, session_repair] of [
+      ["broken", "Broken"], ["needs_repair", "Needs repair"], ["retired", "Retired"], ["dormant", "Dormant"],
+      ["needs_repair", "Needs repair", { hold: "repair" }], ["dormant", "Needs repair", hold],
+    ] as const) {
+      window.localStorage.clear();
+      seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+      const inspect = () => ({ identity: { identity: "warden", display_name: "The warden", health, session_repair, addressable: true }, peers: [] });
+      const view = render(<ConsoleApp baseUrl="" transport={transport(family, { inspect })} />);
+      expect((await find(view, "inspect-state:warden")).textContent).toBe(label);
+      expect(view.getByTestId("inspect-status:warden").textContent).toBe(label);
+      expect(present(view, "inspect-session-repair:warden")).toBe(session_repair === hold);
+      if (session_repair === hold) {
+        expect(view.getByTestId("inspect-session-repair-diagnose").textContent).toContain(hold.diagnose_command);
+        expect(view.getByTestId("inspect-session-repair-apply").textContent).toContain(hold.apply_command);
+      }
+      view.unmount();
+      cleanup();
+    }
   }, 60_000);
 
   it("an_agent_its_hosts_configuration_also_lists_says_so_at_its_status", async () => {

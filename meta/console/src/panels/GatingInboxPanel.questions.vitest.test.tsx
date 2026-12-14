@@ -38,6 +38,8 @@ describe("GatingInboxPanel question sets", () => {
     expect(view.getByTestId("question-set-list").contains(card)).toBe(true);
     // The Pending tab counts what waits: the approval and the open question set.
     expect(view.getByTestId("gating-tab:pending").textContent).toContain("2");
+    expect(view.getByTestId("gating-glance:waiting").textContent).toContain("2");
+    expect(view.getByTestId("gating-glance:deadline").textContent).toContain("Release plan");
     fireEvent.click(within(card).getByRole("radio", { name: "Europe" }));
     fireEvent.click(within(card).getByRole("button", { name: "Send answers" }));
     expect(onAnswer).toHaveBeenCalledWith(PENDING_ID, { q1: { kind: "choice", choiceId: "eu" } });

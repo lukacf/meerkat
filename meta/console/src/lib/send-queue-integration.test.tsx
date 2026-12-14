@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../ConsoleApp";
 import { createHttpConsoleTransport, type MetaConsoleTransport } from "./headless";
-import type { ConsoleAccessConfig, ConsoleFrame } from "../types";
+import type { ConsoleAccessConfig, ConsoleFrame, ConsoleTimelineAccepted } from "../types";
 import { createConsoleSendAttempt, beginConsoleSendAttempt } from "../../../packages/console-core/src/send-attempt";
 import { consoleSendStorageKey, saveConsoleSendAttempts } from "./send-attempt-storage";
 import { createConsoleContextRecord } from "../../../packages/console-core/src/context-record";
@@ -677,6 +677,75 @@ describe("stock durable queue integration", () => {
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   });
 
+  async function beginMarkdownSend() {
+    const namespace = "runtime/realm/principal";
+    const prompt = "Check **the ledger** again.";
+    let accept!: (value: ConsoleTimelineAccepted) => void;
+    let receive!: (frame: ConsoleFrame) => void;
+    const send = vi.fn(() => new Promise<ConsoleTimelineAccepted>(resolve => { accept = resolve; }));
+    const fake = transport(send);
+    fake.subscribeTimeline = (_input, next) => { receive = next; return () => {}; };
+    render(<ConsoleApp baseUrl="" storageNamespace={namespace} transport={fake} />);
+    await compose(prompt);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const transcript = screen.getByLabelText("Conversation transcript");
+    const count = () => within(transcript).getAllByText("the ledger").length;
+    const attempts = () => JSON.parse(localStorage.getItem(consoleSendStorageKey(namespace, identity)) || "{}").attempts ?? [];
+    const waitForRow = (id: string) => waitFor(() =>
+      expect(transcript.querySelector(`[data-quote-message-id="${id}"]`)).not.toBeNull());
+    expect(count()).toBe(1);
+    return { prompt, receive, send, accept, attempts, count, waitForRow };
+  }
+
+  it.each(["run_started", "user_input", "interaction_started"])(
+    "shows one Markdown prompt while %s arrives before the send response", async event => {
+      const { prompt, receive, send, accept, attempts, count, waitForRow } = await beginMarkdownSend();
+      const data = event === "run_started" ? { prompt } : { content: prompt };
+      await act(async () => {
+        receive({ id: "streamed", interactionId: "turn", identity, event, data, timestampMs: Date.now() });
+      });
+      // The real row has replaced the temporary one. The send remains pending.
+      await waitForRow("streamed");
+      expect(count()).toBe(1);
+      expect(attempts()[0]?.state).toBe("attempting");
+      await act(async () => { accept({ interaction_id: "turn", identity, input_frame_id: "streamed" }); });
+      await waitFor(() => expect(attempts()).toHaveLength(0));
+      expect(count()).toBe(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["another send", "older history", "another sender", "a different receipt", "both live echoes"])(
+    "distinguishes identical Markdown prompts from %s", async source => {
+      const { prompt, receive, send, accept, attempts, count, waitForRow } = await beginMarkdownSend();
+      const envelope = JSON.parse(attempts()[0].envelopeJson);
+      const same = source === "both live echoes";
+      const other = {
+        content: prompt,
+        ...(source === "another send" ? { idempotency_key: "different" } : {}),
+        ...(source === "another sender" ? { origin_kind: "agent" } : {}),
+      };
+      const frame = {
+        event: "user_input", id: "streamed", interactionId: same ? "ours" : "other", identity, timestampMs: Date.now(),
+        data: same ? envelope : other, sourceKind: source === "older history" ? "session_history" : "send",
+      };
+      await act(async () => {
+        receive(frame);
+        if (same) receive({ ...frame, event: "run_started", id: "second", data: { prompt } });
+      });
+      await waitForRow("streamed");
+      expect(count()).toBe(same || source === "a different receipt" ? 1 : 2);
+      await act(async () => { accept({ interaction_id: "ours", identity }); });
+      await waitFor(() => expect(count()).toBe(same ? 1 : 2));
+      if (!same) {
+        await act(async () => { receive({ ...frame, id: "accepted", interactionId: "ours", sourceKind: "send", data: envelope }); });
+        await waitForRow("accepted");
+        expect(count()).toBe(2);
+      }
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("persists before sending and removes only after canonical acceptance", async () => {
     let finish!: (value: never) => void;
     const send = vi.fn(async () => new Promise<never>((resolve) => { finish = resolve; }));
@@ -1201,6 +1270,35 @@ describe("stock durable queue integration", () => {
     await waitFor(() => expect(screen.queryByTestId("pending-stack")).toBeNull());
   });
 
+  it("defers closed conversations to one fresh read on open after a burst of worker completions", async () => {
+    const fake = transport(vi.fn());
+    const reads: string[] = [];
+    let receive: ((frame: never) => void) | undefined;
+    fake.subscribeTimeline = (_input, onFrame) => { receive = onFrame; return () => {}; };
+    fake.queryTimeline = async input => {
+      if (input.identity) reads.push(input.identity);
+      return { available: true, frames: reads.length < 2 ? [] : [{
+        id: "saved", event: "interaction_complete", identity, timestampMs: 2000, interactionId: "saved",
+        data: { text: "Canonical result on reopen" },
+      }] };
+    };
+    render(<ConsoleApp baseUrl="" storageNamespace="runtime/realm/principal" transport={fake} />);
+    await screen.findByTestId(`chat-composer:${identity}`);
+    await waitFor(() => expect(reads).toEqual([identity]));
+    fireEvent.click(screen.getByTestId("pane-close:panel-1"));
+    await act(async () => {
+      for (let i = 0; i < 522; i++) {
+        receive?.({ identity: i < 2 ? identity : `worker-${i}`, id: `end-${i}`, event: "interaction_complete",
+          interactionId: `turn-${i}`, timestampMs: i + 10, data: { text: "Done" } } as never);
+      }
+      await new Promise(resolve => setTimeout(resolve, 320));
+    });
+    expect(reads).toEqual([identity]);
+    fireEvent.click(await screen.findByTestId(`sidebar-agent:${identity}`));
+    await screen.findByText("Canonical result on reopen");
+    expect(reads).toEqual([identity, identity]);
+  });
+
   it("reopens a queued target after it becomes idle while its pane is closed", async () => {
     const send = vi.fn(async (input) => ({ interaction_id: "reopened", identity: input.identity }));
     const fake = transport(send); let receive: ((frame: never) => void) | undefined;
@@ -1502,6 +1600,33 @@ describe("durable queued quote editing", () => {
     fake.queryTimeline = async () => ({ available: true, frames: [{ id: "busy", event: "interaction_started", identity, interactionId: "busy", timestampMs: 1, data: { content: "existing work" } }] });
     return { scope, attempt, send, fake, read: () => JSON.parse(window.localStorage.getItem(consoleSendStorageKey(scope, identity))!).attempts[0] };
   }
+  it.each(["save", "cancel"])("waits for a quoted draft editor to %s before draining an idle queue", async action => {
+    const fixture = prepared();
+    let receive: ((frame: never) => void) | undefined;
+    fixture.fake.subscribeTimeline = (_input, next) => { receive = next; return () => {}; };
+    render(<ConsoleApp baseUrl="" storageNamespace={fixture.scope} transport={fixture.fake} />);
+    await screen.findByTestId("pending-item:quote-edit-draft");
+    fireEvent.click(screen.getByText("Compare quoted evidence"));
+    fireEvent.click((await screen.findAllByRole("button", { name: "Edit quote from Review source" }))[0]);
+    const editor = screen.getByRole("textbox", { name: "Quote from Review source" });
+    fireEvent.change(editor, { target: { value: "revised" } });
+    expect(receive).toBeTypeOf("function");
+    await act(async () => {
+      receive?.({ identity, id: "finished", event: "interaction_complete", interactionId: "busy", timestampMs: 2, data: {} } as never);
+    });
+    await waitFor(() => expect(within(screen.getByTestId("pending-stack")).queryByText("Agent busy")).toBeNull());
+    expect(fixture.send).not.toHaveBeenCalled();
+    expect(fixture.read().state).toBe("draft");
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, isComposing: true });
+    fireEvent.keyDown(editor, { key: "Escape", isComposing: true });
+    expect(editor).toHaveFocus();
+    fireEvent.keyDown(editor, action === "save" ? { key: "Enter", ctrlKey: true } : { key: "Escape" });
+    await waitFor(() => expect(fixture.read().state).toBe("outcome-unknown"));
+    const frozen = JSON.parse(fixture.read().envelopeJson);
+    expect(JSON.parse(frozen.content[1].text.split("\n")[2]).quote).toBe(action === "save" ? "revised" : "original");
+    expect(fixture.send).toHaveBeenCalledTimes(1);
+  });
+
   it("persists an exact quote edit under the queue lock, then freezes those bytes for the attempted send", async () => {
     const fixture = prepared();
     render(<ConsoleApp baseUrl="" storageNamespace={fixture.scope} transport={fixture.fake} />);
@@ -1641,7 +1766,10 @@ describe("access async scope isolation", () => {
       fireEvent.click(screen.getByTestId("access-tab:preview"));
       fireEvent.change(screen.getByTestId("access-preview-subject"), { target: { value: "reader" } });
       fireEvent.click(screen.getByTestId("access-preview-run"));
-    } else fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    } else {
+      fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+      fireEvent.click(screen.getByTestId("access-confirm-apply"));
+    }
     await waitFor(() => expect(started).toHaveBeenCalledOnce());
     subject = "second-admin";
     await act(async () => { receive?.({ id: "scope-update", event: "interaction_started", identity, interactionId: "scope-update", timestampMs: 2, data: {} } as never); });
@@ -1944,14 +2072,14 @@ describe("checked access saves", () => {
       state.applied += 1; state.revision += 1;
       return reply({ result: { config: state.config, revision: state.revision, owner_instance: state.ownerInstance, conditional_mutations: "checked_v1" } });
     }));
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     await openAccess(fake);
 
     fireEvent.click(screen.getByTestId("access-edit-admins"));
     fireEvent.change(screen.getByTestId("access-admins-input"), { target: { value: draftText } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-save-admins")); });
     await waitFor(() => expect(screen.queryByTestId("access-admins-input")).toBeNull());
-    await act(async () => { fireEvent.click(screen.getByTestId("access-toggle-enabled")); });
+    fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await screen.findByRole("button", { name: "Enable enforcement", exact: true });
 
     fireEvent.click(screen.getByTestId("access-tab:rules"));
@@ -1959,7 +2087,8 @@ describe("checked access saves", () => {
     fireEvent.change(screen.getByTestId("access-rule-id"), { target: { value: "checked-rule" } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-rule-save")); });
     await screen.findByTestId("access-rule-delete:checked-rule");
-    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-delete:checked-rule")); });
+    fireEvent.click(screen.getByTestId("access-rule-delete:checked-rule"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await waitFor(() => expect(screen.queryByTestId("access-rule:checked-rule")).toBeNull());
     await screen.findByTestId("access-rule-new");
 
@@ -1968,7 +2097,8 @@ describe("checked access saves", () => {
     fireEvent.change(screen.getByTestId("access-group-members"), { target: { value: "alice@example.test" } });
     await act(async () => { fireEvent.click(screen.getByTestId("access-group-save")); });
     await screen.findByTestId("access-group-delete:checked-group");
-    await act(async () => { fireEvent.click(screen.getByTestId("access-group-delete:checked-group")); });
+    fireEvent.click(screen.getByTestId("access-group-delete:checked-group"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     await waitFor(() => expect(screen.queryByTestId("access-group:checked-group")).toBeNull());
     expect(screen.queryByTestId("access-error")).toBeNull();
 
@@ -1987,7 +2117,7 @@ describe("checked access saves", () => {
     expect(state.applied).toBe(6);
     expect(state.revision).toBe(16);
     expect(state.config).toEqual({ ...originalConfig, enabled: false, admins: editedAdmins });
-    expect(window.confirm).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
   it("reapplies only the intended group members onto the reviewed description", async () => {

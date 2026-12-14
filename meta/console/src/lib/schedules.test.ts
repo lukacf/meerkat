@@ -265,12 +265,12 @@ test("a new schedule's params carry its message, timing and optional name", () =
   );
   assert.deepEqual(
     scheduleCreateParams(draft(now, { timing: "once", at: localDateTimeInput(new Date(2030, 0, 2, 7, 0, 0)) }), now),
-    { error: "Pick a time in the future." },
+    { field: "at", error: "Pick a time in the future." },
   );
   assert.deepEqual(scheduleCreateParams(draft(now, { timing: "once", at: "soon" }), now), {
-    error: "Pick the date and time to send at.",
+    field: "at", error: "Pick the date and time to send at.",
   });
-  assert.deepEqual(scheduleCreateParams(draft(now, { content: "  " }), now), { error: "Write the message to send." });
+  assert.deepEqual(scheduleCreateParams(draft(now, { content: "  " }), now), { field: "content", error: "Write the message to send." });
 
   assert.deepEqual(
     scheduleCreateParams(draft(now, { timing: "interval", every: "15", unit: "minutes", start: "" }), now),
@@ -291,7 +291,7 @@ test("a new schedule's params carry its message, timing and optional name", () =
     { params: { content: "Check the queue", trigger: { type: "interval", start_at_utc: start.toISOString(), every_seconds: 172_800 } } },
   );
   assert.deepEqual(scheduleCreateParams(draft(now, { timing: "interval", every: "0", unit: "hours" }), now), {
-    error: "Repeat at least every 1 hour.",
+    field: "every", error: "Repeat at least every 1 hour.",
   });
 
   assert.deepEqual(
@@ -314,12 +314,28 @@ test("a new schedule's params carry its message, timing and optional name", () =
   const everyDay = scheduleCreateParams(draft(now, { timing: "daily", time: "07:45", weekdays: [0, 1, 2, 3, 4, 5, 6] }), now);
   assert.deepEqual("params" in everyDay ? (everyDay.params.trigger as { day_of_week: unknown }).day_of_week : null, { kind: "any" });
   assert.deepEqual(scheduleCreateParams(draft(now, { timing: "daily", time: "25:00" }), now), {
-    error: "Pick the time of day to send at.",
+    field: "time", error: "Pick the time of day to send at.",
   });
   assert.deepEqual(scheduleCreateParams(draft(now, { timing: "daily", time: "07:45", timezone: " " }), now), {
-    error: "Name the time zone, for example UTC or Europe/Paris.",
+    field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris.",
   });
-  assert.deepEqual(scheduleCreateParams(draft(now, { timing: "keep" }), now), { error: "Pick when to send." });
+  assert.deepEqual(scheduleCreateParams(draft(now, { timing: "keep" }), now), { field: "timing", error: "Pick when to send." });
+});
+
+test("an invalid calendar date or an interval outside the supported date range is not sent", () => {
+  const now = new Date(2030, 0, 2, 8, 0, 0);
+  const invalid = "2030-02-30T09:00";
+  assert.deepEqual(scheduleCreateParams(draft(now, { timing: "once", at: invalid }), now), {
+    field: "at", error: "Pick the date and time to send at.",
+  });
+  assert.deepEqual(scheduleCreateParams(draft(now, { timing: "interval", start: invalid }), now), {
+    field: "start", error: "Pick the date and time of the first send.",
+  });
+  for (const start of ["", "2030-03-01T09:00"]) {
+    assert.deepEqual(scheduleCreateParams(draft(now, { timing: "interval", start, every: "1000000000000", unit: "days" }), now), {
+      field: "every", error: "Choose a shorter interval.",
+    });
+  }
 });
 
 test("an edit keeps the timing unless it is changed, and names only a changed name", () => {
@@ -351,7 +367,7 @@ test("an edit keeps the timing unless it is changed, and names only a changed na
       expected_revision: 3,
     },
   });
-  assert.deepEqual(scheduleUpdateParams(existing, { ...edit, content: "" }, now), { error: "Write the message to send." });
+  assert.deepEqual(scheduleUpdateParams(existing, { ...edit, content: "" }, now), { field: "content", error: "Write the message to send." });
 
   const daily = scheduleDraftFromSchedule(
     schedule({

@@ -3,7 +3,7 @@ import { fireEvent, render } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { WorkGraphWireItem } from "../types";
-import { WorkGraphPanel } from "./WorkGraphPanel";
+import { WorkGraphPanel, __workGraphPanelTest } from "./WorkGraphPanel";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 
 const AT = "2026-11-18T09:00:00Z";
@@ -37,7 +37,32 @@ function readyValue(view: ReturnType<typeof panel>): string | null | undefined {
 }
 
 describe("WorkGraph Ready figure in the rendered panel", () => {
-  beforeEach(() => window.localStorage.clear());
+  beforeEach(() => {
+    window.localStorage.clear();
+    __workGraphPanelTest.resetPageMemory();
+  });
+
+  it("includes expired claims in both the Ready count and its filter", () => {
+    const items = Array.from({ length: 200 }, (_, i) => item(`work-${i}`, {
+      status: i < 191 ? "in_progress" : i === 191 ? "blocked" : "open",
+    }));
+    const ids = [7, 8, 192, 193, 194, 195, 196, 197, 198].map(i => `work-${i}`);
+    const view = panel(data({ items, readyItemIds: ids }));
+    expect(readyValue(view)).toBe("9");
+    expect(view.getByTestId("workgraph-glance:ready").textContent).toContain("7 open · 2 to reclaim");
+    const chip = view.getByTestId("workgraph-filter:ready");
+    expect(chip.textContent).toBe("Ready9");
+    fireEvent.click(chip);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    const rows = view.container.querySelectorAll(".workgraph-row");
+    expect(rows.length).toBe(9);
+    expect(view.getByTestId("workgraph-panel-item:work-7").textContent).toContain("Ready to reclaim");
+    expect(view.getByTestId("workgraph-filter:in_progress").textContent).toBe("In progress191");
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    const visible = Array.from(view.container.querySelectorAll('[data-testid="workgraph-graph-node"]'))
+      .map(node => node.getAttribute("data-item-id"));
+    expect(visible.sort()).toEqual(ids.sort());
+  });
 
   it("keeps the loaded Ready count when the person changes the graph filter", () => {
     const view = panel(data({

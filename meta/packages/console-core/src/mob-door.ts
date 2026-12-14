@@ -519,15 +519,22 @@ export function answerUnderRowKeys<T>(answer: T, doorMobId: string, table: MobDo
  * addressing no name is ambiguous.
  */
 export function hostListNameAmbiguous(name: string, table: MobDoorTable, rowKeys: Iterable<string>): boolean {
-  if (!table.addressing || !name) return false;
+  return !!name && hostListNameCheck(table, rowKeys)(name);
+}
+
+/** Build once for a roster shared by the host's approval, question, alert
+ * and audit lists. A sleeping hosted mob makes every bare name uncertain. */
+export function hostListNameCheck(table: MobDoorTable, rowKeys: Iterable<string>): (name: string) => boolean {
+  if (!table.addressing) return () => false;
   for (const [mob, door] of table.doors) {
-    if (door === mob && table.notLoaded.has(mob)) return true;
+    if (door === mob && table.notLoaded.has(mob)) return name => !!name;
   }
+  const names = new Set<string>();
   for (const key of rowKeys) {
     const door = memberDoor(key, table);
-    if (door.mobId !== null && door.identity === name) return true;
+    if (door.mobId !== null) names.add(door.identity);
   }
-  return false;
+  return name => !!name && names.has(name);
 }
 
 /**

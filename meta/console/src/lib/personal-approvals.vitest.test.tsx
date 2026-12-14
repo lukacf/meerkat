@@ -57,6 +57,92 @@ afterEach(async () => {
 });
 
 describe("personal approval cards", () => {
+  it("keeps a previous runtime’s audit out of a new runtime during a delayed read", async () => {
+    const { fake } = gateway(person);
+    const load = fake.loadExperience;
+    const execute = fake.executeCommand;
+    let runtime = "first";
+    let reads = 0;
+    let holdFirst = false;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    fake.loadExperience = async (...args) => ({ ...await load(...args), runtime_id: runtime });
+    fake.executeCommand = async input => {
+      if (input.command !== "listGatingAudit") return execute(input);
+      const current = runtime;
+      reads++;
+      if (current === "second") await new Promise<void>(resolve => { releaseSecond = resolve; });
+      else if (holdFirst) await new Promise<void>(resolve => { releaseFirst = resolve; });
+      return { command: input.command, accepted: true, result: { entries: [{
+        audit_id: current, action_id: "deploy", action: `Release in ${current}`, actor_id: identity,
+        timestamp_ms: Date.now(), decision: "approve", outcome: "approved",
+      }] } } as never;
+    };
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      render(<ConsoleApp baseUrl="" transport={fake} />);
+      fireEvent.click(await screen.findByTestId("nav:gating"));
+      fireEvent.click(await screen.findByTestId("gating-tab:audit"));
+      const panel = screen.getByTestId("gating-panel");
+      await waitFor(() => expect(panel.textContent).toContain("Release in first"));
+      holdFirst = true;
+      expect(screen.getByTestId("gating-tab:audit")).toHaveAttribute("aria-selected", "true");
+      await act(async () => { fireEvent.click(screen.getByTestId("gating-refresh")); });
+      expect(screen.getByTestId("gating-refresh")).toHaveAttribute("aria-busy", "true");
+      expect(releaseFirst).toBeDefined();
+      const before = reads;
+      runtime = "second";
+      await act(async () => { vi.advanceTimersByTime(15_000); });
+      await waitFor(() => expect(screen.getByTestId("gating-panel").textContent).not.toContain("Release in first"));
+      expect(reads).toBeGreaterThan(before);
+      expect(releaseSecond).toBeDefined();
+      expect(screen.getByTestId("gating-panel").textContent).not.toContain("No audit items");
+      expect(screen.getByTestId("gating-panel").textContent).not.toContain("0 allowed automatically");
+      await act(async () => releaseSecond());
+      await waitFor(() => expect(screen.getByTestId("gating-panel").textContent).toContain("Release in second"));
+      await act(async () => releaseFirst());
+      expect(screen.getByTestId("gating-panel").textContent).not.toContain("Release in first");
+      expect(screen.getByTestId("gating-panel").textContent).toContain("Release in second");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps an audit on a temporary failure and removes it when access is denied", async () => {
+    const { fake } = gateway(person);
+    const execute = fake.executeCommand;
+    let mode: "ready" | "failed" | "denied" = "ready";
+    fake.executeCommand = async input => {
+      if (input.command !== "listGatingAudit") return execute(input);
+      if (mode === "failed") throw new Error("temporarily unavailable");
+      if (mode === "denied") throw Object.assign(new Error("not allowed"), { rpcError: { code: -32030 } });
+      return { command: input.command, accepted: true, result: { entries: [{
+        audit_id: "one", action_id: "update", action: "Publish plan", actor_id: identity,
+        timestamp_ms: Date.now(), decision: "approve", outcome: "approved",
+      }] } } as never;
+    };
+    render(<ConsoleApp baseUrl="" transport={fake} />);
+    fireEvent.click(await screen.findByTestId("nav:gating"));
+    fireEvent.click(await screen.findByTestId("gating-tab:audit"));
+    const panel = screen.getByTestId("gating-panel");
+    await waitFor(() => expect(panel.textContent).toContain("Publish plan"));
+    mode = "failed";
+    fireEvent.click(screen.getByTestId("gating-refresh"));
+    await waitFor(() => expect(screen.getByTestId("gating-audit-error").textContent).toContain("temporarily unavailable"));
+    expect(panel.textContent).toContain("Publish plan");
+    mode = "denied";
+    fireEvent.click(screen.getByTestId("gating-refresh"));
+    await waitFor(() => expect(screen.getByTestId("gating-audit-error").textContent).toContain("access"));
+    expect(panel.textContent).not.toContain("Publish plan");
+    expect(panel.textContent).not.toContain("Showing the ones loaded before");
+    expect(panel.textContent).not.toContain("0 allowed automatically");
+    expect(panel.textContent).not.toContain("No audit items");
+    mode = "ready";
+    fireEvent.click(within(screen.getByTestId("gating-audit-error")).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(panel.textContent).toContain("Publish plan"));
+    expect(screen.queryByTestId("gating-audit-error")).toBeNull();
+  });
+
   it("needs_you_counts_only_requests_for_you", async () => {
     const { fake } = gateway(person);
     render(<ConsoleApp baseUrl="" transport={fake} />);

@@ -31,6 +31,27 @@ test("sidebar treats broad-profile worker wired to commander as a child, not the
   assert.equal(__sidebarTest.isSpawnedDelegateLike(worker, commander), true);
 });
 
+test("worker hosts preserve roster order and nested identity boundaries without per-worker full scans", () => {
+  let labelReads = 0;
+  const agents = Array.from({ length: 520 }, (_, i): ConsoleAgent => ({
+    member_id: `agent-${i}`, identity: `agent-${i}`, kind: "mob_agent",
+    get label() {
+      labelReads++;
+      return i < 2 ? "Coordinator" : i < 100 ? "Analyst" : "Worker";
+    },
+    wired_to: i < 100 ? [] : [`agent-${i % 98 + 2}`, "agent-1", "namespaced/agent:0"],
+  }));
+  const commander = agents[0];
+  for (const worker of agents.slice(100)) {
+    assert.equal(__sidebarTest.findSpawnHost(worker, agents, commander)?.member_id, commander.member_id);
+  }
+  assert.ok(labelReads < 5 * agents.length, `read ${labelReads} labels`);
+  const nested = { ...agents[4], member_id: "alpha/analyst", identity: "alpha/analyst", mob_id: "alpha" };
+  const local = { ...agents[3], member_id: "analyst", identity: "analyst" };
+  const child = { ...agents[100], labels: { spawned_by: "alpha/analyst" } };
+  assert.equal(__sidebarTest.findSpawnHost(child, [local, child, nested, commander], commander), nested);
+});
+
 test("sidebar configured links reuse console href allowlist", () => {
   assert.equal(__sidebarTest.safeConsoleHref("https://example.test/docs"), "https://example.test/docs");
   assert.equal(__sidebarTest.safeConsoleHref("/console/docs"), "/console/docs");

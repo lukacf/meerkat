@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { act, fireEvent, render } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -110,6 +110,38 @@ describe("time axis", () => {
     check(start + 24 * HOUR, (x) => x > 300);
     expect(placeAxisLabel(2, "now", 320).labelX > 2).toBe(true);
     expect(placeAxisLabel(160, "now", 320).labelX).toBe(160);
+  });
+
+  it("fits an agent's activity to resizes, including when a hidden drawer returns", () => {
+    let report = (_width: number) => {};
+    const disconnect = vi.fn();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(send: (entries: { contentRect: { width: number } }[]) => void) {
+        report = width => send([{ contentRect: { width } }]);
+      }
+      observe() {}
+      disconnect = disconnect;
+    });
+    try {
+      const view = render(<ActivityBars width="auto" values={[4, 1]} label="Activity" unit="turns" />);
+      const svg = view.getByRole("img");
+      for (const [width, plot] of [[908, 908], [0, 908], [170, 170]]) {
+        act(() => report(width));
+        expect(svg.getAttribute("width")).toBe(String(plot));
+        expect(svg.querySelector("line")?.getAttribute("x2")).toBe(String(plot));
+      }
+      fireEvent.focus(svg);
+      expect(svg.getAttribute("aria-label")).toContain("1 turn ·");
+      fireEvent.keyDown(svg, { key: "Home" });
+      expect(svg.getAttribute("aria-label")).toContain("4 turns ·");
+      view.rerender(<ActivityBars width={180} values={[4, 1]} label="Activity" />);
+      expect(disconnect).toHaveBeenCalled();
+      expect(svg.getAttribute("width")).toBe("180");
+      fireEvent.keyDown(svg, { key: "End" });
+      expect(svg.getAttribute("aria-label")).toContain("1 event ·");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("says now at the end of the activity bars only when the window ends now", () => {
@@ -347,6 +379,12 @@ describe("micro charts", () => {
     expect(big.getByTestId("big").querySelector("svg")?.getAttribute("aria-label")).toBe("300 agents (1 segment = 10 agents)");
   });
 
+  it("keeps live helpers visible even when the last ink segment is partial", () => {
+    const view = render(<BarcodeMeter filled={399} outlined={1} live={20} liveOutlined={1} label="400 agents" segments={40} legend />);
+    expect(view.container.querySelectorAll('[data-kind="outlined"][data-live]').length).toBe(1);
+    expect(view.container.querySelector(".cc-barcode-legend")?.textContent).toContain("21 active now");
+  });
+
   it("agrees the legend's helper word with its number unless the caller names it", () => {
     const one = render(<BarcodeMeter filled={7} live={1} outlined={1} label="8 agents" segments={24} legend testId="one" />);
     expect(one.getByTestId("one").querySelector(".cc-barcode-legend")?.textContent).toBe("7 long-lived1 helper1 active now");
@@ -367,6 +405,59 @@ describe("micro charts", () => {
     expect(view.container.querySelectorAll(".cc-heat__cell").length).toBe(3);
     expect(view.container.querySelector("table caption")?.textContent).toBe("Activity by hour");
     expect(view.container.querySelector("tbody th")?.textContent).toBe("Triage");
+  });
+
+  it("previews cells separately from the pinned hour and confirms the right cell by key or pointer", () => {
+    const rows = [
+      { key: "tue", label: "Tue", values: [0, 3] },
+      { key: "wed", label: "Wed", values: [8, 34] },
+    ];
+    const select = vi.fn();
+    const view = render(<HeatStrip label="Week" rows={rows} columns={["10:00", "11:00"]}
+      selectedCell={{ key: "wed", column: 1 }} onSelectCell={select} />);
+    const chart = view.getByRole("img", { name: "Week" });
+    fireEvent.focus(chart);
+    expect(view.getByRole("status").textContent).toBe("Wed · 11:00 · 34");
+    const pin = chart.querySelector(".cc-heat__pin");
+    fireEvent.keyDown(chart, { key: "ArrowUp" });
+    expect(view.getByRole("status").textContent).toBe("Tue · 11:00 · 3");
+    expect(select).not.toHaveBeenCalled();
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(select).toHaveBeenLastCalledWith(rows[0], 1);
+    fireEvent.keyDown(chart, { key: "Escape" });
+    expect(chart.querySelector(".cc-heat__cursor") === null).toBe(true);
+    expect(chart.querySelector(".cc-heat__pin") === pin && !!pin).toBe(true);
+    fireEvent.keyDown(chart, { key: " " });
+    expect(select).toHaveBeenLastCalledWith(rows[1], 1);
+    // Hit the first column with a scaled, offset SVG. The label is outside.
+    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 10, 236, 68));
+    fireEvent.click(chart, { clientX: 120, clientY: 41 });
+    expect(select).toHaveBeenCalledTimes(2);
+    fireEvent.click(chart, { clientX: 302, clientY: 41 });
+    expect(select).toHaveBeenLastCalledWith(rows[0], 0);
+  });
+
+  it("keeps the keys of wrapped heat rows legible and opens the focused row without remounting every cell", () => {
+    const onOpen = vi.fn();
+    const rows = [
+      { key: "a", label: "Outbound transfer agent 212", values: [0, 22] },
+      { key: "b", label: "Outbound transfer agent 213", values: [0, 3], onOpen },
+    ];
+    const view = render(<HeatStrip label="Team activity" rows={rows} columns={["10:00", "11:00"]} scale={heatLevels([1, 2, 3, 5, 10, 20, 30])} />);
+    const cell = view.container.querySelectorAll(".cc-heat__cell")[3];
+    expect(cell.getAttribute("data-level")).toBe("3");
+    expect(view.getByRole("button").querySelector(".cc-numbered-name > :last-child")?.textContent?.trim()).toBe("213");
+    const chart = view.getByRole("img", { name: "Team activity" });
+    fireEvent.focus(chart);
+    fireEvent.keyDown(chart, { key: "End" });
+    fireEvent.keyDown(chart, { key: "ArrowDown" });
+    expect(view.getByRole("status").textContent).toContain("agent 213 · 11:00 · 3");
+    expect(view.container.querySelectorAll(".cc-heat__cell")[3]).toBe(cell);
+    fireEvent.keyDown(chart, { key: "Enter", repeat: true });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(chart, { key: "Escape" });
+    expect(view.container.querySelector(".cc-heat__cursor")).toBeNull();
   });
 
   it("gives a dot strip one tab stop, ids per mark and selection by key", () => {

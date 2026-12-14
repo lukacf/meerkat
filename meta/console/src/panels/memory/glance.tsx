@@ -23,6 +23,8 @@ export interface GlanceInputs {
   /** Store totals when the overview answered, else the loaded records'. */
   totals: StoreTotals;
   totalsFromStore: boolean;
+  /** A record trend only covers the records read, even with store totals. */
+  partialRecords: boolean;
   /** More records exist past the loaded page (no store totals). */
   morePages: boolean;
   multiRealm: boolean;
@@ -44,7 +46,7 @@ export function memorySummaryFacts(inputs: GlanceInputs): SummaryFact[] {
   if (!inputs.loaded) return [{ key: "loading", text: "Loading records", announce: false }];
   if (inputs.recordsDenied) return [{ key: "denied", text: "No access to records", tone: "locked" }];
   const facts: SummaryFact[] = [];
-  const count = inputs.totalsFromStore ? inputs.totals.total : inputs.totals.total;
+  const count = inputs.totals.total;
   facts.push({
     key: "records",
     text: !inputs.totalsFromStore && inputs.morePages ? `${count}+ records` : plural(count, "record"),
@@ -106,6 +108,9 @@ export function MemoryGlance({
   );
   const perHour = React.useMemo(() => injectionsPerHour(inputs.injections, now), [inputs.injections, now]);
   const givenToday = perHour.reduce((sum, count) => sum + count, 0);
+  // The gateway returns the latest 20 ledger entries by default, with no
+  // cursor or total. A full window entirely inside 24h is a lower bound.
+  const partialDay = givenToday >= 20 && givenToday === inputs.injections.length;
   const givenAgents = new Set(
     inputs.injections.filter((entry) => entry.at_ms >= now - 24 * HOUR_MS).map((entry) => entry.identity),
   ).size;
@@ -120,7 +125,7 @@ export function MemoryGlance({
         hero
         label="Records"
         loading={!inputs.loaded}
-        value={inputs.recordsDenied ? "-" : totals.active}
+        value={inputs.recordsDenied ? "-" : !inputs.totalsFromStore && inputs.morePages ? `${totals.active}+` : totals.active}
         unit={inputs.recordsDenied ? undefined : "active"}
         meter={
           inputs.recordsDenied
@@ -134,16 +139,18 @@ export function MemoryGlance({
                   kind="bars"
                   width={Math.min(128, width)}
                   height={26}
-                  label={`${plural(perDay.reduce((sum, count) => sum + count, 0), "record")} written in the last 30 days`}
+                  label={`${inputs.partialRecords ? "Among loaded records, " : ""}${plural(perDay.reduce((sum, count) => sum + count, 0), "record")} written in the last 30 days`}
                 />
               )
         }
         foot={
           inputs.recordsDenied
             ? "No access to records"
-            : writtenThisWeek > 0
-              ? `+${writtenThisWeek} written this week`
-              : "None written this week"
+            : inputs.partialRecords
+              ? writtenThisWeek > 0 ? `${writtenThisWeek}+ written this week` : "No new records in this sample"
+              : writtenThisWeek > 0
+                ? `+${writtenThisWeek} written this week`
+                : "None written this week"
         }
         title="Open the records"
         onActivate={onOpenRecords}
@@ -161,22 +168,22 @@ export function MemoryGlance({
               : "Nothing waits for you"
             : "No access to the quarantine queue"
         }
-        title="Open the pipeline"
+        title="Open the review queue"
         onActivate={onOpenReview}
       />
       <FigureTile
         testId="memory-glance:given"
         label="Given to agents · 24h"
         loading={!inputs.loaded}
-        value={inputs.injectionsDenied ? "-" : givenToday}
+        value={inputs.injectionsDenied ? "-" : partialDay ? `${givenToday}+` : givenToday}
         trend={inputs.injectionsDenied ? undefined : perHour}
         trendLive={lastHourLive}
-        trendLabel={`Memory given to agents ${plural(givenToday, "time")} in the last 24 hours`}
+        trendLabel={`Memory given to agents ${partialDay ? "at least " : ""}${plural(givenToday, "time")} in the last 24 hours`}
         foot={
           inputs.injectionsDenied
             ? "No access to the injection history"
             : givenToday > 0
-              ? `to ${plural(givenAgents, "agent")}`
+              ? `${partialDay ? "to at least" : "to"} ${plural(givenAgents, "agent")}`
               : "None in the last day"
         }
         title="Open Knowledge"

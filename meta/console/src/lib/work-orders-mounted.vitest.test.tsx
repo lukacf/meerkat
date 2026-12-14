@@ -406,8 +406,10 @@ describe("the Work orders panel in the mounted app", () => {
 
     // The hosted team: every read names its mob.
     twoRoot.clear();
+    teamPicker().focus();
     chooseTeam(SUPPORT_TEAM);
     await waitingShown(HOSTED_TITLE);
+    expect(document.activeElement === teamPicker()).toBe(true);
     expect(teamPicker().value).toBe(SUPPORT_TEAM);
     await waitFor(() => expect(sentTo(twoRoot, ORDER_READS)).toHaveLength(3), PAGE);
     expect(sentTo(twoRoot, ORDER_READS)).toEqual([

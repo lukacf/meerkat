@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SignalsRail } from "./SignalsRail";
+import { ActivityLedgerProvider, createActivityLedger } from "../lib/activity-ledger";
 import { ConsoleNavigationProvider } from "../../../packages/console-components/src/panel-kit";
 import type { ConsoleFrame } from "../types";
 
@@ -78,6 +79,63 @@ describe("Signals rail rows", () => {
 });
 
 describe("Signals lead somewhere", () => {
+  it("only offers actions that have a destination and returns from empty filters", () => {
+    const view = render(<SignalsRail frames={frames} collapsed={false} />);
+    const memory = view.getByTestId("signal:single:mem-quarantine");
+    expect(within(memory).queryByRole("button", { name: /Memory write quarantined/ })).toBeNull();
+    const list = view.container.querySelector<HTMLElement>(".rail__list")!;
+    list.scrollTop = 320;
+    fireEvent.scroll(list);
+    fireEvent.click(view.getByRole("button", { name: "Back to latest" }));
+    expect(list.scrollTop).toBe(0);
+    expect(list.contains(document.activeElement)).toBe(true);
+    list.scrollTop = 220;
+    fireEvent.click(view.getByTestId("signals-filter:critical"));
+    expect(list.scrollTop).toBe(0);
+    fireEvent.click(view.getByRole("button", { name: "Show all signals" }));
+    expect(view.getByTestId("signal:interaction:turn-1")).toBeTruthy();
+  });
+
+  it("a memory link does not turn unrelated events into empty buttons", () => {
+    const onOpenMemory = vi.fn();
+    const view = render(<SignalsRail frames={frames} collapsed={false} onOpenMemory={onOpenMemory} />);
+    fireEvent.click(view.getByRole("button", { name: /Turn activity/ }));
+    expect(view.container.querySelectorAll("button.signal__event").length).toBe(0);
+    fireEvent.click(view.getByTestId("signal-memory-pivot"));
+    expect(onOpenMemory).toHaveBeenCalledTimes(1);
+    expect(onOpenMemory.mock.calls[0][0].id).toBe("mem-quarantine");
+  });
+
+  it("counts the events in the pulse independently of grouped signals and lets the keyboard inspect a minute", () => {
+    const clock = Date.UTC(2026, 9, 31, 16, 5, 23);
+    vi.useFakeTimers();
+    vi.setSystemTime(clock);
+    try {
+      const ledger = createActivityLedger({ now: () => clock, notifyMs: 0 });
+      ledger.ingestMany([0, 1, 1, 14, 15].map((minutes, i) => ({
+        id: "ev-" + i, event: "member_ready", identity: "member-7", timestampMs: clock - minutes * 60_000, data: {},
+      })));
+      const view = render(
+        <ActivityLedgerProvider ledger={ledger}>
+          <SignalsRail frames={[]} collapsed={false} />
+        </ActivityLedgerProvider>,
+      );
+      expect(view.container.querySelector(".rail__sub")?.textContent).toBe("4 events in 15m");
+      const pulse = within(view.getByTestId("signals-pulse")).getByRole("img");
+      expect(pulse).toHaveAttribute("tabindex", "0");
+      fireEvent.focus(pulse);
+      expect(pulse.getAttribute("aria-label")).toContain("1 event ·");
+      fireEvent.keyDown(pulse, { key: "ArrowLeft" });
+      expect(pulse.getAttribute("aria-label")).toContain("2 events ·");
+      fireEvent.keyDown(pulse, { key: "Home" });
+      expect(pulse.getAttribute("aria-label")).toContain("1 event ·");
+      fireEvent.blur(pulse);
+      expect(view.container.querySelector(".cc-chart-tip")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("draws the 15-minute pulse and offers Review on an approval waiting for a decision", () => {
     const onOpenApproval = vi.fn();
     const approvals = [{ pendingId: "pending-1", action: "Refund 1,240 EUR on order 77310", actorId: "billing", status: "pending", createdAtMs: now - 60_000, deadlineAtMs: now + 3_600_000 }];
@@ -90,6 +148,34 @@ describe("Signals lead somewhere", () => {
     fireEvent.click(within(approval).getByRole("button", { name: "Review" }));
     expect(onOpenApproval).toHaveBeenCalledWith("pending-1");
     expect(view.container.querySelectorAll(NESTED_CONTROLS).length).toBe(0);
+  });
+
+  it("searches unmounted requests by agent, risk tier and action without searching private fields", () => {
+    const approvals = Array.from({ length: 174 }, (_, i) => ({
+      pendingId: "id-" + i, action: "publish-preview", actionId: "publish-preview",
+      actorId: "identity:transfer-worker-" + i, riskTier: i === 167 ? "r3" : "r1",
+      createdAtMs: now - 1000 * i, secret: "excluded",
+    }));
+    const onOpenApproval = vi.fn();
+    const view = render(<SignalsRail frames={[]} collapsed={false} approvals={approvals} onOpenApproval={onOpenApproval} />);
+    const search = view.getByRole("searchbox", { name: "Search signals" });
+    expect(view.container.querySelectorAll(".signal").length).toBeLessThan(30);
+    expect(view.queryByTestId("signal-review:id-167")).toBeNull();
+    fireEvent.change(search, { target: { value: "Transfer High preview 167" } });
+    const row = view.getByTestId("signal:single:approval:id-167");
+    expect(row.getAttribute("aria-setsize")).toBe("1");
+    expect(row.textContent).toContain("High risk · Publish preview");
+    expect(view.getByTestId("signals-filter:warning").textContent).toMatch(/Attention\s*1/);
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row.querySelector(".signal__hit"));
+    fireEvent.click(view.getByTestId("signal-review:id-167"));
+    expect(onOpenApproval).toHaveBeenCalledWith("id-167");
+    fireEvent.change(search, { target: { value: "excluded" } });
+    expect(view.getByText("No signals match this search.")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+    expect(view.getByText("No signals match this search.")).toBeTruthy();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(view.queryByText("No signals match this search.")).toBeNull();
   });
 
   it("opens a turn's chat through the console's navigation", () => {

@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { operationFeedbackFromFrame } from "../../../packages/console-core/src/operation-feedback";
 import { mcpAppEntryFromFrame } from "../../../packages/console-core/src/mcp-app-projection";
 import { assistantPresenter, assistantToolOwnership, conversationPresentationRows, extendAssistantToolOwnership, type AssistantPresenterState } from "../../../packages/console-core/src/assistant-presentation";
@@ -205,6 +206,8 @@ export interface OptimisticUserMessage {
   entry: ConversationTimelineEntry;
   sentAtMs: number;
   objectUrls?: string[];
+  /** Live input can be visible before the send returns its interaction ID. */
+  pending?: { idempotencyKey: string; text?: string; echoInteractionId?: string };
 }
 
 export function optimisticUserMessageForPanel(
@@ -352,13 +355,13 @@ export function buildSidebarViewState(args: {
     const bPinned = isAgentPinned(b, pinnedAgentIds) ? 0 : 1;
     if (aPinned !== bPinned) return aPinned - bPinned;
 
-    if (sortMode === "alpha") return a.label.localeCompare(b.label);
+    if (sortMode === "alpha") return compareDisplayNames(a.label, b.label);
     if (sortMode === "status") {
       const stateOrder = (s: string | undefined) => s === "running" ? 0 : s === "active" ? 1 : 2;
       const diff = stateOrder(a.state) - stateOrder(b.state);
       if (diff !== 0) return diff;
     }
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 
   const grouped = new Map<string, ConsoleAgent[]>();
@@ -5495,10 +5498,12 @@ function extendTimelineDerivation(
   // reasoning block, whose blocks earlier renders already hold.
   if (resume.fold.reasoningOpen()) return null;
   const appended = frames.slice(folded.length);
-  const interactionStartMs = new Map(resume.interactionStartMs);
+  // An ordinary text delta keeps the interaction's start. Only copy the
+  // index for a new interaction, so a failed guard cannot change the prior fold.
+  let interactionStartMs = resume.interactionStartMs;
   const maxSourceSequence = new Map(resume.maxSourceSequence);
   let maxCursor = resume.maxCursor;
-  const compare = options.renderInteractionStartsAsUser ? transcriptFrameComparator(interactionStartMs) : null;
+  let compare = options.renderInteractionStartsAsUser ? transcriptFrameComparator(interactionStartMs) : null;
   const sorted = resume.fold.sortedFrames;
   for (let j = 0; j < appended.length; j++) {
     const frame = appended[j];
@@ -5534,7 +5539,13 @@ function extendTimelineDerivation(
       const interactionId = frame.interactionId?.trim();
       const start = interactionId ? interactionStartMs.get(interactionId) : undefined;
       if (start !== undefined && frame.timestampMs < start) return null;
-      noteInteractionStart(interactionStartMs, frame);
+      if (interactionId && start === undefined) {
+        if (interactionStartMs === resume.interactionStartMs) {
+          interactionStartMs = new Map(interactionStartMs);
+          compare = transcriptFrameComparator(interactionStartMs);
+        }
+        noteInteractionStart(interactionStartMs, frame);
+      }
       const time = frame.timestampMs;
       const candidate = { frame, index: 1 };
       for (let k = sorted.length - 1; k >= 0; k--) {
@@ -5551,9 +5562,12 @@ function extendTimelineDerivation(
   const end = fold.append(appended);
   for (let i = end - appended.length; i < end; i++) fold.step(i);
   previous.resume = null;
+  // This single-use resume owns its frame snapshot, separate from the
+  // caller's mutable sorted log. Its verified prefix is already in place.
+  for (const frame of appended) folded.push(frame);
   return {
     entries: fold.finish(),
-    resume: { ...resume, frames: frames.slice(), interactionStartMs, maxCursor, maxSourceSequence },
+    resume: { ...resume, interactionStartMs, maxCursor, maxSourceSequence },
   };
 }
 
@@ -5573,11 +5587,13 @@ function internEntries(
     const entry = previous[i];
     byId.set(`${entry.kind}:${entry.id}:${(entry as { renderKey?: string }).renderKey ?? ""}`, entry);
   }
-  return next.map((entry, index) => {
-    if (index < same) return entry;
+  // `next` is this fold's new output. Only visit its changed suffix.
+  for (let i = same; i < next.length; i++) {
+    const entry = next[i];
     const prior = byId.get(`${entry.kind}:${entry.id}:${(entry as { renderKey?: string }).renderKey ?? ""}`);
-    return prior && structurallyEqual(prior, entry) ? prior : entry;
-  });
+    if (prior && structurallyEqual(prior, entry)) next[i] = prior;
+  }
+  return next;
 }
 
 function structurallyEqual(left: unknown, right: unknown): boolean {
@@ -6365,6 +6381,7 @@ function createTimelineFold(
   // longer scales with the transcript.
   type RenderCheckpoint = { count: number; state: AssistantPresenterState };
   let lastRender: {
+    committedCount: number;
     visible: ConversationTimelineEntry[];
     durations: (number | undefined)[];
     output: ConversationTimelineEntry[];
@@ -6391,6 +6408,24 @@ function createTimelineFold(
     // The trailing open text renders as streaming without being flushed, so
     // folding can continue; reasoning needs no render-time flush.
     const pending = pendingText ? pendingTextEntry(false) : null;
+    // Continuing the same open message doesn't change the committed
+    // entries. Reuse their visibility and duration assignments unless the
+    // old or new tail owns a completed run (which can move a duration).
+    const previous = lastRender;
+    const saved = previous?.checkpoint;
+    if (pending && previous && saved && previous.committedCount === entries.length
+      && previous.visible.length === saved.count + 1
+      && previous.visible[saved.count].id === pending.id
+      && previous.durations[saved.count] === undefined
+      && completedRunDurations([pending], runTimings, qualifiedRuns).size === 0) {
+      const presenter = assistantPresenter(renderKeys, framesById, toolOwnership, saved.state);
+      const output = previous.output.slice();
+      output[saved.count] = presenter.present(renderEntry(pending, undefined));
+      previous.visible[saved.count] = pending;
+      previous.output = output;
+      timelineDerivationStats.presented += 1;
+      return output;
+    }
     const rendered = pending ? [...entries, pending] : entries;
     const durations = completedRunDurations(rendered, runTimings, qualifiedRuns);
     const visible = rendered.filter((entry) => entry.kind !== "message"
@@ -6400,7 +6435,6 @@ function createTimelineFold(
     const visibleDurations = visible.map((entry) => durations.get(entry));
     // Committed entries come before the open text, which changes every token.
     const committed = pending && visible.at(-1) === pending ? visible.length - 1 : visible.length;
-    const previous = lastRender;
     let same = 0;
     if (previous) {
       while (same < visible.length && same < previous.visible.length
@@ -6419,7 +6453,7 @@ function createTimelineFold(
       output.push(i < same && previous ? previous.output[i] : entry);
     }
     if (!checkpoint) checkpoint = { count: visible.length, state: presenter.snapshot() };
-    lastRender = { visible, durations: visibleDurations, output, checkpoint };
+    lastRender = { committedCount: entries.length, visible, durations: visibleDurations, output, checkpoint };
     return output;
   }
 

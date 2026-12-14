@@ -1,12 +1,12 @@
-import { ConsoleMcpAppView } from "@console-components";
+import { ConsoleMcpAppView, EmptyState, IconButton } from "@console-components";
 import type { ConversationMessageEntry } from "@console-core";
 import { OperationFeedbackView } from "../../../packages/console-components/src/conversation/conversation-message-view";
 import { QuoteSelectionAction } from "../../../packages/console-components/src/conversation/quote-selection-action";
 import { DeliveredContextMessage } from "../../../packages/console-components/src/conversation/delivered-context-message";
 import type { ConsoleContextMessage } from "../../../packages/console-core/src/context-record";
 import { JumpToLatest } from "../../../packages/console-components/src/conversation/jump-to-latest";
-import { approvalInteractionIdsByTurn, ConversationApprovals, pendingApprovalTurns, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
-import { useQuestionReceiptPlacement } from "../../../packages/console-components/src/conversation/question-set-card";
+import { ConversationApprovals, pendingApprovalTurns, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
+import { useQuestionReceiptPlacement, useQuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
 import type { ConsoleQuoteSelection } from "../../../packages/console-components/src/conversation/context-selection";
 import type { MarkdownUrlPolicy } from "../../../packages/console-components/src/conversation/conversation-markdown";
 import { CompletedToolDisclosure, groupRoutineToolRows, ConversationPresentationProvider, ConversationRowStateScope, RowDetails, type ConversationDisplayLabels } from "../../../packages/console-components/src/conversation/presentation-policy";
@@ -49,6 +49,7 @@ import {
 } from "@console-components";
 import type { ConsoleAgent } from "../types";
 import { responsePhaseWords } from "../lib/agents";
+import { agentHealth, agentStateWord } from "../lib/agent-status";
 import { sideChatAudienceText } from "../lib/side-chat";
 import type { LiveSpeechItem } from "../lib/voice-session";
 import { VoiceButton, VoiceUnavailable } from "./VoiceBar";
@@ -65,9 +66,16 @@ import {
 import { COMPOSER_MIN_ROWS, composerFits, composerRows } from "../lib/composer-rows";
 import { countRender } from "../lib/render-counts";
 import { useTurnWindow, type TurnWindow } from "./transcript-window";
-import { ChatHeader, runningToolOf } from "./chat-header";
+import { useVisibleTurns } from "./visible-turns";
+import { turnRailRange } from "./turn-rail-range";
+import { ChatHeader, runningToolOf, visibleChatPhase } from "./chat-header";
+import { transcriptSearchText } from "../lib/transcript-find";
+import { TranscriptFindBar, type FindJump } from "./TranscriptFindBar";
+import { EarlierHistoryDialog, type EarlierHistory } from "./EarlierHistoryDialog";
 
 const NO_TURN_IDS: ReadonlySet<string> = new Set();
+const NO_INTERACTIONS: string[] = [];
+const NO_TURNS: ChatTurn[] = [];
 
 /// Test-only switch for the windowed transcript's oracle runs (see
 /// typing-lag-browser's equivalence scenario); production never sets it.
@@ -136,6 +144,8 @@ interface ChatPaneProps extends ConversationApprovalProps {
   sendLabel?: string;
   hasOlderHistory?: boolean;
   loadingOlderHistory?: boolean;
+  olderHistoryFailed?: boolean;
+  earlierHistory?: EarlierHistory;
   isLoadingHistory?: boolean;
   /** Loads an older page of history. `by` is passed when the chat asks on
    * its own (its top came into view); the "Load older history" button is a
@@ -313,31 +323,43 @@ function msgHasTextualPayload(message: Msg): boolean {
   )));
 }
 
-function buildChatTurns(messages: Msg[]): ChatTurn[] {
-  const turns: ChatTurn[] = [];
-  for (const message of messages) {
-    const current = turns.at(-1);
-    if (!current || message.kind === "user") {
-      turns.push({
-        id: `turn-${message.renderKey ?? message.id}`,
-        messages: [message],
-      });
-      continue;
+/** A user message starts a turn. The first changed row may extend or
+ * truncate the last kept turn. Resume at that boundary, never mutating a
+ * prior turn or walking the unchanged history to group it again. */
+function buildChatTurns(messages: Msg[], previous?: ChatMessagesState | null, unchangedRows = 0): ChatTurn[] {
+  let keep = 0;
+  let start = 0;
+  if (previous && unchangedRows) {
+    keep = previous.turns.length;
+    start = previous.messages.length;
+    while (keep && start > unchangedRows) start -= previous.turns[--keep].messages.length;
+    if (keep && messages[start] && messages[start].kind !== "user") {
+      start -= previous.turns[--keep].messages.length;
     }
-    current.messages.push(message);
+  }
+  const turns = keep && previous ? previous.turns.slice(0, keep) : [];
+  for (let index = start; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (index === start || message.kind === "user") {
+      turns.push({ id: `turn-${message.renderKey ?? message.id}`, messages: [message] });
+    } else {
+      turns[turns.length - 1].messages.push(message);
+    }
   }
   // Before the first user message, a late tool/image must not replace the
   // parent of an already mounted answer from the same assistant occurrence.
-  for (const turn of turns) {
-    if (turn.messages[0]?.kind === "user") continue;
-    const occurrence = turn.messages.find(message => message.assistantOccurrenceKey)?.assistantOccurrenceKey;
-    if (occurrence) turn.id = `turn-${occurrence}`;
+  const first = turns[0];
+  if (!keep && first && first.messages[0].kind !== "user") {
+    const occurrence = first.messages.find(message => message.assistantOccurrenceKey)?.assistantOccurrenceKey;
+    if (occurrence) first.id = `turn-${occurrence}`;
   }
   return turns;
 }
 
 /** Turn-rail geometry: fixed per-tick footprint (item height + grid gap). */
 export const TURN_RAIL_TICK_PX = 10;
+// Keep in step with the non-overlapping hit targets in styles/touch.css.
+const TOUCH_RAIL_TICK_PX = 26;
 /** Hard ceiling on rendered rail ticks, independent of viewport height. */
 export const TURN_RAIL_MAX_TICKS = 48;
 
@@ -382,24 +404,24 @@ export function transcriptWindowStart(
  * Window the turn rail to the measured band (issue: long-running agents grew
  * a tick per turn and the ladder spilled past the pane — the list cannot
  * clip via overflow because the hover previews render outside it). The
- * newest turns keep individual ticks; everything older collapses into one
- * "earlier turns" jump slot. Returns the first railed turn index and the
- * number of railed turns; `overflow` is how many older turns collapsed.
+ * live edge keeps the latest turns and one earlier jump slot. When the
+ * reader moves back, turnRailRange uses the same budget around them.
  */
 export function windowTurnRail(
   turnCount: number,
   railHeightPx: number | null,
+  touch = false,
 ): { start: number; overflow: number } {
   if (turnCount <= 1) return { start: 0, overflow: 0 };
   const byHeight =
-    railHeightPx === null || !Number.isFinite(railHeightPx) || railHeightPx <= 0
+    railHeightPx === null || !Number.isFinite(railHeightPx)
       ? TURN_RAIL_MAX_TICKS
-      : Math.floor(railHeightPx / TURN_RAIL_TICK_PX);
-  // Keep at least a handful of ticks so tiny panes still navigate recents.
-  const budget = Math.max(6, Math.min(TURN_RAIL_MAX_TICKS, byHeight));
+      : Math.floor(railHeightPx / (touch ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX));
+  // On a very short touch screen keep a jump to earlier turns and the latest.
+  const budget = Math.max(touch ? 2 : 6, Math.min(TURN_RAIL_MAX_TICKS, byHeight));
   if (turnCount <= budget) return { start: 0, overflow: 0 };
   // Reserve one slot for the overflow jump tick.
-  const visible = Math.max(5, budget - 1);
+  const visible = budget - 1;
   return { start: turnCount - visible, overflow: turnCount - visible };
 }
 
@@ -419,6 +441,7 @@ function chatTurnPreview(turn: ChatTurn): ChatTurnPreview {
     if (!body && message.kind !== "user") {
       body = text;
     }
+    if (title && body) break;
   }
 
   if (!title) {
@@ -431,11 +454,160 @@ function chatTurnPreview(turn: ChatTurn): ChatTurnPreview {
   return { title, body };
 }
 
+// Only a few lines fit in the preview. Keep long replies and tool results
+// out of the hidden DOM, and skip unchanged markers while a reply streams.
+const TurnMarker = React.memo(function TurnMarker({
+  turn, identity, index, total, active, tabStop, onJump,
+}: {
+  turn: ChatTurn;
+  identity: string;
+  index: number;
+  total: number;
+  active: boolean;
+  tabStop: boolean;
+  onJump: (rowId: string) => void;
+}) {
+  const preview = chatTurnPreview(turn);
+  const title = preview.title.length > 120 ? preview.title.slice(0, 120) + "…" : preview.title;
+  return (
+    <li className="conv-turn-rail__item">
+      <button
+        aria-current={active ? "true" : undefined}
+        aria-label={`Jump to turn ${index + 1} of ${total}: ${title}`}
+        className={`conv-turn-rail__button${active ? " is-active" : ""}`}
+        data-testid={`chat-turn-rail:${identity}:${index}`}
+        data-rail-turn={index}
+        tabIndex={tabStop ? 0 : -1}
+        onClick={(event) => {
+          const first = turn.messages[0];
+          onJump(first.scrollRowId ?? first.id);
+          if (event.detail > 0) event.currentTarget.blur();
+        }}
+        type="button"
+      >
+        <span className="conv-turn-rail__tick" aria-hidden="true" />
+      </button>
+      <div className="conv-turn-preview" role="presentation">
+        <div className="conv-turn-preview__head">
+          <div className="conv-turn-preview__title">{title}</div>
+          <div className="conv-turn-preview__position">Turn {index + 1} of {total}</div>
+        </div>
+        <div className="conv-turn-preview__body">{preview.body.slice(0, 320)}</div>
+      </div>
+    </li>
+  );
+});
+
+function moveBetweenMarkers(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+  const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+  const at = buttons.indexOf(event.target as HTMLButtonElement);
+  if (at < 0) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+    : at + (event.key === "ArrowDown" ? 1 : -1);
+  buttons[next]?.focus({ preventScroll: true });
+}
+
+const TurnRail = React.memo(function TurnRail({
+  body, nav, identity, turns, slots, height, touch, overflowing, onJump,
+}: {
+  body: React.RefObject<HTMLDivElement | null>;
+  nav: React.RefObject<HTMLElement | null>;
+  identity: string;
+  turns: ChatTurn[];
+  slots: TurnWindow["slots"];
+  height: number | null;
+  touch: boolean;
+  overflowing: boolean | null;
+  onJump: (rowId: string) => void;
+}) {
+  const visible = useVisibleTurns(body, overflowing !== false, slots);
+  const latest = windowTurnRail(turns.length, height, touch);
+  const { start, end } = turnRailRange(turns.length, latest.start, visible);
+  const size = end - start + Number(start > 0) + Number(end < turns.length);
+  const fits = height === null || size * (touch ? TOUCH_RAIL_TICK_PX : TURN_RAIL_TICK_PX) <= height;
+  const pitch = height === null ? TURN_RAIL_TICK_PX : Math.min(16, Math.floor(height / size));
+  const tabStop = visible.find(index => index >= start && index < end);
+  // A two-slot touch rail has space for the earliest jump and latest
+  // turn only. Its earlier marker represents the whole collapsed range.
+  const readingEarlier = tabStop === undefined && start > 0 && visible[0] < start;
+  const requested = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!requested.current) return;
+    if (nav.current !== document.activeElement) { requested.current = null; return; }
+    const index = visible.find(i => turns[i]?.id === requested.current);
+    if (index === undefined) return;
+    requested.current = null;
+    nav.current?.querySelector<HTMLButtonElement>(`[data-rail-turn="${index}"]`)?.focus({ preventScroll: true });
+  }, [nav, turns, visible]);
+
+  const edge = (earlier: boolean) => {
+    const count = earlier ? start : turns.length - end;
+    if (!count) return null;
+    const target = earlier ? (size === 2 ? 0 : start - 1) : end;
+    const direction = earlier ? "earlier" : "later";
+    const caption = `${count} ${direction} ${count === 1 ? "turn" : "turns"}`;
+    const active = earlier && readingEarlier;
+    return (
+      <li className="conv-turn-rail__item" key={direction}>
+        <button type="button" className="conv-turn-rail__button"
+          aria-label={`Jump to turn ${target + 1} of ${turns.length} · ${caption}`}
+          aria-current={active ? "true" : undefined}
+          tabIndex={active ? 0 : -1}
+          data-testid={`chat-turn-rail:${identity}:${earlier ? "overflow" : "later"}`}
+          data-rail-turn={target}
+          onClick={event => {
+            const turn = turns[target]!;
+            const first = turn.messages[0]!;
+            if (event.detail === 0 && !visible.includes(target)) {
+              // This button can disappear as the reading position moves.
+              requested.current = turn.id;
+              nav.current?.focus({ preventScroll: true });
+            } else if (event.detail > 0) event.currentTarget.blur();
+            onJump(first.scrollRowId ?? first.id);
+          }}>
+          <svg width="10" height="8" viewBox="0 0 10 8" aria-hidden="true" className="conv-turn-rail__more">
+            <path d={earlier ? "M1.5 6L5 2.5L8.5 6" : "M1.5 2L5 5.5L8.5 2"}
+              fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <div className="conv-turn-preview" role="presentation">
+          <div className="conv-turn-preview__title">{caption}</div>
+          <div className="conv-turn-preview__body">Jump to turn {target + 1} of {turns.length}</div>
+        </div>
+      </li>
+    );
+  };
+  return (
+    <nav className="conv-turn-rail" ref={nav} aria-label="Conversation turns" tabIndex={-1}
+      style={{ "--conv-rail-step": `${pitch}px` } as React.CSSProperties}
+      aria-keyshortcuts="ArrowUp ArrowDown Home End" onKeyDown={moveBetweenMarkers}
+      data-overflowing={overflowing === false || !fits ? "false" : undefined}>
+      <ol className="conv-turn-rail__list">
+        {edge(true)}
+        {turns.slice(start, end).map((turn, offset) => (
+          <TurnMarker key={turn.id} turn={turn} identity={identity} index={start + offset} total={turns.length}
+            active={visible.includes(start + offset)}
+            tabStop={!readingEarlier && start + offset === (tabStop ?? end - 1)}
+            onJump={onJump} />
+        ))}
+        {edge(false)}
+      </ol>
+    </nav>
+  );
+});
+
 function isScaffoldUserText(text: string): boolean {
   const normalized = text.trimStart();
   return /^you have been spawned\b/i.test(normalized)
     || /^\[peer update\]/i.test(normalized);
 }
+
+// A search reads inactive turns many times as a person types. Messages
+// are immutable and can fall out of this cache with the transcript window.
+const searchText = new WeakMap<Msg, string>();
 
 /// Rows whose text contains `query` (case-insensitive), in transcript order:
 /// the in-app Find in transcript, over every loaded message whether or not
@@ -446,106 +618,49 @@ export function transcriptFindMatches(messages: readonly Msg[], query: string): 
   if (!needle) return [];
   const rows: string[] = [];
   for (const message of messages) {
-    const text = message.kind === "event" || message.kind === "origin"
-      ? `${message.source?.sentence ?? ""} ${msgCopyText(message)}`
-      : msgCopyText(message);
-    if (text.toLocaleLowerCase().includes(needle)) rows.push(message.scrollRowId ?? message.id);
+    let text = searchText.get(message);
+    if (text === undefined) {
+      text = transcriptSearchText(message.kind === "event" || message.kind === "origin"
+        ? `${message.source?.sentence ?? ""} ${msgCopyText(message)}`
+        : msgCopyText(message));
+      searchText.set(message, text);
+    }
+    if (text.includes(needle)) rows.push(message.scrollRowId ?? message.id);
   }
   return rows;
 }
 
-const FIND_HIGHLIGHT = "transcript-find";
-
-/// Highlight every occurrence of `query` in a mounted row (CSS Custom
-/// Highlight API, so the row's DOM is untouched). False until the row is
-/// mounted.
-function highlightRow(body: HTMLElement, rowId: string, query: string): boolean {
-  const registry = (globalThis as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights;
-  const HighlightCtor = (globalThis as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
-  const row = [...body.querySelectorAll<HTMLElement>("[data-conversation-row-id]")]
-    .find((candidate) => candidate.dataset.conversationRowId === rowId);
-  if (!row) return false;
-  if (!registry || !HighlightCtor) return true;
-  const needle = query.trim().toLocaleLowerCase();
-  const ranges: Range[] = [];
-  const walker = body.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = (node.textContent ?? "").toLocaleLowerCase();
-    for (let at = text.indexOf(needle); needle && at >= 0; at = text.indexOf(needle, at + needle.length)) {
-      const range = body.ownerDocument.createRange();
-      range.setStart(node, at);
-      range.setEnd(node, at + needle.length);
-      ranges.push(range);
-    }
-  }
-  registry.set(FIND_HIGHLIGHT, new HighlightCtor(...ranges));
-  return true;
-}
-
-function clearFindHighlight() {
-  (globalThis as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights?.delete(FIND_HIGHLIGHT);
-}
-
-function TranscriptFindBar({
-  identity,
-  messages,
-  bodyRef,
-  onJump,
-  onClose,
+function LiveTranscriptFind({
+  identity, messages, bodyRef, onJump, onClose, onEarlier,
 }: {
   identity: string;
   messages: readonly Msg[];
   bodyRef: React.RefObject<HTMLDivElement | null>;
-  onJump: (rowId: string) => void;
+  onJump: FindJump;
   onClose: () => void;
+  onEarlier?: (query: string) => void;
 }) {
   const [query, setQuery] = React.useState("");
-  const matches = React.useMemo(() => transcriptFindMatches(messages, query), [messages, query]);
-  // The newest match first: a transcript is read back from the live edge.
-  const [current, setCurrent] = React.useState(-1);
-  React.useEffect(() => { setCurrent(matches.length ? matches.length - 1 : -1); }, [query]); // eslint-disable-line react-hooks/exhaustive-deps
-  const target = current >= 0 && current < matches.length ? matches[current] : null;
-  React.useEffect(() => {
-    if (!target) { clearFindHighlight(); return; }
-    onJump(target);
-    // The jump can mount (or reveal) the row a few frames later.
-    let frames = 0;
-    let handle = 0;
-    const tryHighlight = () => {
-      const body = bodyRef.current;
-      if (!body || highlightRow(body, target, query) || ++frames > 30) return;
-      handle = window.requestAnimationFrame(tryHighlight);
-    };
-    handle = window.requestAnimationFrame(tryHighlight);
-    return () => window.cancelAnimationFrame(handle);
-  }, [target]); // eslint-disable-line react-hooks/exhaustive-deps
-  React.useEffect(() => clearFindHighlight, []);
-  const step = (delta: number) => {
-    if (!matches.length) return;
-    setCurrent((index) => ((index < 0 ? 0 : index) + delta + matches.length) % matches.length);
-  };
+  const find = React.useCallback((text: string) => transcriptFindMatches(messages, text), [messages]);
   return (
-    <div className="conv__find" role="search" aria-label="Find in transcript">
-      <input
-        aria-label="Find in transcript"
-        autoFocus
-        data-testid={`chat-find:${identity}`}
-        onChange={(event) => setQuery(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
-          if (event.key === "Escape") { event.preventDefault(); onClose(); }
-        }}
-        placeholder="Find in transcript"
-        type="search"
-        value={query}
-      />
-      <span aria-live="polite" className="conv__find-count" data-testid={`chat-find-count:${identity}`}>
-        {query.trim() ? (matches.length ? `${current + 1} of ${matches.length}` : "No matches") : ""}
-      </span>
-      <button aria-label="Previous match" disabled={!matches.length} onClick={() => step(-1)} type="button">↑</button>
-      <button aria-label="Next match" disabled={!matches.length} onClick={() => step(1)} type="button">↓</button>
-      <button aria-label="Close find" onClick={onClose} type="button">×</button>
-    </div>
+    <TranscriptFindBar
+      identity={identity}
+      query={query}
+      onChange={setQuery}
+      find={find}
+      bodyRef={bodyRef}
+      onJump={onJump}
+      onClose={onClose}
+      action={onEarlier && query.trim() ? (
+        <button
+          aria-haspopup="dialog"
+          aria-label="Search earlier messages"
+          className="conv__find-earlier"
+          onClick={() => onEarlier(query)}
+          type="button"
+        >Search earlier</button>
+      ) : null}
+    />
   );
 }
 
@@ -784,6 +899,7 @@ interface ChatMessagesState {
   entries: ConversationTimelineEntry[];
   resolvePeerLabel: ConversationEntrySourceOptions["resolvePeerLabel"];
   messages: Msg[];
+  turns: ChatTurn[];
   spans: Array<{ start: number; end: number }>;
 }
 
@@ -921,33 +1037,33 @@ function extendChatMessages(
       workedForCopyText: `Worked for ${workedFor}`,
     };
   }
-  return { entries: entries.slice(), resolvePeerLabel: options.resolvePeerLabel, messages: merged, spans };
+  const turns = buildChatTurns(merged, previous, cut);
+  return { entries: entries.slice(), resolvePeerLabel: options.resolvePeerLabel, messages: merged, spans, turns };
 }
 
-/// Reuse the previous turn object while its rows are the same row objects.
-/// What a turn renders, for the transcript window: a rebuilt turn object with
-/// the same key renders the same height. Cached per object.
-const turnContentKeys = new WeakMap<ChatTurn, string>();
-function turnContentKey(turn: ChatTurn): string {
-  let key = turnContentKeys.get(turn);
+// Immutable rows share one exact key between the window's height cache and
+// React's row comparison. A same-size edit (including a changed table cell)
+// must invalidate both. The delimiter cannot occur in serialized JSON.
+const rowKeys = new WeakMap<Msg, string>();
+function rowKey(message: Msg): string {
+  let key = rowKeys.get(message);
   if (key === undefined) {
-    key = JSON.stringify(turn.messages);
-    turnContentKeys.set(turn, key);
+    key = JSON.stringify(message);
+    rowKeys.set(message, key);
   }
   return key;
 }
 
-function internTurns(next: ChatTurn[], previous: readonly ChatTurn[]): ChatTurn[] {
-  if (previous.length === 0) return next;
-  const byId = new Map(previous.map((turn) => [turn.id, turn]));
-  return next.map((turn) => {
-    const prior = byId.get(turn.id);
-    return prior
-      && prior.messages.length === turn.messages.length
-      && prior.messages.every((message, index) => message === turn.messages[index])
-      ? prior
-      : turn;
-  });
+// A continued turn array usually shares every turn except the tail. Cache
+// the complete measurement key, including its preceding day. Concatenating
+// the day at every render made each equality test walk the whole markdown.
+const turnRenderKeys = new WeakMap<ChatTurn, { day: string | null; key: string }>();
+function measurementKey(turn: ChatTurn, day: string | null): string {
+  const cached = turnRenderKeys.get(turn);
+  if (cached?.day === day) return cached.key;
+  const key = [day ?? "", ...turn.messages.map(rowKey)].join("\u0000");
+  turnRenderKeys.set(turn, { day, key });
+  return key;
 }
 
 export const __chatPaneTest = {
@@ -1115,102 +1231,6 @@ function CopyInlineButton({
   );
 }
 
-/// Msg objects are rebuilt from scratch on every transcript derivation, so a
-/// reference check alone would re-render every mounted row per SSE burst.
-/// Rows are compared by a signature over the fields that change when the
-/// rendered row changes (ids, statuses, counts, text lengths plus a sampled
-/// text hash), which is O(fields) per row rather than a full serialisation,
-/// so a long revealed window stays cheap per flush. The signature is cached
-/// per Msg object; a Msg is immutable once built.
-const msgSignatures = new WeakMap<Msg, string>();
-
-function textMark(value: string | undefined | null): string {
-  if (!value) return "0";
-  // Length plus 16 evenly sampled character codes: constant cost, and any
-  // in-place edit that keeps the length still moves a sample in practice.
-  let hash = value.length;
-  const step = Math.max(1, Math.floor(value.length / 16));
-  for (let i = 0; i < value.length; i += step) {
-    hash = (hash * 31 + value.charCodeAt(i)) | 0;
-  }
-  return `${value.length}.${hash}`;
-}
-
-function blockSignature(block: ConversationRichBlock): string {
-  switch (block.type) {
-    case "markdown":
-      return `md${block.id}:${block.streaming ? 1 : 0}:${block.source}`;
-    case "paragraph":
-      return `p${textMark(block.text)}`;
-    case "heading":
-      return `h${block.level}${textMark(block.text)}`;
-    case "code":
-      return `c${block.language}:${textMark(block.body)}`;
-    case "table":
-      return `t${block.headers.length}x${block.rows.length}`;
-    case "command":
-      return `m${textMark(block.title)}:${textMark(block.body)}:${textMark(block.output)}:${textMark(block.footer)}`;
-    case "tool-call":
-      return `tc${block.toolCallId}:${block.name}:${block.status}:${block.completionEvidence?.outcome ?? "unknown"}:${block.completionEvidence?.source ?? "unknown"}:${textMark(block.arguments)}:${textMark(block.result)}:${textMark(block.peerBody)}:${block.peerIdentity ?? ""}:${block.peerTarget ?? ""}:${block.peerImages?.length ?? 0}`;
-    case "file-change":
-      return `f${block.verb}:${block.name}:${block.plus}:${block.minus}`;
-    case "divider":
-      return `d${textMark(block.text)}`;
-    case "thinking":
-      return `k${block.final ? 1 : 0}${block.persisted ? 1 : 0}:${textMark(block.text)}`;
-    case "image":
-      return `i${block.src}:${block.width ?? 0}x${block.height ?? 0}`;
-    default:
-      return JSON.stringify(block);
-  }
-}
-
-function msgSignature(message: Msg): string {
-  let signature = msgSignatures.get(message);
-  if (signature !== undefined) return signature;
-  const parts = [
-    message.id,
-    message.renderKey ?? "",
-    message.sourceEntryId ?? "",
-    message.interactionId ?? "",
-    message.kind,
-    message.time,
-    message.who ?? "",
-    message.showHeader ? "h" : "",
-    message.dayKey ?? "",
-    message.source ? `${message.source.kind}:${message.source.label}:${message.source.detail ?? ""}:${message.source.untrusted ? 1 : 0}:${textMark(message.source.sentence ?? undefined)}` : "",
-    textMark(message.text),
-    textMark(message.copyText),
-    message.operationFeedback ? JSON.stringify(message.operationFeedback) : "",
-    message.contextMessage ? JSON.stringify(message.contextMessage) : "",
-    message.mcpAppEntry ? JSON.stringify([message.mcpAppEntry.identity.id, message.mcpAppEntry.mcpApp]) : "",
-    message.workedFor ?? "",
-    textMark(message.workedForCopyText),
-  ];
-  if (message.blocks) parts.push(message.blocks.map(blockSignature).join(","));
-  const wg = message.workGraphEntry;
-  if (wg) {
-    parts.push(
-      `wg${wg.id}:${wg.status}:${wg.progress.completed}/${wg.progress.total}:${wg.itemOverflowCount ?? 0}:${wg.lastActionFailed ? 1 : 0}`,
-      // The event lines slide at their cap without changing count: mark the
-      // text, so a new line (a failure note among them) re-renders the card.
-      textMark(wg.recentEvents?.join("\n")),
-      wg.items.map((item) => `${item.itemId}:${item.status}:${item.revision ?? 0}:${item.priority ?? ""}:${item.ownerLabel ?? ""}`).join(","),
-      wg.attention.map((row) => `${row.bindingId}:${row.mode}:${row.statusLabel}:${row.revision ?? 0}`).join(","),
-    );
-  }
-  const council = message.councilEntry;
-  if (council) {
-    parts.push(
-      `cc${council.id}:${council.status}:${council.exitReason}:${council.roundsCompleted}:${council.participants.length}`,
-      council.exchanges.map((row) => `${row.round}.${row.sequence}:${row.status}:${textMark(row.text)}`).join(","),
-    );
-  }
-  signature = parts.join("|");
-  msgSignatures.set(message, signature);
-  return signature;
-}
-
 type MessageRowProps = {
   message: Msg;
   suppressWorked: boolean;
@@ -1223,7 +1243,7 @@ function messageRowPropsEqual(prev: MessageRowProps, next: MessageRowProps): boo
     prev.suppressWorked === next.suppressWorked &&
     prev.workGraphActions === next.workGraphActions &&
     prev.markdownUrlPolicy === next.markdownUrlPolicy &&
-    (prev.message === next.message || msgSignature(prev.message) === msgSignature(next.message))
+    (prev.message === next.message || rowKey(prev.message) === rowKey(next.message))
   );
 }
 
@@ -1563,9 +1583,62 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   );
 });
 
+function precedingDays(turns: ChatTurn[]): (string | null)[] {
+  let day: string | null = null;
+  return turns.map(turn => {
+    const before = day;
+    for (const message of turn.messages) if (message.dayKey) day = message.dayKey;
+    return before;
+  });
+}
+
+const EarlierMessages = React.memo(function EarlierMessages({ entries, identity, resolvePeerLabel, markdownUrlPolicy }: {
+  entries: ConversationTimelineEntry[];
+  identity: string;
+  resolvePeerLabel: ConversationEntrySourceOptions["resolvePeerLabel"];
+  markdownUrlPolicy?: MarkdownUrlPolicy;
+}) {
+  const { turns } = extendChatMessages(null, entries, { resolvePeerLabel });
+  const days = precedingDays(turns);
+  const now = new Date();
+  return (
+    <ChatAppsUnavailableContext.Provider value="Interactive apps are unavailable in earlier history.">
+      {turns.map((turn, index) => (
+        <TranscriptTurn
+          key={turn.id}
+          turn={turn}
+          turnIndex={index}
+          identity={identity}
+          previousDay={days[index]}
+          dayLabelNow={now}
+          suppressWorkedId={null}
+          workGraphActions={null}
+          markdownUrlPolicy={markdownUrlPolicy}
+          approvalInteractionIds={NO_INTERACTIONS}
+          setSize={turns.length}
+        />
+      ))}
+    </ChatAppsUnavailableContext.Provider>
+  );
+});
+
+/** Avoid inviting a first message when the member has left or cannot make progress. */
+function conversationHold(agent: ConsoleAgent | null): string | null {
+  if (!agent) return null;
+  switch (agentHealth(agent).kind) {
+    case "retired": return "This agent is no longer active.";
+    case "retiring": return "This agent is retiring.";
+    case "stalled": return "The current run has stalled.";
+    case "broken": return "This agent cannot respond right now.";
+    case "needs_repair": return "This agent’s session needs repair.";
+    default: return null;
+  }
+}
+
 const TranscriptView = React.memo(function TranscriptView({
   identity,
   agentLabel,
+  emptyState,
   turns,
   messages,
   phase,
@@ -1575,7 +1648,12 @@ const TranscriptView = React.memo(function TranscriptView({
   isLoadingHistory,
   hasOlderHistory,
   loadingOlderHistory,
+  olderHistoryFailed,
+  onBrowseEarlier,
   windowStart,
+  windowedTurns,
+  approvalInteractions,
+  previousDays,
   onRevealEarlier,
   bodyRef,
   onScroll,
@@ -1586,10 +1664,10 @@ const TranscriptView = React.memo(function TranscriptView({
   conversationId,
   turnWindow,
   onTranscriptKeyDown,
-  onOpenFind,
 }: {
   identity: string;
   agentLabel: string;
+  emptyState: React.ReactNode;
   turns: ChatTurn[];
   messages: Msg[];
   phase: ChatPaneProps["phase"];
@@ -1599,7 +1677,12 @@ const TranscriptView = React.memo(function TranscriptView({
   isLoadingHistory: boolean;
   hasOlderHistory: boolean;
   loadingOlderHistory: boolean;
+  olderHistoryFailed: boolean;
+  onBrowseEarlier?: () => void;
   windowStart: number;
+  windowedTurns: ChatTurn[];
+  approvalInteractions: ReadonlyMap<number, string[]>;
+  previousDays: (string | null)[];
   onRevealEarlier: () => void;
   bodyRef: React.RefObject<HTMLDivElement | null>;
   onScroll: React.UIEventHandler<HTMLDivElement>;
@@ -1611,52 +1694,20 @@ const TranscriptView = React.memo(function TranscriptView({
   /** Mounted turns and spacers for `turns.slice(windowStart)`. */
   turnWindow: TurnWindow;
   onTranscriptKeyDown: React.KeyboardEventHandler<HTMLDivElement>;
-  onOpenFind: () => void;
 }) {
   countRender("TranscriptView");
-  const windowedTurns = React.useMemo(
-    () => (windowStart > 0 ? turns.slice(windowStart) : turns),
-    [turns, windowStart],
-  );
-  // Per-turn inputs kept referentially stable so unchanged turns skip render.
-  const approvalIdsRef = React.useRef(new Map<string, string[]>());
-  const approvalInteractions = React.useMemo(() => {
-    const next = approvalInteractionIdsByTurn(windowedTurns.map((turn) =>
-      turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])));
-    const interned = new Map<string, string[]>();
-    const result = next.map((ids, offset) => {
-      const turnId = windowedTurns[offset].id;
-      const prior = approvalIdsRef.current.get(turnId);
-      const stable = prior && prior.length === ids.length && prior.every((id, index) => id === ids[index]) ? prior : ids;
-      interned.set(turnId, stable);
-      return stable;
-    });
-    approvalIdsRef.current = interned;
-    return result;
-  }, [windowedTurns]);
   // A question set this console answered or dismissed is kept as a receipt
   // after the turn that was the newest when it was closed, so later turns
   // come below it. Placed over every turn, also the ones not mounted.
-  const turnStartsMs = React.useMemo(() => turns.map((turn) => {
+  const closed = useQuestionSetsView()?.snapshot?.closed;
+  const receiptTurns = closed?.some(entry => entry.set.origin.identity === identity) ? turns : NO_TURNS;
+  const turnStartsMs = React.useMemo(() => receiptTurns.map((turn) => {
     const at = Date.parse(turn.messages[0]?.createdAt ?? "");
     return Number.isFinite(at) ? at : null;
-  }), [turns]);
+  }), [receiptTurns]);
   const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
-  // Day separators sit before the first mounted row and at every local
-  // calendar-day change; each turn needs the day its predecessor ended on.
-  const previousDays = React.useMemo(() => {
-    let day: string | null = null;
-    return windowedTurns.map((turn) => {
-      const before = day;
-      for (const message of turn.messages) if (message.dayKey) day = message.dayKey;
-      return before;
-    });
-  }, [windowedTurns]);
   const todayKey = transcriptDayKey(new Date().toISOString());
   const dayLabelNow = React.useMemo(() => new Date(), [todayKey]);
-  // Serialised on click only: the whole transcript as text is the single most
-  // expensive derivation in this pane and nobody reads it until they copy.
-  const getTranscriptText = React.useCallback(() => transcriptCopyText(messages), [messages]);
   // Earlier turns can still load (revealed or from the server): size unknown.
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset: number, parkedHeight?: number) => {
@@ -1672,10 +1723,10 @@ const TranscriptView = React.memo(function TranscriptView({
         suppressWorkedId={phase ? lastAgentMessageId : null}
         workGraphActions={workGraphActions}
         markdownUrlPolicy={markdownUrlPolicy}
-        approvalSnapshot={approvalSnapshot}
+        approvalSnapshot={approvalInteractions.has(offset) ? approvalSnapshot : undefined}
         onApprovalDecision={onApprovalDecision}
         conversationId={conversationId}
-        approvalInteractionIds={approvalInteractions[offset]}
+        approvalInteractionIds={approvalInteractions.get(offset) ?? NO_INTERACTIONS}
         questionReceiptIds={questionReceipts.byTurn[windowStart + offset]}
         setSize={setSize}
         parkedHeight={parkedHeight}
@@ -1687,46 +1738,42 @@ const TranscriptView = React.memo(function TranscriptView({
       aria-busy={isLoadingHistory || loadingOlderHistory}
       aria-label="Conversation transcript"
       className="conv__body"
+      data-record-scroll=""
       onKeyDown={onTranscriptKeyDown}
       onScroll={onScroll}
       ref={bodyRef}
-      role="feed"
+      role={windowedTurns.length ? "feed" : "region"}
       tabIndex={0}
     >
-      <div className="conv__tools">
-        <button
-          aria-label="Find in transcript"
-          className="msg__copy"
-          data-testid={`chat-find-open:${identity}`}
-          onClick={onOpenFind}
-          title="Find in transcript (Ctrl+Shift+F)"
-          type="button"
-        >
-          <Icon name="i-search" />
-        </button>
-        <CopyInlineButton
-          label="Copy transcript"
-          getText={getTranscriptText}
-        />
-      </div>
-      {windowStart > 0 ? (
-        <button
-          className="conv__history"
-          data-testid={`chat-reveal-earlier:${identity}`}
-          onClick={onRevealEarlier}
-          type="button"
-        >
-          Show earlier messages
-        </button>
-      ) : hasOlderHistory && (
-        <button
-          className="conv__history"
-          disabled={loadingOlderHistory}
-          onClick={onRequestOlderHistory}
-          type="button"
-        >
-          {loadingOlderHistory ? "Loading history" : "Load older history"}
-        </button>
+      {(windowStart > 0 || hasOlderHistory) && (
+        <div className="conv__updates" role="article" aria-label="Earlier history">
+          {windowStart > 0 ? (
+            <button
+              className="conv__history"
+              data-testid={`chat-reveal-earlier:${identity}`}
+              onClick={onRevealEarlier}
+              type="button"
+            >
+              Show earlier messages
+            </button>
+          ) : hasOlderHistory && (
+            <>
+              {olderHistoryFailed && !onBrowseEarlier && <span className="conv__history-error" role="alert">Couldn’t load older messages.</span>}
+              <button
+                // Auto-loading can reach the limit during a pointer press.
+                // A click meant to prepend must never open the archive.
+                key={onBrowseEarlier ? "archive" : "prepend"}
+                className="conv__history"
+                aria-haspopup={onBrowseEarlier ? "dialog" : undefined}
+                disabled={loadingOlderHistory}
+                onClick={onBrowseEarlier ?? onRequestOlderHistory}
+                type="button"
+              >
+                {loadingOlderHistory ? "Loading history" : onBrowseEarlier ? "Browse earlier history" : olderHistoryFailed ? "Try again" : "Load older history"}
+              </button>
+            </>
+          )}
+        </div>
       )}
       {messages.length === 0 && isLoadingHistory && (
         <div
@@ -1745,11 +1792,7 @@ const TranscriptView = React.memo(function TranscriptView({
           </div>
         </div>
       )}
-      {messages.length === 0 && !isLoadingHistory && (
-        <div className="msg msg--origin">
-          <div className="msg__bubble"><span className="msg__text">No messages yet. Say hello to {agentLabel}.</span></div>
-        </div>
-      )}
+      {emptyState}
       {turnWindow.slots.map((slot) => slot.kind === "spacer" ? (
         // Stands for unmounted turns at their measured height (see transcript-window).
         <div
@@ -1760,48 +1803,51 @@ const TranscriptView = React.memo(function TranscriptView({
           style={{ height: slot.height, flex: "none" }}
         />
       ) : renderTurn(slot.index, slot.kind === "parked" ? slot.height : undefined))}
-      <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} questionReceiptIds={questionReceipts.unplaced} />
-      {liveSpeech && liveSpeech.length > 0 && (
-        <div
-          aria-label="Live speech"
-          className="conv-turn conv-turn--live"
-          data-testid={`chat-live-speech:${identity}`}
-        >
-          {liveSpeech.map((item) => (
-            <div
-              className={`msg msg--live msg--live-${item.speaker}`}
-              data-live-final={item.final ? "true" : "false"}
-              data-testid={`chat-live-row:${identity}:${item.itemId}`}
-              key={`${item.speaker}:${item.itemId}`}
-            >
-              <div className="msg__head">
-                <span className="msg__source">{item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)"}</span>
-                <span className="msg__live-label">live</span>
+      <div className="conv__updates" role="article" aria-label="Conversation updates">
+        <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} questionReceiptIds={questionReceipts.unplaced} />
+        {liveSpeech && liveSpeech.length > 0 && (
+          <div
+            role="group"
+            aria-label="Live speech"
+            className="conv-turn conv-turn--live"
+            data-testid={`chat-live-speech:${identity}`}
+          >
+            {liveSpeech.map((item) => (
+              <div
+                className={`msg msg--live msg--live-${item.speaker}`}
+                data-live-final={item.final ? "true" : "false"}
+                data-testid={`chat-live-row:${identity}:${item.itemId}`}
+                key={`${item.speaker}:${item.itemId}`}
+              >
+                <div className="msg__head">
+                  <span className="msg__source">{item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)"}</span>
+                  <span className="msg__live-label">live</span>
+                </div>
+                <div className="msg__bubble">
+                  <span className="msg__text">{item.text}</span>
+                </div>
               </div>
-              <div className="msg__bubble">
-                <span className="msg__text">{item.text}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-      {phase && (
-        <div
-          className="msg msg--typing"
-          data-testid={`chat-typing:${identity}`}
-          aria-live="polite"
-          aria-label={`${agentLabel} is ${phaseLabel(phase)}`}
-        >
-          <div className="msg__bubble">
-            <span className="msg__typing">
-              <span className="msg__typing-dots" aria-hidden="true">
-                <span /><span /><span />
-              </span>
-              <span className="msg__typing-label">{phaseLabel(phase)}</span>
-            </span>
+            ))}
           </div>
-        </div>
-      )}
+        )}
+        {phase && (
+          <div
+            className="msg msg--typing"
+            data-testid={`chat-typing:${identity}`}
+            role="status"
+            aria-label={`${agentLabel} is ${phaseLabel(phase)}`}
+          >
+            <div className="msg__bubble">
+              <span className="msg__typing">
+                <span className="msg__typing-dots" aria-hidden="true">
+                  <span /><span /><span />
+                </span>
+                <span className="msg__typing-label">{phaseLabel(phase)}</span>
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 });
@@ -1826,6 +1872,7 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
   voiceUnavailableReason,
   onVoiceUnavailable,
   stagedCount,
+  fileInputRef,
   canAttachImages,
   sending,
   sendLabel,
@@ -1847,6 +1894,7 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
   voiceUnavailableReason?: string | null;
   onVoiceUnavailable?: () => void;
   stagedCount: number;
+  fileInputRef: React.RefObject<HTMLInputElement | null>;
   canAttachImages: boolean;
   sending: boolean;
   sendLabel: string;
@@ -1869,6 +1917,9 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
   // input's own width, in a resize observer: after the frame's layout, so a
   // keystroke reads no geometry, and only when the copy's height changes,
   // which is when the draft gains or loses a line.
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const sendDisabled = readOnly || sendWithheld || (!value.trim() && stagedCount === 0)
+    || (stagedCount > 0 && (!canAttachImages || sending));
   const inputRef = React.useRef<HTMLDivElement | null>(null);
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   React.useLayoutEffect(() => {
@@ -1877,20 +1928,31 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
     if (!input || !measure || typeof ResizeObserver === "undefined") return undefined;
     // The chat's flex item: what the transcript above makes room for.
     const composer = input.closest<HTMLElement>(".composer");
+    const pane = composer?.closest<HTMLElement>(".conv");
+    let paneHeight = 0;
+    let draftHeight = 0;
     let rows = Number(input.style.getPropertyValue("--composer-rows")) || COMPOSER_MIN_ROWS;
     let owed = 0;
     let settle = 0;
     const observer = new ResizeObserver((entries) => {
-      const entry = entries[entries.length - 1];
-      if (!entry) return;
+      for (const entry of entries) {
+        if (entry.target === pane) paneHeight = entry.contentRect.height;
+        else draftHeight = entry.contentRect.height;
+      }
       const lineHeight = Number.parseFloat(getComputedStyle(measure).lineHeight);
+      // Leave space for the transcript in a short split or above an onscreen
+      // keyboard. The textarea scrolls once it has used its share of the pane.
+      const ceiling = paneHeight > 0 && lineHeight > 0
+        ? Math.max(COMPOSER_MIN_ROWS, Math.floor((paneHeight - 170) * 0.55 / lineHeight))
+        : Infinity;
+      const measured = composerRows(draftHeight, lineHeight);
       // A draft that fits is all in view, and is marked so that its textarea
       // shows no scrollbar. One would take width from the text and wrap it
       // into more lines than the measure found, and it would stay, with
       // lines out of view, until the draft fits beside it. The mark follows
       // the measure, which has no scrollbar at any length.
-      input.toggleAttribute("data-fits", composerFits(entry.contentRect.height, lineHeight));
-      const next = composerRows(entry.contentRect.height, lineHeight);
+      input.toggleAttribute("data-fits", measured <= ceiling && composerFits(draftHeight, lineHeight));
+      const next = Math.min(measured, ceiling);
       if (next === rows) return;
       // The input takes its height in this frame, written to the element and
       // not through a render, which would come a frame late. The transcript
@@ -1912,6 +1974,7 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
       });
     });
     observer.observe(measure);
+    if (pane) observer.observe(pane);
     return () => {
       observer.disconnect();
       if (settle) cancelAnimationFrame(settle);
@@ -1932,6 +1995,9 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
           out, found or selected a second time. */}
       <div className="composer__measure" ref={measureRef} data-value={value} aria-hidden="true" />
       <textarea
+        ref={textareaRef}
+        aria-label={`Message ${agentLabel}`}
+        aria-description="Enter to send, Shift+Enter for a new line"
         placeholder={
           readOnly
             ? "View-only console"
@@ -1949,12 +2015,29 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
           onLiveChange(e.target.value);
         }}
         onBlur={onBlur}
-        onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); onSubmit(); } }}
+        onKeyDown={(event) => {
+          // Enter also accepts a candidate in an input method editor. Safari
+          // can deliver the final key with isComposing false and code 229.
+          if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!sendDisabled && !event.repeat) onSubmit();
+        }}
         rows={COMPOSER_MIN_ROWS}
         data-testid={`chat-composer:${identity}`}
       />
       </div>
       <div className="composer__row">
+        {canAttachImages && (
+          <IconButton
+            label={stagedCount ? `Attach images (${stagedCount} of ${MAX_ATTACHMENTS} attached)` : "Attach images"}
+            data-count={stagedCount || undefined}
+            title={`Attach up to ${MAX_ATTACHMENTS} images · PNG, JPEG, WebP or GIF · 25 MiB each`}
+            icon={<Icon name="i-image" />}
+            className="composer__attach"
+            disabled={stagedCount >= MAX_ATTACHMENTS}
+            onClick={() => fileInputRef.current?.click()}
+          />
+        )}
         <span className="composer__chip" title={agentRole || undefined}>{humanizeEnum(agentRole || "agent")}</span>
         <span className="composer__spacer" />
         {onVoiceToggle && !readOnly && !sendWithheld && (
@@ -1971,17 +2054,17 @@ const ComposerTextarea = React.memo(function ComposerTextarea({
         )}
         <button
           className="composer__send"
-          disabled={
-            (!value.trim() && stagedCount === 0)
-            || readOnly
-            || sendWithheld
-            || (stagedCount > 0 && !canAttachImages)
-            || (stagedCount > 0 && sending)
-          }
-          onClick={onSubmit}
+          type="button"
+          title={`${sendLabel} (Enter) · Shift+Enter for a new line`}
+          aria-keyshortcuts="Enter"
+          disabled={sendDisabled}
+          onClick={() => {
+            textareaRef.current?.focus({ preventScroll: true });
+            onSubmit();
+          }}
           data-testid={`chat-send:${identity}`}
         >
-          {sendLabel}  ⏎
+          {sendLabel} <span aria-hidden="true">⏎</span>
         </button>
       </div>
     </>
@@ -2001,13 +2084,11 @@ function SideChatSourceName({ id, label }: { id?: string | null; label: string }
 /// ink, with the tone's mark when the fact is a status.
 function FooterFact({ tone, children }: { tone?: Tone; children: React.ReactNode }) {
   return (
-    <>
+    <span className="composer__fact" data-tone={tone}>
       <span className="composer__sep" aria-hidden="true">·</span>
-      <span className="composer__fact" data-tone={tone}>
-        {tone ? <StatusMark tone={tone} /> : null}
-        {children}
-      </span>
-    </>
+      {tone ? <StatusMark tone={tone} /> : null}
+      {children}
+    </span>
   );
 }
 
@@ -2030,7 +2111,7 @@ export function ChatPane({
   entries,
   liveSpeech,
   activeVoiceScope,
-  phase,
+  phase: reportedPhase,
   draft,
   sending,
   readOnly = false,
@@ -2058,6 +2139,8 @@ export function ChatPane({
   sendLabel = "Send",
   hasOlderHistory = false,
   loadingOlderHistory = false,
+  olderHistoryFailed = false,
+  earlierHistory,
   isLoadingHistory = false,
   onLoadOlder,
   stackSlot,
@@ -2075,6 +2158,7 @@ export function ChatPane({
   peerLabels = null,
 }: ChatPaneProps): React.JSX.Element {
   countRender("ChatPane");
+  const phase = visibleChatPhase(agent, reportedPhase);
   const [quoteError, setQuoteError] = React.useState<string | null>(null);
   const quoteErrorRef = React.useRef(quoteError);
   quoteErrorRef.current = quoteError;
@@ -2144,8 +2228,6 @@ export function ChatPane({
   );
   React.useEffect(() => () => publishDraft(), [publishDraft]);
   const bodyRef = React.useRef<HTMLDivElement>(null);
-  const activeTurnFrameRef = React.useRef(0);
-  const [visibleTurnIndexes, setVisibleTurnIndexes] = React.useState<number[]>([]);
 
   const visibleLiveSpeech = React.useMemo(
     () => uncommittedLiveSpeech(entries, liveSpeech, activeVoiceScope),
@@ -2170,59 +2252,60 @@ export function ChatPane({
   // Rows and turns are rebuilt only from the first changed entry, and keep
   // their object identity otherwise, so a streamed token re-renders one row.
   const chatMessagesRef = React.useRef<ChatMessagesState | null>(null);
-  const messages = React.useMemo(() => {
+  const { messages, turns } = React.useMemo(() => {
     const next = extendChatMessages(chatMessagesRef.current, entries, { resolvePeerLabel });
     chatMessagesRef.current = next;
-    return next.messages;
-  }, [entries, resolvePeerLabel]);
-  const turnsRef = React.useRef<ChatTurn[]>([]);
-  const turns = React.useMemo(() => {
-    const next = internTurns(buildChatTurns(messages), turnsRef.current);
-    turnsRef.current = next;
     return next;
-  }, [messages]);
+  }, [entries, resolvePeerLabel]);
   // Transcript window: see TRANSCRIPT_WINDOW_TURNS. Keyed by identity so a
   // pane that navigates to another agent starts at that agent's tail again.
   const [revealedFrom, setRevealedFrom] = React.useState<
     ({ identity: string } & TranscriptWindowAnchor) | null
   >(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity ? revealedFrom : null;
-  const turnIndexById = React.useMemo(() => {
-    const index = new Map<string, number>();
-    turns.forEach((turn, i) => index.set(turn.id, i));
-    return index;
-  }, [turns]);
   const windowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
-    (id) => turnIndexById.get(id) ?? -1,
+    (id) => turns.findIndex(turn => turn.id === id),
   );
   // Of the revealed turns, only those near the viewport are mounted.
   const revealedTurns = React.useMemo(() => (windowStart > 0 ? turns.slice(windowStart) : turns), [turns, windowStart]);
   // A turn renders by its content and the day it follows (the day separator).
-  const turnRenderKey = React.useMemo(() => {
-    let day: string | null = null;
-    const previous = revealedTurns.map((turn) => {
-      const before = day;
-      for (const message of turn.messages) if (message.dayKey) day = message.dayKey;
-      return before;
-    });
-    return (turn: ChatTurn, index: number) => `${previous[index] ?? ""}\u0000${turnContentKey(turn)}`;
-  }, [revealedTurns]);
+  const previousDays = React.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
+  const turnRenderKey = React.useCallback(
+    (turn: ChatTurn, index: number) => measurementKey(turn, previousDays[index]),
+    [previousDays],
+  );
   // A pending approval blocks the agent until someone decides it, so its
   // turn stays mounted however far away the reader is.
-  const actionableTurnIds = React.useMemo(() => {
-    if (!approvalSnapshot?.requests.length) return NO_TURN_IDS;
-    const indexes = pendingApprovalTurns(
-      revealedTurns.map((turn) => turn.messages.flatMap((message) => message.interactionId ? [message.interactionId] : [])),
-      { approvalSnapshot, approvalIdentity: identity, conversationId },
+  // Use one placement for both window pins and the rendered cards. Keep
+  // IDs stable so a streamed token doesn't invalidate earlier turns.
+  const approvalIdsRef = React.useRef(new Map<string, string[]>());
+  const approvalRequests = approvalSnapshot?.requests;
+  const { approvalInteractions, actionableTurnIds } = React.useMemo(() => {
+    const byTurn = pendingApprovalTurns(
+      revealedTurns, turn => turn.messages.map(message => message.interactionId),
+      approvalRequests, identity, conversationId,
     );
-    return indexes.length > 0 ? new Set(indexes.map((index) => revealedTurns[index].id)) : NO_TURN_IDS;
-  }, [approvalSnapshot, revealedTurns, identity, conversationId]);
+    const interned = new Map<string, string[]>();
+    for (const [index, ids] of byTurn) {
+      const turnId = revealedTurns[index].id;
+      const prior = approvalIdsRef.current.get(turnId);
+      const stable = prior && prior.length === ids.length && prior.every((id, i) => id === ids[i]) ? prior : ids;
+      byTurn.set(index, stable);
+      interned.set(turnId, stable);
+    }
+    approvalIdsRef.current = interned;
+    return {
+      approvalInteractions: byTurn,
+      actionableTurnIds: interned.size ? new Set(interned.keys()) : NO_TURN_IDS,
+    };
+  }, [approvalRequests, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
   const revealScrollAnchorRef = React.useRef<(rowId: string) => boolean>(() => false);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef, viewportKey, conversationId: identity, contentVersion: entries,
+    firstRowId: revealedTurns[0]?.messages[0]?.scrollRowId ?? revealedTurns[0]?.id,
     submittedRowId,
     resolveSubmittedRowId: sourceId => {
       const message = messages.find(message => message.sourceEntryId === sourceId
@@ -2255,23 +2338,6 @@ export function ChatPane({
     }
     return null;
   }, [messages]);
-  const scrollSignature = React.useMemo(() => {
-    const last = messages[messages.length - 1];
-    const lastTextLength = last?.text?.length ?? 0;
-    const lastBlockLength = last?.blocks
-      ? JSON.stringify(last.blocks).length
-      : last?.workGraphEntry
-        ? JSON.stringify(last.workGraphEntry).length
-        : 0;
-    return [
-      identity,
-      messages.length,
-      last?.id ?? "",
-      lastTextLength,
-      lastBlockLength,
-      phase ?? "",
-    ].join(":");
-  }, [identity, messages, phase]);
 
   // Restoration uses stable row IDs, while the host retains its bounded
   // turn window. Revealing a saved anchor is an explicit navigation request.
@@ -2285,108 +2351,21 @@ export function ChatPane({
     return true;
   };
 
-  const updateActiveTurn = React.useCallback(() => {
-    activeTurnFrameRef.current = 0;
-    const body = bodyRef.current;
-    if (!body || turns.length <= 1) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-
-    // Turns are the body's own children, stacked top to bottom, so their
-    // geometry is monotonic: binary-search the visible band and the target
-    // line instead of selector-scanning and measuring every mounted turn
-    // after each streamed token.
-    const turnNodes: HTMLElement[] = [];
-    for (const child of Array.from(body.children)) {
-      if (child instanceof HTMLElement && Number.isFinite(Number(child.dataset.chatTurnIndex ?? NaN))) {
-        turnNodes.push(child);
-      }
-    }
-    if (turnNodes.length === 0) {
-      setVisibleTurnIndexes([]);
-      return;
-    }
-
-    const bodyRect = body.getBoundingClientRect();
-    const visibleTop = bodyRect.top;
-    const visibleBottom = bodyRect.bottom;
-    const targetY = bodyRect.top + Math.min(128, Math.max(48, bodyRect.height * 0.24));
-    const rects = new Map<number, DOMRect>();
-    const rectAt = (position: number) => {
-      let rect = rects.get(position);
-      if (!rect) {
-        rect = turnNodes[position].getBoundingClientRect();
-        rects.set(position, rect);
-      }
-      return rect;
-    };
-    const firstWhere = (predicate: (position: number) => boolean) => {
-      let lo = 0;
-      let hi = turnNodes.length;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (predicate(mid)) hi = mid;
-        else lo = mid + 1;
-      }
-      return lo;
-    };
-    const indexAt = (position: number) => Number(turnNodes[position].dataset.chatTurnIndex);
-    const afterTarget = firstWhere((position) => rectAt(position).top > targetY);
-    const nextIndex = afterTarget > 0 ? indexAt(afterTarget - 1) : 0;
-    const nextVisibleIndexes: number[] = [];
-    for (let position = firstWhere((at) => rectAt(at).bottom >= visibleTop); position < turnNodes.length; position += 1) {
-      if (rectAt(position).top > visibleBottom) break;
-      nextVisibleIndexes.push(indexAt(position));
-    }
-    const nextIndexes = nextVisibleIndexes.length > 0 ? nextVisibleIndexes : [nextIndex];
-    setVisibleTurnIndexes((current) => {
-      if (current.length === nextIndexes.length && current.every((value, index) => value === nextIndexes[index])) {
-        return current;
-      }
-      return nextIndexes;
-    });
-  }, [turns.length]);
-
-  const scheduleActiveTurnUpdate = React.useCallback(() => {
-    if (activeTurnFrameRef.current) {
-      return;
-    }
-    activeTurnFrameRef.current = window.requestAnimationFrame(updateActiveTurn);
-  }, [updateActiveTurn]);
-
-  // Also when the transcript window mounts other turns: the visible turns
-  // are read from the mounted ones.
-  React.useEffect(() => {
-    scheduleActiveTurnUpdate();
-  }, [scheduleActiveTurnUpdate, scrollSignature, turnWindow.slots]);
-
-  React.useEffect(() => {
-    updateActiveTurn();
-    window.addEventListener("resize", scheduleActiveTurnUpdate);
-    return () => {
-      if (activeTurnFrameRef.current) {
-        window.cancelAnimationFrame(activeTurnFrameRef.current);
-        activeTurnFrameRef.current = 0;
-      }
-      window.removeEventListener("resize", scheduleActiveTurnUpdate);
-    };
-  }, [scheduleActiveTurnUpdate, updateActiveTurn]);
-
-  function scrollToTurn(turnIndex: number) {
-    const message = turns[turnIndex]?.messages[0];
-    const rowId = message?.scrollRowId ?? message?.id;
-    if (rowId) scroll.jumpToRow(rowId);
-  }
-
   const onLoadOlderRef = React.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
   const requestOlderHistory = React.useCallback((by?: ConsoleRequestBy) => {
     scroll.captureBeforePrepend();
     onLoadOlderRef.current?.(by);
   }, [scroll.captureBeforePrepend]);
+  const manuallyLoadHistory = React.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
+  const [historyQuery, setHistoryQuery] = React.useState<string | null>(null);
+  const browseEarlier = React.useCallback(() => setHistoryQuery(""), []);
+  const earlierIndex = React.useCallback((page: ConversationTimelineEntry[]) => {
+    const rows = buildChatMessages(page, { resolvePeerLabel });
+    return (query: string) => transcriptFindMatches(rows, query);
+  }, [resolvePeerLabel]);
+  React.useEffect(() => { setHistoryQuery(null); }, [identity, conversationId, viewportKey?.authority]);
   const hasOlderHistoryRef = React.useRef(hasOlderHistory);
-  hasOlderHistoryRef.current = hasOlderHistory;
   const loadingOlderHistoryRef = React.useRef(loadingOlderHistory);
   loadingOlderHistoryRef.current = loadingOlderHistory;
   const windowStartRef = React.useRef(windowStart);
@@ -2399,15 +2378,50 @@ export function ChatPane({
   // In-app Find in transcript (Ctrl+Shift+F in the pane): reaches turns
   // the window keeps out of the DOM, which the browser's find cannot.
   const [findOpen, setFindOpen] = React.useState(false);
-  const openFind = React.useCallback(() => setFindOpen(true), []);
+  // A local jump to the first match must not start a network search.
+  hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed
+    && !findOpen && historyQuery === null;
+  const beforeFind = React.useRef<HTMLElement | null>(null);
+  const openFind = React.useCallback(() => {
+    const body = bodyRef.current;
+    const input = body?.parentElement?.querySelector<HTMLInputElement>(".conv__find input");
+    if (input) {
+      input.focus();
+      input.select();
+      return;
+    }
+    const focused = body?.ownerDocument.activeElement;
+    beforeFind.current = focused instanceof HTMLElement && body?.parentElement?.contains(focused) ? focused : null;
+    setFindOpen(true);
+  }, []);
   const closeFind = React.useCallback(() => {
     setFindOpen(false);
-    bodyRef.current?.focus();
+    const previous = beforeFind.current;
+    (previous?.isConnected ? previous : bodyRef.current)?.focus({ preventScroll: true });
+    beforeFind.current = null;
   }, []);
+  // Serialise only on click. The header doesn't have to re-render when
+  // a token arrives and the copy action always sees the latest transcript.
+  const copySource = React.useRef(messages);
+  copySource.current = messages;
+  const transcriptTools = React.useMemo(() => (
+    <div className="conv__tools">
+      <IconButton
+        label="Find in transcript"
+        aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
+        data-testid={`chat-find-open:${identity}`}
+        onClick={openFind}
+        title="Find in transcript (Ctrl+Shift+F)"
+        icon={<Icon name="i-search" />}
+      />
+      <CopyInlineButton
+        label="Copy transcript"
+        getText={() => transcriptCopyText(copySource.current)}
+      />
+    </div>
+  ), [identity, openFind]);
   // A found row mounts (or is revealed) through the controller's jump.
-  const jumpToFoundRef = React.useRef<(rowId: string) => void>(() => {});
-  jumpToFoundRef.current = (rowId) => { scroll.jumpToRow(rowId); };
-  const jumpToFound = React.useCallback((rowId: string) => jumpToFoundRef.current(rowId), []);
+  const jumpToFound = scroll.jumpToRow;
   const turnsRefForKeys = React.useRef(turns);
   turnsRefForKeys.current = turns;
   const turnWindowRef = React.useRef(turnWindow);
@@ -2434,7 +2448,6 @@ export function ChatPane({
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
       }
-      scheduleActiveTurnUpdate();
       if (event.currentTarget.scrollTop > 32) return;
       if (windowStartRef.current > 0) {
         revealEarlierRef.current();
@@ -2447,9 +2460,11 @@ export function ChatPane({
         requestOlderHistory(AUTOMATIC);
       }
     },
-    [requestOlderHistory, scheduleActiveTurnUpdate],
+    [requestOlderHistory],
   );
-  const state = (agent?.state || "").trim().toLowerCase();
+  const state = agent && agentStateWord(agent);
+  const empty = messages.length === 0 && !isLoadingHistory && !phase && !visibleLiveSpeech?.length && !hasOlderHistory;
+  const hold = empty ? conversationHold(agent) : null;
   // The tool the header names while the agent runs one.
   const runningTool = React.useMemo(
     () => (phase === "tool-executing" ? runningToolOf(entries) : null),
@@ -2460,27 +2475,37 @@ export function ChatPane({
   // is served for this agent. Where it is not served, nothing is staged and
   // nothing with a file is sent: the footer and a refused drop say why.
   const imagesNotOffered = !readOnly && modelSeesImages && Boolean(imagesUnavailableReason);
-  const canAttachImages = !readOnly && modelSeesImages && !imagesUnavailableReason;
   // Access control can grant view without send; `false` means the runtime
   // explicitly withheld the send affordance. Unknown (absent) stays sendable.
   const sendWithheld = accessEnforcing && agent?.affordances?.can_send_message === false;
+  const canAttachImages = !readOnly && !sendWithheld && modelSeesImages && !imagesUnavailableReason;
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const uploading = React.useRef(false);
   const [dragActive, setDragActive] = React.useState(false);
   const [attachmentError, setAttachmentError] = React.useState<string | null>(null);
   const resolvedDraftBlobRefs = React.useRef("");
 
   const railRef = React.useRef<HTMLElement | null>(null);
   const [railHeight, setRailHeight] = React.useState<number | null>(null);
+  const [touchRail, setTouchRail] = React.useState(false);
   React.useEffect(() => {
     const nav = railRef.current;
     const body = bodyRef.current;
     const pane = body?.parentElement;
     if (!nav || !body || !pane || typeof ResizeObserver === "undefined") return;
+    const coarse = window.matchMedia?.("(pointer: coarse)");
+    const updatePointer = () => setTouchRail(!!coarse?.matches);
+    updatePointer();
+    coarse?.addEventListener?.("change", updatePointer);
     const measureBand = () => {
       const paneBounds = pane.getBoundingClientRect();
       const bodyBounds = body.getBoundingClientRect();
-      const top = Math.max(0, bodyBounds.top - paneBounds.top) + 16;
-      // The latest control has a permanent lower gutter, even while hidden.
-      const bottom = Math.max(0, paneBounds.bottom - bodyBounds.bottom) + 64;
+      // Keep the entire hit area of Jump to latest clear, including when
+      // the keyboard or a split makes the transcript only a few lines tall.
+      const short = bodyBounds.height < 160;
+      const top = bodyBounds.top - paneBounds.top + pane.scrollTop + (short ? 8 : 16);
+      const gutter = short ? (scroll.awayFromEnd ? 58 : 8) : 64;
+      const bottom = paneBounds.bottom - bodyBounds.bottom - pane.scrollTop + gutter;
       nav.style.top = `${top}px`;
       nav.style.bottom = `${bottom}px`;
       // Turn previews cap their width to the pane. The pane is deliberately
@@ -2502,8 +2527,11 @@ export function ChatPane({
     measureBand();
     observer.observe(body);
     observer.observe(pane);
-    return () => observer.disconnect();
-  }, [turns.length > 1]);
+    return () => {
+      observer.disconnect();
+      coarse?.removeEventListener?.("change", updatePointer);
+    };
+  }, [turns.length > 1, scroll.awayFromEnd]);
 
   // The rail is a scrubber for a transcript taller than its pane. When every
   // turn already fits there is nothing to navigate, and a column of ticks
@@ -2524,79 +2552,15 @@ export function ChatPane({
     return () => observer.disconnect();
   }, [messages, visibleLiveSpeech, phase]);
 
-  const railWindow = windowTurnRail(turns.length, railHeight);
   const turnRail = turns.length > 1 ? (
-    <nav
-      className="conv-turn-rail"
-      aria-label="Conversation turns"
-      data-overflowing={transcriptOverflows === false ? "false" : undefined}
-      ref={railRef}
-    >
-      <ol className="conv-turn-rail__list">
-        {railWindow.overflow > 0 && (
-          <li className="conv-turn-rail__item" key="rail-overflow">
-            <button
-              aria-label={`Jump to the ${railWindow.overflow} earlier turns`}
-              className="conv-turn-rail__button"
-              data-testid={`chat-turn-rail:${identity}:overflow`}
-              onClick={(event) => {
-                scrollToTurn(0);
-                if (event.detail > 0) {
-                  event.currentTarget.blur();
-                }
-              }}
-              type="button"
-            >
-              <span
-                className="conv-turn-rail__tick conv-turn-rail__tick--overflow"
-                aria-hidden="true"
-              />
-            </button>
-            <div className="conv-turn-preview" role="presentation">
-              <div className="conv-turn-preview__title">
-                {railWindow.overflow} earlier turns
-              </div>
-              <div className="conv-turn-preview__body">
-                Jump to the start of the visible history.
-              </div>
-            </div>
-          </li>
-        )}
-        {turns.slice(railWindow.start).map((turn, railIndex) => {
-          const turnIndex = railWindow.start + railIndex;
-          const preview = chatTurnPreview(turn);
-          const isVisibleTurn = visibleTurnIndexes.includes(turnIndex);
-          return (
-            <li className="conv-turn-rail__item" key={turn.id}>
-              <button
-                aria-current={isVisibleTurn ? "true" : undefined}
-                aria-label={`Jump to turn ${turnIndex + 1}: ${preview.title}`}
-                className={`conv-turn-rail__button${isVisibleTurn ? " is-active" : ""}`}
-                data-testid={`chat-turn-rail:${identity}:${turnIndex}`}
-                onClick={(event) => {
-                  scrollToTurn(turnIndex);
-                  if (event.detail > 0) {
-                    event.currentTarget.blur();
-                  }
-                }}
-                type="button"
-              >
-                <span className="conv-turn-rail__tick" aria-hidden="true" />
-              </button>
-              <div className="conv-turn-preview" role="presentation">
-                <div className="conv-turn-preview__title">{preview.title}</div>
-                <div className="conv-turn-preview__body">{preview.body}</div>
-              </div>
-            </li>
-          );
-        })}
-      </ol>
-    </nav>
+    <TurnRail body={bodyRef} nav={railRef} identity={identity} turns={turns} slots={turnWindow.slots}
+      height={railHeight} touch={touchRail} overflowing={transcriptOverflows} onJump={jumpToFound} />
   ) : null;
 
   function addFiles(fileList: FileList | File[]) {
     if (readOnly || !canAttachImages) return;
     const files = dedupeComposerImageFiles(Array.from(fileList));
+    const stagedKeys = new Set(staged.map(item => composerImageFileKey(item.file)));
     const accepted: StagedAttachment[] = [];
     let error: string | null = null;
     for (const file of files) {
@@ -2607,6 +2571,11 @@ export function ChatPane({
       if (file.size > MAX_ATTACHMENT_BYTES) {
         error = "Image exceeds 25 MiB";
         continue;
+      }
+      if (stagedKeys.has(composerImageFileKey(file))) continue;
+      if (staged.length + accepted.length >= MAX_ATTACHMENTS) {
+        error = `Maximum ${MAX_ATTACHMENTS} images`;
+        break;
       }
       accepted.push({
         id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
@@ -2626,7 +2595,6 @@ export function ChatPane({
         currentKeys.add(key);
         if (current.length + append.length >= MAX_ATTACHMENTS) {
           URL.revokeObjectURL(item.previewUrl);
-          error = `Maximum ${MAX_ATTACHMENTS} images`;
           continue;
         }
         append.push(item);
@@ -2636,7 +2604,17 @@ export function ChatPane({
     setAttachmentError(error);
   }
 
-  function removeAttachment(id: string) {
+  function removeAttachment(id: string, button: HTMLButtonElement) {
+    // The following preview will take this one's place. At the end,
+    // go back one image, or to Attach when the strip disappears.
+    if (button.ownerDocument.activeElement === button) {
+      const tile = button.parentElement;
+      const neighbor = tile?.nextElementSibling ?? tile?.previousElementSibling;
+      const target = neighbor?.querySelector("button")
+        ?? button.closest(".composer__shell")?.querySelector<HTMLButtonElement>(".composer__attach");
+      target?.focus({ preventScroll: true });
+    }
+    setAttachmentError(null);
     onStagedChange((current) => {
       const removed = current.find((item) => item.id === id);
       if (removed) URL.revokeObjectURL(removed.previewUrl);
@@ -2686,6 +2664,7 @@ export function ChatPane({
   const submitComposerRef = React.useRef<() => Promise<void>>(async () => {});
   const submitComposer = React.useCallback(() => submitComposerRef.current(), []);
   submitComposerRef.current = async function submitComposerNow() {
+    if (staged.length && (sending || uploading.current)) return;
     if (staged.length > 0 && !canAttachImages) {
       setAttachmentError("model cannot see images");
       return;
@@ -2721,6 +2700,7 @@ export function ChatPane({
     const restoreIfUntouched = () => {
       if (clearedEarly && liveDraftRevisionRef.current === submittedRevision) setComposerText(text);
     };
+    if (files.length) uploading.current = true;
     try {
       const sent = await onSend(files, text);
       if (sent) {
@@ -2743,9 +2723,11 @@ export function ChatPane({
       restoreIfUntouched();
       publishDraft();
     } catch {
-      setAttachmentError("send failed; images retained");
+      setAttachmentError(files.length ? "Send failed. Images kept." : "Send failed. Try again.");
       restoreIfUntouched();
       publishDraft();
+    } finally {
+      if (files.length) uploading.current = false;
     }
   };
   // Who may see this side chat, as the server decided it for this viewer.
@@ -2758,11 +2740,14 @@ export function ChatPane({
     <ChatAppsUnavailableContext.Provider value={appsUnavailableReason}>
     <div
       className="conv"
+      data-finding={findOpen || undefined}
       data-testid={`chat-pane:${identity}`}
       onKeyDown={(event) => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
         if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "f") {
+          if ((event.target as HTMLElement).closest("[role=dialog], [role=menu], .cc-popover")) return;
           event.preventDefault();
-          setFindOpen(true);
+          openFind();
         }
       }}
     >
@@ -2775,6 +2760,7 @@ export function ChatPane({
         toolCallId={runningTool?.callId}
         toolPeer={runningTool?.peer}
         compact={headerVariant === "compact"}
+        transcriptTools={transcriptTools}
         onInspect={onInspect}
         inspectLabel={inspectLabel}
         onForkSideChat={onForkSideChat}
@@ -2819,7 +2805,27 @@ export function ChatPane({
           <span className="conv__notice-text">{runStopNotice}</span>
         </div>
       ) : null}
+      {findOpen ? (
+        <LiveTranscriptFind
+          key={identity}
+          identity={identity}
+          messages={messages}
+          onEarlier={earlierHistory ? setHistoryQuery : undefined}
+          bodyRef={bodyRef}
+          onJump={jumpToFound}
+          onClose={closeFind}
+        />
+      ) : null}
       <TranscriptView
+        emptyState={empty ? (
+          <EmptyState
+            illustration="conversation"
+            className="conv__empty"
+            title="No messages yet"
+            body={hold ?? (readOnly || sendWithheld ? "New messages will appear here." : `Send a message to ${agentLabel} to start the conversation.`)}
+            action={hold && onInspect ? <Button size="sm" onClick={onInspect}>{inspectLabel}</Button> : undefined}
+          />
+        ) : null}
         identity={identity}
         agentLabel={agentLabel}
         turns={turns}
@@ -2831,28 +2837,23 @@ export function ChatPane({
         isLoadingHistory={isLoadingHistory}
         hasOlderHistory={hasOlderHistory}
         loadingOlderHistory={loadingOlderHistory}
+        olderHistoryFailed={olderHistoryFailed}
+        onBrowseEarlier={earlierHistory?.atLimit ? browseEarlier : undefined}
         windowStart={windowStart}
+        windowedTurns={revealedTurns}
+        approvalInteractions={approvalInteractions}
+        previousDays={previousDays}
         onRevealEarlier={revealEarlier}
         bodyRef={bodyRef}
         onScroll={onBodyScroll}
-        onRequestOlderHistory={() => requestOlderHistory()}
+        onRequestOlderHistory={manuallyLoadHistory}
         markdownUrlPolicy={markdownUrlPolicy}
         conversationId={conversationId}
         approvalSnapshot={approvalSnapshot}
         onApprovalDecision={onApprovalDecision ? stableApprovalDecision : undefined}
         turnWindow={turnWindow}
         onTranscriptKeyDown={onTranscriptKeyDown}
-        onOpenFind={openFind}
       />
-      {findOpen ? (
-        <TranscriptFindBar
-          identity={identity}
-          messages={messages}
-          bodyRef={bodyRef}
-          onJump={jumpToFound}
-          onClose={closeFind}
-        />
-      ) : null}
       {turnRail}
       {scroll.revealingAnchor ? <div className="conv__history-status" role="status">Restoring earlier position...</div> : null}
       {scroll.missingAnchor ? <div className="conv__history-status" role="status">Earlier position is unavailable. Load older history to see more.</div> : null}
@@ -2871,7 +2872,7 @@ export function ChatPane({
             if (!canAttachImages) {
               // The shell stays the place a file may be dropped on, so the
               // drop comes here to be refused and is not the browser's.
-              if (imagesNotOffered) event.preventDefault();
+              if (imagesNotOffered || (!readOnly && event.dataTransfer.types.includes("Files"))) event.preventDefault();
               return;
             }
             event.preventDefault();
@@ -2881,9 +2882,9 @@ export function ChatPane({
             if (!canAttachImages) {
               // An image for an agent no image is taken for: it is not left to
               // the browser to open, and the reason is said.
-              if (imagesNotOffered && imageTransferPayloadHasImage(collectImageTransferPayload(event.dataTransfer))) {
+              if (!readOnly && (event.dataTransfer.files.length || imageTransferPayloadHasImage(collectImageTransferPayload(event.dataTransfer)))) {
                 event.preventDefault();
-                setAttachmentError(imagesUnavailableReason);
+                if (imagesNotOffered) setAttachmentError(imagesUnavailableReason);
               }
               return;
             }
@@ -2921,11 +2922,16 @@ export function ChatPane({
           }}
         >
           {staged.length > 0 && (
-            <div className="composer__attachments">
+            <div className="composer__attachments" role="list" aria-label="Attached images">
               {staged.map((item) => (
-                <div className="composer__attachment" key={item.id}>
-                  <img alt="" src={item.previewUrl} />
-                  <button aria-label="Remove attachment" onClick={() => removeAttachment(item.id)} type="button">×</button>
+                <div className="composer__attachment" role="listitem" key={item.id}>
+                  <img alt={item.file.name} title={item.file.name} src={item.previewUrl} />
+                  <button
+                    aria-label="Remove attachment"
+                    title={`Remove ${item.file.name}`}
+                    onClick={event => removeAttachment(item.id, event.currentTarget)}
+                    type="button"
+                  >×</button>
                 </div>
               ))}
             </div>
@@ -2945,6 +2951,7 @@ export function ChatPane({
             voiceUnavailableReason={voiceUnavailableReason}
             onVoiceUnavailable={onVoiceUnavailable}
             stagedCount={staged.length}
+            fileInputRef={fileInputRef}
             canAttachImages={canAttachImages}
             sending={sending}
             sendLabel={sendLabel}
@@ -2952,16 +2959,30 @@ export function ChatPane({
             onBlur={publishDraft}
             onSubmit={submitComposer}
           />
+          {canAttachImages && (
+            <input
+              ref={fileInputRef} type="file" multiple hidden
+              aria-label="Choose images" accept={Array.from(ALLOWED_IMAGE_TYPES).join(",")}
+              onChange={event => {
+                const input = event.currentTarget;
+                if (input.files?.length) addFiles(input.files);
+                input.value = "";
+              }}
+            />
+          )}
         </div>
         <div className="composer__footer">
           <span className="composer__fact composer__to">To: <b title={identity}>{agentLabel}</b></span>
           {voiceActive && <FooterFact>text to background agent</FooterFact>}
           {/* The role, unless it only repeats the name ("To: Coordinator"). */}
           {agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && (
-            <FooterFact>{humanizeEnum(agent.role)}</FooterFact>
+            <FooterFact><span className="composer__role" title={humanizeEnum(agent.role)}>{humanizeEnum(agent.role)}</span></FooterFact>
           )}
-          {/* The member's state: a running member is up (ok), not "working now". */}
-          {state && <FooterFact tone={state === "running" ? "ok" : statusTone(state)}>{state}</FooterFact>}
+          {/* “Running” and “active” describe membership even when the agent is idle.
+              Reserve the activity mark and wording for the actual reply. */}
+          {state && state !== "running" && state !== "active" && (
+            <FooterFact tone={statusTone(state)}>{humanizeEnum(state)}</FooterFact>
+          )}
           {/* What the agent is doing: its mark is the accent (happening now),
               its words stay in the footer's meta ink. */}
           {phase && <FooterFact tone="live">{responsePhaseWords(phase)}</FooterFact>}
@@ -2969,10 +2990,21 @@ export function ChatPane({
           {!readOnly && sendWithheld && <FooterFact tone="locked">send not permitted</FooterFact>}
           {!readOnly && !modelSeesImages && <FooterFact>model cannot see images</FooterFact>}
           {imagesNotOffered && <FooterFact>{IMAGES_NOT_OFFERED_FACT}</FooterFact>}
-          {attachmentError && <FooterFact tone="crit">{attachmentError}</FooterFact>}
+          {attachmentError && <FooterFact tone="crit"><span role="alert">{attachmentError}</span></FooterFact>}
         </div>
       </div>
     </div>
+    {historyQuery !== null && earlierHistory && (
+      <EarlierHistoryDialog
+        source={earlierHistory}
+        initialQuery={historyQuery}
+        indexPage={earlierIndex}
+        agentLabel={agentLabel}
+        onClose={() => setHistoryQuery(null)}
+      >
+        {page => <EarlierMessages entries={page} identity={identity} resolvePeerLabel={resolvePeerLabel} markdownUrlPolicy={markdownUrlPolicy} />}
+      </EarlierHistoryDialog>
+    )}
     </ChatAppsUnavailableContext.Provider>
     </ChatTeamNotLoadedContext.Provider>
     </ConversationBlobReaderProvider>

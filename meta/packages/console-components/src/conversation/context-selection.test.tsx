@@ -217,13 +217,16 @@ describe("contextual transcript controls", () => {
       const ticks = () => view.container.querySelectorAll(".conv-turn-rail__item").length;
       // The pane is 900 px tall and the rail's offsets are 76 and 264: it is 560 px tall.
       const tall = ticks();
-      // The transcript shrinks to 140 px: the offsets are 76 and 764, the rail 60 px.
+      // Short transcripts leave 8 px above and below when there is no
+      // Jump to latest button. At 140 px the rail has 124 px for 12 ticks.
       transcriptBottom = 300;
       act(() => observer.callback([{ target: body, contentRect: { height: 140 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
-      const short = ticks();
-      expect(short).toBeLessThan(tall);
-      // A rail too short for its turns keeps five of them and the jump to the rest.
-      expect(short).toBe(6);
+      expect(ticks()).toBeLessThan(tall);
+      expect(ticks()).toBe(12);
+      // In 76 px it still keeps five turns and the jump to the rest.
+      transcriptBottom = 236;
+      act(() => observer.callback([{ target: body, contentRect: { height: 76 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));
+      expect(ticks()).toBe(6);
       // And it grows back with the transcript.
       transcriptBottom = 800;
       act(() => observer.callback([{ target: body, contentRect: { height: 640 } } as unknown as ResizeObserverEntry], {} as ResizeObserver));

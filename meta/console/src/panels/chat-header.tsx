@@ -22,7 +22,7 @@ import {
 } from "@console-components";
 import type { ConsoleAgent } from "../types";
 import { responsePhaseWords } from "../lib/agents";
-import { agentHealth, isAgentWorking } from "../lib/agent-status";
+import { agentHealth, distinctAgentGroup, isAgentRetired, isAgentStuck, isAgentWorking } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
 import { Icon } from "../icon";
 
@@ -119,6 +119,12 @@ export interface ChatAgentStatus {
   working: boolean;
 }
 
+/** The last phase can outlive a worker or a stalled run in the event stream.
+ * Keep showing progress on a degraded member that is still answering. */
+export function visibleChatPhase(agent: ConsoleAgent | null, phase: ChatPhase): ChatPhase {
+  return phase && agent && (isAgentRetired(agent) || isAgentStuck(agent)) ? null : phase;
+}
+
 /**
  * The status pill and the live ring, from the shared status rules: a
  * problem (broken, stalled, needs repair, degraded) or a retirement names
@@ -130,7 +136,7 @@ export function chatAgentStatus(agent: ConsoleAgent | null, phase: ChatPhase, op
   if (!agent) return phase ? { tone: "live", word: "Working", working: true } : null;
   const health = agentHealth(agent, { openRun });
   const retired = health.kind === "retired" || health.kind === "retiring";
-  const working = !retired && (phase !== null || isAgentWorking(agent, { openRun }));
+  const working = visibleChatPhase(agent, phase) !== null || isAgentWorking(agent, { openRun });
   if (health.problem || retired) return { tone: health.tone, word: health.word, working };
   if (working) return { tone: "live", word: "Working", working };
   if (health.kind === "unobserved") return { tone: health.tone, word: health.word, working };
@@ -148,8 +154,7 @@ export function chatRoleGroupWords(agent: ConsoleAgent | null, agentLabel: strin
   const name = agentLabel.trim().toLowerCase();
   const roleWords = role && role.toLowerCase() !== name ? role : "";
   const group = (agent.group || agent.labels?.group || "").trim();
-  const singular = (value: string) => value.toLowerCase().replace(/s$/, "");
-  const groupWords = group && group.toLowerCase() !== name && (!role || singular(group) !== singular(role)) ? group : "";
+  const groupWords = group.toLowerCase() === name ? "" : distinctAgentGroup(role, group);
   return [roleWords, groupWords].filter(Boolean).join(" · ");
 }
 
@@ -297,6 +302,7 @@ export interface ChatHeaderProps {
   toolPeer?: string;
   /** Console panes use the compact spacing. */
   compact?: boolean;
+  transcriptTools?: React.ReactNode;
   onInspect?: () => void;
   inspectLabel: string;
   onForkSideChat?: () => void;
@@ -320,6 +326,7 @@ export const ChatHeader = React.memo(function ChatHeader({
   toolCallId,
   toolPeer,
   compact = false,
+  transcriptTools,
   onInspect,
   inspectLabel,
   onForkSideChat,
@@ -347,6 +354,14 @@ export const ChatHeader = React.memo(function ChatHeader({
         runStartMs: live.openRun?.startMs,
       })
     : null;
+  // A run can be open before its first phase arrives. Put the status
+  // on the live line then, rather than naming the same activity twice.
+  const statusPill = status ? (
+    <StatusPill tone={status.tone} className="conv__status" testId={`conv-status:${identity}`}>
+      {status.word}
+    </StatusPill>
+  ) : null;
+  const statusIsActivity = activity && activity.text === status?.word;
   const roleGroup = chatRoleGroupWords(agent, agentLabel);
   const lastActiveMs = agent?.last_activity_ms ?? live.lastActivityMs;
 
@@ -386,17 +401,17 @@ export const ChatHeader = React.memo(function ChatHeader({
           <div className="conv__title-row">
             <span className="conv__title" title={identity}>{agentLabel}</span>
             {roleGroup ? <span className="conv__role">{roleGroup}</span> : null}
-            {status ? (
-              <StatusPill tone={status.tone} className="conv__status" testId={`conv-status:${identity}`}>
-                {status.word}
-              </StatusPill>
-            ) : null}
+            {statusIsActivity ? null : statusPill}
           </div>
           <div className="conv__live" data-live={activity ? "true" : undefined} data-testid={`conv-live:${identity}`}>
             {activity ? (
               <>
-                <StatusMark tone="live" className="conv__live-mark" />
-                <span className="conv__live-text" title={activity.detail}>{activity.text}</span>
+                {statusIsActivity ? statusPill : (
+                  <>
+                    <StatusMark tone="live" className="conv__live-mark" />
+                    <span className="conv__live-text" title={activity.detail}>{activity.text}</span>
+                  </>
+                )}
                 {activity.sinceMs !== undefined ? (
                   <>
                     <span className="conv__sep" aria-hidden="true">·</span>
@@ -412,6 +427,7 @@ export const ChatHeader = React.memo(function ChatHeader({
           </div>
         </div>
         <div className="conv__actions">
+          {transcriptTools}
           {onInspect ? <HeaderAction id="details" label={inspectLabel} icon="i-info" identity={identity} onClick={onInspect} /> : null}
           {onForkSideChat ? (
             <HeaderAction

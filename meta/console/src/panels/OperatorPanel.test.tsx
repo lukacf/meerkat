@@ -9,6 +9,23 @@ const sidebar = { agents: [], selectedMemberId: "", recentActivity: [], collapse
   onSelect: vi.fn(), onOpenControl: vi.fn() };
 
 describe("Operator panels", () => {
+  it("indicates the current host page is loading on open, reload and a path change", () => {
+    const panel = (path: string) => <OperatorPanel buttonId="reviews" buttons={[{ id: "reviews", label: "Reviews", panel: path }]} />;
+    const view = render(panel("/host/reviews"));
+    const frame = () => view.getByTitle("Reviews");
+    const first = frame();
+    expect(first.getAttribute("aria-busy")).toBe("true");
+    fireEvent.load(first);
+    expect(frame().getAttribute("aria-busy")).toBe("false");
+    fireEvent.click(view.getByTestId("operator-panel-reload:reviews"));
+    expect(frame()).not.toBe(first);
+    expect(frame().getAttribute("aria-busy")).toBe("true");
+    fireEvent.load(frame());
+    expect(frame().getAttribute("aria-busy")).toBe("false");
+    view.rerender(panel("/host/reviews-v2"));
+    expect(frame().getAttribute("aria-busy")).toBe("true");
+  });
+
   it("accepts only same-origin panel paths", () => {
     expect(operatorPanelPath("/host/reviews?tab=open")).toBe("/host/reviews?tab=open");
     for (const value of ["https://host.example/x", "//host.example/x", "host/x", "/a b", " /a", "/a ", "/a\\b", "/a\u0007b",

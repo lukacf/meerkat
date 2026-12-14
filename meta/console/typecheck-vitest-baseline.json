@@ -107,12 +107,6 @@
       "count": 8
     },
     {
-      "file": "console/src/lib/panel-refresh.test.tsx",
-      "code": 2353,
-      "message": "Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
-      "count": 7
-    },
-    {
       "file": "console/src/lib/pending-row-language.test.tsx",
       "code": 2322,
       "message": "Type 'Mock<() => Promise<unknown>>' is not assignable to type '(input: ConsoleTimelineQueryInput) => Promise<ConsoleTimelinePage>'.\n  Type 'Promise<unknown>' is not assignable to type 'Promise<ConsoleTimelinePage>'.\n    Type '{}' is missing the following properties from type 'ConsoleTimelinePage': frames, available",
@@ -266,12 +260,6 @@
       "file": "console/src/panels/AccessPanel.v2.vitest.test.tsx",
       "code": 2769,
       "message": "No overload matches this call.\n  Overload 1 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.\n  Overload 2 of 2, '(role: any, options?: ByRoleOptions): HTMLElement', gave the following error.\n    Object literal may only specify known properties, and 'exact' does not exist in type 'ByRoleOptions'.",
-      "count": 1
-    },
-    {
-      "file": "console/src/panels/AgentDetailsPanel.identity.vitest.test.tsx",
-      "code": 2741,
-      "message": "Property 'agent' is missing in type '{ identity: string; inspect: IdentityInspectViewState; stateLabel: string; actions: {}; identityChanges: { api: IdentityChangesApi; controls: { ...; }; }; }' but required in type '{ identity: string; inspect: IdentityInspectViewState | ConsoleInspectView; agent: ConsoleAgent; stateLabel: string; ... 12 more ...; children?: ReactNode; }'.",
       "count": 1
     },
     {

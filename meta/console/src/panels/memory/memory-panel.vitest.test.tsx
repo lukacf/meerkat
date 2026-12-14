@@ -11,6 +11,7 @@ import type {
   MemoryDreamRun,
   MemoryFullRecord,
   MemoryPanelRecord,
+  MemoryPanelRecordsResult,
   MemoryProposalEntry,
   MemoryScopeOverview,
 } from "../../types";
@@ -171,6 +172,52 @@ describe("Memory panel v2", () => {
     expect(/mem-/.test(teamRow)).toBe(false);
   });
 
+  it("keeps a scope tied to its space when an agent works in several", async () => {
+    const queries: Record<string, unknown>[] = [];
+    const view = renderPanel({
+      realms: ["ops", "lab"],
+      overview: { scopes: [overview[0]!, { ...overview[0]!, realm: "lab" }], realms: ["ops", "lab"], floors: { records: 4000, bytes: 33554432 } },
+      onQueryRecords: async params => {
+        queries.push(params);
+        return { records: [], realms: ["lab"], next_cursor: null };
+      },
+    });
+    const row = view.getByTestId("memory-holdings-scope:identity:lab:billing");
+    const owner = row.querySelector("button")!;
+    expect(owner).toHaveAccessibleDescription(/lab space Agent memory .*active/);
+    await act(async () => { fireEvent.click(owner); });
+    expect(queries.at(-1)).toMatchObject({ realm: "lab", identity: "billing" });
+    expect((view.getByTestId("memory-filter:realm") as HTMLSelectElement).value).toBe("lab");
+  });
+
+  it("keeps a large scope list searchable and remembers the page across Records", () => {
+    const scopes = Array.from({ length: 521 }, (_, i) => ({
+      ...overview[0]!, scope_key: `agent-${String(i).padStart(3, "0")}`, floor_pressure: i === 520,
+    }));
+    const view = renderPanel({ overview: { scopes, realms: ["ops"], floors: { records: 4000, bytes: 33554432 } } });
+    const mounted = () => view.getByTestId("memory-landscape").querySelectorAll(".memory-landscape__row").length;
+    const search = () => view.getByTestId("memory-scopes-search");
+    const last = "memory-holdings-scope:identity:ops:agent-520";
+    expect(mounted()).toBe(20);
+    expect(view.queryByTestId(last)).toBeNull();
+    fireEvent.change(view.getByLabelText("Select range of memory scopes"), { target: { value: "26" } });
+    expect(mounted()).toBe(1);
+    fireEvent.click(view.getByTestId(last));
+    expect(view.getByTestId("memory-tab:records").getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(view.getByTestId("memory-tab:holdings"));
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).not.toBeNull();
+    fireEvent.change(search(), { target: { value: "agent-007 ops" } });
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).toBeNull();
+    fireEvent.change(search(), { target: { value: "near limit" } });
+    expect(mounted()).toBe(1);
+    expect(view.queryByTestId(last)).not.toBeNull();
+    fireEvent.change(search(), { target: { value: "absent" } });
+    expect(mounted()).toBe(0);
+    expect(text(view, "memory-landscape")).toContain("No memory scopes match");
+  });
+
   it("switches the Records view between List, Timeline and Clusters", () => {
     const view = renderPanel();
     fireEvent.click(view.getByTestId("memory-tab:records"));
@@ -186,6 +233,68 @@ describe("Memory panel v2", () => {
     expect(view.getByTestId("memory-records-view:list").getAttribute("aria-pressed")).toBe("true");
     expect(view.getByTestId("memory-records-kind:procedure").getAttribute("aria-pressed")).toBe("true");
     expect(view.container.querySelectorAll('[data-testid^="memory-record:"]').length).toBe(3);
+  });
+
+  it("keeps the query and view intact when compact filters are closed", () => {
+    const view = renderPanel({ onQueryRecords: async () => null });
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    const toggle = view.getByTestId("memory-filter-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const agent = view.getByTestId("memory-filter-input") as HTMLInputElement;
+    fireEvent.change(agent, { target: { value: "billing" } });
+    fireEvent.click(toggle);
+    expect(toggle.textContent).toContain("(1)");
+    expect(agent.value).toBe("billing");
+    fireEvent.click(view.getByTestId("memory-records-kind:procedure"));
+    fireEvent.click(view.getByTestId("memory-records-refine-clear"));
+    expect(agent.value).toBe("billing");
+    expect(view.getByTestId("memory-records-kind:procedure").getAttribute("aria-pressed")).toBe("false");
+    expect(view.getByTestId("memory-records-view:list").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("ranges over every loaded match without mounting the entire timeline", () => {
+    const many = Array.from({ length: 520 }, (_, i) => record({ id: `memo-${i}`, title: `Shipment ${i}` }));
+    const view = renderPanel({ records: many, quarantineRecords: [] });
+    const mounted = () => view.container.querySelectorAll('[data-testid^="memory-record:"]').length;
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    expect(mounted()).toBe(100);
+    fireEvent.change(view.getByLabelText("Select range of loaded records"), { target: { value: "5" } });
+    expect(mounted()).toBe(20);
+    expect(view.queryByTestId("memory-record:memo-519")).not.toBeNull();
+    fireEvent.change(view.getByTestId("memory-records-search"), { target: { value: "shipment" } });
+    expect(mounted()).toBe(48);
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
+    fireEvent.click(view.getByTestId("memory-records-view:timeline"));
+    expect(mounted()).toBe(48);
+    fireEvent.change(view.getByLabelText("Select range of matching records"), { target: { value: "10" } });
+    expect(mounted()).toBe(40);
+    expect(view.queryByTestId("memory-record:memo-519")).not.toBeNull();
+    fireEvent.change(view.getByTestId("memory-records-search"), { target: { value: "shipment 16" } });
+    expect(mounted()).toBe(11);
+    expect(view.queryByTestId("memory-record:memo-16")).not.toBeNull();
+    expect(view.queryByTestId("memory-records-pages")).toBeNull();
+  });
+
+  it("keeps the previous page visible while appending and reveals the next full range", async () => {
+    const many = Array.from({ length: 100 }, (_, i) => record({ id: `memo-${i}`, title: `Shipment ${i}` }));
+    let finish!: (page: MemoryPanelRecordsResult) => void;
+    const pending = new Promise<MemoryPanelRecordsResult>(resolve => { finish = resolve; });
+    const view = renderPanel({
+      records: many, quarantineRecords: [], nextCursor: "continue",
+      onQueryRecords: params => params.cursor === "continue" ? pending
+        : Promise.resolve({ records: many, realms: ["ops"], next_cursor: null }),
+    });
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    fireEvent.click(view.getByTestId("memory-load-more"));
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
+    expect((view.getByTestId("memory-load-more") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => { finish({ records: [tip], next_cursor: null, realms: ["ops"] }); });
+    expect(view.queryByTestId("memory-record:mem-v3")).not.toBeNull();
+    expect(view.queryByTestId("memory-record:memo-0")).toBeNull();
+    fireEvent.change(view.getByLabelText("Select range of loaded records"), { target: { value: "0" } });
+    expect(view.queryByTestId("memory-record:memo-0")).not.toBeNull();
   });
 
   it("finds loaded records by text in titles, descriptions and tags, highlighted", () => {
@@ -223,6 +332,106 @@ describe("Memory panel v2", () => {
     expect(view.getByTestId("memory-tab:holdings").getAttribute("aria-selected")).toBe("true");
     fireEvent.click(view.getByTestId("memory-detail-back"));
     expect(cleared.length).toBe(1);
+  });
+
+  it("opens a long history at the selected version and can reach every merged source", () => {
+    const chain = Array.from({ length: 32 }, (_, i) => record({ id: `memo-${i}`, title: `Revision ${i + 1}` }));
+    const sources = Array.from({ length: 43 }, (_, i) => `origin-${i}`);
+    const opened: string[] = [];
+    const view = renderPanel({
+      detail: { realm: "ops", record: { ...chain[31]!, body: "Version 32", derived_from: sources }, chain, injections: [] },
+      onSelectRecord: (realm, id) => opened.push(`${realm}/${id}`),
+    });
+    const nodes = () => view.getByTestId("memory-biography-versions").querySelectorAll('[data-testid^="memory-versions-node:"]');
+    expect(nodes().length).toBe(8);
+    expect(view.getByTestId("memory-versions-node:memo-31").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(view.getByLabelText("Select range of versions"), { target: { value: "0" } });
+    expect(view.queryByTestId("memory-chain:memo-31") === null).toBe(true);
+    fireEvent.click(view.getByTestId("memory-versions-node:memo-0"));
+    expect(opened).toEqual(["ops/memo-0"]);
+    fireEvent.click(view.getByTestId("memory-current-version"));
+    expect(text(view, "memory-chain:memo-31")).toContain("Revision 32");
+    fireEvent.change(view.getByTestId("memory-source-search"), { target: { value: "origin-42" } });
+    fireEvent.click(view.getByTestId("memory-source:origin-42"));
+    expect(opened).toEqual(["ops/memo-0", "ops/origin-42"]);
+  });
+
+  it("lists merged sources without inventing a version when the chain is unavailable", () => {
+    const view = renderPanel({
+      detail: { realm: "ops", record: { ...tip, body: "Body", derived_from: ["early"] }, chain: [], injections: [] },
+    });
+    expect(text(view, "memory-detail-lineage")).toContain("merged into this record");
+    expect(text(view, "memory-source:early")).toContain("early");
+    expect(view.queryByTestId("memory-current-version") === null).toBe(true);
+  });
+
+  it("keeps the rationale through Escape and waits for confirmation before discarding", async () => {
+    const attempts: string[] = [];
+    let closed = false;
+    const view = renderPanel({
+      detail: {
+        realm: "ops", record: { ...quarantined, body: "Body", content_hash: "abc" }, chain: [], injections: [],
+      },
+      onClearDetail: () => { closed = true; },
+      onDecideQuarantine: async (_realm, _record, verdict, rationale) => {
+        attempts.push(`${verdict}: ${rationale}`);
+        throw new Error("Write failed");
+      },
+    });
+    const discard = view.getByTestId("memory-quarantine-tombstone");
+    fireEvent.change(view.getByTestId("memory-quarantine-rationale"), { target: { value: "Duplicate" } });
+    fireEvent.click(discard);
+    expect(view.getByRole("alertdialog").textContent).toContain(quarantined.title);
+    fireEvent.keyDown(view.getByTestId("memory-discard-cancel"), { key: "Escape" });
+    expect(view.queryByTestId("memory-discard-apply") === null).toBe(true);
+    expect(closed).toBe(false);
+    expect(attempts).toEqual([]);
+    fireEvent.click(discard);
+    await act(async () => { fireEvent.click(view.getByTestId("memory-discard-apply")); });
+    expect(attempts).toEqual(["tombstone: Duplicate"]);
+    expect(text(view, "memory-quarantine-error").length).toBeGreaterThan(0);
+  });
+
+  it("counts active memory across spaces for an agent beyond the first page and opens that exact filter", async () => {
+    const scopes = Array.from({ length: 520 }, (_, i) => ({
+      ...overview[0]!, scope_key: `agent-${String(i + 1).padStart(3, "0")}`, active: 12,
+    }));
+    scopes.push({ ...scopes[519]!, realm: "tools", active: 3 });
+    const queried: Array<Record<string, unknown>> = [];
+    const view = renderPanel({
+      overview: { scopes, realms: ["ops", "tools"] },
+      nextCursor: "more",
+      onQueryRecords: async params => { queried.push(params); return null; },
+    });
+    fireEvent.click(view.getByTestId("memory-tab:knowledge"));
+    fireEvent.click(view.getByTestId("memory-knowledge-identity"));
+    const search = view.getByRole("combobox", { name: "Search agents" });
+    fireEvent.change(search, { target: { value: "agent-520" } });
+    expect(view.getAllByRole("option").length).toBe(1);
+    fireEvent.keyDown(search, { key: "Enter" });
+    const last = "memory-knowledge-segment:identity:agent-520";
+    expect(text(view, last)).toContain("15 records");
+    await act(async () => { fireEvent.click(view.getByTestId(last)); });
+    expect(queried.at(-1)).toMatchObject({ identity: "agent-520", status: "active" });
+  });
+
+  it("keeps recent memory events and marks on the same page and labels partial counts", () => {
+    const injections = Array.from({ length: 20 }, (_, i) => ({
+      realm: "ops", identity: `worker-${i}`, record_id: `memo-${i}`, surface: "turn", at_ms: NOW - i * HOUR / 5,
+    }));
+    const view = renderPanel({
+      injections, overview: { scopes: [{ ...overview[0]!, active: 2000 }], realms: ["ops"] }, nextCursor: "more",
+    });
+    expect(text(view, "memory-glance:records")).toMatch(/\d+\+ written this week/);
+    expect(text(view, "memory-glance:given")).toContain("20+");
+    fireEvent.click(view.getByTestId("memory-tab:knowledge"));
+    const marks = () => view.container.querySelectorAll(".memory-given-lane").length;
+    expect(marks()).toBe(10);
+    expect(view.queryByTestId("memory-injection:19") === null).toBe(true);
+    fireEvent.change(view.getByTestId("memory-given-search"), { target: { value: "worker-19" } });
+    expect(marks()).toBe(1);
+    expect(text(view, "memory-knowledge-given:worker-19")).toContain("1");
+    expect(text(view, "memory-injection:19")).toContain("Given to Worker 19");
   });
 
   it("counts memory given from the ledger rows it lists, in the server's wire shape", async () => {
@@ -274,6 +483,39 @@ describe("Memory panel v2", () => {
     fireEvent.click(view.getByTestId("memory-tab:pipeline"));
     expect(view.queryByTestId("memory-proposal:p-op")).toBeNull();
     expect(view.queryByTestId("memory-proposal:p-team") === null).toBe(false);
+  });
+
+  it("opens a crowded run even when its sheet is on another page and hidden by search", () => {
+    const dreamRuns = Array.from({ length: 20 }, (_, i) => ({
+      realm: "ops", run_id: `run-${i}`, partition: "team", started_at_ms: NOW - HOUR - i * 1000, ops_committed: i + 1,
+    }));
+    const view = renderPanel({ dreamRuns });
+    fireEvent.click(view.getByTestId("memory-tab:dreams"));
+    expect(view.container.querySelectorAll(".memory-week__bar").length).toBe(1);
+    expect(view.container.querySelectorAll(".memory-dream-run").length).toBe(10);
+    fireEvent.change(view.getByTestId("memory-dream-runs-search"), { target: { value: "nonexistent" } });
+    expect(view.container.querySelectorAll(".memory-dream-run").length).toBe(0);
+    fireEvent.click(view.getByTestId("memory-dreams-group:run-19"));
+    fireEvent.click(view.getByTestId("memory-dreams-choice:run-19"));
+    expect(view.queryByTestId("memory-dream-run-detail:run-19") === null).toBe(false);
+    expect(view.getByTestId("memory-dream-run:run-19").contains(document.activeElement)).toBe(true);
+    expect(view.queryByTestId("memory-dream-choices") === null).toBe(true);
+  });
+
+  it("keeps an audit-only run separate from a sheet with the same id in a different space", () => {
+    const view = renderPanel({
+      realms: ["ops", "lab"],
+      dreams: [{ realm: "lab", run_id: "r", first_op_at_ms: NOW - HOUR, ops: 1 }],
+      dreamRuns: [{ realm: "ops", run_id: "r", partition: "team", started_at_ms: NOW - HOUR, ops_committed: 2 }],
+    });
+    fireEvent.click(view.getByTestId("memory-tab:dreams"));
+    const bars = view.getAllByTestId("memory-dreams-bar:r");
+    expect(bars.length).toBe(2);
+    fireEvent.click(bars.find(bar => bar.getAttribute("aria-label")?.includes("lab space"))!);
+    expect(view.queryByTestId("memory-dream-run-detail:r") === null).toBe(true);
+    expect(document.activeElement?.contains(view.getByTestId("memory-dream:r"))).toBe(true);
+    expect(text(view, "memory-dream:r")).toContain("lab space");
+    expect(text(view, "memory-dream:r")).not.toContain("the team");
   });
 
   it("draws the week of dream runs as bars that open their run", () => {

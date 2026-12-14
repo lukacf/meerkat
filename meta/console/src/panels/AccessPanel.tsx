@@ -1,4 +1,5 @@
 import React from "react";
+import { ConfirmAction } from "./ConfirmAction";
 import type {
   ConsoleAccessConfig,
   ConsoleAccessEditBase,
@@ -8,11 +9,15 @@ import type {
   ConsoleAccessStatus,
 } from "../types";
 import { accessSaveNotice, type AccessSaveEdit } from "../lib/errors";
-import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, isKnownAccessAction, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
+import { AccessGroupCard, AdminList, ApproverList, MEMBER_PAGE_SIZE, describeGroup, rulesByGroup } from "./access-lists";
+import { RuleScope, hasLargeScope, ruleSearch, ruleTerms } from "./access-rule-scope";
+import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
+import { useRecordPages } from "./record-pages";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
+import { TOOLS_ASSIGN_ACTION, TOOL_HAND_BACK_ACTION, accessActionLabel, isAccessActionPattern, toolNameShown, toolsAssignEntry, toolsAssignEntryTool } from "../lib/access-actions";
 import {
-  AgentAvatar,
   Button,
-  Chip,
   DetailDrawer,
   DrawerLayout,
   DrawerSection,
@@ -20,22 +25,18 @@ import {
   IconButton,
   KeyValueList,
   KitGlyph,
-  ListRow,
   Notice,
   PanelBody,
   PanelHeader,
   PanelSection,
   PanelShell,
   PanelTabs,
-  RowList,
   SectionHeader,
   SelectField,
   StatusMark,
   StatusPill,
   TechnicalDetails,
   TechnicalId,
-  Toolbar,
-  agentDisplayName,
   cx,
   joinMeta,
   plural,
@@ -54,6 +55,7 @@ import {
   effectiveRules,
   familiesFor,
   matrixRows,
+  ruleApplies,
   ruleCoverage,
   ruleNamesToolsAssign,
   rulePermissions,
@@ -102,6 +104,11 @@ export function parseListInput(raw: string): string[] {
 
 export function formatListInput(values: string[] | undefined): string {
   return (values || []).join(", ");
+}
+
+// A row per name makes a bulk edit easier to scan, select and paste.
+function formatListDraft(values: string[] | undefined): string {
+  return values && values.length > MEMBER_PAGE_SIZE ? values.join("\n") : formatListInput(values);
 }
 
 export function parseLabelSelectorInput(raw: string): Record<string, string> {
@@ -263,14 +270,14 @@ function draftFromRule(rule: ConsoleAccessRule): RuleDraft {
     id: rule.id,
     description: rule.description || "",
     effect: rule.effect === "deny" ? "deny" : "allow",
-    subjects: formatListInput(rule.subjects),
-    groups: formatListInput(rule.groups),
+    subjects: formatListDraft(rule.subjects),
+    groups: formatListDraft(rule.groups),
     actions: rulePermissions(rule),
-    agents: formatListInput(rule.agents),
-    roles: formatListInput(rule.roles),
+    agents: formatListDraft(rule.agents),
+    roles: formatListDraft(rule.roles),
     matchLabels: formatLabelSelectorInput(rule.match_labels),
     mobs: [...(rule.mobs ?? [])],
-    units: deniesEveryTool ? "" : formatListInput(ruleUnits(rule)),
+    units: deniesEveryTool ? "" : formatListDraft(ruleUnits(rule)),
   };
 }
 
@@ -363,6 +370,7 @@ function TextField({
   readOnly,
   testId,
   inputRef,
+  multiline,
   wide,
 }: {
   label: string;
@@ -375,41 +383,29 @@ function TextField({
   readOnly?: boolean;
   testId?: string;
   inputRef?: React.Ref<HTMLInputElement>;
+  multiline?: boolean;
   /** Spans the whole form row (lists of subjects). */
   wide?: boolean;
 }): React.JSX.Element {
   const id = React.useId();
   const hintId = `${id}-hint`;
+  const control = {
+    id, value, placeholder, disabled, readOnly,
+    className: "cc-input",
+    "data-testid": testId,
+    "aria-describedby": hint ? hintId : undefined,
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (!readOnly) onChange(event.target.value);
+    },
+  };
   return (
     <div className={cx("cc-field", "access-panel__field", wide && "access-panel__field--wide")}>
       <label htmlFor={id} className="cc-field__label">{label}</label>
-      <input
-        id={id}
-        ref={inputRef}
-        className="cc-input"
-        data-testid={testId}
-        value={value}
-        onChange={(event) => { if (!readOnly) onChange(event.target.value); }}
-        placeholder={placeholder}
-        disabled={disabled}
-        readOnly={readOnly}
-        aria-describedby={hint ? hintId : undefined}
-      />
+      {multiline
+        ? <textarea {...control} rows={2} spellCheck={false} autoCapitalize="off" />
+        : <input {...control} ref={inputRef} />}
       {hint ? <span id={hintId} className="access-panel__hint">{hint}</span> : null}
     </div>
-  );
-}
-
-/** One person or service in a list: an initial avatar and the subject. */
-function SubjectRow({ subject, actions }: { subject: string; actions?: React.ReactNode }): React.JSX.Element {
-  return (
-    <ListRow
-      dense
-      lead={<AgentAvatar name={subject} />}
-      title={subject}
-      titleAttr={subject}
-      actions={actions}
-    />
   );
 }
 
@@ -417,7 +413,10 @@ function SubjectRow({ subject, actions }: { subject: string; actions?: React.Rea
  * permissions from, or a deny rule that overrides allow rules. Nothing when
  * no rule overlaps it. */
 function RuleCoverageLine({ rule, rules, catalog }: { rule: ConsoleAccessRule; rules: readonly ConsoleAccessRule[]; catalog: readonly string[] }): React.JSX.Element | null {
-  const coverage = ruleCoverage(rule, rules, catalog);
+  const coverage = React.useMemo(() => ruleCoverage(rule, rules, catalog), [rule, rules, catalog]);
+  const [page, setPage] = React.useState<number | null>(null);
+  const related = coverage.deniedBy.length ? coverage.deniedBy : coverage.overrides;
+  const range = pageRange(related.length, 6, page ?? 0);
   const names = (overlap: { rule: ConsoleAccessRule }) => `"${ruleTitle(overlap.rule)}"`;
   const actions = (list: readonly string[]) => {
     const words = list.slice(0, 3).map(accessActionLabel);
@@ -425,6 +424,37 @@ function RuleCoverageLine({ rule, rules, catalog }: { rule: ConsoleAccessRule; r
   };
   let tone: Tone;
   let text: string;
+  if (related.length > 3) {
+    const summary = coverage.shadowed ? "Grants nothing" : coverage.deniedBy.length ? "Partly overridden" : "Overrides";
+    const label = coverage.deniedBy.length ? "deny rules" : "allow rules";
+    return (
+      <div className="access-scope access-panel__coverage-list" data-testid={`access-rule-coverage:${rule.id}`}>
+        <div className="access-scope__controls">
+          <StatusMark tone={coverage.deniedBy.length ? "warn" : "info"} />
+          <span>{summary}</span>
+          <Button size="sm" aria-expanded={page !== null} onClick={() => setPage(page === null ? 0 : null)}>
+            {page === null ? related.length + " " + label : "Collapse"}
+          </Button>
+        </div>
+        {page !== null ? (
+          <>
+            <RangePager range={range} label={label + " for " + rule.id} onChange={setPage} />
+            <ul>{related.slice(range.start, range.end).map(overlap => (
+              <li key={overlap.rule.id}>
+                {ruleTitle(overlap.rule)}
+                {overlap.actions.length > 3 ? (
+                  <details>
+                    <summary>{plural(overlap.actions.length, "permission")}</summary>
+                    {overlap.actions.map(accessActionLabel).join(", ")}
+                  </details>
+                ) : " · " + actions(overlap.actions)}
+              </li>
+            ))}</ul>
+          </>
+        ) : null}
+      </div>
+    );
+  }
   if (coverage.shadowed) {
     tone = "warn";
     text = `Shadowed by deny rule ${coverage.deniedBy.map(names).join(" and ")}: it grants nothing.`;
@@ -455,8 +485,10 @@ function RuleCard({
   rules,
   catalog,
   actions,
+  query,
 }: {
   rule: ConsoleAccessRule;
+  query: string;
   rules: readonly ConsoleAccessRule[];
   catalog: readonly string[];
   actions?: React.ReactNode;
@@ -465,37 +497,17 @@ function RuleCard({
   const deny = rule.effect === "deny";
   const description = rule.description?.trim() || "";
   const title = ruleTitle(rule);
-  const groups = rule.groups ?? [];
-  const subjects = rule.subjects ?? [];
-  const agents = rule.agents ?? [];
-  const roles = rule.roles ?? [];
-  const labels = Object.entries(rule.match_labels ?? {});
-  const mobs = rule.mobs ?? [];
-  const who = groups.length || subjects.length ? (
-    <span className="cc-chips">
-      {groups.map((group) => <Chip key={`group:${group}`} title={`Group ${group}`}>{`${group} group`}</Chip>)}
-      {subjects.map((subject) => <Chip key={`subject:${subject}`} title={subject}>{subject === "*" ? "Anyone signed in" : subject}</Chip>)}
-    </span>
-  ) : "Everyone";
-  // The permissions the rule names, in words. A tool the rule lists is no
-  // permission of its own: the permission it is of is said once, and the
-  // Tools row says the tools.
-  const permissions = rulePermissions(rule);
-  const what = permissions.length ? (
-    <span className="cc-chips">
-      {permissions.map((action) => (
-        <Chip key={action} mono={!isKnownAccessAction(action)} title={action}>{accessActionLabel(action)}</Chip>
-      ))}
-    </span>
-  ) : "No actions";
-  const on = agents.length || roles.length || labels.length || mobs.length ? (
-    <span className="cc-chips">
-      {agents.map((agent) => <Chip key={`agent:${agent}`} title={agent}>{agent === "*" ? "Any agent" : agentDisplayName(agent, directory)}</Chip>)}
-      {roles.map((role) => <Chip key={`role:${role}`} title={`Role ${role}`}>{`${role} role`}</Chip>)}
-      {labels.map(([key, value]) => <Chip key={`label:${key}`} mono title={`Label ${key}=${value}`}>{`${key}=${value}`}</Chip>)}
-      {mobs.map((mob) => <Chip key={`mob:${mob}`} title={mob === "*" ? "Every team" : `Team ${mob}`}>{mob === "*" ? "Every team" : `${mob} team`}</Chip>)}
-    </span>
-  ) : "All agents";
+  const terms = React.useMemo(() => ruleTerms(rule, directory), [rule, directory]);
+  const permissions = terms.what.map(term => term.title);
+  const scope = (key: keyof typeof terms, label: string, empty: string) => terms[key].length
+    ? <RuleScope key={query} terms={terms[key]} label={label + " for " + rule.id} query={query} />
+    : empty;
+  const tools = terms.tools.length > 6 ? (
+    <>
+      {deny ? ruleNamesToolsAssign(rule) ? "Denies adding every tool. Also lists" : "Denies adding" : "Allows adding"}
+      {scope("tools", "tools", "")}
+    </>
+  ) : ruleUnitsWords(rule);
   return (
     <div className="access-panel__rule" data-effect={deny ? "deny" : "allow"} data-testid={`access-rule:${rule.id}`}>
       <div className="access-panel__rule-head">
@@ -505,13 +517,13 @@ function RuleCard({
       <TechnicalId value={rule.id} label="Rule ID" copy={false} className="access-panel__rule-id" />
       <KeyValueList
         items={[
-          { label: "Who", value: who },
-          { label: "What", value: what },
-          { label: "On", value: on },
+          { label: "Who", value: scope("who", "people and groups", "Everyone") },
+          { label: "What", value: scope("what", "permissions", "No actions") },
+          { label: "On", value: scope("on", "targets", "All agents") },
           // What the rule says of adding single tools, where it lists tools, or names that permission and the runtime
           // lists it. What else adding a tool needs is the row's hint.
-          ...(ruleUnits(rule).length || (catalog.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(rule))
-            ? [{ label: "Tools", value: <span data-testid={`access-rule-units:${rule.id}`} title={TOOL_HAND_BACK_NOTE}>{ruleUnitsWords(rule)}</span> }]
+          ...(terms.tools.length || (catalog.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(rule))
+            ? [{ label: "Tools", value: <div data-testid={`access-rule-units:${rule.id}`} title={TOOL_HAND_BACK_NOTE}>{tools}</div> }]
             : []),
         ]}
       />
@@ -592,77 +604,117 @@ export const TOOLS_ASSIGN_NOT_CHECKED_WHY = "A check of this permission needs a 
  * and everyone; a column per family of permissions; a mark per cell. One
  * tab stop: the arrow keys, Home and End move between cells, Enter or
  * Space checks the cell. */
-function AccessMatrix({
+interface CheckedCell {
+  row: string;
+  family: string;
+}
+
+function describePrincipal(row: AccessPrincipal) {
+  return `${row.label} ${row.kind} ${row.groups.join(" ")}`;
+}
+
+const AccessMatrix = React.memo(function AccessMatrix({
   config,
-  catalog,
+  rows,
+  families,
   selected,
   onCheck,
 }: {
   config: ConsoleAccessConfig;
-  catalog: readonly string[];
+  rows: readonly AccessPrincipal[];
+  families: readonly AccessFamily[];
   selected: string | null;
-  onCheck: (row: AccessPrincipal, family: AccessFamily) => void;
+  onCheck: (cell: CheckedCell) => void;
 }): React.JSX.Element {
-  const families = React.useMemo(() => familiesFor(catalog), [catalog]);
   const rules = React.useMemo(() => effectiveRules(config.rules ?? []), [config.rules]);
-  const rows = React.useMemo(() => matrixRows(config), [config]);
+  const { section, filters, matches, visible, range, query, goToPage } = useRecordPages(rows, describePrincipal, {
+    size: 12, label: "people and groups", testId: "access-matrix-search", placeholder: "Name or group",
+  });
+  const cells = React.useMemo(() => visible.map(row => {
+    const applicable = row.kind === "admins" ? [] : rules.filter(rule => ruleApplies(rule, row));
+    return families.map(family => cellVerdict(applicable, row, family));
+  }), [visible, rules, families]);
   const [focus, setFocus] = React.useState<[number, number]>([0, 0]);
+  const activeRow = focus[0] >= range.start && focus[0] < range.end ? focus[0] : range.start;
+  const activeColumn = Math.min(families.length - 1, focus[1]);
   const tableRef = React.useRef<HTMLTableElement | null>(null);
+  const scroll = React.useRef<HTMLDivElement>(null);
+  const pending = React.useRef(false);
   const noteId = React.useId();
   const groups = config.groups ?? {};
+  React.useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [range.start, query]);
+  React.useLayoutEffect(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    const button = tableRef.current?.querySelector<HTMLButtonElement>('button[tabindex="0"]');
+    button?.focus({ preventScroll: true });
+    // Bring the column labels along if the whole matrix was scrolled
+    // above or below the panel, then reveal the individual cell.
+    scroll.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [focus, range.start]);
   const move = (row: number, column: number) => {
-    const next: [number, number] = [Math.min(rows.length - 1, Math.max(0, row)), Math.min(families.length - 1, Math.max(0, column))];
-    setFocus(next);
-    tableRef.current?.querySelector<HTMLButtonElement>(`[data-cell="${next[0]}:${next[1]}"]`)?.focus();
+    const next = Math.min(matches.length - 1, Math.max(0, row));
+    pending.current = true;
+    goToPage(Math.floor(next / range.size));
+    setFocus([next, Math.min(families.length - 1, Math.max(0, column))]);
   };
   const onKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, row: number, column: number) => {
     const steps: Record<string, [number, number]> = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
-    if (event.key in steps) {
+    if (event.key === "PageDown" || event.key === "PageUp") {
+      event.preventDefault();
+      move(row + (event.key === "PageUp" ? -range.size : range.size), column);
+    } else if (event.key in steps) {
       event.preventDefault();
       move(row + steps[event.key][0], column + steps[event.key][1]);
     } else if (event.key === "Home") {
       event.preventDefault();
-      move(event.ctrlKey ? 0 : row, 0);
+      move(event.ctrlKey || event.metaKey ? 0 : row, 0);
     } else if (event.key === "End") {
       event.preventDefault();
-      move(event.ctrlKey ? rows.length - 1 : row, families.length - 1);
+      move(event.ctrlKey || event.metaKey ? matches.length - 1 : row, families.length - 1);
     }
   };
   if (!families.length) {
     return <EmptyState inline title="This runtime lists no permissions to show." />;
   }
   return (
-    <div className="access-matrix" data-testid="access-matrix">
-      <div className="access-matrix__scroll">
-        <table className="access-matrix__table" role="grid" aria-label="Who can do what" aria-describedby={noteId} ref={tableRef}>
+    <div className="access-matrix record-pages" data-testid="access-matrix" ref={section}>
+      {filters}
+      <div className="access-matrix__scroll" ref={scroll}>
+        <table className="access-matrix__table" role="grid" aria-label="Who can do what"
+          aria-rowcount={matches.length + 1} aria-describedby={noteId} ref={tableRef}>
           <caption className="cc-visually-hidden">Who can do what, computed from the rules. Each cell checks itself with the runtime.</caption>
           <thead>
-            <tr>
-              <th scope="col" className="access-matrix__corner"><span className="cc-visually-hidden">Who</span></th>
-              {families.map((family) => (
-                <th key={family.id} scope="col" className="access-matrix__family" title={family.actions.map(accessActionLabel).join(", ")}>
+            <tr aria-rowindex={1}>
+              <th scope="col" className="access-matrix__corner">Who</th>
+              {families.map((family, index) => (
+                <th key={family.id} scope="col" className="access-matrix__family" data-active={index === activeColumn || undefined}
+                  title={family.actions.map(accessActionLabel).join(", ")}>
                   {family.label}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, rowIndex) => {
+            {visible.map((row, index) => {
+              const rowIndex = range.start + index;
               const members = row.kind === "group" ? (groups[row.groups[0]]?.members ?? []).length : null;
               const sub = row.kind === "admins" ? "can do everything"
+                : row.kind === "everyone" ? "signed in or not"
                 : row.kind === "group" ? plural(members ?? 0, "member")
-                  : row.kind === "person" ? (row.groups.length ? `in ${row.groups.join(", ")}` : "named in a rule")
-                    : "signed in or not";
+                : row.groups.length > 1 ? plural(row.groups.length, "group")
+                : row.groups.length ? `in ${row.groups[0]}` : "named in a rule";
               return (
-                <tr key={row.id} data-row={row.id}>
+                <tr key={row.id} data-row={row.id} aria-rowindex={rowIndex + 2}>
                   <th scope="row" className="access-matrix__who">
-                    <span className="access-matrix__who-name" title={row.label}>
-                      {row.kind === "group" ? `${row.label} group` : row.label}
-                    </span>
-                    <span className="access-matrix__who-sub">{sub}</span>
+                    <span className="access-matrix__who-name" title={row.label}><NumberedName>{row.label}</NumberedName></span>
+                    <span className="access-matrix__who-sub" title={row.kind === "person" ? row.groups.join(", ") : undefined}>{sub}</span>
                   </th>
                   {families.map((family, columnIndex) => {
-                    const verdict = cellVerdict(rules, row, family);
+                    const verdict = cells[index]![columnIndex]!;
                     const key = `${row.id}:${family.id}`;
                     const words = verdict.state === "some"
                       ? `${CELL_WORDS.some}: ${verdict.actions.filter((action) => action.state === "all" || action.state === "some").length} of ${verdict.actions.length} permissions${partialWords(verdict.actions)}`
@@ -678,10 +730,12 @@ function AccessMatrix({
                           data-state={verdict.state}
                           aria-label={label}
                           title={label}
-                          tabIndex={focus[0] === rowIndex && focus[1] === columnIndex ? 0 : -1}
-                          onFocus={() => setFocus([rowIndex, columnIndex])}
+                          tabIndex={activeRow === rowIndex && activeColumn === columnIndex ? 0 : -1}
+                          onFocus={() => {
+                            if (focus[0] !== rowIndex || focus[1] !== columnIndex) setFocus([rowIndex, columnIndex]);
+                          }}
                           onKeyDown={(event) => onKeyDown(event, rowIndex, columnIndex)}
-                          onClick={() => onCheck(row, family)}
+                          onClick={() => onCheck({ row: row.id, family: family.id })}
                         >
                           <CellMark state={verdict.state} />
                         </button>
@@ -694,6 +748,7 @@ function AccessMatrix({
           </tbody>
         </table>
       </div>
+      {!matches.length ? <EmptyState inline title="No matching people or groups" /> : null}
       <div className="access-matrix__foot">
         <span className="access-matrix__legend" aria-hidden="true">
           {(["all", "some", "none", "denied"] as CellState[]).map((state) => (
@@ -705,6 +760,44 @@ function AccessMatrix({
         </span>
         <span id={noteId} className="access-matrix__note">Computed from the rules; click a cell to check it.</span>
       </div>
+    </div>
+  );
+});
+
+function AccessAgentField({ agents, value, onChange, testId, className }: {
+  agents: AccessPanelProps["agents"];
+  value: string;
+  onChange: (value: string) => void;
+  testId: string;
+  className?: string;
+}) {
+  const agent = value ? agents.find(entry => entry.identity === value) : null;
+  const missing = value && !agent;
+  const any = "No specific agent";
+  const caption = agent?.label || value || any;
+  const field = cx("access-panel__field", className);
+  return (
+    <div className={cx("cc-field", field)}>
+      {agents.length > 12 ? (
+        <>
+          <span className="cc-field__label">Agent</span>
+          <SearchPicker noun="agent" label="Choose an agent" caption={caption} searchPlaceholder="Search by name or ID"
+            testId={testId} className="access-panel__agent-choice"
+            value={value} onChange={onChange} reset={{ key: "", label: any }}
+            choices={() => agents.map(({ identity, label }) => ({
+              key: identity, label: label || identity, detail: identity,
+              search: (label + " " + identity).toLowerCase(),
+            }))} />
+        </>
+      ) : (
+        <SelectField label="Agent" testId={testId} value={value} onChange={onChange}
+          options={[
+            { value: "", label: any },
+            ...(missing ? [{ value, label: value }] : []),
+            ...agents.map(({ identity, label }) => ({ value: identity, label: label || identity })),
+          ]} />
+      )}
+      {missing ? <span className="access-panel__hint" role="status">This agent is no longer listed. Choose another agent.</span> : null}
     </div>
   );
 }
@@ -725,6 +818,7 @@ function AccessCheckDrawer({
   row,
   family,
   config,
+  policyKey,
   current,
   agents,
   onPreview,
@@ -733,6 +827,7 @@ function AccessCheckDrawer({
   row: AccessPrincipal;
   family: AccessFamily;
   config: ConsoleAccessConfig;
+  policyKey: string;
   current: boolean;
   agents: { identity: string; label: string }[];
   onPreview: AccessPanelProps["onPreview"];
@@ -744,33 +839,41 @@ function AccessCheckDrawer({
   // A permission allowed on some agents only is checked on one of them.
   const firstNamedAgent = verdict.actions.find((action) => action.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
   const [identity, setIdentity] = React.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
-  const [answers, setAnswers] = React.useState<CheckAnswer[] | null>(null);
-  const [checking, setChecking] = React.useState(false);
-  const version = React.useRef(0);
+  // The host can replace its callback on every chat update or resize.
+  // Only a new check, policy or target calls the runtime. Never display a
+  // previous result against different rules, even for one render.
+  const preview = React.useRef(onPreview);
+  React.useLayoutEffect(() => { preview.current = onPreview; }, [onPreview]);
+  const listed = !identity || agents.some(agent => agent.identity === identity);
+  const request = React.useMemo(() => {
+    if (!as || !listed) return null;
+    return { subject: as.subject ?? "", actions: family.actions, identity: identity || undefined };
+  }, [policyKey, family.actions, as?.subject, listed, identity]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [response, setResponse] = React.useState<{ request: NonNullable<typeof request>; answers: CheckAnswer[] } | null>(null);
+  const answers = current && response && response.request === request ? response.answers : null;
+  const checking = Boolean(current && request && !answers);
+  const last = React.useRef<typeof request>(null);
   const run = React.useCallback(async () => {
-    if (!as || !current) return;
-    const mine = ++version.current;
-    setChecking(true);
-    setAnswers(null);
-    const results = await Promise.all(family.actions.map(async (action): Promise<CheckAnswer> => {
+    if (!request || !current) return;
+    last.current = request;
+    setResponse(null);
+    const results = await Promise.all(request.actions.map(async (action): Promise<CheckAnswer> => {
       // Adding single tools is about a tool, and this check names none.
       if (action === TOOLS_ASSIGN_ACTION) return { action, notChecked: true };
       try {
-        const result = await onPreview(as.subject ?? "", action, identity || undefined);
+        const result = await preview.current(request.subject, action, request.identity);
         if (result?.allowed === true || result?.allowed === false) return { action, allowed: result.allowed, reason: result.reason };
         return { action, error: true };
       } catch {
         return { action, error: true };
       }
     }));
-    if (mine !== version.current) return;
-    setAnswers(results);
-    setChecking(false);
-  }, [as?.subject, current, family.actions, identity, onPreview]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (last.current === request) setResponse({ request, answers: results });
+  }, [request, current]);
   React.useEffect(() => {
-    void run();
-    return () => { version.current += 1; };
-  }, [run]);
+    if (last.current !== request) void run();
+  }, [request, run]);
+  React.useEffect(() => () => { last.current = null; }, []);
   const computedAllows = (action: ActionVerdict) => (identity
     ? action.state === "all" || (action.state === "some" && Boolean(action.rule?.agents?.includes(identity) || action.rule?.agents?.includes("*")))
     : action.state === "all");
@@ -791,7 +894,9 @@ function AccessCheckDrawer({
       <DrawerSection
         label="Checked with the runtime"
         action={as ? (
-          <Button size="sm" variant="ghost" onClick={() => void run()} disabled={!current || checking} data-testid="access-check-run">
+          <Button size="sm" variant="ghost" data-testid="access-check-run"
+            disabled={!current || !request} aria-disabled={checking || undefined}
+            onClick={() => { if (!checking) void run(); }}>
             {checking ? "Checking" : "Check again"}
           </Button>
         ) : null}
@@ -799,17 +904,8 @@ function AccessCheckDrawer({
         {as ? (
           <>
             <p className="access-check__as">{as.note}</p>
-            <SelectField
-              label="Agent"
-              className="access-panel__field access-check__agent"
-              testId="access-check-agent"
-              value={identity}
-              onChange={(value) => setIdentity(value)}
-              options={[
-                { value: "", label: "No specific agent" },
-                ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity })),
-              ]}
-            />
+            <AccessAgentField agents={agents} testId="access-check-agent" className="access-check__agent"
+              value={identity} onChange={setIdentity} />
             {!current ? <Notice tone="locked">Checks wait until Console access has loaded.</Notice> : null}
             {differs ? (
               <Notice tone="warn" testId="access-check-differs">
@@ -870,6 +966,25 @@ function AccessCheckDrawer({
   );
 }
 
+type AccessChange =
+  | { kind: "disable" }
+  | { kind: "group"; name: string }
+  | { kind: "rule"; rule: ConsoleAccessRule };
+
+function AccessConfirmation({ change, onConfirm, onCancel }: {
+  change: AccessChange;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const title = change.kind === "disable" ? "Disable enforcement" : change.kind === "group" ? "Delete group" : "Delete rule";
+  const description = change.kind === "disable"
+    ? "Access rules will stop limiting what people can see and do in this console. Your rules will be kept."
+    : change.kind === "group"
+      ? `Delete the group "${change.name}" and its membership list? This keeps the individual accounts.`
+      : ruleDeleteConfirmText(change.rule);
+  return <ConfirmAction title={title} description={description} testId="access-confirm" onConfirm={onConfirm} onCancel={onCancel} />;
+}
+
 export function AccessPanel({
   status,
   config,
@@ -901,7 +1016,20 @@ export function AccessPanel({
   const [previewFeedback, setPreviewFeedback] = React.useState<{
     scope: string; result?: AccessPreviewResult; error?: string;
   } | null>(null);
-  const [check, setCheck] = React.useState<{ row: AccessPrincipal; family: AccessFamily } | null>(null);
+  const [checkId, setCheck] = React.useState<CheckedCell | null>(null);
+  const workspace = React.useRef<HTMLDivElement>(null);
+  const restoreCell = React.useRef(false);
+  const closeCheck = () => {
+    restoreCell.current = true;
+    setCheck(null);
+  };
+  React.useLayoutEffect(() => {
+    if (checkId || !restoreCell.current) return;
+    restoreCell.current = false;
+    const target = workspace.current?.querySelector<HTMLButtonElement>('button[data-cell][tabindex="0"]');
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [checkId]);
   const [density, setDensity] = usePanelDensity("access");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("access");
   const previewSubjectInput = React.useRef<HTMLInputElement>(null);
@@ -910,6 +1038,10 @@ export function AccessPanel({
 
   const actions = status?.actions ?? [];
   const [saving, setSaving] = React.useState(false);
+  const [confirmation, setConfirmation] = React.useState<{
+    change: AccessChange;
+    base: ConsoleAccessEditBase;
+  } | null>(null);
   const [saveFailure, setSaveFailure] = React.useState<(ConsoleAccessSaveFailure & { edit: AccessSaveEdit }) | null>(null);
   const [adminsBase, setAdminsBase] = React.useState<ConsoleAccessEditBase | null>(null);
   const [ruleBase, setRuleBase] = React.useState<ConsoleAccessEditBase | null>(null);
@@ -919,6 +1051,14 @@ export function AccessPanel({
   const mayView = status?.available === true && status.can_administer === true;
   const current = mayView && !loading && !error && Boolean(config);
   const actionCatalogKey = JSON.stringify(actions);
+  // A refresh can change a person's memberships or the actions in a
+  // family without changing the open cell's address. Resolve it afresh.
+  const families = React.useMemo(() => familiesFor(actions), [actionCatalogKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const rows = React.useMemo(() => mayView && config ? matrixRows(config) : [], [mayView, config]);
+  const checkedRow = checkId && rows.find(row => row.id === checkId.row);
+  const checkedFamily = checkId && families.find(family => family.id === checkId.family);
+  const check = checkedRow && checkedFamily ? { row: checkedRow, family: checkedFamily } : null;
+  if (checkId && !check && !loading) setCheck(null);
   const scope = JSON.stringify([status?.subject, status?.available, status?.can_administer]);
   const mutationScope = React.useRef(scope);
   mutationScope.current = scope;
@@ -940,9 +1080,12 @@ export function AccessPanel({
   }, [loading, error, config, status]);
   // Refresh hides the observation until current state is available. An
   // unchanged snapshot must not discard an answer racing that refresh.
-  const previewScope = JSON.stringify([scope, status?.owner_instance, status?.revision, status?.enabled, config,
-    actionCatalogKey, error, readOnly, previewSubject, previewAction, previewIdentity]);
-  const currentPreview = current && previewFeedback?.scope === previewScope ? previewFeedback : null;
+  const policyKey = React.useMemo(() => JSON.stringify([scope, status?.owner_instance, status?.revision,
+    status?.enabled, config, actionCatalogKey]),
+    [scope, status?.owner_instance, status?.revision, status?.enabled, config, actionCatalogKey]);
+  const agentListed = !previewIdentity || agents.some(agent => agent.identity === previewIdentity);
+  const previewScope = policyKey + JSON.stringify([error, readOnly, previewSubject, previewAction, previewIdentity, agentListed]);
+  const currentPreview = current && agentListed && previewFeedback?.scope === previewScope ? previewFeedback : null;
   const previewResult = currentPreview?.result;
   const previewError = currentPreview?.error;
   const latestPreviewScope = React.useRef(previewScope);
@@ -963,9 +1106,23 @@ export function AccessPanel({
     }
   }, [tab]);
   const rules = config?.rules || [];
-  const groups = Object.entries(config?.groups || {});
+  const directory = useAgentDirectory();
+  const describeRule = React.useMemo(() => ruleSearch(directory), [directory]);
+  const groups = React.useMemo(() => Object.entries(config?.groups ?? {}), [config?.groups]);
+  const byGroup = React.useMemo(() => rulesByGroup(config?.rules ?? []), [config?.rules]);
+  const largeGroups = groups.length > 8 || groups.some(([, group]) => (group.members?.length ?? 0) > MEMBER_PAGE_SIZE);
   const admins = config?.admins || [];
-  const approvers = accessApprovers(config);
+  const approvers = React.useMemo(() => accessApprovers(config), [config]);
+  const focusEditor = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    const id = focusEditor.current;
+    if (!id) return;
+    focusEditor.current = null;
+    const target = Array.from(workspace.current?.querySelectorAll<HTMLElement>("[data-testid]") ?? [])
+      .find(node => node.dataset.testid === id) ?? workspace.current?.querySelector<HTMLElement>(".cc-search__input");
+    target?.focus({ preventScroll: true });
+    (target?.closest(".access-panel__editor") ?? target)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  });
   const enabled = config?.enabled === true;
   const checked = status?.conditional_mutations === "checked_v1"
     && typeof status.owner_instance === "string" && status.owner_instance.length > 0
@@ -975,6 +1132,43 @@ export function AccessPanel({
   // base; owner, revision and capability failures need an explicit review.
   const requiresReview = saveFailure !== null && saveFailure.kind !== "failed" && saveFailure.kind !== "invalid";
   const canEdit = canReview && !requiresReview;
+  const groupList = useRecordPages(groups, describeGroup, {
+    size: 8, label: "groups", testId: "access-groups-search", placeholder: "Group or member", searchable: largeGroups,
+    action: canEdit && !groupBase && largeGroups ? (
+      <Button variant="primary" data-testid="access-group-new" onClick={() => startGroupEdit(null)}>New group</Button>
+    ) : null,
+  });
+  const ruleList = useRecordPages(rules, describeRule, {
+    size: 12, label: "rules", testId: "access-rules-search", placeholder: "Search rules",
+    searchable: rules.length <= 8 && rules.some(hasLargeScope),
+    action: canEdit && !ruleDraft ? (
+      <Button variant="primary" data-testid="access-rule-new" onClick={() => {
+        focusEditor.current = "access-rule-id";
+        setRuleBase(captureBase());
+        setEditingRuleId(null);
+        setRuleDraft({ ...emptyRuleDraft(), actions: actions.slice(0, 1) });
+      }}>New rule</Button>
+    ) : null,
+  });
+  // Do not rebase an open confirmation onto a change the operator never
+  // reviewed. A refresh, permission change or new owner closes it.
+  if (confirmation && (!canEdit || editScope !== scope || status?.revision !== confirmation.base.revision
+    || status?.owner_instance !== confirmation.base.owner_instance)) {
+    setConfirmation(null);
+  }
+  function ask(change: AccessChange) {
+    const base = captureBase();
+    if (base && canEdit) setConfirmation({ change, base });
+  }
+  function confirmChange() {
+    if (!confirmation || !canEdit) return;
+    const { change, base } = confirmation;
+    setConfirmation(null);
+    if (change.kind === "disable") void mutate("toggle", base, saved => onSetEnabled(false, saved));
+    else if (change.kind === "group") void mutate("group-delete", base, saved => onDeleteGroup(change.name, saved));
+    else void mutate("rule-delete", base, saved => onDeleteRule(change.rule.id, saved));
+  }
+
   function captureBase(): ConsoleAccessEditBase | null {
     if (!canReview || !config) return null;
     return { owner_instance: status!.owner_instance!, revision: status!.revision!, config: structuredClone(config) };
@@ -1002,14 +1196,24 @@ export function AccessPanel({
     setSaveFailure(null);
   }
 
-  function startGroupEdit(name: string, members: string[] | undefined) {
+  function startGroupEdit(name: string | null, members?: string[]) {
+    focusEditor.current = name === null ? "access-group-name" : "access-group-members";
     setGroupBase(captureBase());
     setEditingGroup(name);
-    setGroupNameDraft(name);
-    setGroupMembersDraft(formatListInput(members));
+    setGroupNameDraft(name ?? "");
+    setGroupMembersDraft(formatListDraft(members));
+  }
+
+  function closeGroupEditor() {
+    focusEditor.current = editingGroup ? `access-group-edit:${editingGroup}` : largeGroups ? "access-group-new" : "access-group-name";
+    setEditingGroup(null);
+    setGroupNameDraft("");
+    setGroupMembersDraft("");
+    setGroupBase(null);
   }
 
   function closeRuleEditor() {
+    focusEditor.current = editingRuleId ? `access-rule-edit:${editingRuleId}` : "access-rule-new";
     setRuleDraft(null); setEditingRuleId(null); setRuleBase(null);
   }
 
@@ -1022,17 +1226,20 @@ export function AccessPanel({
     setTab("preview");
   }
 
+  const newGroupName = groupNameDraft.trim();
+  const groupNameTaken = editingGroup === null && !!newGroupName
+    && [config, groupBase?.config].some(source => Object.prototype.hasOwnProperty.call(source?.groups ?? {}, newGroupName));
   function submitGroup() {
-    const name = groupNameDraft.trim();
-    if (!name) return;
-    void mutate("group", groupBase, base => onSaveGroup(name, { ...base.config.groups?.[name], members: parseListInput(groupMembersDraft) }, base), () => {
-      setEditingGroup(null); setGroupNameDraft(""); setGroupMembersDraft(""); setGroupBase(null);
-    });
+    const name = editingGroup ?? newGroupName;
+    if (!name || groupNameTaken) return;
+    void mutate("group", groupBase, base => onSaveGroup(name, {
+      ...base.config.groups?.[name], members: parseListInput(groupMembersDraft),
+    }, base), closeGroupEditor);
   }
 
   async function runPreview() {
     const subject = previewSubject.trim();
-    if (!current || !subject || !actions.includes(previewAction) || previewPending) return;
+    if (!current || !subject || !agentListed || !actions.includes(previewAction) || previewPending) return;
     const version = ++previewVersion.current;
     const requestedScope = previewScope;
     setPreviewPending(true); setPreviewFeedback(null);
@@ -1052,7 +1259,7 @@ export function AccessPanel({
   }
 
   const refreshButton = (
-    <IconButton label="Refresh access" glyph="refresh" onClick={() => void onRefresh()} data-testid="access-refresh" />
+    <IconButton label="Refresh access" glyph="refresh" busy={loading} onClick={() => void onRefresh()} data-testid="access-refresh" />
   );
   const menu = {
     label: "More actions for Console access",
@@ -1064,6 +1271,7 @@ export function AccessPanel({
       onShowTechnicalIdsChange: setShowTechnicalIds,
       getCopyData: mayView ? () => ({ status, config }) : undefined,
       onRefresh: () => void onRefresh(),
+      refreshing: loading,
       testIdPrefix: "access",
     }),
   };
@@ -1112,14 +1320,11 @@ export function AccessPanel({
   const reviewNeeded = requiresReview && canReview;
   const alertText = error || (saveFailure ? accessSaveNotice(saveFailure, saveFailure.edit) : null);
   const groupFormShown = canEdit || groupBase !== null;
-  const groupEditedInPlace = editingGroup !== null && groups.some(([name]) => name === editingGroup);
-  const ruleEditedInPlace = ruleDraft !== null && editingRuleId !== null && rules.some((rule) => rule.id === editingRuleId);
+  const groupAtTop = largeGroups || editingGroup !== null;
   // The rule the editor was opened on, as it is stored: what a save's tool entries are compared with.
   const ruleUnitsRewritten = ruleDraft !== null && editingRuleId !== null
     ? ruleUnitsRewrittenWords((ruleBase?.config.rules ?? rules).find((rule) => rule.id === editingRuleId), ruleFromDraft(ruleDraft))
     : null;
-  // Rules that name each group, for its card.
-  const groupRules = (name: string) => rules.filter((rule) => (rule.groups ?? []).includes(name));
 
   const groupForm = (
     <section className="access-panel__editor" aria-label={editingGroup ? `Edit group ${editingGroup}` : "New group"}>
@@ -1133,12 +1338,14 @@ export function AccessPanel({
           value={groupNameDraft}
           onChange={(value) => { if (!groupBase) setGroupBase(captureBase()); setGroupNameDraft(value); }}
           placeholder="ops"
+          hint={groupNameTaken ? "This group already exists. Edit its members or choose another name." : undefined}
           disabled={!canEdit || editingGroup !== null}
         />
         <TextField
           label="Members"
-          hint="Email addresses or service names, separated by commas."
+          hint="Email addresses or service names, separated by commas. You can also use one per line."
           testId="access-group-members"
+          multiline
           value={groupMembersDraft}
           onChange={(value) => { if (!groupBase) setGroupBase(captureBase()); setGroupMembersDraft(value); }}
           placeholder="alice@example.com, bob@example.com"
@@ -1147,11 +1354,11 @@ export function AccessPanel({
         />
       </div>
       <div className="access-panel__form-actions">
-        <Button variant="primary" data-testid="access-group-save" onClick={submitGroup} disabled={!canEdit}>
+        <Button variant="primary" data-testid="access-group-save" onClick={submitGroup} disabled={!canEdit || !newGroupName || groupNameTaken}>
           {editingGroup ? "Save members" : "Create group"}
         </Button>
-        {editingGroup ? (
-          <Button variant="ghost" onClick={() => { setEditingGroup(null); setGroupNameDraft(""); setGroupMembersDraft(""); setGroupBase(null); }} disabled={!canEdit}>
+        {groupBase ? (
+          <Button variant="ghost" onClick={closeGroupEditor} disabled={!canEdit}>
             Cancel
           </Button>
         ) : null}
@@ -1197,6 +1404,7 @@ export function AccessPanel({
         />
         <TextField
           label="Description"
+          testId="access-rule-description"
           value={ruleDraft.description}
           onChange={(value) => setRuleDraft({ ...ruleDraft, description: value })}
           placeholder="Ops can see every agent"
@@ -1221,6 +1429,7 @@ export function AccessPanel({
           label="Groups"
           hint="Separated by commas."
           testId="access-rule-groups"
+          multiline
           value={ruleDraft.groups}
           onChange={(value) => setRuleDraft({ ...ruleDraft, groups: value })}
           placeholder="ops"
@@ -1228,6 +1437,7 @@ export function AccessPanel({
         <TextField
           label="People and services"
           hint="Email addresses or service names, separated by commas."
+          multiline
           value={ruleDraft.subjects}
           onChange={(value) => setRuleDraft({ ...ruleDraft, subjects: value })}
           placeholder="alice@example.com"
@@ -1288,6 +1498,7 @@ export function AccessPanel({
           label="Agents"
           hint="Agent identities, separated by commas."
           testId="access-rule-agents"
+          multiline
           value={ruleDraft.agents}
           onChange={(value) => setRuleDraft({ ...ruleDraft, agents: value })}
           placeholder={agents.slice(0, 2).map((agent) => agent.identity).join(", ") || "ops-lead"}
@@ -1295,6 +1506,7 @@ export function AccessPanel({
         <TextField
           label="Roles"
           hint="Separated by commas."
+          multiline
           value={ruleDraft.roles}
           onChange={(value) => setRuleDraft({ ...ruleDraft, roles: value })}
           placeholder="analyst"
@@ -1302,6 +1514,7 @@ export function AccessPanel({
         <TextField
           label="Labels"
           hint="key=value pairs, separated by commas."
+          multiline
           value={ruleDraft.matchLabels}
           onChange={(value) => setRuleDraft({ ...ruleDraft, matchLabels: value })}
           placeholder="org=payments"
@@ -1316,6 +1529,7 @@ export function AccessPanel({
               label={`Tools for "${accessActionLabel(TOOLS_ASSIGN_ACTION)}"`}
               hint={ruleUnitsHint(ruleDraft.effect)}
               testId="access-rule-units"
+              multiline
               value={ruleDraft.units}
               onChange={(value) => setRuleDraft({ ...ruleDraft, units: value })}
               placeholder="web_search, read_file"
@@ -1354,35 +1568,54 @@ export function AccessPanel({
   ) : null;
 
   const tabBody = (
-    <PanelBody tabPanel={{ idBase: tabIds, tab }} className="access-panel__body">
-      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : !canEdit}>
+    <PanelBody key={tab} tabPanel={{ idBase: tabIds, tab }} className="access-panel__body">
+      <p className="access-panel__intro">
+        Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts.
+      </p>
+      {tab === "overview" ? (
+        <PanelSection
+          label="Enforcement"
+          padded
+          action={canEdit ? (
+            <Button
+              data-testid="access-toggle-enabled"
+              onClick={() => enabled ? ask({ kind: "disable" }) : void mutate("toggle", captureBase(), base => onSetEnabled(true, base))}
+            >
+              {enabled ? "Disable enforcement" : "Enable enforcement"}
+            </Button>
+          ) : null}
+        >
+          <p className="access-panel__text">
+            {enabled
+              ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything."
+              : "Access control is set up but not enforced. Turning it on needs at least one admin."}
+          </p>
+        </PanelSection>
+      ) : null}
+      {/* The matrix reads the rules and checks with the owner, which a
+          read-only or refreshing session may do too: it stays outside the
+          edit fieldset. */}
+      {tab === "overview" && config ? (
+        <PanelSection label="Who can do what" testId="access-matrix-section">
+          <AccessMatrix
+            config={config}
+            families={families}
+            rows={rows}
+            selected={check ? `${check.row.id}:${check.family.id}` : null}
+            onCheck={setCheck}
+          />
+        </PanelSection>
+      ) : null}
+      <fieldset className="access-panel__fieldset" disabled={tab === "preview" ? !current : tab === "groups" ? !current || saving : false}>
         {tab === "overview" ? (
           <>
-            <PanelSection
-              label="Enforcement"
-              padded
-              action={canEdit ? (
-                <Button
-                  data-testid="access-toggle-enabled"
-                  onClick={() => void mutate("toggle", captureBase(), base => onSetEnabled(!enabled, base))}
-                >
-                  {enabled ? "Disable enforcement" : "Enable enforcement"}
-                </Button>
-              ) : null}
-            >
-              <p className="access-panel__text">
-                {enabled
-                  ? "Deny by default: everyone using this console sees and does only what a rule allows. Admins can do everything."
-                  : "Access control is set up but not enforced. Turning it on needs at least one admin."}
-              </p>
-            </PanelSection>
             <PanelSection
               label="Admins"
               count={admins.length}
               action={canEdit && adminsDraft === null ? (
                 <Button
                   data-testid="access-edit-admins"
-                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatListInput(config?.admins)); }}
+                  onClick={() => { setAdminsBase(captureBase()); setAdminsDraft(formatListDraft(config?.admins)); }}
                 >
                   Edit admins
                 </Button>
@@ -1395,17 +1628,16 @@ export function AccessPanel({
                 admins.length === 0 ? (
                   <EmptyState inline title="No admins configured" />
                 ) : (
-                  <RowList>
-                    {admins.map((admin) => <SubjectRow key={admin} subject={admin} />)}
-                  </RowList>
+                  <AdminList admins={admins} />
                 )
               ) : (
-                <div className="access-panel__inset">
+                <fieldset className="access-panel__fieldset access-panel__inset" disabled={!canEdit}>
                   <div className="access-panel__form">
                     <TextField
                       label="Admins"
-                      hint="Separated by commas."
+                      hint="One per line or separated by commas."
                       testId="access-admins-input"
+                      multiline
                       value={adminsDraft}
                       onChange={setAdminsDraft}
                       placeholder="root@example.com, ops-lead@example.com"
@@ -1424,7 +1656,7 @@ export function AccessPanel({
                     </Button>
                     <Button variant="ghost" onClick={() => { setAdminsDraft(null); setAdminsBase(null); }}>Cancel</Button>
                   </div>
-                </div>
+                </fieldset>
               )}
             </PanelSection>
             {approvers.length ? (
@@ -1432,21 +1664,7 @@ export function AccessPanel({
                 <p className="access-panel__text access-panel__text--inset">
                   Who may decide an approval that asks for a named approver. Set in the access configuration; shown here read only.
                 </p>
-                <RowList>
-                  {approvers.map((approver) => (
-                    <ListRow
-                      key={approver.id}
-                      dense
-                      lead={<KitGlyph name="approvals" />}
-                      title={approver.id}
-                      titleAttr={approver.id}
-                      subtitle={joinMeta(
-                        approver.subjects.length ? approver.subjects.join(", ") : null,
-                        approver.groups.length ? approver.groups.map((group) => `${group} group`).join(", ") : null,
-                      )}
-                    />
-                  ))}
-                </RowList>
+                <ApproverList approvers={approvers} />
               </PanelSection>
             ) : null}
           </>
@@ -1460,116 +1678,55 @@ export function AccessPanel({
                 body="Groups gather people so one rule can cover all of them. Create a group, then use it in a rule."
               />
             ) : null}
-            {groups.map(([name, group]) =>
-              editingGroup === name ? (
-                groupFormShown ? <React.Fragment key={name}>{groupForm}</React.Fragment> : null
-              ) : (
-                <section key={name} className="access-group" data-testid={`access-group:${name}`}>
-                  <div className="access-panel__group-head">
-                    <div className="access-panel__group-text">
-                      <h3 className="access-panel__group-name" title={name}>{name}</h3>
-                      <span className="access-panel__group-meta">{plural((group.members || []).length, "member")}</span>
-                    </div>
-                    {canEdit ? (
-                      <div className="cc-btn-row">
-                        <Button
-                          size="sm"
-                          data-testid={`access-group-edit:${name}`}
-                          onClick={() => startGroupEdit(name, group.members)}
-                        >
-                          Edit members
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          data-testid={`access-group-delete:${name}`}
-                          onClick={() => {
-                            if (window.confirm(`Delete group "${name}"?`)) {
-                              void mutate("group-delete", captureBase(), base => onDeleteGroup(name, base));
-                            }
-                          }}
-                        >
-                          Delete
-                        </Button>
-                      </div>
-                    ) : null}
-                  </div>
-                  {group.description ? <p className="access-panel__text access-panel__text--inset">{group.description}</p> : null}
-                  {(group.members || []).length === 0 ? (
-                    <EmptyState inline title="No members" />
-                  ) : (
-                    <div className="access-group__members">
-                      {(group.members || []).map((member) => (
-                        <button
-                          key={member}
-                          type="button"
-                          className="access-member"
-                          aria-label={`Inspect access for ${member}`}
-                          title={`Inspect access for ${member}`}
-                          onClick={() => inspectSubject(member)}
-                        >
-                          <AgentAvatar name={member} />
-                          <span className="access-member__name">{member}</span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  <p className="access-group__used" data-testid={`access-group-rules:${name}`}>
-                    {groupRules(name).length ? (
-                      <>
-                        <span className="access-group__used-label">Used by</span>
-                        {groupRules(name).map((rule) => (
-                          <Chip key={rule.id} mark tone={rule.effect === "deny" ? "crit" : "ok"} variant="quiet" title={`Rule ${rule.id}`}>
-                            {ruleTitle(rule)}
-                          </Chip>
-                        ))}
-                      </>
-                    ) : "No rule uses this group yet."}
-                  </p>
-                </section>
-              ),
-            )}
-            {groupFormShown && !groupEditedInPlace ? groupForm : null}
+            {groupAtTop && groupBase ? groupForm : null}
+            <div className="record-pages access-groups" ref={groupList.section}>
+              {groupList.filters}
+              {groups.length && !groupList.matches.length ? <EmptyState inline title="No matching groups or members" /> : null}
+              {groupList.visible.map(([name, group]) => name === editingGroup ? null : (
+                <AccessGroupCard key={name} name={name} group={group} query={groupList.query}
+                  inspect={inspectSubject} rules={byGroup.get(name) ?? []} titleOf={ruleTitle}
+                  onEdit={canEdit && !groupBase ? () => startGroupEdit(name, group.members) : undefined}
+                  onDelete={canEdit && !groupBase ? () => ask({ kind: "group", name }) : undefined} />
+              ))}
+            </div>
+            {groupFormShown && !groupAtTop ? groupForm : null}
           </>
         ) : null}
 
         {tab === "rules" ? (
           <>
-            {canEdit && !ruleDraft ? (
-              <Toolbar className="access-panel__toolbar">
-                <Button
-                  variant="primary"
-                  data-testid="access-rule-new"
-                  onClick={() => { setRuleBase(captureBase()); setEditingRuleId(null); setRuleDraft({ ...emptyRuleDraft(), actions: actions.slice(0, 1) }); }}
-                >
-                  New rule
-                </Button>
-              </Toolbar>
-            ) : null}
             {rules.length === 0 && !ruleDraft ? (
               <EmptyState
                 title="No rules yet"
                 body="While enforcement is on, only admins can see or do anything until a rule grants access."
               />
             ) : null}
-            {ruleDraft || rules.length ? (
-              <div className="access-panel__rules">
-                {ruleEditedInPlace ? null : ruleEditor}
-                {rules.map((rule) =>
-                  ruleEditedInPlace && rule.id === editingRuleId ? (
-                    <React.Fragment key={rule.id}>{ruleEditor}</React.Fragment>
-                  ) : (
+            {ruleEditor ? (
+              <fieldset className="access-panel__fieldset access-panel__rules" disabled={!canEdit}>{ruleEditor}</fieldset>
+            ) : null}
+            <div className="record-pages access-rules" ref={ruleList.section}>
+              {ruleList.filters}
+              {rules.length && !ruleList.matches.length ? <EmptyState inline title="No matching rules" /> : null}
+              {ruleList.visible.length ? (
+                <div className="access-panel__rules">
+                  {ruleList.visible.map(rule => rule.id === editingRuleId ? null : (
                     <RuleCard
                       key={rule.id}
                       rule={rule}
                       rules={rules}
+                      query={ruleList.query}
                       catalog={actions}
-                      actions={canEdit ? (
+                      actions={canEdit && !ruleDraft ? (
                         <>
                           <Button
                             size="sm"
                             data-testid={`access-rule-edit:${rule.id}`}
-                            onClick={() => { setRuleBase(captureBase()); setEditingRuleId(rule.id); setRuleDraft(draftFromRule(rule)); }}
+                            onClick={() => {
+                              focusEditor.current = "access-rule-description";
+                              setRuleBase(captureBase());
+                              setEditingRuleId(rule.id);
+                              setRuleDraft(draftFromRule(rule));
+                            }}
                           >
                             Edit
                           </Button>
@@ -1577,21 +1734,17 @@ export function AccessPanel({
                             size="sm"
                             variant="danger"
                             data-testid={`access-rule-delete:${rule.id}`}
-                            onClick={() => {
-                              if (window.confirm(ruleDeleteConfirmText(rule))) {
-                                void mutate("rule-delete", captureBase(), base => onDeleteRule(rule.id, base));
-                              }
-                            }}
+                            onClick={() => ask({ kind: "rule", rule })}
                           >
                             Delete
                           </Button>
                         </>
                       ) : null}
                     />
-                  ),
-                )}
-              </div>
-            ) : null}
+                  ))}
+                </div>
+              ) : null}
+            </div>
           </>
         ) : null}
 
@@ -1617,23 +1770,14 @@ export function AccessPanel({
                 onChange={(value) => setPreviewAction(value)}
                 options={actions.map((action) => ({ value: action, label: accessActionLabel(action) }))}
               />
-              <SelectField
-                label="Agent"
-                className="access-panel__field"
-                testId="access-preview-agent"
-                value={previewIdentity}
-                onChange={(value) => setPreviewIdentity(value)}
-                options={[
-                  { value: "", label: "No specific agent" },
-                  ...agents.map((agent) => ({ value: agent.identity, label: agent.label || agent.identity })),
-                ]}
-              />
+              <AccessAgentField agents={agents} testId="access-preview-agent"
+                value={previewIdentity} onChange={setPreviewIdentity} />
             </div>
             <div className="access-panel__form-actions">
               <Button
                 variant="primary"
                 data-testid="access-preview-run"
-                disabled={!current || !previewSubject.trim() || !actions.includes(previewAction) || previewPending}
+                disabled={!current || !previewSubject.trim() || !agentListed || !actions.includes(previewAction) || previewPending}
                 onClick={() => void runPreview()}
               >
                 Evaluate
@@ -1665,19 +1809,6 @@ export function AccessPanel({
           </PanelSection>
         ) : null}
       </fieldset>
-      {/* The matrix reads the rules and checks with the owner, which a
-          read-only or refreshing session may do too: it stays outside the
-          edit fieldset. */}
-      {tab === "overview" && config ? (
-        <PanelSection label="Who can do what" testId="access-matrix-section">
-          <AccessMatrix
-            config={config}
-            catalog={actions}
-            selected={check ? `${check.row.id}:${check.family.id}` : null}
-            onCheck={(row, family) => setCheck({ row, family })}
-          />
-        </PanelSection>
-      ) : null}
     </PanelBody>
   );
 
@@ -1698,14 +1829,11 @@ export function AccessPanel({
         menu={menu}
         divider={false}
       />
-      <p className="access-panel__intro">
-        Manage who can see and do what in this console and the runtime behind it. These rules do not give anyone access to agents' tools, data sources or connected accounts.
-      </p>
       <PanelTabs<Tab>
         ariaLabel="Console access sections"
         idBase={tabIds}
         active={tab}
-        onSelect={setTab}
+        onSelect={next => { if (next !== tab) setCheck(null); setTab(next); }}
         tabs={(["overview", "groups", "rules", "preview"] as Tab[]).map((candidate) => ({
           id: candidate,
           label: TAB_LABELS[candidate],
@@ -1735,11 +1863,14 @@ export function AccessPanel({
           ) : null}
         </div>
       ) : null}
-      <div className="access-panel__workspace">
+      {confirmation && (
+        <AccessConfirmation change={confirmation.change} onConfirm={confirmChange} onCancel={() => setConfirmation(null)} />
+      )}
+      <div className="access-panel__workspace" ref={workspace}>
         <DrawerLayout
           main={tabBody}
           open={Boolean(check && tab === "overview" && config)}
-          onClose={() => setCheck(null)}
+          onClose={closeCheck}
           persistKey="access"
           backLabel="Who can do what"
           backTestId="access-check-back"
@@ -1748,11 +1879,12 @@ export function AccessPanel({
               key={`${check.row.id}:${check.family.id}`}
               row={check.row}
               family={check.family}
+              policyKey={policyKey}
               config={config}
               current={current}
               agents={agents}
               onPreview={onPreview}
-              onClose={() => setCheck(null)}
+              onClose={closeCheck}
             />
           ) : null}
         />

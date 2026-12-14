@@ -1,3 +1,5 @@
+import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
+import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import { ApprovalAttention, useApprovalViewer } from "../../../packages/console-components/src/conversation/approval-card";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import { copyTextToClipboard } from "../../../packages/console-components/src/shared";
@@ -11,6 +13,8 @@ import { Sparkline } from "../../../packages/console-components/src/viz/charts/s
 import { approvalAudience, type ApprovalViewer, type PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
 import { countedQuestionSets } from "../../../packages/console-core/src/pending-questions";
 import React from "react";
+import { findSpawnHost, isCommanderLike, isSpawnedDelegateLike } from "../lib/agent-hosts";
+import { lowerBound } from "../lib/virtual-rows";
 import {
   DEFAULT_CONSOLE_SIDEBAR_VIEW,
   SECTION_COLLAPSE_STORAGE_PREFIX,
@@ -22,7 +26,6 @@ import {
   SUBGROUP_COLLAPSE_STORAGE_PREFIX,
   applyConsoleNavigationReorderIntent,
   applyConsoleSidebarOrder as applySidebarOrder,
-  memberReferenceKeys,
   nestedMobIdsOfMembers,
   capConsoleSidebarAgentOrder,
   consoleMobTree,
@@ -70,7 +73,10 @@ import {
   agentSelectorValue,
   spawnChain,
 } from "../lib/agent-buckets";
-import { agentHealth, isAgentWorking, type AgentHealth, type AgentStatusTone } from "../lib/agent-status";
+import {
+  AGENT_TYPE_NAMES, agentHealth, agentMembership, isAgentRetired, isAgentWorking,
+  type AgentHealth, type AgentStatusTone, type AgentTypeFilter,
+} from "../lib/agent-status";
 import { useActivityLedger, type ActivityLedgerReader } from "../lib/activity-ledger";
 import { classifyFrame } from "../lib/frame-classifier";
 import { countRender } from "../lib/render-counts";
@@ -112,6 +118,8 @@ interface SidebarProps {
   selectedMemberId: string;
   recentActivity: ConsoleFrame[];
   collapsed: boolean;
+  onExpand?: () => void;
+  inactive?: boolean;
   visibleControls?: NavKind[];
   customButtons?: ConsoleSidebarButtonConfig[];
   customPanels?: readonly import("@console-core").ConsolePanelDefinition[];
@@ -179,6 +187,8 @@ interface SidebarProps {
   density?: SidebarDensity;
   /** The view the focused pane shows: its nav entry wears the accent rule. */
   activeControl?: NavKind | null;
+  activeCustomPanelId?: string;
+  activeOperatorPanelId?: string;
   /** The views the workspace's panes show now: a shown Logs view counts as a visit. */
   openControls?: readonly NavKind[];
   /** Attention the host counts for a nav entry (WorkGraph, Memory); absent until its data has loaded. */
@@ -331,7 +341,7 @@ interface SidebarDragPreview {
   width: number;
 }
 
-type PendingOrderFocus = SidebarOrderItem;
+type PendingOrderFocus = SidebarOrderItem | { kind: "pin"; id: string; index: number };
 
 /**
  * How agents are ordered among their siblings: the stored manual order, by
@@ -358,6 +368,7 @@ const SIDEBAR_ROW_HEIGHT = {
 const SIDEBAR_COMPACT_AGENT_ROW_HEIGHT = 32;
 
 const SIDEBAR_OVERSCAN_PX = 360;
+const ROSTER_PULSE_LIMIT = 12;
 const PINNED_SECTION_NAME = "Pinned";
 const PINNED_SECTION_KEY = "section:__meta_pinned";
 /** The roster's one section when it is not grouped by category. */
@@ -375,7 +386,6 @@ function mobIndentPx(depth: number): number {
 /** A drag within this distance of the list's top or bottom edge scrolls the list. */
 const SIDEBAR_DRAG_EDGE_PX = 36;
 const SIDEBAR_DRAG_EDGE_MAX_STEP_PX = 14;
-const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const EMPTY_ACTIVITY: ReadonlyMap<string, number> = new Map();
 
 function localSidebarStorage(): ConsoleSidebarStorageLike | null {
@@ -473,148 +483,6 @@ export function readSidebarPins(
   if (!earlier) return new Set(defaults);
   writeSidebarStringSet(storage, userKey, earlier);
   return earlier;
-}
-
-function isWorkerish(a: ConsoleAgent): boolean {
-  const haystack = [a.label, a.identity, a.member_id, a.role].filter(Boolean).join(" ").toLowerCase();
-  return (
-    haystack.includes("worker")
-    || haystack.includes("delegate")
-    || haystack.includes("helper")
-  );
-}
-
-function isCommanderLike(a: ConsoleAgent): boolean {
-  if (isWorkerish(a)) return false;
-  const haystack = [a.label, a.identity, a.member_id, a.role].filter(Boolean).join(" ").toLowerCase();
-  return haystack.includes("commander") || haystack.includes("coordinator");
-}
-
-function agentKeys(a: ConsoleAgent | null): string[] {
-  return [a?.identity, a?.member_id, a?.agent_id]
-    .filter((value): value is string => Boolean(value))
-    .map((value) => value.toLowerCase());
-}
-
-function referenceMatchesAgentKey(reference: string, key: string): boolean {
-  const normalizedReference = reference.toLowerCase();
-  const normalizedKey = key.toLowerCase();
-  if (normalizedReference === normalizedKey) return true;
-  const compactReference = normalizedReference.replace(/[^a-z0-9]+/g, "");
-  const compactKey = normalizedKey.replace(/[^a-z0-9]+/g, "");
-  if (compactKey && compactReference === compactKey) return true;
-  const tokens = normalizedReference
-    .split(/[/:#\s]+/)
-    .filter(Boolean);
-  if (tokens.includes(normalizedKey)) return true;
-  if (!compactKey) return false;
-  for (let start = 0; start < tokens.length; start++) {
-    let compactSlice = "";
-    for (let end = start; end < tokens.length; end++) {
-      compactSlice += tokens[end].replace(/[^a-z0-9]+/g, "");
-      if (compactSlice === compactKey) return true;
-      if (compactSlice.length > compactKey.length) break;
-    }
-  }
-  return false;
-}
-
-const NESTED_MOBS_OF_ROSTER = new WeakMap<readonly ConsoleAgent[], Set<string>>();
-
-/** The listed mobs other than the console's own, read from the roster once per roster array. */
-function rosterNestedMobs(agents: readonly ConsoleAgent[]): Set<string> {
-  let nested = NESTED_MOBS_OF_ROSTER.get(agents);
-  if (!nested) {
-    nested = nestedMobIdsOfMembers(agents);
-    NESTED_MOBS_OF_ROSTER.set(agents, nested);
-  }
-  return nested;
-}
-
-/**
- * Whether a reference (a wired peer, a spawner, a side chat's source) names
- * the agent. A reference that starts with a listed nested mob names that
- * mob's member by its identity alone: `alpha/reviewer` is never the
- * `reviewer` of another mob. Any other reference matches the way the
- * sidebar always matched ({@link referenceMatchesAgentKey}).
- */
-function referenceNamesAgent(reference: string, agent: ConsoleAgent, nested?: ReadonlySet<string>): boolean {
-  const lookup = memberReferenceKeys(reference, nested);
-  if (lookup.nested) {
-    return [agent.identity, agent.member_id, agent.agent_id].some((key) => Boolean(key) && lookup.keys.includes(key!));
-  }
-  return agentKeys(agent).some((key) => referenceMatchesAgentKey(reference, key));
-}
-
-function isWiredTo(a: ConsoleAgent, host: ConsoleAgent | null, nested?: ReadonlySet<string>): boolean {
-  if (!host) return false;
-  return (a.wired_to || []).some((peer) => referenceNamesAgent(peer, host, nested));
-}
-
-function isSpawnedDelegateLike(a: ConsoleAgent, host: ConsoleAgent | null, nested?: ReadonlySet<string>): boolean {
-  if (!isWorkerish(a)) return false;
-  if (isWiredTo(a, host, nested)) return true;
-  if (a.labels?.group?.trim() || a.labels?.console_group?.trim()) return false;
-
-  const role = (a.role || "").toLowerCase();
-  const group = (a.group || "").toLowerCase();
-  return (
-    !group
-    || group === role
-    || group === "worker"
-    || group === "delegate"
-    || group.includes("helper")
-  );
-}
-
-function explicitHostId(a: ConsoleAgent): string | null {
-  return a.labels?.delegate_host_identity
-    || a.labels?.host_identity
-    || a.labels?.parent_identity
-    || a.labels?.spawned_by
-    || null;
-}
-
-function findSpawnHost(a: ConsoleAgent, agents: ConsoleAgent[], commander: ConsoleAgent | null): ConsoleAgent | null {
-  const nested = rosterNestedMobs(agents);
-  const named = (reference: string) => agents.find((candidate) =>
-    candidate.member_id !== a.member_id && referenceNamesAgent(reference, candidate, nested));
-  // A side chat lists under the agent it branched from, as the runtime's
-  // roster records the fork.
-  const sideChatOf = a.side_chat_of;
-  if (sideChatOf) {
-    const match = named(sideChatOf);
-    if (match) return match;
-  }
-  const spawnedBy = a.labels?.spawned_by;
-  if (spawnedBy) {
-    const match = named(spawnedBy);
-    if (match) return match;
-  }
-  if (!isWorkerish(a)) return null;
-  const explicitHost = explicitHostId(a);
-  if (explicitHost) {
-    const match = named(explicitHost);
-    if (match) return match;
-  }
-
-  const commanderHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && isCommanderLike(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (commanderHost) return commanderHost;
-
-  const wiredNonWorkerHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && !isWorkerish(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (wiredNonWorkerHost) return wiredNonWorkerHost;
-
-  const workerHost = agents.find((candidate) =>
-    candidate.member_id !== a.member_id && isWorkerish(candidate) && isWiredTo(a, candidate, nested),
-  );
-  if (workerHost) return workerHost;
-
-  if (commander && commander.member_id !== a.member_id && isSpawnedDelegateLike(a, commander, nested)) return commander;
-  return null;
 }
 
 export const __sidebarTest = {
@@ -718,15 +586,43 @@ export function sidebarAgentsWithLineage(agents: ConsoleAgent[], topologyQuery: 
   return changed ? out : agents;
 }
 
+/** A wired peer is a fallback for older rosters. Mutual wiring (or a
+ * circular parent report) must not leave a family with no root. Discard
+ * only the links in the loop, keeping any actual children attached. */
+function sidebarParents(agents: ConsoleAgent[]) {
+  const host = agents.find(isCommanderLike) ?? null;
+  const parentById = new Map<string, string>();
+  for (const agent of agents) {
+    const parent = findSpawnHost(agent, agents, host);
+    if (parent) parentById.set(agent.member_id, parent.member_id);
+  }
+  // Each member has at most one parent. Visit each link once, skipping
+  // chains already checked from a different starting member.
+  const visitedFrom = new Map<string, string>();
+  for (const start of parentById.keys()) {
+    let id: string | undefined = start;
+    while (id !== undefined && !visitedFrom.has(id)) {
+      visitedFrom.set(id, start);
+      id = parentById.get(id);
+    }
+    if (id === undefined || visitedFrom.get(id) !== start) continue;
+    while (id !== undefined && parentById.has(id)) {
+      const parent: string | undefined = parentById.get(id);
+      parentById.delete(id);
+      id = parent;
+    }
+  }
+  return { host, parentById };
+}
+
 export function sidebarPinnedFamilyPinIds(agent: ConsoleAgent, agents: ConsoleAgent[]): Set<string> {
-  const host = agents.find(isCommanderLike);
-  const byId = new Map(agents.map((candidate) => [candidate.member_id, candidate]));
+  const { parentById } = sidebarParents(agents);
   const childrenById = new Map<string, ConsoleAgent[]>();
   for (const candidate of agents) {
-    const parent = findSpawnHost(candidate, agents, host || null);
+    const parent = parentById.get(candidate.member_id);
     if (!parent) continue;
-    if (!childrenById.has(parent.member_id)) childrenById.set(parent.member_id, []);
-    childrenById.get(parent.member_id)!.push(candidate);
+    if (!childrenById.has(parent)) childrenById.set(parent, []);
+    childrenById.get(parent)!.push(candidate);
   }
 
   const ids = new Set<string>();
@@ -734,7 +630,7 @@ export function sidebarPinnedFamilyPinIds(agent: ConsoleAgent, agents: ConsoleAg
     if (!current || ids.has(current.member_id)) return;
     ids.add(sidebarAgentPinId(current));
     ids.add(current.member_id);
-    for (const child of childrenById.get(current.member_id) || []) visit(byId.get(child.member_id));
+    for (const child of childrenById.get(current.member_id) || []) visit(child);
   };
   visit(agent);
   return ids;
@@ -825,7 +721,7 @@ function compareRows(
     if (orderSubgroups && a.subgroup !== b.subgroup) {
       if (!a.subgroup) return 1;
       if (!b.subgroup) return -1;
-      return a.subgroup.localeCompare(b.subgroup);
+      return compareDisplayNames(a.subgroup, b.subgroup);
     }
     const chosen = order ? compareBySidebarSort(order, a.agent, b.agent) : 0;
     if (chosen !== 0) return chosen;
@@ -839,7 +735,7 @@ function compareRows(
       if (b.agent.member_id === host.member_id) return 1;
     }
     if (a.childOfHost !== b.childOfHost) return a.childOfHost ? -1 : 1;
-    return a.agent.label.localeCompare(b.agent.label);
+    return compareDisplayNames(a.agent.label, b.agent.label);
   };
 }
 
@@ -860,7 +756,7 @@ function sidebarAgentTitle(agent: ConsoleAgent): string {
 }
 
 function compareAgentNames(a: ConsoleAgent, b: ConsoleAgent): number {
-  const byName = AGENT_NAME_COLLATOR.compare(sidebarAgentTitle(a), sidebarAgentTitle(b));
+  const byName = compareDisplayNames(sidebarAgentTitle(a), sidebarAgentTitle(b));
   if (byName !== 0) return byName;
   const aKey = sidebarAgentOrderKey(a);
   const bKey = sidebarAgentOrderKey(b);
@@ -1033,10 +929,17 @@ function agentDetailText(agent: ConsoleAgent, openRun = false): string {
   return [kind, status].filter(Boolean).join(" · ");
 }
 
-/** Whether a roster search (lower case) finds the agent: by its name, label, identity, member id or role. */
-function agentMatchesSearch(agent: ConsoleAgent, needle: string): boolean {
-  return [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id, agent.role]
-    .some((value) => value?.toLowerCase().includes(needle));
+/** Include the section and subgroup visible in the roster. A worker's
+ * raw group can differ from the section inherited from its parent. */
+function sidebarSearchIndex(classified: SidebarClassification) {
+  const index = new Map<string, string>();
+  for (const [section, rows] of classified.rowsByBucket) {
+    for (const { agent, subgroup } of rows) {
+      index.set(agent.member_id, [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id,
+        agent.role, agent.group, agent.labels?.console_group, agent.labels?.group, section, subgroup].join(" ").toLowerCase());
+    }
+  }
+  return index;
 }
 
 /** The roster's Show filter: every agent, or one activity. Session state. */
@@ -1060,9 +963,11 @@ function sidebarViewSummary(
   activity: SidebarActivityFilter,
   view: ConsoleSidebarViewPreferences,
   chosenMobName?: string | null,
+  type: AgentTypeFilter = "all",
 ): string[] {
   const parts: string[] = [];
   if (activity !== "all") parts.push(ACTIVITY_SUMMARY_WORD[activity]);
+  if (type !== "all") parts.push(AGENT_TYPE_NAMES[type]);
   if (chosenMobName) parts.push(chosenMobName);
   if (view.sortBy === "name") parts.push("By name");
   else if (view.sortBy === "activity") parts.push("By last activity");
@@ -1072,7 +977,7 @@ function sidebarViewSummary(
 
 /** "1 agent", "17 agents": the roster mast's count. */
 function agentCountText(count: number): string {
-  return `${count} ${count === 1 ? "agent" : "agents"}`;
+  return `${count.toLocaleString()} ${count === 1 ? "agent" : "agents"}`;
 }
 
 /** Failures the console saw after `sinceMs` (crit and not plumbing): the Logs entry's badge. */
@@ -1173,19 +1078,14 @@ interface SidebarClassification {
 }
 
 function classifySidebarAgents(
-  filtered: ConsoleAgent[],
+  agents: ConsoleAgent[],
   config?: ConsoleAgentListConfig,
 ): SidebarClassification {
   const rowsByBucket = new Map<string, AgentRow[]>();
-  const host = filtered.find(isCommanderLike) || null;
-  const byId = new Map(filtered.map((a) => [a.member_id, a]));
-  const parentById = new Map<string, string>();
-  for (const a of filtered) {
-    const parent = findSpawnHost(a, filtered, host);
-    if (parent) parentById.set(a.member_id, parent.member_id);
-  }
+  const { host, parentById } = sidebarParents(agents);
+  const byId = new Map(agents.map((a) => [a.member_id, a]));
   const sections = agentSectionRuleFor(config);
-  for (const a of filtered) {
+  for (const a of agents) {
     const childOfHost = parentById.has(a.member_id);
     const chain = spawnChain(a, (memberId) => {
       const parentId = parentById.get(memberId);
@@ -1197,7 +1097,7 @@ function classifySidebarAgents(
     rowsByBucket.get(key)!.push({
       agent: a,
       childOfHost,
-      depth: depthForAgent(a, parentById),
+      depth: chain.length - 1,
       parentMemberId: parentById.get(a.member_id) || null,
       subgroup,
     });
@@ -1208,6 +1108,32 @@ function classifySidebarAgents(
     host,
     orderSubgroups: configuredSelectors(config, "subgroup_by").length > 0,
   };
+}
+
+/** Filter the rows, never the source of the family relationships. A
+ * hidden parent leaves its child at the top level of the same section. */
+function visibleSidebarAgents(classified: SidebarClassification, agents: ConsoleAgent[]): SidebarClassification {
+  const visible = new Set(agents.map(agent => agent.member_id));
+  const parentById = new Map<string, string>();
+  for (const [id, parent] of classified.parentById) {
+    if (visible.has(id) && visible.has(parent)) parentById.set(id, parent);
+  }
+  const rowsByBucket = new Map<string, AgentRow[]>();
+  for (const [section, rows] of classified.rowsByBucket) {
+    const matches: AgentRow[] = [];
+    for (const row of rows) {
+      if (!visible.has(row.agent.member_id)) continue;
+      const depth = depthForAgent(row.agent, parentById);
+      matches.push(depth === row.depth ? row : {
+        ...row,
+        depth,
+        childOfHost: depth > 0,
+        parentMemberId: parentById.get(row.agent.member_id) ?? null,
+      });
+    }
+    if (matches.length) rowsByBucket.set(section, matches);
+  }
+  return { ...classified, parentById, rowsByBucket };
 }
 
 /** The flat list's classification: every agent in one section, without subgroups, nested as before. */
@@ -1293,7 +1219,7 @@ function orderedSectionNames(grouped: Map<string, AgentRow[]>, config?: ConsoleA
     const ar = rank.get(a.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     const br = rank.get(b.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
     if (ar !== br) return ar - br;
-    return a.localeCompare(b);
+    return compareDisplayNames(a, b);
   });
 }
 
@@ -1918,7 +1844,7 @@ function sidebarNavigationRows(model: SidebarNavigationModel): SidebarVirtualRow
 
 function deriveStateAttr(agent: ConsoleAgent): "active" | "degraded" | "retired" {
   const state = (agent.state || "").toLowerCase();
-  if (state === "retired" || state === "retiring" || state === "stopped") return "retired";
+  if (isAgentRetired(agent)) return "retired";
   const degraded = agent.labels?.console_degraded === "true" ||
                    state.includes("degrade") ||
                    state === "needs_repair" ||
@@ -2035,7 +1961,7 @@ function renderSidebarDragPreviewRows(rows: SidebarVirtualRow[]): React.JSX.Elem
       >
         <StatusMark tone={agentRowStatus(row.row.agent).tone} className="agent__mark" />
         <span className="sidebar__drag-preview-agent-body">
-          <span className="agent__name">{sidebarAgentTitle(row.row.agent)}</span>
+          <span className="agent__name"><NumberedName>{sidebarAgentTitle(row.row.agent)}</NumberedName></span>
           {agentKindLabel(row.row.agent) ? <span className="agent__detail">{agentKindLabel(row.row.agent)}</span> : null}
         </span>
       </div>
@@ -2043,15 +1969,29 @@ function renderSidebarDragPreviewRows(rows: SidebarVirtualRow[]): React.JSX.Elem
   });
 }
 
-function lowerBound(values: number[], needle: number): number {
-  let lo = 0;
-  let hi = values.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (values[mid] < needle) lo = mid + 1;
-    else hi = mid;
+// Mark only the vertical runs that reach another visible child. The
+// three bits correspond to the three indentation guides. Work from the
+// complete displayed order so a clipped virtual window keeps its lines.
+function sidebarBranches(rows: SidebarVirtualRow[]): Uint8Array {
+  const lines = new Uint8Array(rows.length);
+  const lastChild = new Map<string, number>();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const entry = rows[i]!;
+    if (entry.kind !== "agent") {
+      lastChild.clear();
+      continue;
+    }
+    const { agent, depth, parentMemberId } = entry.row;
+    const end = lastChild.get(agent.member_id);
+    if (end !== undefined && depth < 3) {
+      // The siblings and their descendants are contiguous. Each row
+      // belongs to at most three such runs, including its own children.
+      for (let j = i; j < end; j++) lines[j] = lines[j]! | (1 << depth);
+      lastChild.delete(agent.member_id);
+    }
+    if (parentMemberId && depth <= 3 && !lastChild.has(parentMemberId)) lastChild.set(parentMemberId, i);
   }
-  return lo;
+  return lines;
 }
 
 function sidebarVirtualOffsets(
@@ -2083,6 +2023,7 @@ function sidebarVisibleRange(args: {
 }
 
 function pendingOrderFocusMatchesRow(pending: PendingOrderFocus, row: SidebarVirtualRow): boolean {
+  if (pending.kind === "pin") return row.kind === "agent" && row.row.agent.member_id === pending.id;
   if (pending.kind === "section") {
     return row.kind === "section" && row.bucket === pending.id;
   }
@@ -2096,7 +2037,7 @@ function pendingOrderFocusMatchesRow(pending: PendingOrderFocus, row: SidebarVir
     && row.bucket === pending.bucket;
 }
 
-function pendingOrderFocusMatchesElement(pending: PendingOrderFocus, element: HTMLElement): boolean {
+function pendingOrderFocusMatchesElement(pending: SidebarOrderItem, element: HTMLElement): boolean {
   if (element.dataset.sidebarOrderKind !== pending.kind) return false;
   if (element.dataset.sidebarOrderId !== pending.id) return false;
   if (pending.kind === "subgroup" && element.dataset.sidebarOrderBucket !== pending.bucket) return false;
@@ -2104,26 +2045,36 @@ function pendingOrderFocusMatchesElement(pending: PendingOrderFocus, element: HT
   return true;
 }
 
-function useMeasuredHeight<T extends HTMLElement>(): [React.RefObject<T>, number] {
+function useRosterSize<T extends HTMLElement>(collapsed: boolean): [React.RefObject<T>, number, boolean] {
   const ref = React.useRef<T>(null);
   const [height, setHeight] = React.useState(0);
+  const [shortActions, setShortActions] = React.useState(false);
   React.useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return undefined;
-    const update = () => setHeight(element.clientHeight);
+    const touch = window.matchMedia?.("(pointer: coarse)");
+    // The usual touch buttons take two columns. Collapse them before
+    // they crowd out worker names, without rendering on each drag pixel.
+    const measure = (width: number, height: number) => {
+      setHeight(height);
+      if (width > 0) setShortActions(width < (touch?.matches ? 272 : 206));
+    };
+    const update = () => measure(element.clientWidth, element.clientHeight);
     update();
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", update);
-      return () => window.removeEventListener("resize", update);
-    }
-    const ro = new ResizeObserver((entries) => {
-      const box = entries[0]?.contentRect;
-      setHeight(box ? box.height : element.clientHeight);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(([entry]) => {
+      if (entry?.contentRect) measure(entry.contentRect.width, entry.contentRect.height);
+      else update();
     });
-    ro.observe(element);
-    return () => ro.disconnect();
-  }, []);
-  return [ref, height];
+    if (observer) observer.observe(element);
+    else window.addEventListener("resize", update);
+    touch?.addEventListener?.("change", update);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+      touch?.removeEventListener?.("change", update);
+    };
+  }, [collapsed]);
+  return [ref, height, shortActions];
 }
 
 /** An agent row's part in manual ordering: its container, and the handlers when it can move. */
@@ -2149,9 +2100,45 @@ interface AgentRowRender {
   lastActivityMs?: number;
   /** What the agent did in the last 15 minutes, a count a minute (the activity ledger). */
   activity: readonly number[];
-  /** The ledger saw a run of the agent start and not end. */
-  openRun: boolean;
+  status: AgentRowStatus;
   reorder?: AgentRowReorder;
+  shortActions: boolean;
+  branches: number;
+}
+
+/** Keep Copy and Pin reachable in very narrow rosters. */
+function AgentActionsMenu({ id, title, identity, pinned, toggle }: {
+  id: string;
+  title: string;
+  identity: string;
+  pinned: boolean;
+  toggle?: () => void;
+}) {
+  const [result, setResult] = React.useState<boolean | null>(null);
+  React.useEffect(() => {
+    if (result === null) return;
+    const timer = window.setTimeout(() => setResult(null), 1600);
+    return () => window.clearTimeout(timer);
+  }, [result]);
+  return (
+    <>
+      <OverflowMenu
+        label={`Actions for ${title}`}
+        glyph={result === null ? "ellipsis" : result ? "check" : "warning"}
+        quiet
+        triggerClassName="agent__more"
+        triggerTestId={`sidebar-agent-menu:${id}`}
+        items={[
+          toggle && { kind: "item", id: "pin", label: pinned ? "Unpin agent" : "Pin agent", onSelect: toggle },
+          { kind: "item", id: "copy", label: "Copy identity", glyph: "copy",
+            onSelect: () => { void copyTextToClipboard(identity).then(setResult, () => setResult(false)); } },
+        ]}
+      />
+      <span className="cc-visually-hidden" role="status">
+        {result === null ? "" : result ? "Identity copied" : "Could not copy identity"}
+      </span>
+    </>
+  );
 }
 
 function renderAgentRow({
@@ -2164,16 +2151,24 @@ function renderAgentRow({
   familyPinIds,
   lastActivityMs,
   activity,
-  openRun,
+  status,
   reorder,
+  shortActions,
+  branches,
 }: AgentRowRender): React.JSX.Element {
   const { agent, childOfHost, depth } = row;
   const stateAttr = deriveStateAttr(agent);
   const identity = agent.identity || agent.member_id;
   const inbox = inboxCount(agent);
+  const recent = !shortActions && activity.some(value => value > 0);
+  const unread = inbox > 0 ? (
+    <span className="agent__inbox" title={`${inbox} unread`}>
+      <span aria-hidden="true">{inbox > 999 ? "999+" : inbox}</span>
+      <span className="cc-visually-hidden">{inbox} unread</span>
+    </span>
+  ) : null;
   const badges = configuredAgentBadges(agent, grouping);
   const pinned = isAgentPinned(agent, pinnedAgentIds);
-  const status = agentRowStatus(agent, openRun);
   // The name for people; the raw identity is the tooltip and the copy action.
   const title = sidebarAgentTitle(agent);
   const movable = reorder?.enabled === true;
@@ -2192,6 +2187,7 @@ function renderAgentRow({
         data-child-of-host={childOfHost ? "true" : undefined}
         data-side-chat={agent.side_chat_of ? "true" : undefined}
         data-depth={childOfHost ? String(Math.min(depth, 3)) : undefined}
+        aria-current={agent.member_id === selectedMemberId ? "true" : undefined}
         data-testid={`sidebar-agent:${agent.member_id}`}
         data-sidebar-order-kind={movable ? "agent" : undefined}
         data-sidebar-order-id={movable ? sidebarAgentOrderKey(agent) : undefined}
@@ -2224,10 +2220,14 @@ function renderAgentRow({
         ) : null}
         {reorder?.dragOver ? <span className="agent__drop-line" data-where={reorder.dragOver} aria-hidden="true" /> : null}
         {/* Tone and shape; the words are the detail line's. */}
+        {branches ? [0, 1, 2].map(level => branches & (1 << level) ? (
+          <span key={level} className="agent__branch" aria-hidden="true"
+            data-level={level} data-start={level === depth || undefined} />
+        ) : null) : null}
         <StatusMark tone={status.tone} className="agent__mark" testId={`sidebar-agent-mark:${agent.member_id}`} />
         <span className="agent__body">
           <span className="agent__title-line">
-            <span className="agent__name">{title}</span>
+            <span className="agent__name" title={title}><NumberedName>{title}</NumberedName></span>
             {badges.length > 0 || agent.side_chat_of ? (
               <span className="agent__badges">
                 {agent.side_chat_of ? (
@@ -2267,54 +2267,73 @@ function renderAgentRow({
             </span>
           ) : null}
         </span>
-        <span className="agent__meta">
-          <span className="agent__spark">
-            <Sparkline
-              values={activity}
-              kind="bars"
-              width={42}
-              height={12}
-              live={status.working}
-              label={activitySeriesLabel(activity)}
-            />
+        {!shortActions && (recent || unread || lastActivityMs !== undefined) ? (
+          <span className="agent__meta">
+            {recent ? (
+              <span className="agent__spark">
+                <Sparkline
+                  values={activity}
+                  kind="bars"
+                  width={42}
+                  height={12}
+                  live={status.working}
+                  label={activitySeriesLabel(activity)}
+                />
+              </span>
+            ) : null}
+            {inbox > 0 || lastActivityMs !== undefined ? (
+              <span className="agent__meta-line">
+                {unread}
+                {lastActivityMs !== undefined ? <RelativeTime value={lastActivityMs} className="agent__time" /> : null}
+              </span>
+            ) : null}
           </span>
-          <span className="agent__meta-line">
-            {inbox > 0 ? <span className="agent__inbox" title={`${inbox} unread`}>{inbox}</span> : null}
-            {lastActivityMs !== undefined ? <RelativeTime value={lastActivityMs} className="agent__time" /> : null}
-          </span>
-        </span>
+        ) : null}
       </div>
-      <span className="agent__actions">
-        <span
-          className="agent__copy"
-          data-testid={`sidebar-agent-copy-identity:${agent.member_id}`}
-          onClick={(event) => event.stopPropagation()}
-        >
-          <CopyButton
-            text={identity}
-            label={`Copy the identity of ${title}`}
-            copiedLabel="Identity copied"
+      {shortActions ? (
+        <span className="agent__actions agent__actions--menu" data-pinned={pinned || undefined}>
+          {unread}
+          <AgentActionsMenu
+            id={agent.member_id}
+            title={title}
+            identity={identity}
+            pinned={pinned}
+            toggle={onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : undefined}
           />
         </span>
-        {onTogglePinnedAgent ? (
-          <button
-            type="button"
-            className="agent__pin"
-            data-active={pinned ? "true" : undefined}
-            aria-label={pinned ? `Unpin ${title}` : `Pin ${title}`}
-            aria-pressed={pinned}
-            title={pinned ? "Unpin agent" : "Pin agent"}
-            data-testid={`sidebar-agent-pin:${agent.member_id}`}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onTogglePinnedAgent(agent, familyPinIds);
-            }}
+      ) : (
+        <span className="agent__actions">
+          <span
+            className="agent__copy"
+            data-testid={`sidebar-agent-copy-identity:${agent.member_id}`}
+            onClick={(event) => event.stopPropagation()}
           >
-            <Icon name="i-pin" className="agent__pin-icon" />
-          </button>
-        ) : null}
-      </span>
+            <CopyButton
+              text={identity}
+              label={`Copy the identity of ${title}`}
+              copiedLabel="Identity copied"
+            />
+          </span>
+          {onTogglePinnedAgent ? (
+            <button
+              type="button"
+              className="agent__pin"
+              data-active={pinned ? "true" : undefined}
+              aria-label={pinned ? `Unpin ${title}` : `Pin ${title}`}
+              aria-pressed={pinned}
+              title={pinned ? "Unpin agent" : "Pin agent"}
+              data-testid={`sidebar-agent-pin:${agent.member_id}`}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onTogglePinnedAgent(agent, familyPinIds);
+              }}
+            >
+              <Icon name="i-pin" className="agent__pin-icon" />
+            </button>
+          ) : null}
+        </span>
+      )}
     </div>
   );
 }
@@ -2333,6 +2352,80 @@ function agentOpenRun(ledger: ActivityLedgerReader | null, agent: ConsoleAgent):
   return ledger.hasOpenRun(agent.identity || agent.member_id);
 }
 
+function navItemProps(active: boolean) {
+  return {
+    className: active ? "sidebar__navitem is-active" : "sidebar__navitem",
+    "aria-current": active ? "true" as const : undefined,
+  };
+}
+
+/** Direction buttons appear only when some views are out of sight. Keep
+ * scrolling local to the Workbench, including on a touch-sized sidebar. */
+function WorkbenchScroll({ listRef, toggleRef, count }: {
+  listRef: React.RefObject<HTMLDivElement | null>;
+  toggleRef: React.RefObject<HTMLButtonElement | null>;
+  count: number;
+}) {
+  const pager = React.useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = React.useState({ up: false, down: false });
+  React.useEffect(() => {
+    const list = listRef.current;
+    if (!list) return;
+    const update = () => {
+      const up = list.scrollTop > 1;
+      const down = list.scrollHeight - list.scrollTop - list.clientHeight > 1;
+      if (!up && !down && pager.current?.contains(document.activeElement)) {
+        toggleRef.current?.focus({ preventScroll: true });
+      }
+      setEdges(prev => up === prev.up && down === prev.down ? prev : { up, down });
+    };
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(list);
+    list.addEventListener("scroll", update, { passive: true });
+    return () => {
+      observer?.disconnect();
+      list.removeEventListener("scroll", update);
+    };
+  }, [listRef, toggleRef, count]);
+  if (!edges.up && !edges.down) return null;
+  const page = (direction: 1 | -1) => {
+    const list = listRef.current;
+    if (list) list.scrollTop += direction * list.clientHeight;
+  };
+  return (
+    <div className="sidebar__nav-pager" ref={pager}>
+      <IconButton quiet size="sm" label="Previous Workbench views" glyph="arrow-right"
+        aria-disabled={!edges.up} onClick={() => { if (edges.up) page(-1); }} />
+      <IconButton quiet size="sm" label="Next Workbench views" glyph="arrow-right"
+        aria-disabled={!edges.down} onClick={() => { if (edges.down) page(1); }} />
+    </div>
+  );
+}
+
+/** The Workbench stays a list of ordinary links and buttons. Arrow keys
+ * also move in the direction of the rows (two columns in a phone drawer). */
+function moveWorkbenchFocus(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) return;
+  if (!["Home", "End", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+  const list = event.currentTarget;
+  const items = Array.from(list.querySelectorAll<HTMLElement>(".sidebar__navitem"));
+  const index = items.indexOf(event.target as HTMLElement);
+  if (index < 0) return;
+  const columns = getComputedStyle(list).display === "grid" ? 2 : 1;
+  let next = index;
+  switch (event.key) {
+    case "Home": next = 0; break;
+    case "End": next = items.length - 1; break;
+    case "ArrowUp": next -= columns; break;
+    case "ArrowDown": next = Math.min(index + columns, items.length - 1); break;
+    case "ArrowLeft": if (columns === 1) return; next--; break;
+    case "ArrowRight": if (columns === 1) return; next++; break;
+  }
+  event.preventDefault();
+  items[next]?.focus();
+}
+
 /// Memoised: the app root re-renders on every coalesced frame flush and on
 /// each debounced draft publish, and the props here are stable references
 /// (see ConsoleApp), so unchanged input skips the whole subtree.
@@ -2341,6 +2434,8 @@ export const Sidebar = React.memo(function Sidebar({
   selectedMemberId,
   recentActivity,
   collapsed,
+  onExpand,
+  inactive,
   visibleControls,
   customButtons,
   customPanels = [],
@@ -2370,12 +2465,15 @@ export const Sidebar = React.memo(function Sidebar({
   alertCount = 0,
   density = "comfortable",
   activeControl = null,
+  activeCustomPanelId,
+  activeOperatorPanelId,
   openControls,
   navAttention,
 }: SidebarProps): React.JSX.Element {
   countRender("Sidebar");
   const [q, setQ] = React.useState("");
   const [activityFilter, setActivityFilter] = React.useState<SidebarActivityFilter>("all");
+  const [typeFilter, setTypeFilter] = React.useState<AgentTypeFilter>("all");
   const [viewMenuOpen, setViewMenuOpen] = React.useState(false);
   const viewTriggerRef = React.useRef<HTMLButtonElement | null>(null);
   const searchRef = React.useRef<HTMLInputElement | null>(null);
@@ -2513,12 +2611,13 @@ export const Sidebar = React.memo(function Sidebar({
 
   // The roster view (A5): Show is session state; Group by and Sort by
   // persist, and so does the mob choice, which the console keeps.
-  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null);
+  const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null, typeFilter);
   const viewIsDefault = viewSummary.length === 0;
   // The reset undoes what the summary lists: the filter, the mob choice, the
   // sort and an ungrouped list. A Category or Mob grouping stays.
   const resetView = React.useCallback(() => {
     setActivityFilter("all");
+    setTypeFilter("all");
     updateView({ sortBy: defaultView.sortBy, groupBy: view.groupBy === "none" ? defaultView.groupBy : view.groupBy });
     if (selectedMobId) onSelectMob?.(null);
   }, [defaultView, onSelectMob, selectedMobId, updateView, view.groupBy]);
@@ -2526,16 +2625,19 @@ export const Sidebar = React.memo(function Sidebar({
   // The activity ledger: each row's 15-minute sparkline and the runs it saw
   // open. Its clock moves every minute, so the sparklines slide while
   // nothing happens.
-  const ledger = useActivityLedger({ tickMs: collapsed ? undefined : 60_000 });
-  const frameTimes = React.useMemo(() => newestFrameTimes(recentActivity), [recentActivity]);
+  const ledger = useActivityLedger({ tickMs: 60_000, paused: collapsed });
+  const frameTimes = React.useMemo(
+    () => collapsed ? EMPTY_ACTIVITY : newestFrameTimes(recentActivity), [collapsed, recentActivity],
+  );
   const liveActivity = React.useMemo(() => {
+    if (collapsed) return EMPTY_ACTIVITY;
     const byMember = new Map<string, number>();
     for (const agent of agents) {
       const at = agentLastActivity(agent, frameTimes);
       if (at !== undefined) byMember.set(agent.member_id, at);
     }
     return byMember;
-  }, [agents, frameTimes]);
+  }, [agents, collapsed, frameTimes]);
   // Sorting by last activity holds still while a drag is in progress.
   const heldActivityRef = React.useRef(liveActivity);
   if (!draggingOrder) heldActivityRef.current = liveActivity;
@@ -2548,7 +2650,16 @@ export const Sidebar = React.memo(function Sidebar({
     lastActivity: (agent) => sortActivity.get(agent.member_id),
   }), [agentOrder, sortActivity, view.sortBy]);
   const flat = view.groupBy === "none";
-  const searchActive = Boolean(q) || activityFilter !== "all";
+  const filteredByAgent = activityFilter !== "all" || typeFilter !== "all";
+  const searchActive = Boolean(q.trim()) || filteredByAgent;
+  // Stay able to lift a filter even if its last worker leaves while the
+  // menu is open. An ordinary team with no helpers needs no extra row.
+  const agentTypes = React.useMemo(() => {
+    const present = new Set<AgentTypeFilter>(agents.map(agentMembership));
+    present.add(typeFilter);
+    if (typeFilter === "all" && !present.has("helpers") && !present.has("retired")) return [];
+    return (Object.keys(AGENT_TYPE_NAMES) as AgentTypeFilter[]).filter(id => id === "all" || present.has(id));
+  }, [agents, typeFilter]);
 
   // The agents of the chosen mobs; all of them without a choice. A row is
   // in the mob the roster lists it under, so no row is lost to a choice.
@@ -2562,32 +2673,43 @@ export const Sidebar = React.memo(function Sidebar({
   // The Show filter reads the ledger's open runs; with All it never does,
   // so the roster does not re-filter on every ledger change.
   const filterLedger = activityFilter === "all" ? null : ledger;
+  const matchesFilters = React.useCallback((agent: ConsoleAgent) =>
+    (typeFilter === "all" || agentMembership(agent) === typeFilter)
+    && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
+  [typeFilter, activityFilter, filterLedger]);
   const shown = React.useMemo(
-    () => (activityFilter === "all"
-      ? mobShown
-      : mobShown.filter((agent) => sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)),
-    [mobShown, activityFilter, filterLedger],
+    () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
+    [filteredByAgent, mobShown, matchesFilters],
   );
-  const filtered = React.useMemo(() => {
-    const needle = q.toLowerCase();
-    if (!needle) return shown;
-    return shown.filter((agent) => agentMatchesSearch(agent, needle));
-  }, [shown, q]);
+  const allRows = React.useMemo(() => classifySidebarAgents(agents, grouping), [agents, grouping]);
+  const searchWords = React.useMemo(() => q.toLowerCase().split(/\s+/).filter(Boolean), [q]);
+  const hasQuery = searchWords.length > 0;
+  const searchIndex = React.useMemo(() => hasQuery ? sidebarSearchIndex(allRows) : null, [hasQuery, allRows]);
+  const matchesSearch = React.useCallback((agent: ConsoleAgent) => {
+    const text = searchIndex?.get(agent.member_id) ?? "";
+    return searchWords.every(word => text.includes(word));
+  }, [searchWords, searchIndex]);
+  const filtered = React.useMemo(() => hasQuery ? shown.filter(matchesSearch) : shown, [shown, hasQuery, matchesSearch]);
+  // If a search finds an agent outside the chosen activity or type, let
+  // the person reveal the matches without losing their query or mob.
+  const hiddenMatches = React.useMemo(() => {
+    if (filtered.length || !filteredByAgent || !hasQuery) return 0;
+    return mobShown.filter(matchesSearch).length;
+  }, [filtered.length, filteredByAgent, mobShown, hasQuery, matchesSearch]);
   // With a mob chosen and nothing matching in it: how many agents of the
   // other mobs match, so the empty roster can say where the matches are.
   const matchesInOtherMobs = React.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
-    const needle = q.toLowerCase();
     return agents.filter((agent) =>
       !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")
-      && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter)
-      && (!needle || agentMatchesSearch(agent, needle))).length;
-  }, [activityFilter, agents, chosenMobIds, filterLedger, filtered.length, listedMobIds, primaryMobId, q, searchActive]);
-  // The mast's count: "17 agents", and "1 of 17 agents" while the Show
-  // filter or the mob choice hides some (grouping and sorting hide nothing).
-  const mastCount = activityFilter === "all" && !chosenMobIds
-    ? agentCountText(agents.length)
-    : `${shown.length} of ${agentCountText(agents.length)}`;
+      && matchesFilters(agent)
+      && matchesSearch(agent)).length;
+  }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, matchesSearch, searchActive]);
+  const partialCount = searchActive || chosenMobIds !== null;
+  const mastNumbers = partialCount
+    ? `${filtered.length.toLocaleString()} of ${agents.length.toLocaleString()}`
+    : agents.length.toLocaleString();
+  const mastUnit = agents.length === 1 ? " agent" : " agents";
 
   const sectionOrderStorageKey = React.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),
@@ -2609,7 +2731,10 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
   }, [subgroupOrderStorageKey]);
-  const classified = React.useMemo(() => classifySidebarAgents(filtered, grouping), [filtered, grouping]);
+  const classified = React.useMemo(
+    () => filtered.length === agents.length ? allRows : visibleSidebarAgents(allRows, filtered),
+    [filtered, agents.length, allRows],
+  );
   // The category view's rows. The flat list and the mob view need them only
   // for Manual, where they give their default order and the one list every
   // view stores.
@@ -2733,7 +2858,7 @@ export const Sidebar = React.memo(function Sidebar({
   const agentReorderBlocked = view.sortBy !== "manual"
     ? "Choose Manual under Sort by in the roster view options to reorder agents."
     : searchActive
-      ? "Clear the search and the activity filter to reorder agents."
+      ? typeFilter !== "all" ? "Clear the search and agent filters to reorder agents." : "Clear the search and the activity filter to reorder agents."
       // One order serves every mob: a move made while one mob shows would
       // move agents the person cannot see.
       : chosenMobIds
@@ -2956,6 +3081,7 @@ export const Sidebar = React.memo(function Sidebar({
     [sidebarNavigationModel],
   );
   virtualRowsRef.current = virtualRows;
+  const branches = React.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
   const agentSiblingCounts = React.useMemo(() => {
     const counts = new Map<string, number>();
     for (const row of virtualRows) {
@@ -2972,8 +3098,19 @@ export const Sidebar = React.memo(function Sidebar({
     return indents;
   }, [virtualRows]);
   const virtualOffsets = React.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
-  const [listRef, listHeight] = useMeasuredHeight<HTMLDivElement>();
+  const [listRef, listHeight, shortActions] = useRosterSize<HTMLDivElement>(collapsed);
   const [scrollTop, setScrollTop] = React.useState(0);
+  // Collapsing unmounts the list but keeps the virtual window. Restore
+  // its DOM offset before paint so the visible rows line up on reopening.
+  const wasCollapsed = React.useRef(collapsed);
+  React.useLayoutEffect(() => {
+    if (collapsed) setViewMenuOpen(false);
+    else if (wasCollapsed.current && listRef.current) {
+      listRef.current.scrollTop = scrollTop;
+      setScrollTop(listRef.current.scrollTop);
+    }
+    wasCollapsed.current = collapsed;
+  }, [collapsed, listRef, scrollTop]);
   // A search, a filter, a grouping or a sort the person picks, or another
   // mob choice, starts the list at its top. The default grouping settling
   // with the first mob list does not: it is no choice of the person's.
@@ -2981,7 +3118,7 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [q, activityFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
+  }, [q, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
   // A drag near the list's top or bottom edge scrolls the list, so a row
   // can move past what is on screen.
   React.useEffect(() => {
@@ -3030,7 +3167,13 @@ export const Sidebar = React.memo(function Sidebar({
     const pending = pendingOrderFocusRef.current;
     const list = listRef.current;
     if (!pending || !list) return;
-    const rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    let rowIndex = virtualRows.findIndex((row) => pendingOrderFocusMatchesRow(pending, row));
+    // A pin can carry the whole family across the virtual window. If
+    // its destination is folded, keep a nearby keyboard target instead.
+    if (rowIndex < 0 && pending.kind === "pin") {
+      const pinned = virtualRows.findIndex(row => row.kind === "section" && row.pinned && row.collapsed);
+      rowIndex = pinned >= 0 ? pinned : Math.min(pending.index, virtualRows.length - 1);
+    }
     if (rowIndex < 0) {
       pendingOrderFocusRef.current = null;
       return;
@@ -3052,16 +3195,21 @@ export const Sidebar = React.memo(function Sidebar({
       }
     }
     const restoreFocus = () => {
-      const target = Array.from(list.querySelectorAll<HTMLElement>("[data-sidebar-order-kind]"))
-        .find((element) => pendingOrderFocusMatchesElement(pending, element));
-      target?.focus();
+      if (pendingOrderFocusRef.current !== pending || !list.isConnected) return;
+      const target = pending.kind === "pin"
+        ? list.querySelector<HTMLElement>(`[data-roster-index="${rowIndex}"] :is(.agent__pin, .agent__more)`)
+          ?? list.querySelector<HTMLElement>(`[data-roster-index="${rowIndex}"] :is(button[aria-expanded], .agent)`)
+        : Array.from(list.querySelectorAll<HTMLElement>("[data-sidebar-order-kind]"))
+            .find((element) => pendingOrderFocusMatchesElement(pending, element));
+      target?.focus({ preventScroll: true });
       pendingOrderFocusRef.current = null;
     };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(restoreFocus);
-    } else {
-      window.setTimeout(restoreFocus, 0);
+    if (typeof window.requestAnimationFrame === "function") {
+      const frame = window.requestAnimationFrame(restoreFocus);
+      return () => window.cancelAnimationFrame(frame);
     }
+    const timer = window.setTimeout(restoreFocus, 0);
+    return () => window.clearTimeout(timer);
   }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
   const dragPreviewRows = React.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
@@ -3075,14 +3223,75 @@ export const Sidebar = React.memo(function Sidebar({
     onSelect(agent);
   }, [onSelect]);
 
+  // Arrow through the displayed roster in its actual order, including group
+  // toggles. Home/End and a search can jump beyond the mounted window.
+  const pendingRow = React.useRef<number | null>(null);
+  const focusRow = React.useCallback((index: number) => {
+    const list = listRef.current;
+    const target = list?.querySelector<HTMLElement>(
+      `[data-roster-index="${index}"] :is(button[aria-expanded], .agent)`,
+    );
+    target?.focus();
+    return !!target;
+  }, [listRef]);
+  React.useLayoutEffect(() => {
+    if (pendingRow.current === null) return;
+    focusRow(pendingRow.current);
+    pendingRow.current = null;
+  }, [visibleRows, focusRow]);
+
+  function handleRosterKeys(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    const fromSearch = event.target === searchRef.current;
+    const { key } = event;
+    if (fromSearch && key === "Escape" && q) {
+      event.preventDefault();
+      setQ("");
+      return;
+    }
+    const list = listRef.current;
+    if (!list) return;
+    if (fromSearch && key === "Enter" && q.trim() && filtered.length === 1 && !event.repeat) {
+      event.preventDefault();
+      selectUnlessDropped(filtered[0]!);
+      return;
+    }
+    const edge = key === "Home" || key === "End";
+    if (key !== "ArrowUp" && key !== "ArrowDown" && (!edge || fromSearch)) return;
+    const direction = key === "ArrowDown" || key === "Home" ? 1 : -1;
+    const current = (event.target as HTMLElement).closest<HTMLElement>("[data-roster-index]");
+    if (!fromSearch && !current) return;
+    let index = edge || fromSearch
+      ? direction > 0 ? 0 : virtualRows.length - 1
+      : Number(current?.dataset.rosterIndex) + direction;
+    while (index >= 0 && index < virtualRows.length) {
+      const row = virtualRows[index]!;
+      if (row.kind !== "empty" && (!fromSearch || row.kind === "agent")) break;
+      index += direction;
+    }
+    if (index < 0 || index >= virtualRows.length) {
+      if (!fromSearch && direction < 0) {
+        event.preventDefault();
+        searchRef.current?.focus();
+      }
+      return;
+    }
+    event.preventDefault();
+    if (focusRow(index)) return;
+    pendingRow.current = index;
+    list.scrollTop = virtualOffsets.offsets[index] ?? 0;
+    setScrollTop(list.scrollTop);
+  }
+
   // "/" focuses the roster search, unless the focus is in a text field or a
   // panel took the key for its own search (it prevents the default).
   React.useEffect(() => {
-    if (collapsed || typeof window === "undefined") return undefined;
+    if (collapsed || inactive || typeof window === "undefined") return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
-      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable]")) return;
+      if (target?.isContentEditable || target?.closest?.("input, textarea, select, [contenteditable], [role=textbox], [role=combobox], [role=dialog], [role=menu], [aria-modal=true], .cc-drawer, .cc-drawer-layout__drawer")) return;
       const input = searchRef.current;
       if (!input) return;
       event.preventDefault();
@@ -3090,7 +3299,7 @@ export const Sidebar = React.memo(function Sidebar({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [collapsed]);
+  }, [collapsed, inactive]);
 
   // The Workbench list folds away; the choice is the user's, kept per user.
   const workbenchStorageKey = React.useMemo(
@@ -3103,6 +3312,28 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
+  const workbenchList = React.useRef<HTMLDivElement>(null);
+  const workbenchToggle = React.useRef<HTMLButtonElement>(null);
+  // A pane switch or a shortcut can activate a view below the fold. Move
+  // only this list, leaving keyboard focus and the roster scroll alone.
+  React.useLayoutEffect(() => {
+    const list = workbenchList.current;
+    const active = list?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!list || !active) return;
+    const reveal = () => {
+      if (list.scrollHeight <= list.clientHeight) return;
+      const item = list.contains(document.activeElement) ? document.activeElement! : active;
+      const bounds = list.getBoundingClientRect();
+      const row = item.getBoundingClientRect();
+      if (row.top < bounds.top) list.scrollTop += row.top - bounds.top;
+      else if (row.bottom > bounds.bottom) list.scrollTop += row.bottom - bounds.bottom;
+    };
+    reveal();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(reveal);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [activeControl, activeCustomPanelId, activeOperatorPanelId, collapsed, workbenchCollapsed, navKinds, customPanels.length, customSidebarButtons.length]);
   const toggleWorkbench = React.useCallback(() => {
     setWorkbenchCollapsed((current) => {
       const next = !current;
@@ -3139,8 +3370,8 @@ export const Sidebar = React.memo(function Sidebar({
     };
   }, [logsShown, logsSeenStorageKey]);
   const logsErrors = React.useMemo(
-    () => (logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs)),
-    [logsSeenAtMs, logsShown, recentActivity],
+    () => (collapsed || logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs)),
+    [collapsed, logsSeenAtMs, logsShown, recentActivity],
   );
 
   // What needs attention behind each view (B14): approvals waiting, agents
@@ -3203,8 +3434,23 @@ export const Sidebar = React.memo(function Sidebar({
         { id: "quiet", label: "Quiet", title: "Not working now", testId: "sidebar-view-activity:quiet" },
         { id: "unknown", label: "Unknown", title: "No status reported", testId: "sidebar-view-activity:unknown" },
       ],
-      onChange: (id: string) => setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all"),
+      onChange: (id: string) => {
+        if (typeFilter === "retired" && id !== "all") setTypeFilter("all");
+        setActivityFilter(id === "working" || id === "quiet" || id === "unknown" ? id : "all");
+      },
     },
+    ...(agentTypes.length ? [{
+      label: "Agent type",
+      testId: "sidebar-view-type",
+      value: typeFilter,
+      options: agentTypes.map(id => ({
+        id, label: id === "all" ? "All" : AGENT_TYPE_NAMES[id], testId: `sidebar-view-type:${id}`,
+      })),
+      onChange: (id: string) => {
+        if (id === "retired") setActivityFilter("all");
+        setTypeFilter(id as AgentTypeFilter);
+      },
+    }] : []),
     {
       label: "Group by",
       testId: "sidebar-view-group",
@@ -3232,7 +3478,7 @@ export const Sidebar = React.memo(function Sidebar({
       onChange: (id: string) => updateView({ sortBy: normalizeConsoleSidebarSortBy(id) }),
       hint: view.sortBy === "manual" ? "Manual order: drag agents to reorder" : "Switch to Manual to drag agents",
     },
-  ], [activityFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
+  ], [activityFilter, agentTypes, typeFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
 
   // Copy mob ID: through the console's clipboard helper, which works on a
   // plain-http origin too, with the outcome said beside the mob for a moment.
@@ -3396,13 +3642,21 @@ export const Sidebar = React.memo(function Sidebar({
         data-collapsed="true"
         data-testid="sidebar-root"
       >
-        <i className="sidebar__grip" aria-hidden="true" />
+        <button type="button" className="shell__expand" aria-label="Show navigation" title="Expand sidebar" onClick={onExpand} disabled={inactive}>
+          <i className="sidebar__grip" aria-hidden="true" />
+        </button>
       </aside>
     );
   }
 
+  // Count live marks in the mounted window only. Read each agent's
+  // status once, including health problems that supersede a live mark.
+  const statuses = visibleRows.map(row => row.kind === "agent"
+    ? agentRowStatus(row.row.agent, agentOpenRun(ledger, row.row.agent)) : null);
+  const liveMarks = statuses.reduce((count, status) => count + Number(status?.tone === "live"), 0);
+
   return (
-    <aside className="sidebar" data-testid="sidebar-root" data-density={density}>
+    <aside className="sidebar" aria-label="Navigation and roster" tabIndex={-1} inert={inactive} data-testid="sidebar-root" data-density={density}>
       <div
         aria-live="polite"
         data-testid="sidebar-reorder-live"
@@ -3429,33 +3683,43 @@ export const Sidebar = React.memo(function Sidebar({
           aria-label="Workbench"
           data-collapsed={workbenchCollapsed ? "true" : undefined}
         >
-          <button
-            type="button"
-            className="sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host"
-            aria-expanded={!workbenchCollapsed}
-            aria-describedby={workbenchCollapsed && workbenchAttention ? `${navDescriptionId}-workbench` : undefined}
-            data-testid="sidebar-workbench-toggle"
-            onClick={toggleWorkbench}
-          >
-            <span className="sidebar__sec-label">Workbench</span>
-            {workbenchCollapsed && workbenchAttention ? (
-              <span className="sidebar__navbadge" data-tone={workbenchAttention.tone} aria-hidden="true">
-                <StatusMark tone={workbenchAttention.tone} />
-                {workbenchAttention.count}
+          <div className="sidebar__nav-bar">
+            <button
+              type="button"
+              className="sidebar__sec-head sidebar__sec-head--button sidebar__nav-head cc-reveal-host"
+              aria-expanded={!workbenchCollapsed}
+              aria-describedby={workbenchCollapsed && workbenchAttention ? `${navDescriptionId}-workbench` : undefined}
+              ref={workbenchToggle}
+              data-testid="sidebar-workbench-toggle"
+              onClick={toggleWorkbench}
+            >
+              <span className="sidebar__sec-label">Workbench</span>
+              {workbenchCollapsed && workbenchAttention ? (
+                <span className="sidebar__navbadge" data-tone={workbenchAttention.tone} aria-hidden="true">
+                  <StatusMark tone={workbenchAttention.tone} />
+                  {workbenchAttention.count}
+                </span>
+              ) : null}
+              <span className="sidebar__sec-spacer" />
+              <span className="sidebar__sec-chevron cc-reveal" aria-hidden="true" data-testid="sidebar-section-collapse:workbench">
+                <Icon name="i-chevron" />
               </span>
-            ) : null}
-            <span className="sidebar__sec-spacer" />
-            <span className="sidebar__sec-chevron cc-reveal" aria-hidden="true" data-testid="sidebar-section-collapse:workbench">
-              <Icon name="i-chevron" />
-            </span>
-          </button>
+            </button>
+            {!workbenchCollapsed && (
+              <WorkbenchScroll
+                listRef={workbenchList}
+                toggleRef={workbenchToggle}
+                count={navKinds.length + customPanels.length + customSidebarButtons.length}
+              />
+            )}
+          </div>
           {workbenchCollapsed && workbenchAttention ? (
             <span id={`${navDescriptionId}-workbench`} hidden>
               {workbenchAttention.count} {workbenchAttention.count === 1 ? "thing needs" : "things need"} attention
             </span>
           ) : null}
           {workbenchCollapsed ? null : (
-            <div className="sidebar__navlist">
+            <div className="sidebar__navlist" ref={workbenchList} onKeyDown={moveWorkbenchFocus}>
               {navKinds.map((kind) => {
                 const attention = attentionByKind[kind];
                 const descriptionId = `${navDescriptionId}-${kind}`;
@@ -3464,8 +3728,7 @@ export const Sidebar = React.memo(function Sidebar({
                   <React.Fragment key={kind}>
                     <button
                       type="button"
-                      className={`sidebar__navitem ${active ? "is-active" : ""}`}
-                      aria-current={active ? "true" : undefined}
+                      {...navItemProps(active)}
                       aria-describedby={attention ? descriptionId : undefined}
                       onClick={() => onOpenControl(kind)}
                       data-testid={`nav:${kind}`}
@@ -3493,7 +3756,8 @@ export const Sidebar = React.memo(function Sidebar({
                 <button
                   key={panel.id}
                   type="button"
-                  className="sidebar__navitem"
+                  {...navItemProps(activeCustomPanelId === panel.id)}
+                  title={panel.title}
                   data-testid={`nav-custom-panel:${panel.id}`}
                   onClick={() => onOpenCustomPanel?.(panel.id)}
                 >
@@ -3508,7 +3772,7 @@ export const Sidebar = React.memo(function Sidebar({
                     <button
                       key={button.id}
                       type="button"
-                      className="sidebar__navitem"
+                      {...navItemProps(activeOperatorPanelId === button.id)}
                       onClick={() => onOpenOperatorPanel(button.id)}
                       data-testid={`nav-panel:${button.id}`}
                       title={button.label}
@@ -3563,20 +3827,21 @@ export const Sidebar = React.memo(function Sidebar({
         </nav>
       )}
 
-      {/* The roster's mast and search: the view menu's trigger shows while
-          either is hovered or focused, and always while the view is not
-          the default (A5). */}
+      {/* Keep the view menu visible when agent types are available or a
+          filter is applied. Simple rosters reveal it on hover or focus. */}
       <div className="sidebar__head cc-reveal-host">
         <div className="sidebar__mast">
-          <div className="sidebar__mast-text">
+          <div className="sidebar__mast-text" data-filtered={!viewIsDefault || undefined}>
             <div className="sidebar__mast-title">Roster</div>
             <div
               className="sidebar__mast-sub"
-              title={viewIsDefault ? undefined : [mastCount, ...viewSummary].join(" · ")}
+              title={viewIsDefault ? undefined : [mastNumbers + mastUnit, ...viewSummary].join(" · ")}
             >
-              <span className="sidebar__mast-count" data-testid="sidebar-agent-count">{mastCount}</span>
+              <span className="sidebar__mast-count" data-testid="sidebar-agent-count">
+                {mastNumbers}<span className="sidebar__mast-unit">{mastUnit}</span>
+              </span>
               {viewIsDefault ? null : (
-                <>
+                <div className="sidebar__view-choice">
                   <button
                     type="button"
                     className="sidebar__view-summary"
@@ -3587,7 +3852,7 @@ export const Sidebar = React.memo(function Sidebar({
                     data-testid="sidebar-view-summary"
                     onClick={() => setViewMenuOpen(true)}
                   >
-                    {viewSummary.map((part) => ` · ${part}`).join("")}
+                    <span className="sidebar__view-sep" aria-hidden="true"> · </span>{viewSummary.join(" · ")}
                   </button>
                   <IconButton
                     label="Reset roster view"
@@ -3601,7 +3866,7 @@ export const Sidebar = React.memo(function Sidebar({
                       viewTriggerRef.current?.focus();
                     }}
                   />
-                </>
+                </div>
               )}
             </div>
           </div>
@@ -3611,7 +3876,7 @@ export const Sidebar = React.memo(function Sidebar({
             glyph="ellipsis"
             size="sm"
             quiet
-            reveal={viewIsDefault}
+            reveal={viewIsDefault && !agentTypes.length}
             badge={!viewIsDefault}
             aria-haspopup="dialog"
             aria-expanded={viewMenuOpen}
@@ -3626,6 +3891,7 @@ export const Sidebar = React.memo(function Sidebar({
             anchorRef={viewTriggerRef}
             onClose={() => setViewMenuOpen(false)}
             ariaLabel="Roster view"
+            width={agentTypes.length ? 280 : undefined}
             controls={viewControls}
             onReset={resetView}
             resetDisabled={viewIsDefault}
@@ -3659,7 +3925,8 @@ export const Sidebar = React.memo(function Sidebar({
             label="Search agents"
             placeholder="Search agents"
             value={q}
-            onChange={(value) => setQ(value)}
+            onChange={setQ}
+            onKeyDown={handleRosterKeys}
             shortcut="/"
             aria-keyshortcuts="/"
             testId="sidebar-search"
@@ -3670,6 +3937,7 @@ export const Sidebar = React.memo(function Sidebar({
       <div
         className="sidebar__virtual-list"
         ref={listRef}
+        onKeyDown={handleRosterKeys}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
         data-testid="sidebar-agent-list"
       >
@@ -3685,6 +3953,20 @@ export const Sidebar = React.memo(function Sidebar({
                 : "No matching agents."}
               {matchesInOtherMobs > 0 ? ` ${matchesInOtherMobs} in other mobs.` : ""}
             </span>
+            {hiddenMatches > 0 ? (
+              <button
+                type="button"
+                className="sidebar__empty-clear"
+                data-testid="sidebar-reveal-matches"
+                onClick={() => {
+                  setTypeFilter("all");
+                  setActivityFilter("all");
+                  searchRef.current?.focus();
+                }}
+              >
+                Show {agentCountText(hiddenMatches)} hidden by filters
+              </button>
+            ) : null}
             {chosenMob && onSelectMob ? (
               <button
                 type="button"
@@ -3703,7 +3985,9 @@ export const Sidebar = React.memo(function Sidebar({
                 onClick={() => {
                   setQ("");
                   setActivityFilter("all");
+                  setTypeFilter("all");
                   if (chosenMob) onSelectMob?.(null);
+                  searchRef.current?.focus();
                 }}
               >
                 Clear filters
@@ -3711,7 +3995,11 @@ export const Sidebar = React.memo(function Sidebar({
             ) : null}
           </div>
         ) : null}
-        <div className="sidebar__virtual-space" style={{ height: `${virtualOffsets.total}px` }}>
+        <div
+          className="sidebar__virtual-space"
+          data-many-live={liveMarks > ROSTER_PULSE_LIMIT || undefined}
+          style={{ height: `${virtualOffsets.total}px` }}
+        >
           {visibleRows.map((row, index) => {
             const rowIndex = visibleRange.start + index;
             const top = virtualOffsets.offsets[rowIndex] || 0;
@@ -3720,6 +4008,7 @@ export const Sidebar = React.memo(function Sidebar({
               <div
                 className={`sidebar__virtual-row sidebar__virtual-row--${row.kind}`}
                 key={row.key}
+                data-roster-index={rowIndex}
                 style={{
                   transform: `translateY(${top}px)`,
                   height: `${height}px`,
@@ -3810,15 +4099,20 @@ export const Sidebar = React.memo(function Sidebar({
                 ) : (
                   renderAgentRow({
                     row: row.row,
+                    shortActions,
+                    branches: branches[rowIndex]!,
                     selectedMemberId,
                     grouping,
                     pinnedAgentIds,
                     onSelect: selectUnlessDropped,
-                    onTogglePinnedAgent,
+                    onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                      pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
+                      onTogglePinnedAgent(agent, familyIds);
+                    }),
                     familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
                     lastActivityMs: liveActivity.get(row.row.agent.member_id),
                     activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
-                    openRun: agentOpenRun(ledger, row.row.agent),
+                    status: statuses[index]!,
                     reorder: {
                       container: row.container,
                       enabled: agentReorderBlocked === null && (agentSiblingCounts.get(row.container) || 0) > 1,

@@ -86,7 +86,7 @@ function rest(view: View) {
 }
 
 /// Ticks or unticks one entry of the holder or label menu, and closes the menu.
-function choose(view: View, menu: "holder" | "label", id: string) {
+function choose(view: View, menu: "holder" | "label" | "priority", id: string) {
   const trigger = () => view.getByTestId(`workgraph-filter-${menu}`);
   if (trigger().getAttribute("aria-expanded") !== "true") fireEvent.click(trigger());
   fireEvent.click(view.getByTestId(`workgraph-filter-${menu}:${id}`));
@@ -531,8 +531,14 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     await frames();
     expect(graphIds(view)).toEqual(["build", "sign", "tag", "triage"]);
     const fromGraph = fit(view);
-    // The whole picture: under the scale at which the ordinary fit stops.
-    expect(scale(fromGraph)).toBeLessThan(0.85);
+    // The selected step is readable even when the four cards would not fit.
+    expect(scale(fromGraph)).toBe(0.85);
+    const x = Number(/translate\(([-.0-9]+)/.exec(
+      view.container.querySelector('[data-item-id="sign"][data-testid="workgraph-graph-node"]')!.getAttribute("transform")!,
+    )?.[1]);
+    const center = x * scale(fromGraph) + Number(/translate\(([-.0-9]+)/.exec(fromGraph)?.[1]);
+    expect(center).toBeGreaterThan(0);
+    expect(center).toBeLessThan(700);
     fireEvent.click(view.getByTestId("workgraph-focus-exit"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
 
@@ -588,11 +594,11 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
       fireEvent.click(view.getByTestId("workgraph-panel-item:first13"));
       fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
       await settled();
-      view.getByTestId("workgraph-focus-item").focus();
+      act(() => view.getByTestId("workgraph-focus-item").focus());
       fireEvent.click(view.getByTestId("workgraph-focus-item"));
       await settled();
       expect(graphIds(view)).toEqual(["first13", "then13"]);
-      view.getByTestId("workgraph-focus-exit").focus();
+      act(() => view.getByTestId("workgraph-focus-exit").focus());
       fireEvent.click(view.getByTestId("workgraph-focus-exit"));
       await settled();
       return fit(view);
@@ -603,7 +609,8 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     lay({ left: 520, width: 340 }, { left: 0, width: 860 }, 860);
     const narrow = panel(ledger);
     rest(narrow);
-    // A pane this wide opens in the Graph, at the start of the picture: the
+    fireEvent.click(narrow.getByTestId("workgraph-show-diagram"));
+    // The diagram begins at the start of the picture: the
     // item's card is not on the canvas there.
     await settled();
     expect(onCanvas(narrow, "first13")).toBe(false);
@@ -688,10 +695,10 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     // nothing from it.
     fireEvent.click(view.getByRole("button", { name: "Close details" }));
     const toOutline = view.getByTestId("workgraph-view-toggle:tree");
-    toOutline.focus();
+    act(() => toOutline.focus());
     fireEvent.click(toOutline);
     const toGraph = view.getByTestId("workgraph-view-toggle:graph");
-    toGraph.focus();
+    act(() => toGraph.focus());
     fireEvent.click(toGraph);
     expect(view.queryByTestId("workgraph-focus")).not.toBeNull();
     expect(document.activeElement).toBe(view.getByTestId("workgraph-view-toggle:graph"));
@@ -759,7 +766,7 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
 
   it("moves no card when a card is selected", async () => {
     const { view, card, places, settled, title } = graphOfPairs();
-    // A pane this wide opens in the Graph.
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     await settled();
     const before = places();
     expect(Object.keys(before).includes("first13")).toBe(true);
@@ -778,15 +785,15 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
   it("brings the linked item's card into view when a link in the drawer is followed, and leaves the zoom alone", async () => {
     const { view, picture, onCanvas, settled, title } = graphOfPairs();
     // The item is opened in the Outline, where a row can be asked for by its
-    // id; the Graph then shows the picture with the item's drawer open. The
-    // person scrolls the picture to the middle of the items under no goal:
-    // the item this one blocks is not on the canvas.
+    // id. The Graph starts at that card, beside its drawer. Scroll back
+    // to the start until the item this one blocks is off the canvas.
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
     fireEvent.click(view.getByTestId("workgraph-panel-item:first13"));
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
     await settled();
     expect(title()).toBe("Prepare lot 13");
-    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: 350, clientX: 300, clientY: 200 });
+    expect(onCanvas("first13")).toBe(true);
+    fireEvent.wheel(view.getByTestId("workgraph-graph-frame"), { deltaY: -1200, clientX: 300, clientY: 200 });
     await settled();
     expect(onCanvas("then13")).toBe(false);
     const zoom = picture()[2];
@@ -851,5 +858,303 @@ describe("WorkGraph panel navigation", () => {
     expect(view.getByTestId("workgraph-graph-detail").querySelector(".workgraph-graph__detail-title")?.textContent).toBe("Write the notes");
     // The panel remembers its view between mounts: leave it in the Outline.
     fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+});
+
+describe("WorkGraph panel at colony scale", () => {
+  const snapshot = () => data({
+    items: Array.from({ length: 520 }, (_, i) => item("task-" + (i + 1), i, {
+      title: "Manifest " + (i + 1),
+      owner: owner("member-" + i, "Transfer worker " + (i + 1)),
+      labels: ["Release " + (i + 1)],
+    })),
+    edges: [], readyItemIds: [],
+  });
+
+  it.each([390, 1200])("waits for the pane width before building a cached outline at %ipx", (width) => {
+    __workGraphPanelTest.resetPageMemory();
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    const rowsAtMeasurement: number[] = [];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (!this.classList.contains("workgraph__measure")) return rect.call(this);
+      rowsAtMeasurement.push(document.querySelectorAll(".workgraph-row").length);
+      return new DOMRect(0, 0, width, 0);
+    });
+    const view = panel(snapshot());
+    expect(rowsAtMeasurement[0]).toBe(0);
+    expect(view.getByTestId("workgraph-cards").dataset.size).toBe("25");
+    expect(outlineIds(view)).toEqual([]);
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
+  });
+
+  it("keeps the Impact ranking and starts on the first page of new search results", () => {
+    const ledger = snapshot();
+    ledger.items.slice(0, 400).forEach(row => { row.labels = ["Sprint"]; });
+    ledger.edges = ledger.items.slice(1).map((row, i) => ({
+      kind: "blocks", from_id: ledger.items[i]!.id, to_id: row.id,
+    }));
+    const view = panel(ledger);
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    const overview = view.getByTestId("workgraph-overview");
+    fireEvent.click(within(overview).getByRole("button", { name: "Impact" }));
+    const order = () => view.getByLabelText("Rank blockers by") as HTMLSelectElement;
+    const page = () => view.getByLabelText("Page of blockers") as HTMLInputElement;
+    fireEvent.change(order(), { target: { value: "sole" } });
+    fireEvent.click(view.getByLabelText("Next blockers"));
+    expect(page().value).toBe("2");
+    const search = view.getByTestId("workgraph-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Sprint" } });
+    expect(scope(view)).toContain("400 of 520");
+    expect(view.getByTestId("workgraph-overview")).toBe(overview);
+    expect(page().value).toBe("1");
+    expect(order().value).toBe("sole");
+    expect(document.activeElement).toBe(search);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(order().value).toBe("sole");
+    rest(view);
+  });
+
+  it("searches outside the open group without losing the selected grouping or stealing focus", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    const overview = view.getByTestId("workgraph-overview");
+    fireEvent.click(within(overview).getByRole("button", { name: "Holder" }));
+    fireEvent.click(overview.querySelector<HTMLButtonElement>("button[data-group]")!);
+    expect(overview.querySelector('[data-section="items"]')).not.toBeNull();
+    const search = view.getByTestId("workgraph-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Manifest 4" } });
+    expect(overview.querySelector('[data-section="items"]')).toBeNull();
+    expect(overview.querySelector('[data-section="holder"]')).not.toBeNull();
+    expect(document.activeElement).toBe(search);
+    rest(view);
+  });
+
+  it("offers a direct jump to the last page, searches the full snapshot and keeps the selected item in the outline", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    const pager = () => view.getByLabelText("Select range of outline rows") as HTMLSelectElement;
+    expect(outlineIds(view)).toHaveLength(48);
+    fireEvent.change(pager(), { target: { value: "10" } });
+    expect(outlineIds(view)).toHaveLength(40);
+    expect(outlineIds(view).at(-1)).toBe("task-520");
+    fireEvent.click(view.getByTestId("workgraph-panel-item:task-520"));
+    expect(view.getByTestId("workgraph-graph-detail").textContent).toContain("Manifest 520");
+    fireEvent.click(view.getByLabelText("Previous outline rows"));
+    expect(view.queryByTestId("workgraph-graph-detail")).toBeNull();
+    fireEvent.change(view.getByTestId("workgraph-search"), { target: { value: "transfer manifest 128" } });
+    expect(outlineIds(view)).toEqual(["task-128"]);
+    rest(view);
+    expect(pager().value).toBe("0");
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(view.getByTestId("workgraph-overview").textContent).toContain("520 items");
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
+    fireEvent.click(view.getByTestId("workgraph-graph-overflow"));
+    expect(pager().value).toBe("0");
+    expect(view.getByTestId("workgraph-view-toggle:tree")).toBe(document.activeElement);
+  });
+
+  it("keeps a shared goal bounded and follows a dependency to its row on another page", () => {
+    const children = snapshot().items;
+    const goal = item("batch", 0, {
+      revision: 17,
+      evidence_refs: children.map(child => ({ label: "Report " + child.title })),
+    });
+    const pause = vi.fn();
+    const confirm = vi.fn();
+    const view = render(<WorkGraphPanel canManage onRefresh={() => {}}
+      onAttentionPause={pause} onGoalConfirm={confirm}
+      data={data({
+        items: [goal, ...children],
+        edges: [
+          ...children.map(child => parent(child.id!, "batch")),
+          ...children.slice(0, -1).map(child => ({ kind: "blocks", from_id: child.id, to_id: "task-520" })),
+        ],
+        readyItemIds: [],
+        attention: children.map((child, i) => ({
+          binding_id: "binding-" + (i + 1), work_ref: { item_id: "batch" },
+          target: { kind: "session", session_id: "worker-" + (i + 1) },
+          mode: "pursue", status: { state: "active" }, machine_state: { revision: i + 2 },
+        })),
+      })}
+    />);
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    expect(view.container.querySelectorAll(".workgraph-binding")).toHaveLength(8);
+    fireEvent.click(view.getByTestId("workgraph-goal-open:batch"));
+    const drawer = () => view.getByTestId("workgraph-graph-detail");
+    const search = (what: string, value: string) =>
+      fireEvent.change(within(drawer()).getByTestId("workgraph-" + what + "-search"), { target: { value } });
+    expect(drawer().querySelectorAll(".workgraph-binding")).toHaveLength(8);
+    expect(drawer().querySelectorAll(".workgraph-drawer__link")).toHaveLength(12);
+    expect(drawer().querySelectorAll(".workgraph-drawer__evidence li")).toHaveLength(8);
+    search("agents", "worker-520");
+    const agent = within(drawer()).getByTestId("workgraph-panel-binding:binding-520");
+    fireEvent.click(within(agent).getByText("Pause"));
+    fireEvent.click(within(agent).getByText("Confirm"));
+    expect(pause).toHaveBeenCalledWith({ bindingId: "binding-520", revision: 521 });
+    expect(confirm).toHaveBeenCalledWith({ bindingId: "binding-520", revision: 17 });
+    search("evidence", "520 report");
+    expect(drawer().querySelector(".workgraph-drawer__evidence")?.textContent).toBe("Report Manifest 520");
+    search("items", "manifest 520");
+    fireEvent.click(within(drawer()).getByText("Manifest 520"));
+    expect(drawer().querySelectorAll(".workgraph-drawer__link")).toHaveLength(12);
+    search("blockers", "manifest 305");
+    fireEvent.click(within(drawer()).getByText("Manifest 305"));
+    expect(document.activeElement).toBe(drawer().querySelector(".cc-drawer__title"));
+    fireEvent.keyDown(drawer(), { key: "Escape" });
+    expect(view.getByTestId("workgraph-panel-item:task-305").contains(document.activeElement)).toBe(true);
+    expect(view.container.querySelectorAll(".workgraph-binding")).toHaveLength(8);
+  });
+
+  it("finds holders and labels beyond the mounted options and toggles several without closing", () => {
+    const view = panel(snapshot());
+    rest(view);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    fireEvent.click(view.getByTestId("workgraph-filter-holder"));
+    const input = view.getByRole("combobox", { name: "Search holders" });
+    expect(view.getAllByRole("option").length).toBeLessThan(80);
+    for (const id of ["520", "414"]) {
+      fireEvent.change(input, { target: { value: "transfer " + id } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(view.getByRole("option", { selected: true }).textContent).toContain("Transfer worker " + id);
+    }
+    expect(outlineIds(view)).toEqual(["task-414", "task-520"]);
+    const menu = within(view.getByRole("dialog", { name: "Filter by holder" }));
+    fireEvent.click(menu.getByText("Clear"));
+    fireEvent.click(menu.getByText("Done"));
+    expect(view.getByTestId("workgraph-filter-holder")).toBe(document.activeElement);
+    fireEvent.click(view.getByTestId("workgraph-filter-label"));
+    const labels = view.getByRole("combobox", { name: "Search labels" });
+    fireEvent.change(labels, { target: { value: "520" } });
+    fireEvent.click(view.getByRole("option", { name: /Release 520/ }));
+    expect(outlineIds(view)).toEqual(["task-520"]);
+    fireEvent.click(within(view.getByRole("dialog", { name: "Filter by label" })).getByText("Done"));
+    rest(view);
+  });
+});
+
+describe("WorkGraph card browser", () => {
+  beforeEach(() => __workGraphPanelTest.resetPageMemory());
+  afterEach(() => __workGraphPanelTest.resetPageMemory());
+
+  function open(snapshot = data()) {
+    const view = panel(snapshot);
+    const id = (name: string) => view.getByTestId(`workgraph-${name}`);
+    fireEvent.click(id("view-toggle:cards"));
+    const tasks = () => Array.from(id("card-items").querySelectorAll<HTMLButtonElement>("[data-item-id]"));
+    const keys = () => tasks().map(task => task.dataset.itemId);
+    const pick = (option: string, value: string) => fireEvent.change(id(`card-${option}`), { target: { value } });
+    return { view, id, tasks, keys, pick };
+  }
+
+  it("opens compact, presents each match once and keeps status and order across size changes", () => {
+    const { view, id, tasks, keys, pick } = open();
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
+    expect(id("cards").dataset.size).toBe("25");
+    expect(keys()).toEqual(["sign", "tag", "triage", "build", "ship"]);
+    expect(tasks()[0].textContent).toContain("Waiting on 1");
+    expect(tasks()[3].textContent).toContain("Blocks 1");
+    pick("order", "blocking");
+    expect(keys()[0]).toBe("build");
+    fireEvent.click(id("graph-zoom:in"));
+    expect(id("cards").dataset.size).toBe("50");
+    fireEvent.wheel(tasks()[0], { ctrlKey: true, deltaY: -120 });
+    expect(id("cards").dataset.size).toBe("100");
+    expect(tasks().find(task => task.dataset.itemId === "sign")?.textContent).toContain("hardware key");
+    fireEvent.keyDown(tasks()[0], { key: "-" });
+    expect(id("cards").dataset.size).toBe("50");
+    pick("size", "25");
+    expect(keys()[0]).toBe("build");
+    pick("order", "newest");
+    expect(keys()[0]).toBe("triage");
+    pick("order", "oldest");
+    expect(keys()[0]).toBe("ship");
+  });
+
+  it("keeps all grouping modes reachable and leaves a vanished group after refresh", () => {
+    const { view, id, keys, pick } = open();
+    const group = (key: string) => id("card-groups").querySelector<HTMLButtonElement>(`[data-group="${key}"]`)!;
+    fireEvent.click(group("holder:agent:planner"));
+    expect(keys()).toEqual(["triage", "ship"]);
+    pick("by", "status");
+    fireEvent.click(group("status:ready"));
+    expect(keys()).toEqual(["tag", "triage"]);
+    fireEvent.click(id("card-clear"));
+    expect(keys()).toHaveLength(5);
+    pick("by", "goal");
+    fireEvent.click(group("goal:ship"));
+    expect(keys()).toEqual(["sign", "tag", "build", "ship"]);
+    fireEvent.click(id("view-toggle:tree"));
+    fireEvent.click(id("view-toggle:cards"));
+    expect(keys()).toEqual(["sign", "tag", "build", "ship"]);
+    view.rerender(<WorkGraphPanel data={data({ edges: [] })} canManage={false} onRefresh={() => {}} />);
+    expect(keys()).toHaveLength(5);
+    expect(view.queryByTestId("workgraph-card-clear")).toBeNull();
+    pick("by", "none");
+    expect(view.queryByTestId("workgraph-card-groups")).toBeNull();
+    expect(keys()).toHaveLength(5);
+  });
+
+  it("scopes priority, holder and status counts, clears filters, and jumps directly to failures", () => {
+    const items = ITEMS.map(row => row.id === "sign" || row.id === "tag" ? { ...row, priority: "high" } : row);
+    const { view, id, keys, pick } = open(data({ items }));
+    choose(view, "priority", "high");
+    expect(keys()).toEqual(["sign", "tag"]);
+    expect(id("filter:ready").textContent).toContain("1");
+    fireEvent.click(id("filter:blocked"));
+    expect(keys()).toEqual(["sign"]);
+    expect(scope(view)).toContain("Showing 1 of 5");
+    fireEvent.click(id("filters-clear"));
+    expect(keys()).toHaveLength(5);
+    pick("by", "priority");
+    fireEvent.click(id("card-groups").querySelector<HTMLButtonElement>('[data-group="priority:high"]')!);
+    expect(keys()).toEqual(["sign", "tag"]);
+    fireEvent.click(id("filter:ready"));
+    expect(keys()).toEqual(["tag"]);
+    fireEvent.click(id("card-failures"));
+    expect(keys()).toEqual(["broken"]);
+    expect(pressed(view, "workgraph-show-finished")).toBe(true);
+    fireEvent.click(id("show-finished"));
+    expect(keys()).toHaveLength(5);
+  });
+
+  it("carries an open group from Other work through both routes into Cards without adding goal work", () => {
+    const items = [...ITEMS, ...Array.from({ length: 40 }, (_, i) => item("extra-" + i, 50 + i))];
+    const { id, keys } = open(data({ items }));
+    fireEvent.click(id("view-toggle:graph"));
+    const group = id("overview").querySelector<HTMLButtonElement>('[data-group="holder:agent:planner"]')!;
+    fireEvent.click(group);
+    for (const control of ["view-toggle:cards", "show-cards"]) {
+      fireEvent.click(id(control));
+      expect(keys()).toEqual(["triage"]);
+      fireEvent.click(id("card-outside-goals"));
+      expect(keys()).toEqual(["triage", "ship"]);
+      fireEvent.click(id("view-toggle:graph"));
+    }
+  });
+
+  it("steps through matching items inside the drawer and returns focus to the current card", () => {
+    const { view, id, tasks, pick } = open();
+    pick("order", "oldest");
+    fireEvent.click(tasks()[0]);
+    expect(id("graph-detail").textContent).toContain("Ship the release");
+    fireEvent.click(view.getByLabelText("Next work item"));
+    expect(id("graph-detail").textContent).toContain("Build the binaries");
+    fireEvent.keyDown(id("graph-detail").querySelector("h3")!, { key: "ArrowDown" });
+    expect(id("graph-detail").textContent).toContain("Sign the binaries");
+    fireEvent.keyDown(id("graph-detail"), { key: "Escape" });
+    expect(document.activeElement).toBe(tasks()[2]);
+    fireEvent.keyDown(tasks()[2], { key: "End" });
+    expect(document.activeElement).toBe(tasks().at(-1));
+    fireEvent.click(tasks()[1]);
+    fireEvent.change(id("search"), { target: { value: "binaries" } });
+    expect(view.queryByTestId("workgraph-graph-detail")).toBeNull();
+    expect(tasks().map(task => task.dataset.itemId)).toEqual(["build", "sign"]);
   });
 });

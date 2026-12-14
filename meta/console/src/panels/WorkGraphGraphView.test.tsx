@@ -2,7 +2,7 @@ import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { WorkGraphWireEdge, WorkGraphWireItem } from "../types";
-import { WorkGraphGraphView } from "./WorkGraphGraphView";
+import { WorkGraphAgents, WorkGraphGraphView } from "./WorkGraphGraphView";
 import { NavigationFocusProvider } from "../lib/navigation-focus";
 import { WorkGraphPanel } from "./WorkGraphPanel";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
@@ -45,6 +45,54 @@ afterEach(() => vi.restoreAllMocks());
 
 const nodeIds = (root: HTMLElement) =>
   Array.from(root.querySelectorAll('[data-testid="workgraph-graph-node"]')).map((node) => node.getAttribute("data-item-id"));
+
+describe("WorkGraph reassignment", () => {
+  it("requires a new choice after a worker disappears and a new review after the binding changes", () => {
+    const assign = vi.fn();
+    const directory = [{ key: "worker-520", label: "Reviewer", detail: "worker-520", search: "reviewer worker-520" }];
+    const row = (revision: number, agents = directory) => (
+      <WorkGraphAgents className="" canManage
+        bindings={[{ binding_id: "lead", mode: "coordinate", status: { state: "active" }, machine_state: { revision } }]}
+        goalRevisionOf={() => 4} handlers={{ onAttentionReassign: assign, reassignChoices: () => agents }}
+      />
+    );
+    const view = render(row(7));
+    const open = view.getByRole("button", { name: "Reassign" });
+    fireEvent.click(open);
+    const input = view.getByLabelText("New agent");
+    expect(document.activeElement === input).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Find an agent on this team" }));
+    fireEvent.keyDown(view.getByRole("combobox"), { key: "Enter" });
+    const submit = view.getByRole("button", { name: "Assign" }) as HTMLButtonElement;
+    expect((input as HTMLInputElement).value).toBe("worker-520");
+    expect(submit.disabled).toBe(false);
+    expect(assign).not.toHaveBeenCalled();
+
+    view.rerender(row(7, []));
+    expect(view.getByRole("status").textContent).toContain("no longer listed");
+    expect(submit.disabled).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(assign).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "manual" } });
+    expect(submit.disabled).toBe(false);
+    view.rerender(row(8));
+    expect(view.getByRole("status").textContent).toContain("assignment changed");
+    expect(submit.disabled).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(assign).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(document.activeElement === open).toBe(true);
+
+    fireEvent.click(open);
+    const updated = view.getByLabelText("New agent");
+    fireEvent.change(updated, { target: { value: "  manual  " } });
+    fireEvent.keyDown(updated, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(updated, { key: "Enter", repeat: true });
+    expect(assign).not.toHaveBeenCalled();
+    fireEvent.keyDown(updated, { key: "Enter" });
+    expect(assign).toHaveBeenCalledExactlyOnceWith({ bindingId: "lead", identity: "manual", revision: 8 });
+  });
+});
 
 describe("WorkGraphGraphView keyboard", () => {
   it("is one tab stop: arrow keys move focus between nodes, Enter and Space select", () => {
@@ -174,7 +222,7 @@ describe("WorkGraphGraphView reveal", () => {
 });
 
 describe("WorkGraphGraphView drawer", () => {
-  it("opens on a node and says what blocks the item and what it unblocks", () => {
+  it("opens on a node and says what blocks the item and what it unblocks", async () => {
     const onSelect = vi.fn();
     const view = render(<WorkGraphGraphView items={items} edges={edges} attention={[]} onSelect={onSelect} />);
     const stuck = view.getAllByTestId("workgraph-graph-node").find((element) => element.getAttribute("data-item-id") === "child-stuck")!;
@@ -183,7 +231,9 @@ describe("WorkGraphGraphView drawer", () => {
     fireEvent.pointerUp(stuck, { button: 0, pointerId: 1, clientX: 10, clientY: 10 });
     expect(onSelect.mock.calls.map((call) => call[0])).toEqual(["child-stuck"]);
 
-    view.rerender(<WorkGraphGraphView items={items} edges={edges} attention={[]} onSelect={onSelect} selectedId="child-stuck" />);
+    await act(async () => {
+      view.rerender(<WorkGraphGraphView items={items} edges={edges} attention={[]} onSelect={onSelect} selectedId="child-stuck" />);
+    });
     const drawer = view.getByTestId("workgraph-graph-detail");
     expect(drawer.querySelectorAll("h1, h2, h3, h4, h5, h6").length).toBe(1);
     expect(drawer.querySelectorAll("[data-status]").length).toBe(1);
@@ -220,13 +270,26 @@ describe("WorkGraphPanel", () => {
     expect(view.getByTestId("workgraph-panel-item:root").tagName).toBe("ARTICLE");
   });
 
-  it("toggles the critical path from TO FINISH and draws it in the accent", () => {
+  it("opens the highlighted critical path in one step from Outline", () => {
+    const view = render(<WorkGraphPanel data={panelData()} canManage={false} onRefresh={() => {}} />);
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+    const command = view.getByTestId("workgraph-critical-path");
+    expect(command.textContent).toContain("View path");
+    expect(command.hasAttribute("aria-pressed")).toBe(false);
+    fireEvent.click(command);
+    expect(view.getByTestId("workgraph-view-toggle:graph").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("workgraph-focus").getAttribute("data-focus-id")).toBe("child-stuck");
+    expect(view.getByTestId("workgraph-critical-path").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(view.getByTestId("workgraph-view-toggle:tree"));
+  });
+
+  it("toggles the critical path in Graph and draws it in the accent", () => {
     const view = render(<WorkGraphPanel data={panelData()} canManage={false} onRefresh={() => {}} />);
     const toggle = view.getByTestId("workgraph-critical-path");
     // child-run blocks child-stuck, which blocks root: three steps, on.
     expect(view.getByTestId("workgraph-glance:to_finish").textContent?.includes("3")).toBe(true);
-    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
     const accented = () => view.getAllByTestId("workgraph-graph-node")
       .filter((node) => node.classList.contains("is-accent"))
       .map((node) => node.getAttribute("data-item-id"))
@@ -254,13 +317,14 @@ describe("WorkGraphPanel link toggles", () => {
 });
 
 describe("WorkGraphPanel navigation", () => {
-  it("opens an item another panel links to: the Graph, the item selected, its drawer", () => {
+  it("opens an item another panel links to: the Graph, the item selected, its drawer", async () => {
     const done = vi.fn();
     const view = render(
       <NavigationFocusProvider value={{ request: { kind: "work-item", id: "child-stuck", serial: 1 }, done }}>
         <WorkGraphPanel data={panelData()} canManage={false} onRefresh={() => {}} />
       </NavigationFocusProvider>,
     );
+    await act(async () => {}); // Wait for the graph to center the selected item.
     expect(done.mock.calls.map((call) => call[0])).toEqual([1]);
     expect(view.getByTestId("workgraph-view-toggle:graph").getAttribute("aria-pressed")).toBe("true");
     const drawer = view.getByTestId("workgraph-graph-detail");

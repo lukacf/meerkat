@@ -277,9 +277,19 @@ export function matrixRows(config: ConsoleAccessConfig): AccessPrincipal[] {
   for (const [name] of groups) rows.push({ id: `group:${name}`, kind: "group", label: name, groups: [name], signedIn: true });
   const named = new Set<string>();
   for (const rule of config.rules ?? []) for (const subject of rule.subjects ?? []) if (subject && subject !== "*") named.add(subject);
+  // Index only the named rows. Retain configuration order and one
+  // membership per group, even when a list repeats the same person.
+  const memberships = new Map<string, string[]>();
+  for (const [name, group] of groups) {
+    for (const subject of new Set(group.members ?? [])) {
+      if (!named.has(subject)) continue;
+      const memberOf = memberships.get(subject) ?? [];
+      memberOf.push(name);
+      memberships.set(subject, memberOf);
+    }
+  }
   for (const subject of [...named].sort()) {
-    const memberOf = groups.filter(([, group]) => (group.members ?? []).includes(subject)).map(([name]) => name);
-    rows.push({ id: `person:${subject}`, kind: "person", label: subject, subject, groups: memberOf, signedIn: true });
+    rows.push({ id: `person:${subject}`, kind: "person", label: subject, subject, groups: memberships.get(subject) ?? [], signedIn: true });
   }
   rows.push({ id: "everyone", kind: "everyone", label: "Everyone", groups: [], signedIn: false });
   return rows;
@@ -387,7 +397,11 @@ export function ruleCoverage(rule: ConsoleAccessRule, rules: readonly ConsoleAcc
   }
   const deniedBy = rules
     .filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule))
-    .map((other) => ({ rule: other, actions: own.filter((action) => ruleActions(other, catalog).includes(action) && denyTakes(other, rule, action)) }))
+    .map((other) => {
+      // Expand a deny pattern against the catalog once per overlap.
+      const denied = ruleActions(other, catalog);
+      return { rule: other, actions: own.filter(action => denied.includes(action) && denyTakes(other, rule, action)) };
+    })
     .filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
   return { shadowed: own.length > 0 && own.every((action) => denied.has(action)), deniedBy, overrides: [] };

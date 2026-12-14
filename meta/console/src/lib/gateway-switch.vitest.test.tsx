@@ -64,6 +64,19 @@ const settle = (ms = 300) => act(async () => { await new Promise((resolve) => wi
 /** The console of the page's own gateway is up: its first agent's composer is there. */
 const homeIsShown = () => screen.findByTestId("chat-composer:planner");
 
+// The composer publishes its live value after a debounce. Switch gateways
+// only after the browser has actually kept the draft for this agent.
+async function savePlannerDraft(text: string) {
+  const composer = await screen.findByTestId("chat-composer:planner");
+  await act(async () => { fireEvent.change(composer, { target: { value: text } }); });
+  await waitFor(() => {
+    const drafts = Object.keys(window.sessionStorage)
+      .filter(key => key.startsWith("meta-composer-draft:v2:"))
+      .map(key => JSON.parse(window.sessionStorage.getItem(key)!));
+    expect(drafts).toContainEqual(expect.objectContaining({ destination: "planner", text }));
+  });
+}
+
 async function show(entry: "home" | "east") {
   await act(async () => { fireEvent.click(await screen.findByTestId(`console-gateway-${entry}`)); });
   await settle();
@@ -521,9 +534,7 @@ describe("a listed gateway whose access control is off", () => {
     await homeIsShown();
     await show("east");
     await screen.findByTestId("sidebar-agent:east-only");
-    await settle(500);
-    await act(async () => { fireEvent.change(screen.getByTestId("chat-composer:planner"), { target: { value: DRAFT } }); });
-    await settle(900);
+    await savePlannerDraft(DRAFT);
 
     // EAST's access control is switched off: its next answer to the page is the refusal.
     off = true;
@@ -877,23 +888,17 @@ describe("what this browser keeps for a gateway", () => {
     const HOME_DRAFT = "A draft for the planner of the page's own gateway";
     const EAST_DRAFT = "A draft for the planner of the listed gateway";
     render(<ConsoleApp baseUrl="" storageNamespace="host-namespace" />);
-    const composer = await homeIsShown() as HTMLTextAreaElement;
-    await settle(500);
-    await act(async () => { fireEvent.change(composer, { target: { value: HOME_DRAFT } }); });
-    await settle(900);
+    await savePlannerDraft(HOME_DRAFT);
 
     await show("east");
     await screen.findByTestId("sidebar-agent:east-only");
     const there = await screen.findByTestId("chat-composer:planner") as HTMLTextAreaElement;
-    await settle(500);
     expect(there.value).toBe("");
-    await act(async () => { fireEvent.change(there, { target: { value: EAST_DRAFT } }); });
-    await settle(900);
+    await savePlannerDraft(EAST_DRAFT);
 
     await show("home");
     const back = await homeIsShown() as HTMLTextAreaElement;
-    await settle(500);
-    expect(back.value).toBe(HOME_DRAFT);
+    await waitFor(() => expect(back.value).toBe(HOME_DRAFT));
   });
 });
 

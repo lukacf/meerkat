@@ -29,6 +29,12 @@ export interface GraphLayoutInput {
   positions?: ReadonlyMap<string, LayoutPoint>;
   /** Layered: wrap the cards that have no link in their block into a grid at `width`. */
   wrapLoose?: boolean;
+  /** Settled zoom for an independent card grid. Reserve room for readable labels. */
+  looseScale?: number;
+  /** Layered: let adjacent small goal frames share a row on wide screens. */
+  wrapSmallFrames?: boolean;
+  /** When supplied, measure long item titles for a second line. */
+  measureItemTitle?: TextMeasure;
   /** Layered: keep the row of a link that skips ranks clear of the cards between. */
   clearSkippedRows?: boolean;
 }
@@ -97,21 +103,30 @@ export function framesFor(nodes: readonly VizNode[], frames: readonly VizFrame[]
 
 export function computeGraphLayout(input: GraphLayoutInput): GraphLayout {
   const density = input.density ?? "comfortable";
-  const nodes = toLayoutNodes(input.nodes, density, input.measure);
-  const edges = toLayoutEdges(input.edges);
+  const kind = effectiveLayoutKind(input.layout, input.nodes.length);
+  // A cluster only needs each member's mark and its lane. No label
+  // measurements or second copy of all its links on an interactive resize.
+  const nodes = toLayoutNodes(input.nodes, density, kind === "clusters" ? () => 0 : input.measure);
+  const edges = kind === "clusters" ? input.edges : toLayoutEdges(input.edges);
   const lanes = (input.lanes ?? []).map((lane) => ({ id: lane.id, label: lane.label }));
   const options = {
     width: input.width ?? 0,
     height: input.height ?? 0,
     density,
     wrapLoose: input.wrapLoose,
+    looseScale: input.looseScale,
+    wrapSmallFrames: input.wrapSmallFrames,
     clearSkippedRows: input.clearSkippedRows,
   };
-  const kind = effectiveLayoutKind(input.layout, nodes.length);
   switch (kind) {
     case "lanes":
       return layoutLanes(nodes, edges, lanes, options);
     case "layered":
+      if (density === "comfortable" && input.measureItemTitle) {
+        for (const node of nodes) {
+          if (node.kind === "item") node.itemTitleWidth = input.measureItemTitle(node.label);
+        }
+      }
       return layoutLayered(nodes, edges, framesFor(input.nodes, input.frames), options);
     case "radial":
       return layoutRadial(nodes, edges, input.center, options);

@@ -30,28 +30,28 @@ export function RecordsTimeline({
   const nameOf = useNameOf();
   const groups = React.useMemo(() => recordsByDay(records, now), [records, now]);
   const links = React.useMemo(() => supersedeLinks(records), [records]);
+  const replacing = React.useMemo(() => new Set(links.map(link => link.newer)), [links]);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
   const [arcs, setArcs] = React.useState<Array<{ key: string; d: string }>>([]);
 
   React.useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root || links.length === 0) {
-      setArcs([]);
+      setArcs(previous => previous.length ? [] : previous);
       return;
     }
     const measure = () => {
       const top = root.getBoundingClientRect().top;
-      const yOf = (id: string): number | null => {
-        const dot = root.querySelector<HTMLElement>(`[data-dot-for="${CSS.escape(id)}"]`);
-        if (!dot) return null;
+      const dots = new Map<string, number>();
+      for (const dot of root.querySelectorAll<HTMLElement>("[data-dot-for]")) {
         const box = dot.getBoundingClientRect();
-        return box.top - top + box.height / 2;
-      };
+        dots.set(dot.dataset.dotFor!, box.top - top + box.height / 2);
+      }
       const next: Array<{ key: string; d: string }> = [];
       links.forEach((link, index) => {
-        const y1 = yOf(link.newer);
-        const y2 = yOf(link.older);
-        if (y1 === null || y2 === null || y1 === y2) return;
+        const y1 = dots.get(link.newer);
+        const y2 = dots.get(link.older);
+        if (y1 === undefined || y2 === undefined || y1 === y2) return;
         const bend = SPINE_X - 12 - (index % 3) * 4;
         next.push({
           key: `${link.newer}>${link.older}`,
@@ -84,7 +84,7 @@ export function RecordsTimeline({
             {group.records.map((record) => {
               const at = recordChangedAt(record);
               const status = record.status?.status;
-              const replaces = record.supersedes && records.some((other) => other.id === record.supersedes);
+              const replaces = replacing.has(record.id);
               return (
                 <li className="memory-timeline__item" key={record.id}>
                   <span

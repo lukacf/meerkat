@@ -19,6 +19,11 @@
   font-weight: 600;
   color: var(--_cc-foreground);
 }
+.identity-form__required {
+  font-weight: 400;
+  margin-inline-start: 6px;
+  color: var(--_cc-foreground-meta);
+}
 .identity-form__hint {
   font-size: var(--_cc-panel-fs-meta);
   line-height: 1.4;
@@ -163,8 +168,43 @@
 /* The Tools section of the Edit agent form: one row per tool family, with
    its state in words and, where the agent's choices may be changed, the
    choice for it. */
+.identity-tools__find {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: var(--_cc-foreground-meta);
+  font-size: var(--_cc-panel-fs-meta);
+}
+/* Keep the tool finder reachable while browsing a long family. A
+   short drawer needs its full height for the choice itself. */
+.cc-drawer[data-pinned-heading] .identity-tools__find {
+  position: sticky;
+  top: var(--_cc-drawer-offset, 0px);
+  z-index: 2;
+  background: var(--_cc-surface-card);
+  padding-block: 4px;
+  border-bottom: 1px solid var(--_cc-border-soft);
+}
+.cc-drawer[data-pinned-heading] .identity-tools__find ~ * :is(button, select, summary, input) {
+  scroll-margin-block-start: 40px;
+}
+.identity-tools__finder { min-height: 28px; }
+.identity-tools__entries > .cc-pages { margin-top: 6px; }
+.identity-tools__entry:focus {
+  outline: 2px solid var(--_cc-focus-ring);
+  outline-offset: -1px;
+  border-radius: var(--_cc-radius-sm);
+}
+.identity-tools__review { white-space: normal; height: auto; overflow-wrap: anywhere; }
+.identity-tools__head, .identity-tools__entry > * {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .identity-tools__rows {
   display: flex;
+  overflow-wrap: anywhere;
   flex-direction: column;
   margin: 0;
   padding: 0;
@@ -230,6 +270,7 @@
 .identity-tools__entries { margin-top: 6px; min-width: 0; }
 .identity-tools__entries-summary {
   cursor: pointer;
+  padding-block: 6px;
   font-size: var(--_cc-panel-fs-meta);
   line-height: 1.4;
   color: var(--_cc-foreground-meta);

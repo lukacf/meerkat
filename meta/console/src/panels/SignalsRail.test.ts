@@ -7,6 +7,25 @@ import type { ConsoleFrame } from "../types";
 import { MEERKAT_1608_KICKOFF_NOTICES } from "../lib/fixtures/meerkat-1608-kickoff-notices";
 import { rememberOwnSend } from "../lib/turn-origin";
 
+test("signals keep structured messages without parsing every plain label and prompt in a burst", t => {
+  const request = (content: string, index = 0): ConsoleFrame => ({
+    event: "user_input", identity: "agent-" + index, id: "request-" + index,
+    interactionId: "turn-" + index, timestampMs: 1_000 + index,
+    data: { origin_kind: "operator", content },
+  });
+  const parse = t.mock.method(JSON, "parse");
+  const frames = Array.from({ length: 260 }, (_, index) => request("Check delivery " + index, index));
+  const signals = buildSignalGroupsForTest(frames);
+  assert.ok(signals.length > 0);
+  assert.equal(parse.mock.callCount(), 0);
+
+  const detail = (content: string) => buildSignalGroupsForTest([request(content)])[0].items[0].detail;
+  assert.equal(detail(JSON.stringify(["Check", { text: "delivery 19" }])), "Check delivery 19");
+  assert.equal(detail(JSON.stringify(JSON.stringify({ body: "Check delivery 19" }))), "Check delivery 19");
+  assert.equal(detail("  [pending"), "[pending");
+  assert.equal(detail("  5  "), "5");
+});
+
 test("signals rail deduplicates live and history copies of the same visible reply", () => {
   const frames: ConsoleFrame[] = [
     {

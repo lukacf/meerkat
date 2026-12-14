@@ -2,7 +2,7 @@
 // edges), routed cubics in the layered layout, the point and tangent at any
 // t for particles, chevrons and midpoint marks.
 
-import type { EdgeRoute, LayoutPoint } from "../layout/types";
+import type { EdgeRoute, LayoutBounds, LayoutPoint } from "../layout/types";
 import type { VizNodeBox } from "./types";
 
 export interface EdgeShape {
@@ -21,6 +21,34 @@ export function edgeShape(from: VizNodeBox, to: VizNodeBox, route?: EdgeRoute): 
   const a = { x: from.x, y: from.y };
   const b = { x: to.x, y: to.y };
   return { points: [a, lerp(a, b, 1 / 3), lerp(a, b, 2 / 3), b], straight: true };
+}
+
+/** A cubic stays within the bounds of its control points. Split long
+ * curves that might skirt the viewport to reject whole fans of offscreen
+ * links. Conservative at the limit: never drop a visible segment, even
+ * with both endpoints outside or a curve that doubles back. */
+export function edgeInWindow(shape: EdgeShape, window: LayoutBounds): boolean {
+  const { x, y, w, h } = window;
+  const [a, b, c, d] = shape.points;
+  return overlaps(a, b, c, d, 0);
+
+  function overlaps(p0: LayoutPoint, p1: LayoutPoint, p2: LayoutPoint, p3: LayoutPoint, depth: number): boolean {
+    const left = Math.min(p0.x, p1.x, p2.x, p3.x);
+    const top = Math.min(p0.y, p1.y, p2.y, p3.y);
+    const right = Math.max(p0.x, p1.x, p2.x, p3.x);
+    const bottom = Math.max(p0.y, p1.y, p2.y, p3.y);
+    if (left > x + w || top > y + h || right < x || bottom < y) return false;
+    if (depth >= 5 || (right - left <= w / 2 && bottom - top <= h / 2)
+      || (p0.x >= x && p0.x <= x + w && p0.y >= y && p0.y <= y + h)
+      || (p3.x >= x && p3.x <= x + w && p3.y >= y && p3.y <= y + h)) return true;
+    const ab = lerp(p0, p1, 0.5);
+    const bc = lerp(p1, p2, 0.5);
+    const cd = lerp(p2, p3, 0.5);
+    const abc = lerp(ab, bc, 0.5);
+    const bcd = lerp(bc, cd, 0.5);
+    const mid = lerp(abc, bcd, 0.5);
+    return overlaps(p0, ab, abc, mid, depth + 1) || overlaps(mid, bcd, cd, p3, depth + 1);
+  }
 }
 
 export function pointAt(shape: EdgeShape, t: number): LayoutPoint {

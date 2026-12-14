@@ -21,8 +21,6 @@ export function OperatorPanel({ buttonId, buttons }: {
   const button = (buttons || []).find((candidate) => candidate.id === buttonId);
   const path = operatorPanelPath(button?.panel);
   const title = button?.label?.trim() || "Operator panel";
-  // A reload remounts the frame on the same path.
-  const [generation, setGeneration] = React.useState(0);
   if (!button || !path) {
     return (
       <PanelShell className="console-operator-panel" testId={`operator-panel-missing:${buttonId}`}>
@@ -35,12 +33,22 @@ export function OperatorPanel({ buttonId, buttons }: {
       </PanelShell>
     );
   }
+  return <OperatorHostPage key={path} buttonId={buttonId} title={title} path={path} />;
+}
+
+function OperatorHostPage({ buttonId, title, path }: { buttonId: string; title: string; path: string }) {
+  // A host page can take time to appear. Observe the actual frame instead
+  // of fetching its URL twice or inspecting the operator's document.
+  const [generation, setGeneration] = React.useState(0);
+  const [loaded, setLoaded] = React.useState<number | null>(null);
+  const loading = generation !== loaded;
   return (
     <PanelShell className="console-operator-panel" testId={`operator-panel:${buttonId}`}>
       <PanelHeader
         title={title}
+        refreshing={loading}
         summary={[
-          { text: "Host page", announce: false },
+          { text: loading ? "Loading host page…" : "Host page" },
           { text: "uses your console sign-in", announce: false },
         ]}
         actions={(
@@ -71,7 +79,14 @@ export function OperatorPanel({ buttonId, buttons }: {
           include allow-same-origin and allow-forms, or same-origin form
           admission breaks. The console sets no frame-src restriction, so
           same-origin panel paths stay framable. */}
-      <iframe key={generation} className="console-operator-panel__frame" src={path} title={button.label} />
+      <iframe
+        key={generation}
+        className="console-operator-panel__frame"
+        src={path}
+        title={title}
+        aria-busy={loading}
+        onLoad={() => setLoaded(generation)}
+      />
     </PanelShell>
   );
 }

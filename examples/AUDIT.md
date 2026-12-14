@@ -88,6 +88,28 @@ The [author's run record](https://github.com/lukacf/meerkat/pull/2386) reports
 send was answered. These runs do not cover other providers, Windows, macOS,
 or the JSONL realm.
 
+## Selected checks on 0.9.23
+
+These checks used source `729aef46c3` on Linux x86-64. They do not
+replace the baseline above or qualify the entire collection.
+
+- On 2026-12-14, `make -C examples sdk` passed all 41 tests with a
+  simulated RPC host. Separately, [021](021-multi-provider-routing-py/)
+  ran live with the published `meerkat-sdk` and `rkat-rpc` 0.9.23.
+  With only OpenAI configured, `gpt-6.3-astra` answered both requests.
+  The second reported `high` as `reasoning.effort`. This did not test
+  fallback or compare providers.
+- In the scheduled run on 2026-12-13, the [034 and 035 job](https://github.com/lukacf/meerkat/actions/runs/49056806459/job/150964272204)
+  passed, including the 035 script tests. The [Meta 006 job](https://github.com/lukacf/meerkat/actions/runs/49056806459/job/150982885166)
+  passed with checkout SDKs, without a provider. The overall workflow
+  was cancelled; these are results of the individual jobs.
+- The [Meta 012 transfer](../meta/examples/012-agent-workgraph/#transfer-the-same-item-to-a-second-agent)
+  ran live on 2026-12-14 with the published `meerkat-meta` and
+  `rpc_gateway` 0.9.23. Two Anthropic-backed agents transferred one
+  item at acceptance. The reviewer closed the order with evidence and
+  the editor reported the matching result. The separate `main.py`
+  example was not run in this check.
+
 ## Finding ledger
 
 Every ID links to its original proof, independent challenge, accepted correction, implementation evidence, and final review.

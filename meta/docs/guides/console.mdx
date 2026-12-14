@@ -2993,8 +2993,8 @@ page that rebinds its own name to the console's address cannot drive it. If a
 host proxy converts console auth into cookies
 or another browser-ambient credential, that host must add origin and CSRF
 protection before exposing mutation routes such as `/console/rpc`,
-`/console/rpc/multipart`, or `/console/send`, and `/console/mcp` where the
-gateway serves it. A console that shows
+`/console/rpc/multipart`, or `/console/send`, and `/console/mcp` and
+`/console/mcp/token` where the gateway serves them. A console that shows
 [several gateways](#several-gateways-in-one-console) relies on such a proxy
 in front of each listed gateway; the origins that proxy must admit are in
 [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway).

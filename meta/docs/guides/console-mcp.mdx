@@ -79,11 +79,17 @@ restarting the gateway.
 
 The Console offers this control for a gateway that advertises
 `console_mcp_personal` and requires sign-in. Issuance requires a verified
-personal OIDC login with an expiry. A deployment with an authenticating
-proxy must pass the signed-in identity to the same-origin Console
-management request at `POST /console/mcp/token`. It must preserve the
-client's bearer header on `POST /console/mcp`. Direct both requests to
-the same gateway instance.
+personal login with a subject and expiry. OIDC uses personal accounts
+by default. A JWT sign-in front defaults to shared accounts. Set
+`auth_config.accounts` to `"personal"` only when each subject identifies
+one person.
+
+The stock Console sends the browser's same-origin credentials. Your
+sign-in proxy must verify that session and forward the signed-in
+operator's bearer header to `POST /console/mcp/token` just as it does
+for `POST /console/rpc`. Enforce origin and CSRF checks at the proxy.
+For `POST /console/mcp`, preserve the client's own bearer header.
+Direct both requests to the same gateway instance.
 
 ### Existing Console credentials
 

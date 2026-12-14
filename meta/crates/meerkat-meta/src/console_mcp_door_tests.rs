@@ -2322,7 +2322,7 @@ async fn personal_mcp_denies_open_read_only_shared_and_unmounted_consoles() {
         with_the_door(shared),
     ] {
         let (status, body) = manage_personal(&app, &login, "scope", "issue", "same-origin").await;
-        assert!(!status.is_success());
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.get("token").is_none());
     }
 }

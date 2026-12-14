@@ -21,6 +21,12 @@ use crate::runtime::ResolvedConsoleCaller;
 pub(super) const PREFIX: &str = "mcp_pat_";
 const LIMIT: usize = 1024;
 
+pub(super) fn available(decisions: &crate::RuntimeDecisionState) -> bool {
+    decisions.console.require_app_auth
+        && !decisions.console.read_only
+        && !decisions.trusted_oidc.shared_account_tokens
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Grants(Arc<Mutex<HashMap<[u8; 32], Grant>>>);
 
@@ -68,8 +74,7 @@ impl Grants {
     ) -> Result<Value, StatusCode> {
         // This route is deliberately outside the listed-origin CORS layer.
         // A browser must explicitly make a same-origin JSON request.
-        if !state.decisions.console.require_app_auth
-            || state.decisions.console.read_only
+        if !available(&state.decisions)
             || uri.query().is_some()
             || headers.get_all(header::AUTHORIZATION).iter().count() != 1
             || headers

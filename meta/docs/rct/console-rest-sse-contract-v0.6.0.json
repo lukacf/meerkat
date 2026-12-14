@@ -961,7 +961,7 @@
       "mcp_token": {
         "method": "POST",
         "path": "/console/mcp/token",
-        "admission": "Requires console_mcp and a writable Console with app authentication. A signed-in person manages their own token on the issuing gateway. Excluded from listed-origin CORS.",
+        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own token on the issuing gateway. Excluded from listed-origin CORS.",
         "request": {
           "required_fields": ["action", "expected_caller_scope"],
           "action_values": ["issue", "status", "revoke"],

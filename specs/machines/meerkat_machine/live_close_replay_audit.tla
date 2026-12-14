@@ -15,9 +15,11 @@
 \* It checks every generated invariant (the two of the replay among them:
 \* live_close_replay_running_channel_is_bound_or_revoked and
 \* live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended) plus
-\* four action properties of its own:
+\* five action properties of its own:
 \*   AuditRunningEntersOnlyWhileBound: a channel enters the running set only
 \*     while it is bound to the session, so before its close is recorded;
+\*   AuditNewOutcomeRequiresRunningReplay: only a replay that was running
+\*     can leave an outcome for its channel;
 \*   AuditOutcomeIsWrittenOnce: an outcome kept for a channel never changes
 \*     and never goes away;
 \*   AuditEndKeepsAnOutcomeOnlyForAGoneChannel: a channel that leaves the
@@ -112,6 +114,13 @@ AuditBound(c) ==
 AuditRunningEntersOnlyWhileBound ==
     [][\A c \in live_close_replay_running_channels' \ live_close_replay_running_channels :
         AuditBound(c)]_vars
+
+\* Check the first write directly. The generated state invariant can see
+\* that the channel is gone and no replay runs now, but only the preceding
+\* state tells us whether the replay was running before this step.
+AuditNewOutcomeRequiresRunningReplay ==
+    [][\A c \in (DOMAIN live_close_replay_outcome_by_channel') \ (DOMAIN live_close_replay_outcome_by_channel) :
+        c \in live_close_replay_running_channels]_vars
 
 \* An outcome kept for a channel never changes and never goes away.
 AuditOutcomeIsWrittenOnce ==

@@ -1792,6 +1792,7 @@ printf '%s\n' \
   'echo "Error: Action property NeverEndStillBoundRunning is violated."' \
   'echo "Error: Invariant live_close_replay_running_channel_is_bound_or_revoked is violated."' \
   'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
+  'echo "Error: Action property AuditNewOutcomeRequiresRunningReplay is violated."' \
   'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
   'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
   'echo "Error: Invariant NotAuditWitnessToldAndAcknowledged is violated."' \

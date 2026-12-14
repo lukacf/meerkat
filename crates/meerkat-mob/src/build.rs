@@ -907,6 +907,24 @@ pub(crate) async fn build_resumed_agent_config_reading(
     params: BuildResumedAgentConfigParams<'_>,
     handed: Option<&MemberToolDiscovery>,
 ) -> Result<AgentBuildConfig, MobError> {
+    build_resumed_agent_config_for_seat(params, handed, ResumeSeat::default()).await
+}
+
+/// The inputs the seat adds to the profile of this particular build. Keep
+/// the journal's full reset until the provision has selected its actual
+/// session (which can be a persisted successor of the original one).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResumeSeat<'a> {
+    pub(crate) model_reset: Option<&'a crate::identity::SelectedModelReset>,
+    pub(crate) auth_binding: Option<&'a meerkat_core::AuthBindingRef>,
+}
+
+/// This does not itself declare or admit a migration.
+pub(crate) async fn build_resumed_agent_config_for_seat(
+    params: BuildResumedAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+    seat: ResumeSeat<'_>,
+) -> Result<AgentBuildConfig, MobError> {
     let BuildResumedAgentConfigParams {
         base,
         expected_session_id,
@@ -948,11 +966,12 @@ pub(crate) async fn build_resumed_agent_config_reading(
     let metadata = resumed_session
         .session_metadata()
         .ok_or_else(|| MobError::Internal("missing durable session metadata".to_string()))?;
-    apply_resumed_session_metadata_with_role_migration(
+    apply_resumed_session_metadata_for_seat(
         &mut config,
         &metadata,
         resume_from_role,
         expected_session_id,
+        seat,
     )?;
     // Rematerialization authors nothing. Prompt configuration can be needed
     // to rebuild the disposable executor, but it is never new durable input.
@@ -988,6 +1007,42 @@ fn apply_resumed_session_metadata_with_role_migration(
     resume_from_role: Option<&ProfileName>,
     session_id: &meerkat_core::SessionId,
 ) -> Result<(), MobError> {
+    apply_resumed_session_metadata_for_seat(
+        config,
+        metadata,
+        resume_from_role,
+        session_id,
+        ResumeSeat::default(),
+    )
+}
+
+/// A selected-model reset may replace the model, not the route. Check an
+/// exact model on the *retained* provider. A name, a fallback chain or an
+/// unresolvable host-only alias is no proof of compatibility. Both the
+/// update and the actual build (after host composition) use this check.
+pub(crate) fn selected_model_route_matches(
+    metadata: &SessionMetadata,
+    model: &str,
+    provider: Option<meerkat_core::Provider>,
+    server: Option<&str>,
+    binding: Option<&meerkat_core::AuthBindingRef>,
+) -> bool {
+    provider.is_none_or(|declared| declared == metadata.provider)
+        && server == metadata.self_hosted_server_id.as_deref()
+        && server.is_none()
+        && binding == metadata.auth_binding.as_ref()
+        && meerkat_models::canonical()
+            .capabilities_for(metadata.provider, model)
+            .is_some()
+}
+
+fn apply_resumed_session_metadata_for_seat(
+    config: &mut AgentBuildConfig,
+    metadata: &SessionMetadata,
+    resume_from_role: Option<&ProfileName>,
+    session_id: &meerkat_core::SessionId,
+    seat: ResumeSeat<'_>,
+) -> Result<(), MobError> {
     let Some(current_comms_name) = config.comms_name.clone() else {
         return Err(MobError::Internal(
             "missing current comms_name for resumed mob member".to_string(),
@@ -1013,7 +1068,43 @@ fn apply_resumed_session_metadata_with_role_migration(
         metadata.mob_member_binding.as_ref(),
         resume_from_role,
     )?;
+    // A member's explicit binding takes precedence on all these rebuilds.
+    // Compose it here, not as a second assignment after the route check.
+    if let Some(binding) = seat.auth_binding {
+        config.auth_binding = Some(binding.clone());
+    }
     if role_migrated {
+        // An admitted migration of a *different* persisted session is still
+        // a migration, but keeps its own ordinary resume mask. Once the
+        // original session has been restamped the same-role build above
+        // also no longer needs this input.
+        if let Some(reset) = seat
+            .model_reset
+            .filter(|reset| &reset.session_id == session_id)
+        {
+            if resume_from_role != Some(&reset.from)
+                || metadata
+                    .mob_member_binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.role != reset.from.as_str())
+                || !selected_model_route_matches(
+                    metadata,
+                    &config.model,
+                    config.provider,
+                    config.self_hosted_server_id.as_deref(),
+                    config.auth_binding.as_ref(),
+                )
+            {
+                return Err(MobError::IdentityChangeRefused {
+                    refusal: crate::runtime::IdentityChangeRefusal::Unsupported {
+                        feature:
+                            "a selected model cannot migrate to a different or unresolved route"
+                                .into(),
+                    },
+                });
+            }
+            config.resume_override_mask.model = true;
+        }
         if let (Some(declared_predecessor_role), Some((_, requested_role, current_member))) = (
             resume_from_role,
             split_member_comms_name(&current_comms_name),

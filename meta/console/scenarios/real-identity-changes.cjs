@@ -52,7 +52,7 @@ async function readsAndRefusals() {
     const experience = await (await fetch(`${fixture.baseUrl}/console/experience`)).json();
     assert.deepEqual(experience.identity_changes, { available: true, can_create: true, can_change: true, can_remove: true });
     const directory = (await rpc(fixture.baseUrl, "meta/identity/directory")).body.result;
-    assert.deepEqual(directory.profiles, [{ profile: "lead", verdict: "allowed" }]);
+    assert.deepEqual(directory.profiles, [{ profile: "lead", verdict: "allowed", model: "gpt-5.5", model_choices: [] }]);
     assert.deepEqual(directory.peers.map(peer => [peer.name, peer.verdict]).sort(), [[delivery, "allowed"], [router, "allowed"]]);
     const record = (await rpc(fixture.baseUrl, "meta/identity/get", { name: router })).body.result;
     assert.match(record.spec_digest, /^sha256:[0-9a-f]{64}$/);
@@ -135,7 +135,8 @@ async function readsAndRefusals() {
     }
     await page.keyboard.press("Escape");
     assert.equal(await details.getByText("Asked for by").count(), 0);
-    assert.equal(await details.getByText(/created|configured|adopted|imported|origin/i).count(), 0);
+    await details.getByText("gpt-5.5 (Profile default)").waitFor();
+    assert.equal(await details.getByText(/created|configured(?! model)|adopted|imported|origin/i).count(), 0);
 
     assert.deepEqual(errors, []);
   } catch (error) {
@@ -226,6 +227,88 @@ async function individualToolStory({ page, fixture, agent, openAgent, outcome, c
   assert.equal(other.spec_digest, sibling.spec_digest);
   assert.deepEqual(other.tool_overrides, sibling.tool_overrides);
   assert.deepEqual(await family({ profile: "lead" }), profile);
+  const denied = profile.entries.find(entry => !entry.add.allowed && entry.add.reason === "tool_grant_required");
+  assert(denied);
+  const refused = await call("meta/identity/create", {
+    request_id: "denied-tool", agents: [{ name: "blocked", profile: "lead", tool_overrides: { tools: [denied.name] } }],
+  });
+  assert.equal(refused.error.data.kind, "unsupported");
+  assert.equal(refused.error.data.feature, "tool_grant_required");
+  assert.equal((await call("meta/identity/list")).result.agents.some(row => row.name === "blocked"), false);
+}
+
+/** An allowed model and two choices from a visible peer on the real gateway. */
+async function teamToolStory({ page, fixture, agent, openAgent, outcome, call }) {
+  const name = "illustrator";
+  const model = "gpt-5.4-mini";
+  const get = async identity => (await call("meta/identity/get", { name: identity })).result;
+  const tools = async selector => (await call("meta/identity/tools", selector)).result.units;
+  const unit = (units, id) => units.find(row => row.id === id);
+  const datetime = units => unit(units, "builtins").entries.find(entry => entry.name === "datetime");
+  const sibling = await get(router);
+  const inherited = await tools({ name: router });
+  await agent(delivery).waitFor();
+  const peer = await tools({ name: delivery });
+  assert.equal(datetime(peer).profile, "on");
+  assert.equal(unit(peer, "image_generation").preset, "on");
+  assert.equal(datetime(inherited).profile, "off");
+  assert.equal(unit(inherited, "image_generation").preset, "off");
+  assert.equal(sibling.model, "gpt-5.5");
+  await page.getByTestId("roster-new-agent").click();
+  const form = page.getByTestId("identity-new-agent");
+  await form.getByTestId("identity-profile:lead").check();
+  const choices = form.getByTestId("identity-field:model");
+  assert.equal(await choices.inputValue(), "");
+  assert.deepEqual(await choices.locator("option").allTextContents(), ["Use profile default (gpt-5.5)", model]);
+  await choices.selectOption(model);
+  await form.getByTestId("identity-field:name").fill(name);
+  await form.getByTestId("identity-tools-open").click();
+  await form.getByTestId("identity-tools-find").click();
+  const search = page.getByRole("dialog", { name: "Find a tool" });
+  await search.getByRole("combobox").fill("datetime");
+  await search.getByRole("option").click();
+  const date = form.getByTestId("identity-tool-entry:datetime");
+  assert.equal(await date.locator(".identity-tools__hint").innerText(), datetime(peer).description);
+  await date.getByTestId("identity-tool-entry-control:datetime").click();
+  await date.getByTestId("identity-tool-entry-unsaved:datetime").waitFor();
+  const image = form.getByTestId("identity-tool-choice:image_generation:enable");
+  await image.check();
+  assert.equal(await image.isChecked(), true);
+  assert.equal(await form.locator('[data-testid="identity-tool-choice:workgraph:enable"]:enabled').count(), 0);
+  const tool_overrides = { tools: ["datetime"], families: { image_generation: "enable" } };
+  const proposed = [{ name, profile: "lead", model, tool_overrides }];
+  await form.getByTestId("identity-preview").click();
+  await form.getByTestId("identity-create-plan").waitFor();
+  assert.deepEqual(sent(fixture, "meta/identity/plan").at(-1).agents, proposed);
+  assert.deepEqual(sent(fixture, "meta/identity/create"), []);
+  await form.getByTestId("identity-submit").click();
+  await outcome(name + " is created");
+  await agent(name).waitFor();
+  assert.deepEqual(sent(fixture, "meta/identity/create")[0].agents, proposed);
+  const created = await get(name);
+  const effective = await tools({ name });
+  assert.equal(created.model, model);
+  assert.equal(created.model_override, model);
+  assert.deepEqual(created.tool_overrides, tool_overrides);
+  assert.equal(datetime(effective).stored, "add");
+  assert.equal(unit(effective, "image_generation").resolved.state, "on");
+  const other = await get(router);
+  assert.equal(other.spec_digest, sibling.spec_digest);
+  assert.equal(other.model, sibling.model);
+  assert.deepEqual(other.tool_overrides, sibling.tool_overrides);
+  assert.deepEqual(await tools({ name: router }), inherited);
+  await page.getByTestId("identity-cancel").click();
+  await openAgent(name);
+  await page.getByTestId(`roster-detail:${name}`).getByRole("button", { name: "Details", exact: true }).click();
+  await page.getByTestId(`inspect-record:${name}`).getByText(model + " (Agent override)").waitFor();
+  await fs.mkdir(evidence, { recursive: true });
+  await page.screenshot({ path: path.join(evidence, "real-identity-model-and-tools.png"), fullPage: true });
+  const refused = await call("meta/identity/create", {
+    request_id: "denied-model", agents: [{ name: "blocked", profile: "lead", model: "gpt-5.4" }],
+  });
+  assert.equal(refused.error.data.kind, "change_denied");
+  assert.equal(refused.error.data.field, "agents[0].model");
+  assert.equal((await call("meta/identity/list")).result.agents.some(row => row.name === "blocked"), false);
 }
 
 /**
@@ -302,7 +385,8 @@ async function statefulStory({ individualTools = false } = {}) {
     };
     await agent(router).waitFor();
     if (individualTools) {
-      await individualToolStory({ page, fixture, agent, openAgent, outcome, call });
+      const story = individualTools === "team" ? teamToolStory : individualToolStory;
+      await story({ page, fixture, agent, openAgent, outcome, call });
       assert.equal(outside, 0);
       assert.deepEqual(errors, []);
       return;
@@ -344,11 +428,12 @@ async function statefulStory({ individualTools = false } = {}) {
     // its technical details).
     const facts = await scoutRecord.locator(".cc-kv").first().textContent();
     assert.match(facts, /Asked for by/);
+    assert.match(facts, /Configured model\s*gpt-5\.5 \(Profile default\)/);
     assert.match(facts, /Allowed by the host's rules/);
     assert.match(facts, /How it runs\s*As its profile says/);
     assert.equal(facts.includes(record.provenance.requester), false, "the person's key is no text of the record");
     assert.equal(/principal:/.test(await scoutRecord.innerHTML()), false, "the person's key is in no attribute of the record");
-    assert.equal(await scoutRecord.getByText(/created|configured|adopted|imported|origin/i).count(), 0);
+    assert.equal(await scoutRecord.getByText(/created|configured(?! model)|adopted|imported|origin/i).count(), 0);
     // The host's configuration does not list this agent's name: no note.
     assert.equal(await page.getByTestId("inspect-roster-superseded:scout").count(), 0);
     await page.screenshot({ path: path.join(evidence, "real-identity-story-created-details.png"), fullPage: true });
@@ -870,11 +955,84 @@ async function waitingAgent() {
   }
 }
 
+/**
+ * Every rule of the fixture's policy is written for the SDK host
+ * (`identityPolicy: "sdk-host"`), so none covers a person at the console:
+ * the default answers a create by them, and it denies. The console still
+ * offers New agent (it does not read the rules for that), the directory
+ * refuses the profile and says why, and the form says once, over its
+ * profiles, why none can be picked and who the directory reports as the
+ * requester. It does not prescribe a rule.
+ */
+async function noRuleCoversTheCaller() {
+  requirePrebuilt();
+  const fixture = await startFixture({ mode: "identity", identityPolicy: "sdk-host", person: true });
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
+  page.setDefaultTimeout(20_000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  try {
+    // The gateway's own answers, read beside the browser.
+    const experience = await (await fetch(`${fixture.baseUrl}/console/experience`)).json();
+    assert.equal(experience.identity_changes.available, true);
+    assert.equal(experience.identity_changes.can_create, true);
+    const directory = (await rpc(fixture.baseUrl, "meta/identity/directory")).body.result;
+    assert.deepEqual(directory.requester, { kind: "human" });
+    assert.deepEqual(directory.profiles, [{ profile: "lead", verdict: "not_allowed", cause: "no_rule", model: "gpt-5.5", model_choices: [] }]);
+
+    await page.goto(`${fixture.baseUrl}/console`);
+    await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
+    await page.getByTestId("nav:roster").click();
+    await page.getByTestId("roster-panel").waitFor();
+    await page.getByTestId("roster-new-agent").click();
+    const form = page.getByTestId("identity-new-agent");
+    const notice = form.getByTestId("identity-no-profile");
+    await notice.waitFor();
+    assert.equal(await notice.locator(".identity-notice__title").textContent(), "None of these profiles can be picked.");
+    assert.deepEqual(await notice.locator(".identity-notice__line").allTextContents(), [
+      "For an unlisted name without authority labels, the host denies the request by default.",
+      "Check how the host's identity policy (\"identity_creation\") covers this caller and these profiles. Reported requester: {\"kind\": \"human\"}.",
+    ]);
+    // The profile reads Not allowed and cannot be picked, and nothing can
+    // be sent.
+    const lead = form.getByTestId("identity-profile:lead");
+    assert.equal(await lead.isDisabled(), true);
+    await form.getByTestId("identity-field:profile").getByText("Not allowed").waitFor();
+    assert.equal(await form.getByTestId("identity-submit").isDisabled(), true);
+    await fs.mkdir(evidence, { recursive: true });
+    await page.screenshot({ path: path.join(evidence, "real-identity-no-profile-to-pick.png"), fullPage: true });
+    assert.deepEqual(sent(fixture, "meta/identity/create"), []);
+    // A create that is sent all the same is the gateway's to refuse, and
+    // the default refuses it.
+    const refused = (await rpc(fixture.baseUrl, "meta/identity/create", {
+      request_id: "no-rule-covers-the-caller", agents: [{ name: "scout", profile: "lead" }],
+    })).body.error;
+    assert.equal(refused.code, -32058);
+    assert.equal(refused.data.kind, "change_denied");
+    assert.deepEqual(errors, []);
+  } catch (error) {
+    await fs.mkdir(evidence, { recursive: true });
+    await page.screenshot({ path: path.join(evidence, "real-identity-no-rule-covers-the-caller-failure.png"), fullPage: true }).catch(() => {});
+    await fs.writeFile(path.join(evidence, "real-identity-no-rule-covers-the-caller-failure.json"), JSON.stringify({
+      error: String(error && error.stack || error), errors,
+      identity: fixture.observations.filter(item => item.request && item.request.includes("meta/identity/")),
+      logs: fixture.logs(),
+    }, null, 2)).catch(() => {});
+    throw error;
+  } finally {
+    await browser.close();
+    await fixture.close();
+  }
+}
+
 const scenarios = [
   { id: "real-identity-reads-and-refusals", family: "real-console", backend: "real", run: readsAndRefusals },
   { id: "real-identity-full-story", family: "real-console", backend: "real", run: statefulStory },
+  { id: "real-identity-model-and-tools", family: "real-console", backend: "real", run: () => statefulStory({ individualTools: "team" }) },
   { id: "real-identity-individual-tools", family: "real-console", backend: "real", run: () => statefulStory({ individualTools: true }) },
   { id: "real-identity-waiting-agent", family: "real-console", backend: "real", run: waitingAgent },
+  { id: "real-identity-no-rule-covers-the-caller", family: "real-console", backend: "real", run: noRuleCoversTheCaller },
 ];
 
 module.exports = { scenarios };

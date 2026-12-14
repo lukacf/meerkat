@@ -182,6 +182,7 @@ impl MobActor {
         // decided makes the change stale, which MobMachine's admission
         // answers after a replay; and what the update asks of an agent's
         // grant is the new spec and the row's profile.
+        let mut model_move = Ok(None);
         let (update_row, stale, grant_request) = match change.as_deref() {
             Some(DeclaredChangeWrite {
                 kind:
@@ -219,11 +220,33 @@ impl MobActor {
                 let grant_request = row_profile
                     .as_ref()
                     .map(|current| IdentityGrantRequest::for_update(current, spec));
-                let from = seated_role.or(row_profile);
+                let old_pending = match &current {
+                    Some(crate::identity::CreatedIdentityObservation::Created(row)) => {
+                        model_move = super::super::identity_change::ModelMove::read(
+                            state,
+                            row,
+                            &spec.profile,
+                        );
+                        row.pending_role_migration
+                            .as_ref()
+                            .filter(|pending| pending.model_reset.is_some())
+                    }
+                    _ => None,
+                };
+                // An archived member has no seat, and its spec already names
+                // the destination. A descriptive edit must not lose its
+                // sealed predecessor before the revival journals it.
+                let from = seated_role
+                    .or_else(|| old_pending.map(|pending| pending.from.clone()))
+                    .or(row_profile);
                 let pending = from
                     .clone()
                     .filter(|from| *from != spec.profile)
-                    .map(crate::identity::PendingRoleMigration::new);
+                    .map(|from| {
+                        let mut pending = crate::identity::PendingRoleMigration::new(from);
+                        pending.model_reset = old_pending.and_then(|old| old.model_reset.clone());
+                        pending
+                    });
                 // Whether the seat trails this update: a member holds the
                 // identity on this authority, and its last seat row carries
                 // other labels than the update's. The roster entry is no
@@ -282,11 +305,42 @@ impl MobActor {
                 ChangeAdmission::Admitted => {}
             }
         }
-        let update_row = update_row.transpose()?;
+        let mut update_row = update_row.transpose()?;
         if let Some(change) = change.as_deref()
             && change.is_store_owned_update()
         {
             grant_covers_the_commit(change.grant.as_ref(), grant_request.as_ref())?;
+        }
+        if let Some(movement) = model_move?
+            && let Some((identity, _, write)) = update_row.as_mut()
+            && let Some(spec) = write.record.spec.as_ref()
+        {
+            let reset = movement
+                .check(
+                    &self.definition,
+                    &self.roster,
+                    self.session_service.as_ref(),
+                    identity,
+                    &spec.profile,
+                )
+                .await?;
+            let mut pending = write.record.pending_role_migration.clone();
+            if let Some(migration) = &mut pending {
+                if migration.model_reset != reset {
+                    migration.model_reset = reset;
+                    write.record = write
+                        .record
+                        .clone()
+                        .with_pending_role_migration(pending)
+                        .map_err(|err| {
+                            MobError::Internal(format!("an update's model migration: {err}"))
+                        })?;
+                }
+            } else if reset.is_some() {
+                return Err(refused(IdentityChangeRefusal::Unsupported {
+                    feature: "a selected model needs a declared role migration".into(),
+                }));
+            }
         }
         let mut effects = Vec::new();
         let mut verdicts = Vec::with_capacity(resolved.len());

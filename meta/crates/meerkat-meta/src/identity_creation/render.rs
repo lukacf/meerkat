@@ -819,6 +819,10 @@ fn consequence_item(consequence: &Consequence) -> String {
             }
             item
         }
+        ConsequenceEffect::ModelSelection { model, .. } => format!(
+            "{identity} uses model {} instead of following the profile model",
+            quoted(model.as_str())
+        ),
         ConsequenceEffect::AuthorityField { key, value } => format!(
             "{identity} authority field {} = {} becomes authority",
             quoted(key),

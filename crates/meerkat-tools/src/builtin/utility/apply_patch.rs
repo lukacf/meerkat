@@ -19,6 +19,9 @@ pub struct ApplyPatchTool {
 }
 
 impl ApplyPatchTool {
+    pub(in crate::builtin) const SUMMARY: &'static str =
+        "Apply a patch that adds, deletes, updates, or moves files.";
+
     /// The tool rooted at `project_root`. It never writes
     /// `<project_root>/.rkat`.
     pub fn new(project_root: PathBuf) -> Self {
@@ -37,7 +40,7 @@ impl ApplyPatchTool {
 
 /// Model-facing documentation of the patch grammar. This is the single copy:
 /// the `patch` argument schema points here instead of repeating it.
-const APPLY_PATCH_DESCRIPTION: &str = "Apply a patch that adds, deletes, updates, or moves files. Paths are relative to the project root; a path that leaves the root, absolute or via '..', is rejected.
+const APPLY_PATCH_GRAMMAR: &str = "Paths are relative to the project root; a path that leaves the root, absolute or via '..', is rejected.
 
 The patch begins with '*** Begin Patch' and ends with '*** End Patch', each on its own line and used once, with one or more file operations between them:
 - '*** Add File: <path>' followed by the file content, every line prefixed with '+'.
@@ -161,7 +164,10 @@ impl BuiltinTool for ApplyPatchTool {
         ToolDef {
             audience: Default::default(),
             name: self.name().into(),
-            description: format!("{APPLY_PATCH_DESCRIPTION}{APPLY_PATCH_EXAMPLE}"),
+            description: format!(
+                "{} {APPLY_PATCH_GRAMMAR}{APPLY_PATCH_EXAMPLE}",
+                Self::SUMMARY
+            ),
             input_schema: crate::schema::schema_for::<ApplyPatchArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

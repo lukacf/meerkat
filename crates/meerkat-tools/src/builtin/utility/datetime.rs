@@ -15,6 +15,11 @@ use serde_json::{Value, json};
 pub struct DateTimeTool;
 
 impl DateTimeTool {
+    utility_description!(
+        "Get the current date and time.",
+        "Returns ISO 8601 formatted datetime and Unix timestamp."
+    );
+
     pub fn new() -> Self {
         Self
     }
@@ -37,9 +42,13 @@ impl BuiltinTool for DateTimeTool {
         ToolDef {
             audience: Default::default(),
             name: "datetime".into(),
-            description: "Get the current date and time. Returns ISO 8601 formatted datetime and Unix timestamp.".into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: empty_object_schema(),
-            provenance: Some(ToolProvenance { kind: ToolSourceKind::Builtin, source_id: "builtin".into(), artifact: None }),
+            provenance: Some(ToolProvenance {
+                kind: ToolSourceKind::Builtin,
+                source_id: "builtin".into(),
+                artifact: None,
+            }),
         }
     }
 

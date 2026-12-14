@@ -785,7 +785,7 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group, model)` | outcome |
 | `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
@@ -794,10 +794,16 @@ state = await identities.operation(request_id="adopt-scout-1")
 | `list(*, profile=None, include_archived=False, after=None)` | | `AgentPage` of `AgentSummary` |
 | `get(name)` | | `AgentRecord` |
 | `operation(*, request_id=None, operation_id=None)` | exactly one of the two | outcome, `IdentityRefused` or `IdentityOperationUnknown` |
-| `directory(*, query=None, after=None)` | | `AgentDirectoryPage` |
+| `directory(*, query=None, after=None)` | | `AgentDirectoryPage`. After Meta 0.9.23 a `DirectoryProfile` that is `not_allowed` has `cause` (`no_rule`, `rule_denies`, `approval_unavailable`, `no_policy`), and the page has `requester` (`DirectoryRequester`: `kind`, and `surface` for the host), who the caller is for the host's rules; both are `None` from a gateway that does not send them. A profile's `verdict` is the most generous one the rules give a create of any agent of it; the create is judged by the name it gives |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools(name=None, *, profile=None)` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
 | `launch_preview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+Since 0.9.24, plan and create accept `AgentSpec.model`. Omit it to
+inherit the profile's model or choose an ID from `DirectoryProfile.model_choices`.
+The gateway rechecks the choice when it applies the request. Read
+`AgentRecord.model` for the configured model and `AgentRecord.model_override`
+for the agent's own choice. A move to another profile clears that choice.
 
 `launch_preview` previews the roster this launch was given over the mob as it
 is stored, so it takes no roster. Each agent's `change.kind` is `create`,
@@ -913,7 +919,9 @@ and the remedy is to have the agent destroy its mobs first, or to keep the
 agent. A candidate
 launch refuses a change with the gateway-wide
 `AnnouncementRefusedError` (`kind` `candidate_launch`). Advisory values
-(`readiness`, a change's `state`, provenance, directory verdicts) are kept as
+(`readiness`, a change's `state`, provenance, directory verdicts, the
+`cause` of a profile the directory refuses and the `kind` of its requester)
+are kept as
 the gateway sent them.
 
 The gateway changes agents only under the host's policy:

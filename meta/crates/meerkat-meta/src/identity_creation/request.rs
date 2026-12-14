@@ -717,6 +717,18 @@ pub enum ConsequenceEffect {
         /// The value.
         value: String,
     },
+    /// A create binds this identity to a specific model instead of following
+    /// the profile's model. This is part of the approved request, not a label.
+    /// A 0.9.23 reader refuses this unknown effect in a saved decision rather
+    /// than executing it as inheritance. Ordinary creates add no effect.
+    ModelSelection {
+        /// The exact model selected from the host's list for the profile.
+        model: super::AgentModelChoice,
+        /// Original position, for a refusal after approval. Diagnostic only:
+        /// an agent's name, not the order of the batch, binds the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submitted_at: Option<u8>,
+    },
 }
 
 impl Consequence {
@@ -1023,8 +1035,30 @@ impl IdentityRequest {
     /// The request's digest: sha256 of its canonical JSON. Receipts and
     /// replays compare it; the subject digest is the rendering's.
     pub fn request_digest(&self) -> Result<Sha256Digest, serde_json::Error> {
+        // A held request remembers where to report an error, but the
+        // request is the same when the caller permutes its batch. Retain
+        // the identity and model in the digest, not the diagnostic index.
+        let mut canonical;
+        let request = if self.selected_models().next().is_some() {
+            canonical = self.clone();
+            canonical.consequences = canonical
+                .consequences
+                .into_iter()
+                .map(|mut consequence| {
+                    if let ConsequenceEffect::ModelSelection { submitted_at, .. } =
+                        &mut consequence.effect
+                    {
+                        *submitted_at = None;
+                    }
+                    consequence
+                })
+                .collect();
+            &canonical
+        } else {
+            self
+        };
         Ok(canonical_digest(
-            &json!({ "format": FORMAT_REQUEST, "request": self.to_json()? }),
+            &json!({ "format": FORMAT_REQUEST, "request": request.to_json()? }),
         ))
     }
 }
@@ -1190,7 +1224,7 @@ fn within_body_limit(normalized: NormalizedRequest) -> Result<NormalizedRequest,
 }
 
 /// Refuse `request` where its JSON text is past `REQUEST_BODY_MAX_BYTES`.
-fn request_within_body_limit(request: &IdentityRequest) -> Result<(), IdentityRefusal> {
+pub(super) fn request_within_body_limit(request: &IdentityRequest) -> Result<(), IdentityRefusal> {
     let size = serde_json::to_vec(request).map_or(usize::MAX, |body| body.len());
     if size > REQUEST_BODY_MAX_BYTES {
         return Err(refused(

@@ -1421,6 +1421,11 @@ async fn commit_update(
         {
             return refused(move_into_prepared_profile());
         }
+        // A choice was authorized for the original profile alone. A role
+        // migration takes the new profile's model, never the old choice.
+        if profile.to != current.profile {
+            spec.clear_model_override();
+        }
         spec.profile = profile.to.clone();
     }
     if let Some(addressability) = update.addressability {

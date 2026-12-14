@@ -47,10 +47,11 @@ a launch preview's words and reasons (:data:`LAUNCH_CHANGE_KINDS`,
 gateway newer than this SDK may still send one this SDK does not list: it
 reaches you as its token, never as an exception. Advisory values (an
 agent's ``readiness``, a change's ``state``, a provenance's ``entered`` and
-consent, a directory verdict, a plan's ``outcome`` and ``change``, an
-agent's ``addressability`` and ``runtime_mode_override`` as read back, the
-``effect`` on an agent's schedules) are open: a value this SDK does not
-know is kept as the gateway sent it.
+consent, a directory verdict, the ``cause`` of a profile the directory
+refuses and the ``kind`` of its requester, a plan's ``outcome`` and
+``change``, an agent's ``addressability`` and ``runtime_mode_override`` as
+read back, the ``effect`` on an agent's schedules) are open: a value this
+SDK does not know is kept as the gateway sent it.
 """
 
 from __future__ import annotations
@@ -95,6 +96,7 @@ __all__ = [
     "CreateAgents",
     "DirectoryPeer",
     "DirectoryProfile",
+    "DirectoryRequester",
     "IdentityChangePlan",
     "IdentityChangeRequest",
     "IdentityChangeResult",
@@ -284,8 +286,9 @@ class AgentSpec:
     """One agent of a create.
 
     ``name`` is unique in the mob and never available again once the agent
-    is removed. ``profile`` is one of the mob's profiles: it gives the
-    agent's model, tools and skills. Optional: ``display_name``;
+    is removed. ``profile`` gives the default model, tools and skills.
+    ``model`` requests a specific model ID for this agent, subject to host
+    policy. Omit it to inherit the profile's model. Optional: ``display_name``;
     ``instructions``, its standing brief; ``context``, descriptive and never
     authority; ``labels``; ``first_message``, its first turn, run once (text,
     or a list of content blocks); ``peers``, the agents it can message, by
@@ -312,6 +315,7 @@ class AgentSpec:
     addressability: str | None = None
     runtime_mode_override: str | None = None
     display_group: str | None = None
+    model: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         agent: dict[str, Any] = {"name": self.name, "profile": self.profile}
@@ -336,6 +340,10 @@ class AgentSpec:
             agent["addressability"] = self.addressability
         if self.runtime_mode_override is not None:
             agent["runtime_mode_override"] = self.runtime_mode_override
+        if self.model is not None:
+            if not isinstance(self.model, str) or not self.model.strip():
+                raise ValueError("model must be a non-empty string")
+            agent["model"] = self.model
         return agent
 
 
@@ -972,12 +980,16 @@ class AgentSummary:
 @dataclass(frozen=True)
 class AgentRecord(AgentSummary):
     """One agent in full: what a list says of it, and the rest of what a
-    create or an update may set, under the names they set it by."""
+    create or an update may set, under the names they set it by.
+    ``model`` is the configured model ID. ``model_override`` is the ID
+    selected explicitly, or ``None`` when the gateway omits it."""
 
     instructions: tuple[str, ...] = ()
     context: Any | None = None
     labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
     peers: tuple[str, ...] = ()
+    model: str | None = None
+    model_override: str | None = None
 
     @property
     def display_group(self) -> str | None:
@@ -1001,6 +1013,8 @@ class AgentRecord(AgentSummary):
             context=data.get("context"),
             labels=dict(labels) if isinstance(labels, dict) else {},
             peers=_strings(data.get("peers")),
+            model=_optional(data, "model", str),
+            model_override=_optional(data, "model_override", str),
         )
 
 
@@ -1032,33 +1046,53 @@ class DirectoryProfile:
     create of an agent of it.
 
     ``verdict`` is advisory (today ``allowed``; ``needs_decision``, with the
-    ``lines`` the decision shows; ``not_allowed``, with the rule's
-    ``reason`` when it gives one).
+    ``lines`` the decision shows; ``not_allowed``).
+
+    ``cause`` on a ``not_allowed`` entry explains the refusal for an
+    unlisted name without authority labels. Advisory; today ``no_rule``
+    (no rule covers that create, so the default denies it), ``rule_denies``
+    (a rule denies it), ``approval_unavailable`` (the rules ask for a person for
+    the create, by a rule that covers it or by the default where none does,
+    and nobody can be named for this caller) and
+    ``no_policy`` (the launch gives no identity policy, or a disabled one).
+    ``None`` on every other entry, and from a gateway that does not send
+    it. A gateway gives a profile's entry no ``reason``.
+
+    ``model`` is the inherited model ID. ``model_choices`` lists explicit
+    choices, not permission to create an agent. An absent list reads as ``None``.
     """
 
     profile: str
     verdict: str
     lines: tuple[str, ...] = ()
     reason: str | None = None
+    model: str | None = None
+    model_choices: tuple[str, ...] | None = None
+    cause: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> DirectoryProfile:
         what = "a directory profile"
         data = _object(raw, what)
+        choices = data.get("model_choices")
         return cls(
             profile=_required(data, "profile", str, what),
             verdict=_required(data, "verdict", str, what),
             lines=_strings(data.get("lines")),
             reason=_optional(data, "reason", str),
+            model=_optional(data, "model", str),
+            model_choices=_strings(choices) if isinstance(choices, list) else None,
+            cause=_optional(data, "cause", str),
         )
 
 
 @dataclass(frozen=True)
 class DirectoryPeer:
     """One agent of the directory, with what the host's rules give listing
-    it as a peer: ``verdict``, ``lines`` and ``reason`` as on a
-    :class:`DirectoryProfile`. ``roster_listing_superseded`` is as on an
-    :class:`AgentSummary`."""
+    it as a peer: ``verdict`` and ``lines`` as on a
+    :class:`DirectoryProfile`, and the rule's ``reason`` on an entry that is
+    ``not_allowed`` when the rule gives one. ``roster_listing_superseded``
+    is as on an :class:`AgentSummary`."""
 
     name: str
     profile: str
@@ -1084,20 +1118,52 @@ class DirectoryPeer:
 
 
 @dataclass(frozen=True)
+class DirectoryRequester:
+    """Who the caller of a directory read is for the host's rules: what a
+    rule's ``requester`` selects the caller by.
+
+    ``kind`` is advisory (today ``agent``, ``host``, ``human``). ``surface``
+    is the host's surface (``rpc`` for a host on the stdio gateway, which is
+    what this SDK is; ``console`` for the Console); ``None`` for an agent
+    and for a person. It names neither the agent nor the person.
+    """
+
+    kind: str
+    surface: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> DirectoryRequester:
+        what = "a directory requester"
+        data = _object(raw, what)
+        return cls(
+            kind=_required(data, "kind", str, what),
+            surface=_optional(data, "surface", str),
+        )
+
+
+@dataclass(frozen=True)
 class AgentDirectoryPage:
     """A page of what the caller may name in a create or an update: the
     mob's profiles, and the agents it may list as peers. ``next`` is the
-    name to read the next page after; ``None`` on the last page."""
+    name to read the next page after; ``None`` on the last page.
+
+    ``requester`` is who the caller is for the host's rules
+    (:class:`DirectoryRequester`); ``None`` from a gateway that does not
+    send it. For ``no_rule``, the default denies a create by this caller
+    with an unlisted name and no authority labels. A rule may still match
+    this caller for a particular name."""
 
     profiles: tuple[DirectoryProfile, ...] = ()
     peers: tuple[DirectoryPeer, ...] = ()
     next: str | None = None
+    requester: DirectoryRequester | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentDirectoryPage:
         data = _object(raw, "a directory page")
         profiles = data.get("profiles")
         peers = data.get("peers")
+        requester = data.get("requester")
         return cls(
             profiles=tuple(
                 DirectoryProfile.from_dict(entry)
@@ -1108,6 +1174,9 @@ class AgentDirectoryPage:
                 for entry in (peers if isinstance(peers, list) else [])
             ),
             next=_optional(data, "next", str),
+            requester=(
+                DirectoryRequester.from_dict(requester) if requester is not None else None
+            ),
         )
 
 

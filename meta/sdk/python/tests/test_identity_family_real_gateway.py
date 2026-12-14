@@ -32,6 +32,7 @@ from meerkat_meta import (
     AgentRef,
     AgentSet,
     AgentSpec,
+    CreateAgents,
     IDENTITY_REFUSAL_KINDS,
     INSTRUCTION_OUTCOME_KINDS,
     IdentityChangePlan,
@@ -1059,6 +1060,141 @@ async def test_directory_lists_what_a_change_may_name(tmp_path):
         assert "scout" in {peer.name for peer in directory.peers}
         narrowed = await identities.directory(query="writ")
         assert {entry.profile for entry in narrowed.profiles} == {"writer"}
+
+
+async def test_a_model_choice_stays_with_one_sibling_across_restart(tmp_path):
+    policy = dict(_HOST_MAY_CHANGE_AGENTS, model_choices={"writer": ["gpt-5.4-mini"]})
+    request_id = "model-pair"
+    # Reverse name order: an index in a sorted batch identifies the wrong agent.
+    agents = [AgentSpec("proofreader", "writer", model="gpt-5.4-mini"), AgentSpec("editor", "writer")]
+
+    async def check_records(identities, saved):
+        digests = {agent.name: agent.spec_digest for agent in saved.agents}
+        assert len(saved.agents) == 2 and set(digests) == {"proofreader", "editor"}
+        selected = await identities.get("proofreader")
+        inherited = await identities.get("editor")
+        assert selected.profile == inherited.profile == "writer"
+        assert selected.model == selected.model_override == "gpt-5.4-mini"
+        assert inherited.model == "gpt-5.5"
+        assert inherited.model_override is None
+        assert selected.spec_digest == digests["proofreader"]
+        assert inherited.spec_digest == digests["editor"]
+
+    async with gateway(tmp_path, policy) as identities:
+        profiles = {p.profile: p for p in (await identities.directory()).profiles}
+        assert profiles["writer"].verdict == "allowed"
+        assert profiles["writer"].model == "gpt-5.5"
+        assert profiles["writer"].model_choices == ("gpt-5.4-mini",)
+        assert profiles["researcher"].model_choices == ()
+        plain = [AgentSpec(agent.name, agent.profile) for agent in agents]
+        inherited = await identities.plan("create", CreateAgents(plain, request_id))
+        plan = await identities.plan("create", CreateAgents(agents, request_id))
+        assert plan.outcome == inherited.outcome == "allow"
+        assert "gpt-5.4-mini" in plan.rendering
+        assert plan.request_digest != inherited.request_digest
+        assert plan.subject_digest != inherited.subject_digest
+        assert isinstance(await identities.operation(request_id=request_id), IdentityOperationUnknown)
+        saved = await identities.create(agents, request_id=request_id)
+        assert isinstance(saved, IdentityDone), saved
+        await check_records(identities, saved)
+
+    async with gateway(tmp_path, policy) as reopened:
+        await check_records(reopened, saved)
+
+
+async def test_a_withdrawn_model_choice_refuses_plan_and_create_before_either_agent(tmp_path):
+    # Keep create permission, but withdraw an option a client legitimately read.
+    policy = dict(_HOST_MAY_CHANGE_AGENTS, model_choices={"writer": ["gpt-5.4-mini"]})
+    request_id = "stale-model"
+    async with gateway(tmp_path, policy) as identities:
+        writer = next(p for p in (await identities.directory()).profiles if p.profile == "writer")
+        assert writer.model_choices == ("gpt-5.4-mini",)
+        agents = [
+            AgentSpec("proofreader", "writer"),
+            AgentSpec("editor", "writer", model=writer.model_choices[0]),
+        ]
+        request = CreateAgents(agents, request_id)
+        assert (await identities.plan("create", request)).outcome == "allow"
+
+    narrowed = dict(policy, model_choices={"writer": []})
+    async with gateway(tmp_path, narrowed) as identities:
+        writer = next(p for p in (await identities.directory()).profiles if p.profile == "writer")
+        assert writer.verdict == "allowed" and writer.model_choices == ()
+        for call in (
+            lambda: identities.plan("create", request),
+            lambda: identities.create(agents, request_id=request_id),
+        ):
+            with pytest.raises(IdentityRefusedError) as refused:
+                await call()
+            assert refused.value.code == -32058
+            assert refused.value.kind == "change_denied"
+            assert refused.value.field == "agents[1].model"
+            assert isinstance(await identities.operation(request_id=request_id), IdentityOperationUnknown)
+            for agent in agents:
+                with pytest.raises(IdentityRefusedError) as missing:
+                    await identities.get(agent.name)
+                assert missing.value.kind == "identity_unknown"
+
+        # Neither name nor the request ID was consumed. Only the choice changes.
+        corrected = [AgentSpec(agent.name, agent.profile) for agent in agents]
+        saved = await identities.create(corrected, request_id=request_id)
+        assert isinstance(saved, IdentityDone), saved
+        assert {agent.name for agent in saved.agents} == {"proofreader", "editor"}
+        for agent in agents:
+            record = await identities.get(agent.name)
+            assert record.model == "gpt-5.5" and record.model_override is None
+
+
+async def test_the_directory_says_why_a_profile_is_refused_and_who_asks(tmp_path):
+    """The directory names the caller as the host's rules read it, and a
+    profile they refuse the caller says why. Under the rule that lets the
+    host on the stdio surface create, both profiles are allowed and carry no
+    cause; under a policy whose one rule is for an adoption, no rule covers
+    a create (``no_rule``); a launch without a policy says that of every
+    profile (``no_policy``). Under a rule that allows a create of one named
+    agent alone, the list answers the most generous answer an agent the
+    rules name would get: ``allowed``, with no cause."""
+    from meerkat_meta import DirectoryRequester
+
+    adopt_only = {
+        "enabled": True,
+        "approval": {
+            "rules": [
+                {
+                    "change": ["adopt"],
+                    "requester": {"kind": "host", "surface": "rpc"},
+                    "outcome": {"kind": "allow"},
+                }
+            ]
+        },
+    }
+    one_named_agent = {
+        "enabled": True,
+        "approval": {
+            "rules": [
+                {
+                    "change": ["create"],
+                    "requester": {"kind": "host", "surface": "rpc"},
+                    "target": {"identity": ["named-one"]},
+                    "outcome": {"kind": "allow"},
+                }
+            ]
+        },
+    }
+    for launch, policy, verdict, cause in (
+        ("allowed", _HOST_MAY_CHANGE_AGENTS, "allowed", None),
+        ("no-rule", adopt_only, "not_allowed", "no_rule"),
+        ("no-policy", None, "not_allowed", "no_policy"),
+        ("one-named-agent", one_named_agent, "allowed", None),
+    ):
+        home = tmp_path / launch
+        home.mkdir()
+        async with gateway(home, policy=policy) as identities:
+            directory = await identities.directory()
+        assert directory.requester == DirectoryRequester(kind="host", surface="rpc"), launch
+        assert {
+            (entry.profile, entry.verdict, entry.cause) for entry in directory.profiles
+        } == {("researcher", verdict, cause), ("writer", verdict, cause)}, launch
 
 
 async def test_plan_answers_the_outcome_and_writes_nothing(tmp_path):

@@ -4,9 +4,18 @@
 
 ## 0.9.24
 
+### Added
+
+- `AgentSpec.model` requests an override when planning or creating an agent.
+  Omit it to inherit the profile's model. See `DirectoryProfile.modelChoices`
+  for available IDs and `AgentRecord.modelOverride` for the saved choice.
+- The identity directory exposes `DirectoryProfile.cause` on a denial
+  and `AgentDirectoryPage.requester` for the caller's role in the policy.
+
 ### Changed
 
-- Match the paired Meta gateway release. No TypeScript API changes.
+- A rule that allows creation under a particular name can make the
+  profile selectable. The gateway still checks the submitted name.
 
 ## 0.9.23
 

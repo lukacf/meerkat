@@ -436,6 +436,87 @@ fn refused_seat_change(seat: &SpawnMemberSpec, composed: &SpawnMemberSpec) -> Op
     }
 }
 
+/// A model choice applies to a single identity. A host draft can omit the
+/// model, but never replace this choice or change the profile's route to
+/// apply it. No choice means the host composes the model as before.
+pub(super) fn retain_selected_model(
+    seat: &mut SpawnMemberSpec,
+    selected: Option<&str>,
+    definition: &crate::MobDefinition,
+) -> Result<(), MemberBuildPreparationRefusal> {
+    let Some(model) = selected else { return Ok(()) };
+    // A draft that customizes only provider parameters can carry a copy
+    // of the base profile. It is not an explicit choice of another model.
+    let conflicts = seat.override_profile.as_ref().is_some_and(|profile| {
+        definition
+            .resolve_inline_profile(&seat.role_name)
+            .is_none_or(|base| {
+                (profile.model != model && profile.model != base.model)
+                    || profile.provider != base.provider
+                    || profile.self_hosted_server_id != base.self_hosted_server_id
+                    || profile.auth_binding != base.auth_binding
+            })
+    });
+    if conflicts
+        || seat.placement.is_some()
+        || matches!(&seat.binding, Some(crate::RuntimeBinding::External { .. }))
+        || seat.auth_binding.as_ref().is_some_and(|binding| {
+            definition
+                .resolve_inline_profile(&seat.role_name)
+                .and_then(|base| base.auth_binding.as_ref())
+                != Some(binding)
+        })
+        || seat
+            .model_override
+            .as_deref()
+            .is_some_and(|other| other != model)
+    {
+        return Err(MemberBuildPreparationRefusal::Final {
+            reason: format!(
+                "the host's composition of the seat of '{}' conflicts with its selected model",
+                seat.identity
+            ),
+        });
+    }
+    if seat.model_override.is_none() {
+        seat.model_override = Some(model.to_owned());
+    }
+    if let Some(profile) = &mut seat.override_profile {
+        model.clone_into(&mut profile.model);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn selected_model_survives_a_host_overlay_but_conflicts_stop_the_build() {
+    let definition = crate::MobDefinition::from_toml(
+        "[mob]\nid = 'selected'\n[profiles.worker]\nmodel = 'gpt-5.5'\n[profiles.worker.tools]\ncomms = true\n",
+    ).expect("an inline profile");
+    let mut seat = SpawnMemberSpec::host_root("worker", "scout");
+    let base = definition
+        .resolve_inline_profile(&seat.role_name)
+        .expect("worker");
+    seat.override_profile = Some(base.clone());
+    let selected = Some("gpt-5.4-mini");
+    retain_selected_model(&mut seat, selected, &definition).expect("inherit the row's model");
+    assert_eq!(seat.model_override.as_deref(), selected);
+    assert_eq!(
+        seat.override_profile.as_ref().map(|p| p.model.as_str()),
+        selected
+    );
+    assert_eq!(base.model, "gpt-5.5");
+    seat.model_override = Some("gpt-5.4".into());
+    assert!(retain_selected_model(&mut seat, selected, &definition).is_err());
+    retain_selected_model(&mut seat, None, &definition).expect("ordinary host selection");
+    assert_eq!(seat.model_override.as_deref(), Some("gpt-5.4"));
+    seat.model_override = None;
+    let mut changed = base.clone();
+    changed.self_hosted_server_id = Some("another-server".into());
+    seat.override_profile = Some(changed);
+    assert!(retain_selected_model(&mut seat, selected, &definition).is_err());
+}
+
 /// Ask the host's build preparer to compose `seat`, the request Core
 /// lowered for a build of a store-owned identity's member
 /// ([`MemberBuildPreparer::prepare_store_owned_seat`]), and set on it what
@@ -460,6 +541,8 @@ pub(crate) async fn compose_store_owned_seat(
     handle: MobReadHandle,
     seat: &mut SpawnMemberSpec,
     first_build: bool,
+    selected: Option<&str>,
+    definition: &crate::MobDefinition,
 ) -> Result<(), MemberBuildPreparationRefusal> {
     let mut composed = seat.clone();
     preparer
@@ -483,6 +566,7 @@ pub(crate) async fn compose_store_owned_seat(
     ) {
         return Err(refusal);
     }
+    retain_selected_model(&mut composed, selected, definition)?;
     seat.override_profile = composed.override_profile;
     seat.model_override = composed.model_override;
     // The seat's profile override reads as a spawn and a Dormant seat

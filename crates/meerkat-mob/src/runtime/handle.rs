@@ -17149,11 +17149,15 @@ impl MobHandle {
         if spec.seats_store_owned_row()
             && let Some(preparer) = self.member_build_preparer.as_ref()
         {
+            // A fresh store-owned seat has just been lowered from its row.
+            let selected = spec.model_override.clone();
             let composed = Box::pin(super::member_build_preparer::compose_store_owned_seat(
                 preparer.as_ref(),
                 self.host_read_handle(),
                 &mut spec,
                 true,
+                selected.as_deref(),
+                self.definition(),
             ))
             .await;
             composed.map_err(|refusal| {

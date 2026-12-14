@@ -24,7 +24,7 @@ lists them in `meta/capabilities`. What they answer depends on the policy:
 
 | The launch gives | Reads (`list`, `get`, `directory`, `operation`) | Changes, and `plan` | Identity tools of agents | Console `identity_changes.available` |
 |------------------|--------------------------------------------------|---------------------|--------------------------|---------------------------------------|
-| No policy | Answer. The directory says `not_allowed` for every profile and every peer | Refused `change_denied`; the sentence says the launch gives no identity creation policy | Not mounted | `false` |
+| No policy | Answer. The directory says `not_allowed` for every profile and every peer, and `no_policy` as each profile's cause | Refused `change_denied`; the sentence says the launch gives no identity creation policy | Not mounted | `false` |
 | A policy with `enabled: false` | The same as no policy | The same as no policy | Not mounted | `false` |
 | A policy with `enabled: true` and no rule that matches | Answer. The directory says what the rules give the caller | Refused `change_denied` by the default outcome, `deny` | Mounted | `true`, unless the Console is read-only |
 
@@ -89,6 +89,14 @@ harmless one: it stops the agent until an unarchive, and it is refused
 | `peers` | Which agents a new or updated agent may list as peers: `rules` (each `{id, target, outcome, reason?}`) and `default`. A peer outcome is `allow`, `require_approval` or `deny` (the default). |
 | `approval` | Which outcome each change gets: `rules`, `default` (`{"kind": "deny"}` unless the host says otherwise) and `timeouts_ms`, the decision timeout per change class (24 hours for `create`, 4 hours for the others, at most 7 days). Its member `tools` holds the rules for a change of an agent's tools, which is no change class: see [Rules for a change of tools](#rules-for-a-change-of-tools). |
 | `preparation` | Which profiles' new agents the host prepares before their first use: `{"<profile>": {"mode": "required"}}`. See [Preparation](#preparation). A profile the policy does not name needs none. |
+| `model_choices` | Maps each profile name to the model IDs the host permits as overrides when creating an agent. A missing or empty list allows no override. |
+
+For example, add `"model_choices": {"assistant": ["gpt-5.4-mini"]}` to
+`runtime_options.identity_creation` to offer one choice for `assistant`.
+The profile still supplies the default. Listing an ID does not grant
+permission to create an agent. Use the choices the
+[identity directory returns for that profile](/guides/long-term-agents#4-create-update-archive-and-remove),
+not the model catalog.
 
 ## Preparation
 
@@ -283,11 +291,59 @@ A peer whose peer rule says `require_approval` raises the request to a human
 decision whatever its approval rules say, and an authority field always needs
 one.
 
+### What the directory says of a profile
+
+The directory (`meta/identity/directory`, `identities.directory()` in both
+SDKs, the agents' `identity_directory`, the New agent form of the Console)
+asks these rules what a create of an agent of each profile would get for
+its caller, and answers `allowed`, `needs_decision` or `not_allowed`. After
+Meta 0.9.23 a profile that is not allowed says which part of the rules
+answered, as `cause`, and the page says who the caller is for the rules, as
+`requester`:
+
+| `cause` | What answered | What to check |
+|---------|---------------|---------------|
+| `no_rule` | No rule covers an unlisted name without authority labels for this caller and profile, so the default denies it | How the policy covers this caller and profile. A rule may already match a particular name. |
+| `rule_denies` | A rule that covers the create denies it | That rule |
+| `approval_unavailable` | A rule or the default requires a person but the policy cannot identify one for this caller | A missing approver label on the caller or conflicting approvers in equally strict rules |
+| `no_policy` | The launch gives no policy, or one with `enabled: false` | Whether the launch supplies an enabled policy |
+
+`requester` is `{"kind": "agent"}`, `{"kind": "human"}` or `{"kind": "host",
+"surface": ...}` (`rpc` for the stdio gateway's host, `console` for a
+Console caller its sign-in does not name as a person). It describes the
+caller, not a required rule selector. It names neither the agent nor the
+person.
+
+A rule may cover a create of certain agents only: its `target` lists them
+by `identity`, or selects them by an authority label. The directory is
+asked before a name is typed, so after Meta 0.9.23 it answers each profile
+with the most generous answer the rules give a create, by the caller, of
+any agent of the profile: `allowed` where the rules allow a create of some
+agent, else `needs_decision` where they ask a person to decide one, else
+`not_allowed`. If every create is refused, `cause` explains the refusal
+for an unlisted name without authority labels. Up to Meta 0.9.23 the
+directory asked only about such a name.
+
+The planner applies the strictest applicable rule to each agent before the
+directory takes the best answer. A rule that allows only `named-one` can
+make the profile read `allowed`. A create of another name still gets the
+default if no rule covers it. A name that cannot be used for a create,
+such as a reserved runtime alias, never counts. The directory does not
+check availability: a create still fails if the name is taken, or if it
+needs a decision and the gateway keeps no durable decisions.
+
+Only values admitted by a declared authority field count. A create that
+sets one always needs a person's decision, so a label can raise a profile
+to `needs_decision` at most. In a mob created beside the launch mob a rule
+that names an agent can only tighten the outcome of the rules that name
+none. It cannot make the profile `allowed`, but it can require the very
+decision that a create with an authority label needs.
+
 ### Select by target profile
 
-Write every rule with a `target` that names profiles. A profile is what
-gives an agent its model, tools and skills, so the target profile is what
-says how much a rule lets through.
+Write every rule with a `target` that names profiles. A profile gives an
+agent its default model, tools and skills, so the target profile determines
+how much a rule lets through.
 
 ```json
 { "change": ["create"],
@@ -537,9 +593,15 @@ at all is the access actions' answer.
 
 The Console offers **New agent** where the launch's policy is enabled, the
 Console is not read-only and, where access control is enforced, the
-caller's access actions let them create. It does not read the rules for
-that. A profile whose create by the caller no rule covers gets the default
-outcome, and under the default `deny` it reads **Not allowed** in the form,
-without a reason, and cannot be picked. Where no rule covers a create by
-the caller at all, that is what the person sees of every profile: New agent
-is offered, and no profile in its form can be picked.
+caller's access actions let them create. That does not mean the caller may
+create an agent of every profile. A profile marked **Not allowed** cannot
+be picked.
+
+If every listed profile is **Not allowed**, a notice above the list points
+to `identity_creation`. It explains a shared cause when the directory
+reports one the Console recognizes. Otherwise it gives general guidance.
+For example, `no_rule` means the default denies a create for an unlisted
+name without authority labels. Check the reported requester and the target
+profiles against your `create` rules. A rule for a specific name can still
+apply to that name.
+See [What the directory says of a profile](#what-the-directory-says-of-a-profile).

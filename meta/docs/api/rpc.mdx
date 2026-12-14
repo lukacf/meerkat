@@ -3088,8 +3088,15 @@ error type for all of them.
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
 | `request_id` | `string` | yes | The caller's id of the operation |
-| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?, tool_overrides?}` |
+| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, model?, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?, tool_overrides?}` |
 | `proposer`, `source_evidence` | | no | Recorded, never authority |
+
+Since 0.9.24, omit `agents[i].model` to use the profile default, or
+pass an exact model ID from that profile's `model_choices` in the
+directory. The create plan accepts the same field. A selected model must
+be allowed by the host and compatible with the profile's provider,
+server and authentication binding. The gateway rechecks pending choices
+before committing them. A move to another profile clears the override.
 
 `name` is unique in the mob. A create under a taken name is refused
 `name_taken`: when it is asked for, or, where a person decides the create
@@ -3551,6 +3558,10 @@ runtime_mode_override?}`.
 answers the same members and `instructions`, `context?`, `labels` and
 `peers`.
 
+Since 0.9.24, `get` returns the configured `model` when known. Only
+an agent with its own model choice also returns `model_override`.
+A running session may be using a different model.
+
 `addressability` and `runtime_mode_override` read back what a create or an
 update set, each only when it is not the default: `addressability` is
 written as `internal_only` and left out for an addressable agent, and
@@ -3691,14 +3702,52 @@ name. Nothing was built or run for it.
 
 ### `meta/identity/directory` and `meta/identity/plan`
 
-`meta/identity/directory` takes `{query?, after?}` and answers `{profiles,
-peers, next?}`: each profile of the mob with whether the caller may create
-an agent of it, and each agent with whether the caller may list it as a
-peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
-`not_allowed` (with `reason`, when the rule gives one). It is advisory: the
-change itself is judged when it is asked. On the Console, a caller who
-views agents only through a rule with a resource selector reads `profiles`
-empty (see [on the Console](#on-the-console)).
+`meta/identity/directory` takes `{query?, after?}` and answers `{requester,
+profiles, peers, next?}`: each profile of the mob with whether the caller
+may create an agent of it, and each agent with whether the caller may list
+it as a peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
+`not_allowed`; a peer that is not allowed carries `reason` when its rule
+gives one. It is advisory: the change itself is judged when it is asked. On
+the Console, a caller who views agents only through a rule with a resource
+selector reads `profiles` empty (see [on the Console](#on-the-console)).
+
+Since 0.9.24, each profile reports its default `model` when known and
+`model_choices`, the IDs the host offers to this caller for a new agent.
+An absent or empty list means the caller should omit `model`.
+
+Since 0.9.24, a profile's verdict is the most generous one the host's
+rules give a create, by the caller, of any agent of the profile. Where a
+rule covers a create of certain agents only, by name or by an authority
+label, the profile reads `allowed` if the rules allow a create of one of
+them, else `needs_decision` if they ask a person to decide one, else
+`not_allowed`. Only valid names and declared authority values count.
+Creation still checks the name and labels supplied and refuses a name
+that is already taken (see
+[Identity policy](/reference/identity-policy#what-the-directory-says-of-a-profile)).
+
+After Meta 0.9.23, a refused profile carries `cause`. When all candidates
+are refused, this explains the refusal for an unlisted name without
+authority labels:
+
+| `cause` | What answered |
+|---------|---------------|
+| `no_rule` | No rule covers that create by this caller, so the default denies it |
+| `rule_denies` | A rule that covers the create denies it |
+| `approval_unavailable` | The rules ask for a person for the create (a rule that covers it, or the default where none does), and nobody can be named for this caller |
+| `no_policy` | The launch gives no identity policy, or a disabled one: no agent is created at run time, whoever asks |
+
+`requester` is who the caller is for those rules, as a rule's `requester`
+selects it: `{"kind": "agent"}`, `{"kind": "human"}`, or `{"kind": "host",
+"surface": ...}` with the host's surface (`rpc` for the stdio gateway's
+host, `console` for a Console caller its sign-in does not name as a
+person). It names neither the agent nor the person. For `no_rule`, no
+`create` rule matches this caller and profile for an unlisted name without
+authority labels, so the default denies that request. A rule can still
+cover the same caller for a particular name (see
+[Identity policy](/reference/identity-policy#what-the-directory-says-of-a-profile)).
+Both members are advisory: a caller treats a `cause` or a `kind` it does
+not know as one it cannot act on, and a gateway up to 0.9.23 sends
+neither.
 
 `meta/identity/plan` takes a change's own params and `change` (`create`,
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the

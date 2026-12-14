@@ -350,8 +350,14 @@ fn description(name: &str) -> String {
              nor private to a person, each with whether you may list it as a peer. Read \
              only: it never wakes an agent and loads nothing.\n\n\
              Every entry has a `verdict`: `allowed`; `needs_decision` (a person decides a \
-             request that names it, and `lines` is what they are shown); `not_allowed` \
-             (with `reason` when the host's rule gives one).\n\n\
+             request that names it, and `lines` is what they are shown); `not_allowed`. A \
+             profile's `verdict` is the most generous one the host's rules give a create of \
+             any agent of it; the create itself is judged by the name you give it. A \
+             peer that is not allowed has a `reason` when the host's rule gives one. A \
+             refused profile's `cause` explains the answer for an unlisted name without \
+             authority labels: `no_rule` (the default denies it), `rule_denies` (a rule \
+             denies it) or `approval_unavailable` (the rules need a person they cannot name). \
+             `requester.kind` is how the host's rules read you: `agent`.\n\n\
              `query` keeps the entries whose name or display name contains the text; when \
              the result has `next`, pass it as `after` to read on."
             .to_owned(),

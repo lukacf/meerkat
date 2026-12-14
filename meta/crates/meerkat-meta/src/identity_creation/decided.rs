@@ -695,6 +695,12 @@ fn closed_refusal(row: &StoredDecision) -> IdentityRefusal {
                 .execution_refusal
                 .as_ref()
                 .map_or("refused", DecisionReference::as_str);
+            if let Some(index) = token
+                .strip_prefix(MODEL_DENIED_REFERENCE)
+                .and_then(|index| index.parse::<u8>().ok())
+            {
+                return super::model_choice::denied(usize::from(index));
+            }
             match execution_refusal_kind(token) {
                 Some(kind) => IdentityRefusal::new(kind),
                 // A decision ends this way only for a refusal the same
@@ -1367,6 +1373,10 @@ struct IdentityDecisionExecutor {
     decisions: IdentityDecisions,
 }
 
+// Only a numeric position travels in the reference. No model, agent
+// name or diagnostic text is copied to the decision's refusal token.
+const MODEL_DENIED_REFERENCE: &str = "change_denied:model:";
+
 impl IdentityDecisionExecutor {
     fn refused(reason: &str) -> DecisionExecution {
         match DecisionReference::new(reason) {
@@ -1385,6 +1395,19 @@ impl IdentityDecisionExecutor {
         let lapsed = matches!(refusal.kind, IdentityRefusalKind::DecisionClosed { .. });
         if refusal.is_retryable() || lapsed {
             DecisionExecution::Released
+        } else if matches!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: super::ChangeClass::Create
+            }
+        ) && let Some(index) = refusal
+            .field
+            .as_deref()
+            .and_then(|path| path.strip_prefix("agents["))
+            .and_then(|path| path.strip_suffix("].model"))
+            .and_then(|index| index.parse::<u8>().ok())
+        {
+            Self::refused(&format!("{MODEL_DENIED_REFERENCE}{index}"))
         } else {
             Self::refused(refusal.kind_token())
         }

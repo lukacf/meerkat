@@ -375,6 +375,12 @@ const CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION: u32 = 9;
 #[cfg(not(target_arch = "wasm32"))]
 const INITIAL_TURN_MEMBERSHIP_VERSION: u32 = 11;
 
+/// An older reader must not ignore a model reset in the otherwise open
+/// build inputs. Fence both the rotation intent and the new seat, including
+/// a revival after the identity's pending migration has been settled.
+#[cfg(not(target_arch = "wasm32"))]
+const SELECTED_MODEL_RESET_VERSION: u32 = 12;
+
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_format_error(message: impl Into<String>) -> serde_json::Error {
     serde_json::Error::io(IoError::new(IoErrorKind::InvalidData, message.into()))
@@ -2746,10 +2752,22 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
 /// journal events are stored at
 /// [`meerkat_core::OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION`], so a
 /// release before operator instructions refuses a journal that holds one,
-/// and every other kind at [`CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION`].
+/// and membership rows carrying first-turn admission or a model reset also
+/// require their own reader. Other rows retain their original format.
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_schema_version(kind: &MobEventKind) -> u32 {
-    if kind.member_spawned().is_some_and(|member| {
+    let inputs = kind
+        .member_spawned()
+        .and_then(MemberSpawnedEvent::seat_build_inputs)
+        .or_else(|| {
+            kind.retirement_rotation()?
+                .successor
+                .seat_build_inputs
+                .as_ref()
+        });
+    if inputs.is_some_and(|inputs| inputs.model_reset.is_some()) {
+        SELECTED_MODEL_RESET_VERSION
+    } else if kind.member_spawned().is_some_and(|member| {
         matches!(
             member.kickoff_prompt,
             Some(RecordedKickoffPrompt::InitialTurn(_))
@@ -2925,7 +2943,11 @@ pub(crate) fn decode_stored_journal_row(
     } else {
         stored_mob_event_schema_version_for_type(tag)
     };
-    if schema_version != u64::from(expected_schema_version) {
+    // The typed record below determines whether the reset version is
+    // required. Never admit it for another kind (including host records).
+    let possible_reset = schema_version == u64::from(SELECTED_MODEL_RESET_VERSION)
+        && matches!(tag, Some("member_spawned" | "member_retirement_started"));
+    if !possible_reset && schema_version != u64::from(expected_schema_version) {
         return Err(stored_mob_event_format_error(format!(
             "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
         )));
@@ -3487,6 +3509,11 @@ pub(crate) fn decode_stored_journal_row(
         && let Some(stored) = event.kind.retired_facts_mut()
     {
         *stored = facts;
+    }
+    if u64::from(stored_mob_event_schema_version(&event.kind)) != schema_version {
+        return Err(stored_mob_event_format_error(
+            "stored membership version does not match its build inputs",
+        ));
     }
     Ok(StoredJournalRow::Event(event))
 }
@@ -4748,6 +4775,43 @@ mod tests {
         }
     }
 
+    // The v0.9.23 envelope check for the two membership rows in this
+    // fixture (neither carries an initial turn). It runs before that
+    // reader's open SeatBuildInputs decoder would ignore the reset.
+    fn check_model_reset_envelope(event: &MobEvent, reset_path: &str) {
+        let encoded = encode_stored_mob_event(event).unwrap();
+        let mut stored: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(stored["schema_version"], SELECTED_MODEL_RESET_VERSION);
+        assert_ne!(
+            stored["schema_version"], 9,
+            "the previous reader must refuse"
+        );
+        assert_eq!(
+            encode_stored_mob_event(&decode_stored_mob_event(&encoded).unwrap()).unwrap(),
+            encoded
+        );
+        let mut downgraded = stored.clone();
+        downgraded["schema_version"] = 9.into();
+        assert!(decode_stored_mob_event(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+        let inputs = stored
+            .pointer_mut(reset_path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        assert!(inputs.remove("model_reset").is_some());
+        assert!(decode_stored_mob_event(&serde_json::to_vec(&stored).unwrap()).is_err());
+    }
+
+    fn reset_inputs(session_id: SessionId) -> crate::runtime::SeatBuildInputs {
+        crate::runtime::SeatBuildInputs {
+            model_reset: Some(Box::new(crate::identity::SelectedModelReset {
+                session_id,
+                from: ProfileName::from("lead"),
+            })),
+            ..Default::default()
+        }
+    }
+
     /// The build inputs an unborn seat carries to its first build survive the
     /// stored roundtrip, never reach the public event, and are absent from a
     /// row written before them.
@@ -4756,6 +4820,7 @@ mod tests {
         let sid = SessionId::from_uuid(Uuid::nil());
         let identity = AgentIdentity::from("seated");
         let inputs = crate::runtime::SeatBuildInputs {
+            model_reset: None,
             context: Some(serde_json::json!({"desk": "north"})),
             additional_instructions: Some(vec!["Answer briefly.".to_string()]),
             system_prompt_override: Some(crate::runtime::SpawnSystemPromptOverride::Replace(
@@ -4798,6 +4863,13 @@ mod tests {
             panic!("unexpected kind {decoded:?}");
         };
         assert_eq!(spawned.seat_build_inputs(), Some(&inputs));
+        let mut revival = seat.clone();
+        let member = revival.kind.member_spawned_mut().unwrap();
+        member.seat_session_unborn = false;
+        member.resume_from_role = Some(ProfileName::from("lead"));
+        member.seat_build_inputs = Some(reset_inputs(SessionId::from_uuid(Uuid::nil())));
+        check_model_reset_envelope(&revival, "/event/kind/seat_build_inputs");
+        assert_eq!(serde_json::to_value(&revival).unwrap(), public);
 
         let mut stored: serde_json::Value = serde_json::from_slice(&encoded).expect("parse");
         let removed = stored
@@ -4805,7 +4877,8 @@ mod tests {
             .and_then(|event| event.get_mut("kind"))
             .and_then(serde_json::Value::as_object_mut)
             .and_then(|kind| kind.remove("seat_build_inputs"));
-        assert!(removed.is_some(), "the stored row carries the inputs");
+        assert_eq!(stored["schema_version"], 9);
+        assert!(removed.unwrap().get("model_reset").is_none());
         let legacy = serde_json::to_vec(&stored).expect("encode without the inputs");
         let decoded = decode_stored_mob_event(&legacy).expect("decode").kind;
         let MobEventKind::MemberSpawned(spawned) = &decoded else {
@@ -5133,6 +5206,16 @@ mod tests {
         );
         let decoded = decode_stored_mob_event(&encoded).expect("decode").kind;
         assert_eq!(decoded.retirement_rotation(), Some(&record));
+        assert_eq!(stored["schema_version"], 9);
+        let mut migrating = event.clone();
+        let mut handoff = record.clone();
+        handoff.successor.seat_build_inputs = Some(reset_inputs(sid.clone()));
+        migrating.kind.set_retirement_rotation(handoff).unwrap();
+        check_model_reset_envelope(
+            &migrating,
+            "/event/kind/rotation/successor/seat_build_inputs",
+        );
+        assert_eq!(serde_json::to_value(&migrating).unwrap(), public);
 
         // The member's recorded kickoff notices ride the record's successor
         // only when they are not the default; a record written before the

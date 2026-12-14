@@ -26,7 +26,7 @@ import {
   RpcError,
   parseIdentityStatus,
 } from "../src/index.js";
-import type { IdentitiesHandle, MetaRuntime, MobHandle } from "../src/index.js";
+import type { IdentitiesHandle, IdentityDone, MetaRuntime, MobHandle } from "../src/index.js";
 
 import { enterOwnHomes } from "./own-homes.js";
 
@@ -140,18 +140,19 @@ const roster = {
   },
 };
 
-async function withGateway(
+async function withGateway<T>(
   run: (
     identities: IdentitiesHandle,
     rpc: (m: string, p: unknown) => Promise<unknown>,
     mob: MobHandle,
     runtime: MetaRuntime,
-  ) => Promise<void>,
+  ) => Promise<T>,
   policy: Record<string, unknown> | null = HOST_MAY_CHANGE_AGENTS,
   // Whether the gateway's Console answers a caller that is not signed in.
   // It refuses one unless the host opens it.
   openConsole = false,
-): Promise<void> {
+  stateDir?: string,
+): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "meta-identities-"));
   // The gateway takes this process's environment when the runtime is built.
   // It gets homes under the row's directory, so that it writes nothing under
@@ -163,14 +164,14 @@ async function withGateway(
     let builder = Meta.builder()
       .gateway(gatewayBin as string)
       .mob(mobToml)
-      .persistentState(join(dir, "state"))
+      .persistentState(stateDir ?? join(dir, "state"))
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       .rosterProvider(roster as any);
     if (policy !== null) builder = builder.identityCreation(policy);
     if (openConsole) builder = builder.consoleAuthRequired(false);
     const runtime = await builder.build();
     try {
-      await run(
+      return await run(
         runtime.identities,
         (method, params) => runtime._rpc(method, params as Record<string, unknown>),
         runtime.mobHandle(),
@@ -182,6 +183,26 @@ async function withGateway(
   } finally {
     leaveOwnHomes();
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Restart the gateway on the same state, with a fresh policy on each launch. */
+async function withModelGateways(
+  run: (launch: <T>(
+    choices: string[],
+    read: (identities: IdentitiesHandle) => Promise<T>,
+  ) => Promise<T>) => Promise<void>,
+): Promise<void> {
+  const state = mkdtempSync(join(tmpdir(), "meta-identity-models-"));
+  try {
+    await run((choices, read) => withGateway(
+      read,
+      { ...HOST_MAY_CHANGE_AGENTS, model_choices: { writer: choices } },
+      false,
+      state,
+    ));
+  } finally {
+    rmSync(state, { recursive: true, force: true });
   }
 }
 
@@ -1206,6 +1227,157 @@ describe("identity family on a real gateway", () => {
       const narrowed = await identities.directory({ query: "writ" });
       assert.deepEqual(narrowed.profiles.map((entry) => entry.profile), ["writer"]);
     });
+  });
+
+  it("a model choice stays with one sibling across restart", { skip }, async () => {
+    const requestId = "model-pair";
+    // Reverse name order: an index in a sorted batch identifies the wrong agent.
+    const agents = [
+      { name: "proofreader", profile: "writer", model: "gpt-5.4-mini" },
+      { name: "editor", profile: "writer" },
+    ];
+    const checkRecords = async (identities: IdentitiesHandle, saved: IdentityDone) => {
+      const digests = new Map(saved.agents.map((agent) => [agent.name, agent.specDigest]));
+      assert.equal(saved.agents.length, 2);
+      assert.deepEqual([...digests.keys()].sort(), ["editor", "proofreader"]);
+      const selected = await identities.get("proofreader");
+      const inherited = await identities.get("editor");
+      assert.equal(selected.profile, "writer");
+      assert.equal(inherited.profile, "writer");
+      assert.equal(selected.model, "gpt-5.4-mini");
+      assert.equal(selected.modelOverride, "gpt-5.4-mini");
+      assert.equal(inherited.model, "gpt-5.5");
+      assert.ok(!("modelOverride" in inherited));
+      assert.equal(selected.specDigest, digests.get("proofreader"));
+      assert.equal(inherited.specDigest, digests.get("editor"));
+    };
+
+    await withModelGateways(async (launch) => {
+      const saved = await launch(["gpt-5.4-mini"], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.equal(writer?.verdict, "allowed");
+        assert.equal(writer.model, "gpt-5.5");
+        assert.deepEqual(writer.modelChoices, ["gpt-5.4-mini"]);
+        assert.deepEqual(profiles.find((p) => p.profile === "researcher")?.modelChoices, []);
+        const plain = agents.map(({ name, profile }) => ({ name, profile }));
+        const inherited = await identities.plan("create", { agents: plain, requestId });
+        const plan = await identities.plan("create", { agents, requestId });
+        assert.equal(inherited.outcome, "allow");
+        assert.equal(plan.outcome, "allow");
+        assert.ok(plan.rendering.includes("gpt-5.4-mini"));
+        assert.notEqual(plan.requestDigest, inherited.requestDigest);
+        assert.notEqual(plan.subjectDigest, inherited.subjectDigest);
+        assert.equal((await identities.operation({ requestId })).outcome, "unknown");
+        const made = await identities.create(agents, { requestId });
+        assert.ok(made.outcome === "done");
+        await checkRecords(identities, made);
+        return made;
+      });
+      await launch(["gpt-5.4-mini"], (reopened) => checkRecords(reopened, saved));
+    });
+  });
+
+  it("a withdrawn model choice refuses plan and create before either agent", { skip }, async () => {
+    const requestId = "stale-model";
+    await withModelGateways(async (launch) => {
+      // Keep create permission, but withdraw an option a client legitimately read.
+      const agents = await launch(["gpt-5.4-mini"], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.deepEqual(writer?.modelChoices, ["gpt-5.4-mini"]);
+        const pair = [
+          { name: "proofreader", profile: "writer" },
+          { name: "editor", profile: "writer", model: writer.modelChoices[0] },
+        ];
+        assert.equal((await identities.plan("create", { agents: pair, requestId })).outcome, "allow");
+        return pair;
+      });
+      await launch([], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.equal(writer?.verdict, "allowed");
+        assert.deepEqual(writer.modelChoices, []);
+        for (const call of [
+          () => identities.plan("create", { agents, requestId }),
+          () => identities.create(agents, { requestId }),
+        ]) {
+          const refused = await refusedBy(call());
+          assert.equal(refused.code, -32058);
+          assert.equal(refused.kind, "change_denied");
+          assert.equal(refused.field, "agents[1].model");
+          assert.equal((await identities.operation({ requestId })).outcome, "unknown");
+          for (const agent of agents) {
+            assert.equal((await refusedBy(identities.get(agent.name))).kind, "identity_unknown");
+          }
+        }
+
+        // Neither name nor the request ID was consumed. Only the choice changes.
+        const corrected = agents.map(({ name, profile }) => ({ name, profile }));
+        const saved = await identities.create(corrected, { requestId });
+        assert.ok(saved.outcome === "done");
+        assert.deepEqual(saved.agents.map((a) => a.name).sort(), ["editor", "proofreader"]);
+        for (const agent of agents) {
+          const record = await identities.get(agent.name);
+          assert.equal(record.model, "gpt-5.5");
+          assert.ok(!("modelOverride" in record));
+        }
+      });
+    });
+  });
+
+  it("the directory says why a profile is refused and who asks", { skip }, async () => {
+    // The directory names the caller as the host's rules read it, and a
+    // profile they refuse the caller says why. Under the rule that lets the
+    // host on the stdio surface create, both profiles are allowed and carry
+    // no cause; under a policy whose one rule is for an adoption, no rule
+    // covers a create (`no_rule`); a launch without a policy says that of
+    // every profile (`no_policy`). Under a rule that allows a create of one
+    // named agent alone, the list answers the most generous answer an agent
+    // the rules name would get: `allowed`, with no cause.
+    const adoptOnly = {
+      enabled: true,
+      approval: {
+        rules: [
+          {
+            change: ["adopt"],
+            requester: { kind: "host", surface: "rpc" },
+            outcome: { kind: "allow" },
+          },
+        ],
+      },
+    };
+    const oneNamedAgent = {
+      enabled: true,
+      approval: {
+        rules: [
+          {
+            change: ["create"],
+            requester: { kind: "host", surface: "rpc" },
+            target: { identity: ["named-one"] },
+            outcome: { kind: "allow" },
+          },
+        ],
+      },
+    };
+    const launches: Array<[Record<string, unknown> | null, Record<string, unknown>]> = [
+      [HOST_MAY_CHANGE_AGENTS, { verdict: "allowed" }],
+      [adoptOnly, { verdict: "not_allowed", cause: "no_rule" }],
+      [null, { verdict: "not_allowed", cause: "no_policy" }],
+      [oneNamedAgent, { verdict: "allowed" }],
+    ];
+    for (const [policy, told] of launches) {
+      await withGateway(async (identities) => {
+        const directory: Record<string, unknown> = { ...(await identities.directory()) };
+        assert.deepEqual(directory.requester, { kind: "host", surface: "rpc" }, JSON.stringify(told));
+        assert.deepEqual(
+          [...(directory.profiles as Array<Record<string, unknown>>)].sort((a, b) =>
+            String(a.profile).localeCompare(String(b.profile)),
+          ),
+          ["researcher", "writer"].map((profile) => ({ profile, lines: [], reason: null, model: "gpt-5.5", modelChoices: [], ...told })),
+        );
+      }, policy);
+    }
   });
 
   it("plan answers the outcome and writes nothing", { skip }, async () => {

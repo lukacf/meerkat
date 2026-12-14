@@ -1918,6 +1918,586 @@ fn a_plan_answers_the_outcome_and_the_rendering_and_writes_nothing() {
     assert_eq!(unnamed["field"], json!("change"), "{unnamed:#}");
 }
 
+/// Permission to create an agent does not let the caller choose a model
+/// merely because the gateway knows it. The plan and the write must name
+/// the same refused field and neither may reserve the identity or request.
+#[test]
+fn new_agent_model_not_permitted_by_the_host_is_refused_before_any_write() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(worker_policy()));
+    let create = json!({
+        "request_id": "unpermitted-model",
+        "agents": [{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"}],
+    });
+    let mut plan = create.clone();
+    plan["change"] = json!("create");
+    let preview = gateway.refused("meta/identity/plan", plan);
+    let refused = gateway.refused("meta/identity/create", create);
+    for refusal in [&preview, &refused] {
+        assert_eq!(refusal["kind"], "change_denied", "{refusal:#}");
+        assert_eq!(refusal["field"], "agents[0].model", "{refusal:#}");
+    }
+    assert_eq!(
+        gateway.refused("meta/identity/get", json!({"name": "scout"}))["kind"],
+        "identity_unknown"
+    );
+    assert_eq!(
+        gateway.ok(
+            "meta/identity/operation",
+            json!({"request_id": "unpermitted-model"})
+        )["outcome"],
+        "unknown"
+    );
+}
+
+#[test]
+fn new_agent_model_policy_is_opt_in_and_part_of_the_host_revision() {
+    let mut config = worker_policy();
+    let inherited = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert!(inherited.model_choices("worker").is_empty());
+    let typed: meerkat_meta::identity_creation::IdentityCreationConfig =
+        serde_json::from_value(config.clone()).unwrap();
+    let mut old = json!({"format": "meerkat.identity.policy.v1", "policy": typed});
+    old.sort_all_objects();
+    assert_eq!(
+        inherited.revision(),
+        &Sha256Digest::of(&serde_json::to_vec(&old).unwrap())
+    );
+    config["model_choices"] = json!({});
+    assert_eq!(
+        IdentityCreationPolicy::parse(&config).unwrap().unwrap(),
+        inherited
+    );
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let selected = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert_ne!(selected.revision(), inherited.revision());
+    assert_eq!(selected.model_choices("worker")[0].as_str(), "gpt-5.4-mini");
+    assert!(selected.model_choices("reviewer").is_empty());
+    assert_eq!(
+        selected
+            .check_mob_profiles(&Default::default())
+            .unwrap_err()
+            .path,
+        "model_choices.worker"
+    );
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!({"worker": [null]}),
+        json!({"worker": [""]}),
+        json!({"worker": [" padded"]}),
+        json!({"worker": ["gpt-5.4-mini", "gpt-5.4-mini"]}),
+    ] {
+        config["model_choices"] = invalid;
+        assert!(
+            IdentityCreationPolicy::parse(&config)
+                .unwrap_err()
+                .path
+                .starts_with("model_choices")
+        );
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(worker_policy()));
+    gateway.create("plain", json!([{"name": "scout", "profile": "worker"}]));
+    let record = gateway.get("scout");
+    assert_eq!(record["model"], "gpt-5.5");
+    assert!(record.get("model_override").is_none());
+    assert!(record.get("tool_overrides").is_none());
+}
+
+#[test]
+fn new_agent_model_survives_a_turn_and_tool_edits_but_does_not_follow_a_profile_move() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["approval"]["rules"][0]["target"]["profile"] = json!(["worker", "reviewer"]);
+    tools_ruled_as_the_first_rule(&mut policy);
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create(
+        "create-model",
+        json!([{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"}]),
+    );
+    gateway.turn("scout", "first turn");
+    let edit = |gateway: &mut Gateway, id: &str, set: Value| {
+        let digest = gateway.digest("scout");
+        let updated = gateway.ok(
+            "meta/identity/update",
+            json!({
+                "request_id": id, "name": "scout", "expected_spec_digest": digest, "set": set,
+            }),
+        );
+        assert_eq!(updated["outcome"], "done", "{updated:#}");
+        gateway.get("scout")
+    };
+    let named = edit(&mut gateway, "rename", json!({"display_name": "New name"}));
+    assert_eq!(named["model_override"], "gpt-5.4-mini");
+    let tools = edit(
+        &mut gateway,
+        "add",
+        json!({"tool_overrides": {"tools": ["datetime"]}}),
+    );
+    assert_eq!(tools["model_override"], "gpt-5.4-mini");
+    assert_eq!(tools["tool_overrides"], json!({"tools": ["datetime"]}));
+    let cleared = edit(&mut gateway, "clear", json!({"tool_overrides": {}}));
+    assert!(cleared.get("tool_overrides").is_none());
+    assert_eq!(cleared["model_override"], "gpt-5.4-mini");
+    drop(gateway);
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    gateway.turn("scout", "after restart");
+    assert_eq!(gateway.get("scout")["model_override"], "gpt-5.4-mini");
+    let moved = edit(&mut gateway, "move", json!({"profile": "reviewer"}));
+    assert_eq!(moved["profile"], "reviewer");
+    assert_eq!(moved["model"], "gpt-5.5");
+    assert!(moved.get("model_override").is_none());
+
+    // Before the first wake, a return would resume the explicitly selected
+    // model with no role transition to consume the reset. Both surfaces
+    // refuse it, and the same operation can still run once the move builds.
+    let back = json!({"request_id": "back", "name": "scout",
+        "expected_spec_digest": moved["spec_digest"], "set": {"profile":"worker"}});
+    let mut plan = back.clone();
+    plan["change"] = json!("update");
+    for refusal in [
+        gateway.refused("meta/identity/plan", plan),
+        gateway.refused("meta/identity/update", back.clone()),
+    ] {
+        assert_eq!(refusal["kind"], "unsupported", "{refusal:#}");
+    }
+    assert_eq!(gateway.digest("scout"), moved["spec_digest"]);
+    gateway.turn("scout", "first turn on reviewer");
+    assert_eq!(gateway.ok("meta/identity/update", back)["outcome"], "done");
+    gateway.turn("scout", "back on worker");
+    let returned = gateway.get("scout");
+    assert_eq!(returned["profile"], "worker");
+    assert!(returned.get("model_override").is_none());
+}
+
+/// Two agents of one profile, in reverse name order: the choice belongs to
+/// the agent, not to the profile, its sibling or a position after sorting.
+#[test]
+fn new_agent_model_is_part_of_the_plan_and_only_its_own_durable_record() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    let directory = gateway.ok("meta/identity/directory", json!({}));
+    let profiles = directory["profiles"].as_array().unwrap();
+    let worker = profiles.iter().find(|p| p["profile"] == "worker").unwrap();
+    assert_eq!(worker["model"], "gpt-5.5");
+    assert_eq!(worker["model_choices"], json!(["gpt-5.4-mini"]));
+    let mut agents = json!([
+        {"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"},
+        {"name": "ledger", "profile": "worker"},
+    ]);
+    let plan = gateway.ok(
+        "meta/identity/plan",
+        json!({"change": "create", "request_id": "model-pair", "agents": agents}),
+    );
+    assert_eq!(plan["outcome"], "allow");
+    assert!(plan["rendering"].as_str().unwrap().contains("gpt-5.4-mini"));
+    let saved = gateway.create("model-pair", agents.clone());
+    assert_eq!(gateway.create("model-pair", agents.clone()), saved);
+    let reversed = json!([agents[1], agents[0]]);
+    assert_eq!(gateway.create("model-pair", reversed), saved);
+    agents[0].as_object_mut().unwrap().remove("model");
+    let inherited = gateway.ok(
+        "meta/identity/plan",
+        json!({"change": "create", "request_id": "model-pair", "agents": agents}),
+    );
+    for digest in ["request_digest", "subject_digest"] {
+        assert_ne!(inherited[digest], plan[digest]);
+    }
+    let reused = gateway.refused(
+        "meta/identity/create",
+        json!({"request_id": "model-pair", "agents": agents}),
+    );
+    assert_eq!(reused["kind"], "operation_reused");
+    let check = |gateway: &mut Gateway| {
+        let scout = gateway.get("scout");
+        assert_eq!(scout["profile"], "worker");
+        assert_eq!(scout["model"], "gpt-5.4-mini");
+        assert_eq!(scout["model_override"], "gpt-5.4-mini");
+        assert_eq!(
+            scout["spec_digest"],
+            outcome_agent(&saved, "scout")["spec_digest"]
+        );
+        assert_eq!(scout["labels"], json!({}));
+        let ledger = gateway.get("ledger");
+        assert_eq!(ledger["profile"], "worker");
+        assert_eq!(ledger["model"], "gpt-5.5");
+        assert!(ledger.get("model_override").is_none());
+    };
+    check(&mut gateway);
+    drop(gateway);
+    let mut reopened = Gateway::launched_keyless(scratch.path(), Some(policy));
+    check(&mut reopened);
+}
+
+#[test]
+fn new_agent_model_never_turns_invalid_or_unrelated_input_into_inheritance() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    for model in [
+        json!(null),
+        json!(""),
+        json!("  "),
+        json!("gpt-5.4-mini "),
+        json!("gpt\n5"),
+        json!(false),
+        json!({}),
+    ] {
+        let create = json!({
+            "request_id": "bad-choice",
+            "agents": [{"name": "ledger", "profile": "worker"}, {"name": "scout", "profile": "worker", "model": model}],
+        });
+        let mut plan = create.clone();
+        plan["change"] = json!("create");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/create", create),
+        ] {
+            assert_eq!(refusal["kind"], "invalid_request", "{refusal:#}");
+            assert_eq!(refusal["field"], "agents[1].model", "{refusal:#}");
+        }
+    }
+    let refusal = gateway.refused("meta/identity/create", json!({
+        "request_id": "bad-field",
+        "agents": [{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini", "provider": "openai"}],
+    }));
+    assert_eq!(refusal["kind"], "invalid_request", "{refusal:#}");
+    for name in ["ledger", "scout"] {
+        assert_eq!(
+            gateway.refused("meta/identity/get", json!({"name": name}))["kind"],
+            "identity_unknown"
+        );
+    }
+}
+
+#[test]
+fn new_agent_model_choices_narrow_but_never_grant_a_profile_or_a_route() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({
+        "worker": ["gpt-5.4-mini", "gemini-3.8-flash", "no-such-route"],
+        "reviewer": ["gpt-5.4-mini"],
+    });
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    let page = gateway.ok("meta/identity/directory", json!({}));
+    let profiles = page["profiles"].as_array().unwrap();
+    let worker = profiles
+        .iter()
+        .find(|row| row["profile"] == "worker")
+        .unwrap();
+    assert_eq!(worker["model_choices"], json!(["gpt-5.4-mini"]));
+    let reviewer = profiles
+        .iter()
+        .find(|row| row["profile"] == "reviewer")
+        .unwrap();
+    assert_eq!(reviewer["model_choices"], json!([]));
+    for (profile, model) in [
+        ("worker", "gemini-3.8-flash"),
+        ("worker", "no-such-route"),
+        ("worker", "gpt-5.4"),
+        ("reviewer", "gpt-5.4-mini"),
+    ] {
+        let create = json!({
+            "request_id": "no-route",
+            "agents": [{"name": "ledger", "profile": "worker"}, {"name": "scout", "profile": profile, "model": model}],
+        });
+        let mut plan = create.clone();
+        plan["change"] = json!("create");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/create", create),
+        ] {
+            assert_eq!(refusal["kind"], "change_denied", "{refusal:#}");
+            if profile == "worker" {
+                assert_eq!(refusal["field"], "agents[1].model", "{refusal:#}");
+            }
+        }
+    }
+    for name in ["ledger", "scout"] {
+        assert_eq!(
+            gateway.refused("meta/identity/get", json!({"name": name}))["kind"],
+            "identity_unknown"
+        );
+    }
+}
+
+/// A downstream consumer may freely replace the public tool value without
+/// using a setter. The model belongs to the identity, never to that value.
+#[test]
+fn new_agent_model_does_not_travel_with_public_tool_assignment() {
+    use meerkat_mob::CreatedIdentitySpec;
+
+    fn retains_auto_traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    retains_auto_traits::<CreatedIdentitySpec>();
+    let inherited = CreatedIdentitySpec::new("alpha", "worker");
+    let mut alpha = inherited.clone().with_model_override("gpt-5.4-mini");
+    let mut beta = CreatedIdentitySpec::new("beta", "worker");
+    let selected = alpha.clone();
+    assert_ne!(alpha, inherited);
+    assert_ne!(
+        alpha.spec_digest().unwrap(),
+        inherited.spec_digest().unwrap()
+    );
+    assert!(alpha.tool_overrides.is_inherit() && beta.tool_overrides.is_inherit());
+    let same_tools = alpha.tool_overrides == beta.tool_overrides;
+    beta.tool_overrides = alpha.tool_overrides.clone();
+    alpha.tool_overrides = Default::default();
+    assert_eq!(
+        (same_tools, alpha.model_override(), beta.model_override()),
+        (true, Some("gpt-5.4-mini"), None),
+    );
+    assert_eq!(alpha, selected);
+    assert_eq!(
+        alpha.spec_digest().unwrap(),
+        selected.spec_digest().unwrap()
+    );
+    let CreatedIdentitySpec {
+        profile,
+        tool_overrides,
+        ..
+    } = beta;
+    assert_eq!(profile.as_str(), "worker");
+    assert!(tool_overrides.is_inherit());
+}
+
+/// A failed normalization must not match by just the set of names and
+/// the number of submitted choices. A duplicated alpha cannot stand in
+/// for beta's different choice, even when each alpha agrees with the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_agent_model_duplicate_pending_retry_never_matches_the_held_batch() {
+    use meerkat_meta::identity_creation::CreateWithModels;
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &fresh_mob_id(), false, true).await;
+    let mut config = worker_policy();
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini", "gpt-5.4"]});
+    config["approval"]["rules"][0]["outcome"] =
+        json!({"kind": "require_approval", "approver": {"id": APPROVERS}});
+    let policy = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert!(runtime.attach_identity_policy(Arc::new(policy), IdentityFamilyOptions::new()));
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "held-models").unwrap();
+    let call = |agents: Value| {
+        let request = CreateWithModels::parse(json!({"agents": agents})).unwrap();
+        IdentityChangeCall::create_with_models(operation.clone(), request)
+    };
+    let alpha = json!({"name": "alpha", "profile": "worker", "model": "gpt-5.4-mini"});
+    let beta = json!({"name": "beta", "profile": "worker", "model": "gpt-5.4"});
+    let held = family.change(&mob, &host, call(json!([alpha, beta]))).await;
+    let decision = decision_of(&held);
+    let retry = call(json!([alpha, alpha, {"name": "beta", "profile": "worker"}]));
+    let answer = family.change(&mob, &host, retry).await;
+    let IdentityOutcome::Refused(refusal) = answer else {
+        panic!("a different selection was mistaken for the pending request: {answer:?}")
+    };
+    assert_eq!(refusal.kind_token(), "operation_reused");
+    let replay = family.change(&mob, &host, call(json!([beta, alpha]))).await;
+    assert_eq!(decision_of(&replay), decision);
+    approve(&runtime, &decision).await;
+    assert_eq!(
+        model_choice_outcome(&runtime, &operation).await.token(),
+        "done"
+    );
+    for (name, model) in [("alpha", "gpt-5.4-mini"), ("beta", "gpt-5.4")] {
+        let read = family
+            .get_with_model(&mob, &host, GetAgent::new(name))
+            .await
+            .unwrap();
+        assert_eq!(
+            read.selection.unwrap().model_override.unwrap().as_str(),
+            model
+        );
+    }
+    let _ = runtime.shutdown().await;
+}
+
+fn held_model_policy() -> Arc<IdentityCreationPolicy> {
+    let mut config = worker_policy();
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    config["approval"]["rules"][0]["outcome"] =
+        json!({"kind": "require_approval", "approver": {"id": APPROVERS}});
+    Arc::new(IdentityCreationPolicy::parse(&config).unwrap().unwrap())
+}
+
+async fn hold_model_choice(runtime: &UnifiedRuntime, operation: &OperationId) -> String {
+    use meerkat_core::approval::decision::DecisionId;
+    use meerkat_meta::identity_creation::CreateWithModels;
+    assert!(runtime.attach_identity_policy(held_model_policy(), IdentityFamilyOptions::new()));
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let request = CreateWithModels::parse(json!({"agents": [
+        {"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"},
+        {"name": "ledger", "profile": "worker"},
+    ]}))
+    .unwrap();
+    let call = IdentityChangeCall::create_with_models(operation.clone(), request);
+    let preview = family
+        .read(&mob, &host, IdentityRead::Plan(Box::new(call.clone())))
+        .await
+        .unwrap();
+    let IdentityReadAnswer::Plan(preview) = preview else {
+        panic!("not a create preview")
+    };
+    assert!(preview.rendering.contains("gpt-5.4-mini"));
+    let held = family.change(&mob, &host, call.clone()).await;
+    let decision_id = decision_of(&held);
+    assert_eq!(
+        decision_of(&family.change(&mob, &host, call).await),
+        decision_id
+    );
+    let row = runtime
+        .durable_decisions()
+        .owner()
+        .get(&DecisionId::new(decision_id.as_str()).unwrap())
+        .unwrap();
+    assert_eq!(
+        row.descriptor.subject_digest.as_str(),
+        preview.subject_digest.as_str()
+    );
+    // The two 0.9.23 consequence tags. An older executor must reject the
+    // saved body rather than drop the model and commit an unreviewed create.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum PriorEffect {
+        PeerNeedsApproval,
+        AuthorityField,
+    }
+    let held_body = meerkat_meta::identity_creation::HeldIdentityChange::of(&row).unwrap();
+    let selected = held_body
+        .request
+        .consequences
+        .iter()
+        .find(|item| {
+            matches!(
+                item.effect,
+                meerkat_meta::identity_creation::ConsequenceEffect::ModelSelection { .. }
+            )
+        })
+        .expect("the decision saves the selected model");
+    let effect = serde_json::to_value(&selected.effect).unwrap();
+    assert_eq!(effect["kind"], "model_selection");
+    assert!(serde_json::from_value::<PriorEffect>(effect).is_err());
+    let other = IdentityChangeCall::new(
+        operation.clone(),
+        create_of(json!([
+            {"name": "scout", "profile": "worker"}, {"name": "ledger", "profile": "worker"},
+        ])),
+    );
+    let outcome = family.change(&mob, &host, other).await;
+    assert!(
+        outcome.to_json().to_string().contains("operation_reused"),
+        "{outcome:?}"
+    );
+    assert!(
+        family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .is_err()
+    );
+    decision_id
+}
+
+async fn model_choice_outcome(
+    runtime: &UnifiedRuntime,
+    operation: &OperationId,
+) -> IdentityOutcome {
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let deadline = std::time::Instant::now() + TURN_BOUND;
+    loop {
+        if let IdentityReadAnswer::Operation(OperationState::Outcome(outcome)) = family
+            .read(&mob, &host, IdentityRead::Operation(operation.clone()))
+            .await
+            .unwrap()
+            && outcome.token() != "pending_decision"
+        {
+            return outcome;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the decision never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_agent_model_approved_choice_reaches_just_the_selected_member() {
+    use meerkat_meta::identity_creation::core_member_name;
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &fresh_mob_id(), false, true).await;
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "approve-model").unwrap();
+    let decision = hold_model_choice(&runtime, &operation).await;
+    approve(&runtime, &decision).await;
+    let outcome = model_choice_outcome(&runtime, &operation).await;
+    assert_eq!(outcome.token(), "done", "{outcome:?}");
+    let mob = runtime.mob_handle();
+    let family = runtime.identity_family().unwrap();
+    for (agent, expected) in [("scout", "gpt-5.4-mini"), ("ledger", "gpt-5.5")] {
+        let read = family
+            .get_with_model(&mob, &host, GetAgent::new(agent))
+            .await
+            .unwrap();
+        let selection = read.selection.unwrap();
+        assert_eq!(selection.model.as_deref(), Some(expected));
+        assert_eq!(selection.model_override.is_some(), agent == "scout");
+        let member = core_member_name(agent).unwrap();
+        let profile = mob.effective_member_profile(&member).await.unwrap();
+        assert_eq!(profile.model, expected, "{agent}");
+    }
+    assert_eq!(
+        mob.definition()
+            .resolve_inline_profile(&ProfileName::from("worker"))
+            .unwrap()
+            .model,
+        "gpt-5.5"
+    );
+    let _ = runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_agent_model_withdrawn_while_held_refuses_the_whole_approved_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "withdraw-model").unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+    let decision = hold_model_choice(&runtime, &operation).await;
+    ended_for_a_reopen(runtime, temp.path()).await;
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+    let current = IdentityCreationPolicy::parse(&worker_policy())
+        .unwrap()
+        .unwrap();
+    assert!(runtime.attach_identity_policy(Arc::new(current), IdentityFamilyOptions::new()));
+    approve(&runtime, &decision).await;
+    let outcome = model_choice_outcome(&runtime, &operation).await;
+    assert_eq!(outcome.token(), "refused", "{outcome:?}");
+    let IdentityOutcome::Refused(refusal) = outcome else {
+        panic!("the decision was not refused")
+    };
+    assert_eq!(refusal.kind_token(), "change_denied");
+    assert_eq!(refusal.field.as_deref(), Some("agents[0].model"));
+    let family = runtime.identity_family().unwrap();
+    for name in ["scout", "ledger"] {
+        assert!(
+            family
+                .get_with_model(&runtime.mob_handle(), &host, GetAgent::new(name))
+                .await
+                .is_err()
+        );
+    }
+    let _ = runtime.shutdown().await;
+}
+
 /// The plan of every change shows, through the launch's own family, the
 /// tool configuration a decision of it would hold: the agents' tools and
 /// the declared configuration of each profile they run on. It guards the
@@ -11682,10 +12262,30 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
             .unwrap_or_else(|| panic!("no entry of {tool}: {page:#}"))
             .clone()
     };
+    // The same native summaries on a profile and a dormant agent, regardless
+    // of who can edit the entries. No patch grammar or model instructions.
+    let assert_descriptions = |page: &Value| {
+        for (name, summary) in [
+            ("task_create", "Create a new task in the project task list"),
+            ("datetime", "Get the current date and time."),
+            (
+                "apply_patch",
+                "Apply a patch that adds, deletes, updates, or moves files.",
+            ),
+            ("no_action", "End this turn without acting."),
+        ] {
+            assert_eq!(
+                entry_in(page, name)["description"].as_str(),
+                Some(summary),
+                "{name}"
+            );
+        }
+    };
     let refused = json!({"allowed": false, "reason": "access_denied"});
     let allowed = json!({"allowed": true});
 
     let of_the_profile = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_descriptions(&of_the_profile);
     assert_eq!(of_the_profile["profile"], json!("worker"));
     assert!(
         of_the_profile.get("spec_digest").is_none(),
@@ -11766,7 +12366,15 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
             assert_eq!(entry["title"], entry["name"], "{family}: {entry:#}");
             assert_eq!(entry["profile"], unit["preset"], "{family}: {entry:#}");
             assert!(entry.get("stored").is_none(), "{family}: {entry:#}");
-            assert!(entry.get("description").is_none(), "{family}: {entry:#}");
+            if family == "builtins" {
+                assert!(
+                    entry["description"].as_str().is_some_and(|s| !s.is_empty()),
+                    "missing native description for {}",
+                    entry["name"]
+                );
+            } else {
+                assert!(entry.get("description").is_none(), "{family}: {entry:#}");
+            }
             assert_eq!(entry["add"], refused, "{family}: {entry:#}");
             assert_eq!(entry["hand_back"], refused, "{family}: {entry:#}");
         }
@@ -11798,6 +12406,7 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     // An agent its host configures.
     let record = gateway.get(HOST_A);
     let of_the_agent = gateway.ok("meta/identity/tools", json!({"name": HOST_A}));
+    assert_descriptions(&of_the_agent);
     assert_eq!(of_the_agent["profile"], json!("worker"));
     assert_eq!(
         of_the_agent["spec_digest"], record["spec_digest"],
@@ -11876,6 +12485,7 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     let second = tempfile::tempdir().unwrap();
     let mut gateway = Gateway::launched_keyless(second.path(), Some(policy));
     let admitted = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_descriptions(&admitted);
     assert_eq!(admitted["can_change"], json!(true), "{admitted:#}");
     assert!(admitted.get("change_refusal").is_none(), "{admitted:#}");
     assert_eq!(admitted["access_configured"], json!(true), "{admitted:#}");
@@ -12152,6 +12762,7 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
         json!({
             "name": ADDED,
             "title": ADDED,
+            "description": "Get the current date and time.",
             "profile": "off",
             "add": {"allowed": true},
             "hand_back": {"allowed": true},

@@ -8478,6 +8478,7 @@ struct DeferredResumeProvision {
     tool_consequence_policy_registry: Option<Arc<meerkat_core::ToolConsequencePolicyRegistry>>,
     system_prompt_override: Option<super::handle::SpawnSystemPromptOverride>,
     resume_from_role: Option<ProfileName>,
+    model_reset: Option<Box<crate::identity::SelectedModelReset>>,
     resume_id: SessionId,
     prompt: ContentInput,
     budget_limits: Option<meerkat_core::BudgetLimits>,
@@ -8601,6 +8602,7 @@ impl DeferredResumeProvision {
             tool_consequence_policy_registry,
             system_prompt_override,
             resume_from_role,
+            model_reset,
             resume_id,
             prompt,
             budget_limits,
@@ -8627,7 +8629,7 @@ impl DeferredResumeProvision {
             tool_handoff.for_session(&authorized_resume.session, &resume_id)?;
         let stored_session = *authorized_resume.session.clone();
 
-        let mut config = build::build_resumed_agent_config_under(
+        let mut config = build::build_resumed_agent_config_for_seat(
             build::BuildResumedAgentConfigParams {
                 base: build::BuildAgentConfigParams {
                     mob_id: &definition.id,
@@ -8652,7 +8654,11 @@ impl DeferredResumeProvision {
                 resume_from_role: resume_from_role.as_ref(),
                 resumed_session: stored_session,
             },
-            &tool_discovery,
+            Some(&tool_discovery),
+            build::ResumeSeat {
+                model_reset: model_reset.as_deref(),
+                auth_binding: auth_binding.as_ref(),
+            },
         )
         .await?;
         super::tools::attach_declared_bundle_tools(&mut config, bundle_tools);
@@ -8662,12 +8668,6 @@ impl DeferredResumeProvision {
         build::apply_application_tool_policy_choice(&mut config, application_tool_policy);
         config.tool_consequence_policy_registry = tool_consequence_policy_registry;
         config.fork_source = fork_source;
-        // The spec's binding wins over the one the session recorded, exactly
-        // as a boot restore applies it: a host that changed a member's
-        // binding gets the member back on the new one.
-        if let Some(auth_binding) = auth_binding {
-            config.auth_binding = Some(auth_binding);
-        }
         if let Some(client) = default_llm_client {
             config.llm_client_override = Some(client);
         }
@@ -10487,6 +10487,8 @@ type ExplicitResumeCandidate = (RosterEntry, MemberRef, SessionId, ExplicitResum
 
 pub(super) struct ExplicitResumeMemberWork {
     rebuild: ExplicitResumeMemberRebuild,
+    model_reset: Option<Box<crate::identity::SelectedModelReset>>,
+    overlay_origin: super::fork_build::RetainedOverlayOrigin,
     attempt: mob_dsl::ResumeAttemptId,
     binding: mob_dsl::ResumeMemberBinding,
     /// The wake attempt `AuthorizeExplicitResumeMember` opened (or joined)
@@ -25365,6 +25367,43 @@ impl MobActor {
                 failed.push((entry.agent_identity.clone(), error));
                 continue;
             }
+            // A lift may be the first build of this successor. Take its
+            // generation's migration from the same journal projection as a
+            // delivery would. The build checks the final target session.
+            let model_reset = if entry.fork_source.is_none()
+                && super::created_identity::host_composes_seat(
+                    self.dsl_authority.state(),
+                    &entry.agent_identity,
+                ) {
+                let roster = self.roster.read().await;
+                let reset = roster
+                    .next_build(&entry.agent_identity)
+                    .and_then(|build| build.inputs.model_reset.clone());
+                if reset.is_some()
+                    && restore_spec.launch_mode.resume_from_role().is_none()
+                    && let Some(from) = roster.resume_from_role(&entry.agent_identity)
+                    && let Err(error) = restore_spec.declare_resume_from_role(from.clone())
+                {
+                    failed.push((entry.agent_identity.clone(), error));
+                    continue;
+                }
+                reset
+            } else {
+                None
+            };
+            // A customized explicit resume would otherwise publish the
+            // proposed override before the off-actor provisioning read.
+            // A refusal here affects only this member and leaves its
+            // recorded model unchanged. An ordinary resume adds no read.
+            if self.spawn_member_customizer.is_some()
+                && entry.fork_source.is_none()
+                && let Err(error) = self
+                    .checked_seat_choices(&entry.agent_identity, &mut restore_spec, false)
+                    .await
+            {
+                failed.push((entry.agent_identity.clone(), error));
+                continue;
+            }
             // The record keeps no copy of a council source restriction,
             // whoever supplied the profile (see `member_record_of`).
             entry.effective_profile_override = restore_spec
@@ -25402,12 +25441,18 @@ impl MobActor {
                     continue;
                 }
             };
-            self.retain_rebuild_overlay(
-                &entry.agent_identity,
-                restore_spec.external_tools.as_ref(),
-                overlay_origin,
-            )
-            .await;
+            // Ordinary sources publish before their forks in this pass.
+            // A migration draft still owes the final route check: its
+            // overlay and dispatch marker travel only on the request until
+            // acceptance, just like its profile and model.
+            if model_reset.is_none() {
+                self.retain_rebuild_overlay(
+                    &entry.agent_identity,
+                    restore_spec.external_tools.as_ref(),
+                    overlay_origin,
+                )
+                .await;
+            }
             // The tool dispatch admission the member is rebuilt under rides
             // the rebuild request too: the host's, decided by MobMachine from
             // the member's recorded lineage (see `fork_build`). A member
@@ -25431,22 +25476,15 @@ impl MobActor {
                     continue;
                 }
             }
-            self.per_spawn_external_tools
-                .write()
-                .await
-                .retain_dispatch_admission(
-                    &entry.agent_identity,
-                    restore_spec.tool_dispatch_admission.is_some(),
-                );
-            {
-                let mut roster = self.roster.write().await;
-                let mut snapshot = roster.snapshot();
-                if let Some(roster_entry) = snapshot.get_by_identity_mut(&entry.agent_identity) {
-                    roster_entry.effective_profile_override =
-                        entry.effective_profile_override.clone();
-                    roster_entry.effective_model_override = entry.effective_model_override.clone();
-                }
-                *roster = super::roster_authority::RosterAuthority::from_roster(snapshot);
+            if model_reset.is_none() {
+                self.per_spawn_external_tools
+                    .write()
+                    .await
+                    .retain_dispatch_admission(
+                        &entry.agent_identity,
+                        restore_spec.tool_dispatch_admission.is_some(),
+                    );
+                self.publish_explicit_resume_overrides(&entry).await;
             }
             let Some(attempt) = self.dsl_authority.state().explicit_resume_attempt.clone() else {
                 failed.push((
@@ -25516,6 +25554,8 @@ impl MobActor {
             let drain_required = member_requires_comms_drain(self.dsl_authority.state(), &entry);
             self.spawn_explicit_resume_member_observation(
                 Arc::new(ExplicitResumeMemberWork {
+                    model_reset,
+                    overlay_origin,
                     rebuild: ExplicitResumeMemberRebuild {
                         entry,
                         restore_spec,
@@ -30434,9 +30474,46 @@ impl MobActor {
         self.identity_member.clone()
     }
 
+    /// Validate the final host answer against the identity's own row. In
+    /// particular, a host may clear a previous draft's override; a choice
+    /// made for this identity still applies. Return the tools from the same
+    /// read so a local spawn never needs to fetch the row a second time.
+    async fn checked_seat_choices(
+        &self,
+        identity: &AgentIdentity,
+        seat: &mut super::handle::SpawnMemberSpec,
+        created_custody: bool,
+    ) -> Result<Option<crate::identity::IdentityToolOverrides>, MobError> {
+        let Some(store) = self.store_owned_row_store(identity, created_custody) else {
+            return Ok(None);
+        };
+        let choices = super::identity_change::store_owned_build_choices(
+            store.as_ref(),
+            &self.definition.id,
+            identity,
+        )
+        .await?;
+        if let Some((role, model)) = &choices.model {
+            if seat.identity != *identity || seat.role_name != *role {
+                return Err(MobError::Internal(format!(
+                    "the selected model of '{identity}' belongs to its own role only"
+                )));
+            }
+            super::member_build_preparer::retain_selected_model(
+                seat,
+                Some(model.as_str()),
+                &self.definition,
+            )
+            .map_err(|refusal| {
+                super::member_build_preparer::spawn_refusal_error(identity, refusal)
+            })?;
+        }
+        Ok(Some(choices.tools))
+    }
+
     /// The tool families the row of store-owned `identity` switches for
     /// it, read for a build of its member this actor resolves the profile
-    /// of ([`super::identity_change::store_owned_build_tool_overrides`]);
+    /// of ([`super::identity_change::store_owned_build_choices`]);
     /// none for any other member.
     pub(super) async fn store_owned_build_tool_overrides(
         &self,
@@ -32635,11 +32712,13 @@ impl MobActor {
                 }
                 MobCommand::ResumeLifecycleMemberReady {
                     work,
+                    applied_migration,
                     recovered_endpoint,
                     decision_tx,
                 } => {
                     Box::pin(self.explicit_resume_member_ready(
                         work,
+                        applied_migration,
                         recovered_endpoint,
                         decision_tx,
                     ))
@@ -39609,6 +39688,7 @@ impl MobActor {
         // the host's composition answered is, for good, naming the keys.
         // The spawn fails before custody: nothing is built, and the
         // identity stays owed its seat.
+        let fresh_store_seat = store_owned_seat_labels.is_some();
         if let Some(seat_labels) = store_owned_seat_labels
             && let Some(refusal) = super::MemberBuildPreparationRefusal::seat_labels_differ(
                 &requested_identity,
@@ -39623,6 +39703,20 @@ impl MobActor {
                 super::member_build_preparer::spawn_refusal_error(&requested_identity, refusal)
             );
         }
+        // Check the row after the last customization and before taking any
+        // profile snapshot. A callback cannot make a local choice disappear
+        // by clearing the override or turning the request into a remote one.
+        let fresh_seat_tools = if fresh_store_seat {
+            match self
+                .checked_seat_choices(&requested_identity, &mut spec, true)
+                .await
+            {
+                Ok(tools) => Some(tools),
+                Err(error) => reject_spawn_before_custody!("store_owned_selection", error),
+            }
+        } else {
+            None
+        };
         // A prompt-context fork holds its source's history: whether it is
         // seated from a lineage that runs under a tool dispatch admission is
         // MobMachine's verdict on its source's lineage and the admission the
@@ -40076,9 +40170,10 @@ impl MobActor {
             // Apply this identity's extras to this build, not to the captured profile.
             // A child built from an inherited ceiling opens categories under that
             // ceiling below. Its own row must not replace the ceiling's deny set.
-            let row_tool_overrides = self
-                .store_owned_build_tool_overrides(&agent_identity, created_custody)
-                .await?;
+            let row_tool_overrides = match fresh_seat_tools {
+                Some(tools) => tools,
+                None => self.store_owned_build_tool_overrides(&agent_identity, created_custody).await?,
+            };
             tracing::debug!(
                 mob_id = %self.definition.id,
                 agent_identity = %agent_identity,
@@ -40591,6 +40686,7 @@ impl MobActor {
                                 .clone(),
                             system_prompt_override: system_prompt_override.clone(),
                             resume_from_role: resume_from_role.clone(),
+                            model_reset: None,
                             resume_id,
                             prompt: prompt.clone(),
                             budget_limits: budget_limits.clone(),

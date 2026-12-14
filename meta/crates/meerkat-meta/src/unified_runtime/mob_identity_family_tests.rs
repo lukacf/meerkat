@@ -1090,6 +1090,11 @@ async fn the_consoles_methods_of_the_family_tell_two_mobs_apart() {
 #[path = "console_capability_list_tests.rs"]
 mod console_capability_list;
 
+/// What the directory read says of a profile the host's rules refuse the
+/// caller, and of who the caller is for those rules.
+#[path = "identity_directory_cause_tests.rs"]
+mod directory_causes;
+
 // ---- An agent's own identity tools ----
 
 /// The identity tools the catalog of the session of the agent `name` of

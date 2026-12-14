@@ -945,7 +945,7 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 
 | Call | Sends | Resolves |
 | --- | --- | --- |
-| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`) | outcome |
+| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`, `model`) | outcome |
 | `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`) | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, { expectedSpecDigest, requestId })` | the agent and the spec digest you read | outcome |
 | `settlePreparation(name, { requestId })` | the agent your host has prepared | outcome |
@@ -954,10 +954,16 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `list({ profile?, includeArchived?, after? })` | | `AgentPage` of `AgentSummary` |
 | `get(name)` | | `AgentRecord` |
 | `operation({ requestId } \| { operationId })` | exactly one of the two | `IdentityOperation` |
-| `directory({ query?, after? })` | | `AgentDirectoryPage` |
+| `directory({ query?, after? })` | | `AgentDirectoryPage`. After Meta 0.9.23 a `DirectoryProfile` that is `not_allowed` has `cause` (`no_rule`, `rule_denies`, `approval_unavailable`, `no_policy`), and the page has `requester` (`DirectoryRequester`: `kind`, and `surface` for the host), who the caller is for the host's rules; both are absent from a gateway that does not send them. A profile's `verdict` is the most generous one the rules give a create of any agent of it; the create is judged by the name it gives |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
 | `launchPreview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+Since 0.9.24, plan and create accept `AgentSpec.model`. Omit it to
+inherit the profile's model or choose an ID from `DirectoryProfile.modelChoices`.
+The gateway rechecks the choice when it applies the request. Read
+`AgentRecord.model` for the configured model and `AgentRecord.modelOverride`
+for the agent's own choice. A move to another profile clears that choice.
 
 `launchPreview` previews the roster this launch was given over the mob as it
 is stored, so it takes no roster. Each agent's `change.kind` is `create`,

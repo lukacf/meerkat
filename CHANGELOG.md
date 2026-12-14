@@ -81,6 +81,14 @@ them.
   is decided against that owner. See "Who a host wakes" and "How a wake
   ends" in `docs/reference/workgraph-reference.mdx`.
 
+- **Stored identities and mob events.** Core 0.9.23 refuses an identity
+  row carrying a model override or a pending model reset. A schema 12
+  membership event carrying a reset also stops 0.9.23 from replaying that
+  mob's journal, reading its definition snapshots or counting opened
+  identities. Before upgrading, stop the writers and back up the store
+  and configuration together. To roll back, restore both from that backup.
+  Removing the policy leaves the new records in place.
+
 ### Added
 
 - `meerkat-workgraph` (Rust):
@@ -95,6 +103,12 @@ them.
   The citation distinguishes the proposer and the decision maker from the
   original speaker, who is unknown. A reply alone is not approval, and a
   changed or revoked instruction no longer matches the citation.
+
+- Rust hosts can select a model for one store-owned agent through
+  `meerkat_mob::CreatedIdentitySpec::with_model_override`. Read it with
+  `model_override()` or return to inheritance with `clear_model_override()`.
+  An agent that follows its profile retains its previous spec encoding
+  and digest. The profile still determines the provider and server.
 
 ### Changed
 

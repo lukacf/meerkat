@@ -65,7 +65,7 @@ fn store_owned_definition(label: &str) -> MobDefinition {
 
 /// A store-owned identity's spec of `name` on `profile`, with labels, a
 /// context and instructions: everything a seat carries.
-fn spec(name: &str, profile: &str) -> CreatedIdentitySpec {
+pub(super) fn spec(name: &str, profile: &str) -> CreatedIdentitySpec {
     CreatedIdentitySpec::new(name, profile)
         .with_display_name(format!("The {name} identity"))
         .with_labels(BTreeMap::from([
@@ -83,7 +83,7 @@ fn digest(operation: &str) -> String {
         .to_string()
 }
 
-fn operation(name: &str) -> IdentityOperation {
+pub(super) fn operation(name: &str) -> IdentityOperation {
     IdentityOperation::new(name, digest(name))
 }
 
@@ -99,7 +99,7 @@ fn host_create(operation_id: &str, names: &[&str]) -> StoreOwnedIdentityCreate {
     )
 }
 
-const ALLOW: IdentityChangeConsentInput<'static> =
+pub(super) const ALLOW: IdentityChangeConsentInput<'static> =
     IdentityChangeConsentInput::Policy(IdentityPolicyOutcome::Allow);
 
 /// The typed refusal of a refused change.
@@ -119,7 +119,9 @@ fn invalid_request_naming(refused: &IdentityChangeRefusal, reason: &str) -> bool
 }
 
 /// The receipt of a change that committed now.
-fn committed(result: Result<IdentityChangeOutcome, MobError>) -> crate::IdentityChangeReceipt {
+pub(super) fn committed(
+    result: Result<IdentityChangeOutcome, MobError>,
+) -> crate::IdentityChangeReceipt {
     match result {
         Ok(IdentityChangeOutcome::Committed { receipt }) => receipt,
         other => panic!("expected a committed change, got {other:?}"),
@@ -180,8 +182,29 @@ impl StoreOwnedMob {
         authority: MobCompositionAuthority,
         configure: impl FnOnce(MobBuilder) -> MobBuilder,
     ) {
+        self.restart_listing(authority, None, configure).await;
+    }
+
+    /// This mock's list reads live_session_data, not its durable bodies.
+    /// Expose the specified cold candidate to the ordinary successor scan
+    /// without registering an actor or assigning it to the member.
+    async fn restart_listing(
+        &mut self,
+        authority: MobCompositionAuthority,
+        listed: Option<&SessionId>,
+        configure: impl FnOnce(MobBuilder) -> MobBuilder,
+    ) {
         let restarted = Arc::new(self.service.cold_restart_preserving_durable_state().await);
         let _ = restarted.enable_runtime_adapter();
+        if let Some(id) = listed {
+            let body = restarted.persisted_session_clone(id).await.unwrap();
+            restarted
+                .live_session_data
+                .write()
+                .await
+                .insert(id.clone(), body);
+            assert!(!restarted.has_live_session(id).await.unwrap());
+        }
         crash_stop_and_release_routes(self.handle.clone()).await;
         self.service = restarted;
         self.handle = tokio::time::timeout(
@@ -1308,6 +1331,1225 @@ async fn wake(mob: &StoreOwnedMob, name: &str) -> Result<(), MobError> {
     tokio::time::timeout(STEP, mob.handle.ensure_member_live(&id(name)))
         .await
         .expect("the wake answers")
+}
+
+fn model_selection_definition(label: &str) -> MobDefinition {
+    let mut definition = store_owned_definition(label);
+    for binding in definition.profiles.values_mut() {
+        let profile = binding.as_inline_mut().expect("inline test profile");
+        profile.model = "gpt-5.5".into();
+        profile.provider = Some(meerkat_core::Provider::OpenAI);
+        assert!(profile.resume_overrides.is_empty());
+    }
+    definition
+}
+
+pub(super) fn create_with_spec(name: &str, spec: CreatedIdentitySpec) -> StoreOwnedIdentityCreate {
+    StoreOwnedIdentityCreate::new(
+        operation(name),
+        IdentityChangeRequesterInput::host("console"),
+        vec![CreatedIdentityRequest::new(spec)],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_survives_consumer_customization_on_a_kickoff_spawn() {
+    struct ClearModel(AtomicBool);
+    impl SpawnMemberCustomizer for ClearModel {
+        fn customize_spawn(
+            &self,
+            ctx: &SpawnCustomizationContext,
+            spec: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            if ctx.spawn_source == SpawnSource::Consumer {
+                self.0.store(true, Ordering::SeqCst);
+                spec.model_override = None;
+            }
+            Ok(())
+        }
+    }
+    let host = Arc::new(ClearModel(AtomicBool::new(false)));
+    let mob = StoreOwnedMob::build(
+        model_selection_definition("selected-kickoff"),
+        MobStorage::in_memory(),
+        |builder| builder.with_spawn_member_customizer(host.clone()),
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    let selected = spec("alpha", "worker")
+        .with_model_override("gpt-5.4-mini")
+        .with_initial_message(meerkat_core::types::ContentInput::from("Begin."));
+    committed(
+        mob.create(create_with_spec("create-alpha", selected), ALLOW)
+            .await,
+    );
+    let session = kicked_off(&mob, "alpha", "Begin.").await;
+    assert!(host.0.load(Ordering::SeqCst));
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].model, "gpt-5.4-mini");
+    assert_eq!(
+        seat(&mob, "alpha")
+            .await
+            .effective_model_override
+            .as_deref(),
+        Some("gpt-5.4-mini")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_conflicting_explicit_resume_never_records_or_builds_the_replacement() {
+    struct ReplaceModel {
+        armed: AtomicBool,
+        called: AtomicBool,
+    }
+    impl SpawnMemberCustomizer for ReplaceModel {
+        fn customize_spawn(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            Ok(())
+        }
+        fn customize_resume(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &ResumedMemberView,
+            spec: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            if self.armed.load(Ordering::SeqCst) {
+                self.called.store(true, Ordering::SeqCst);
+                spec.model_override = Some("gpt-5.4".into());
+            }
+            Ok(())
+        }
+    }
+    let host = Arc::new(ReplaceModel {
+        armed: AtomicBool::new(false),
+        called: AtomicBool::new(false),
+    });
+    let mut definition = model_selection_definition("selected-explicit-resume");
+    for binding in definition.profiles.values_mut() {
+        binding.as_inline_mut().unwrap().resume_overrides =
+            vec![crate::profile::ResumeOverrideField::Model];
+    }
+    let (mob, _adapter) = tool_overrides::persistent_store_owned_mob(
+        definition,
+        MobStorage::in_memory(),
+        |builder| builder.with_spawn_member_customizer(host.clone()),
+    )
+    .await;
+    let selected = spec("alpha", "worker").with_model_override("gpt-5.4-mini");
+    committed(
+        mob.create(create_with_spec("create-alpha", selected), ALLOW)
+            .await,
+    );
+    wake(&mob, "alpha").await.unwrap();
+    let session = mob.session("alpha").await;
+    assert_eq!(builds_on(&mob, &session).await[0].model, "gpt-5.4-mini");
+    mob.handle.stop().await.expect("stop the mob");
+    MobSessionService::discard_live_session(mob.service.as_ref(), &session)
+        .await
+        .expect("force materialization");
+    host.armed.store(true, Ordering::SeqCst);
+    let resumed = mob.handle.resume().await;
+    assert!(
+        host.called.load(Ordering::SeqCst),
+        "the resume callback must run"
+    );
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(
+        builds.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),
+        ["gpt-5.4-mini"],
+        "a conflicting resume must not build: {resumed:?}"
+    );
+    assert_eq!(
+        seat(&mob, "alpha")
+            .await
+            .effective_model_override
+            .as_deref(),
+        Some("gpt-5.4-mini")
+    );
+}
+
+/// A model pinned to the previous profile is not the same as the durable
+/// model of an ordinary session. Check the actual CreateSessionRequest on
+/// the next wake, including a destination that does not claim the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_profile_move_replaces_only_the_former_selection_on_a_born_session() {
+    let mut definition = model_selection_definition("selected-profile-move");
+    definition
+        .profiles
+        .get_mut(&ProfileName::from("worker"))
+        .unwrap()
+        .as_inline_mut()
+        .unwrap()
+        .model = "gpt-5.4".into();
+    let (mob, _adapter) = tool_overrides::persistent_store_owned_mob(
+        definition,
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    for (name, selected, initial, expected) in [
+        ("plain", false, "gpt-5.4", "gpt-5.4"),
+        ("chosen", true, "gpt-5.4-mini", "gpt-5.5"),
+    ] {
+        let mut before = spec(name, "worker");
+        if selected {
+            before = before.with_model_override(initial);
+        }
+        committed(
+            mob.create(
+                create_with_spec(&format!("create-{name}"), before.clone()),
+                ALLOW,
+            )
+            .await,
+        );
+        wake(&mob, name).await.expect("build the member");
+        let session = mob.session(name).await;
+        mob.handle
+            .member(&id(name))
+            .await
+            .unwrap()
+            .internal_turn("Finish one turn")
+            .await
+            .unwrap();
+        let first = builds_on(&mob, &session).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].model, initial);
+        let mut after = before.clone();
+        after.profile = ProfileName::from("lead");
+        after.clear_model_override();
+        let update = mob
+            .update(&format!("move-{name}"), after, &spec_digest(&before))
+            .await
+            .expect("move under a closed tool gate");
+        assert_eq!(
+            answer_kind(update.applied.as_ref().unwrap()),
+            "role_migrated"
+        );
+        wake(&mob, name).await.expect("wake on the new role");
+        assert_eq!(mob.session(name).await, session);
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.len(), 2, "a real rebuild for {name}");
+        assert_eq!(
+            builds[1].model, expected,
+            "the next session request for {name}"
+        );
+    }
+}
+
+/// A crash can come after the move has seated the new role but before
+/// its first wake. Neither a born nor a never-built session should run a
+/// model selected only on the old role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_move_survives_restart_between_rotation_and_wake() {
+    let mut mob = StoreOwnedMob::build(
+        model_selection_definition("selected-move-restart"),
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    let mut sessions = Vec::new();
+    for name in ["born", "unborn"] {
+        let before = spec(name, "worker").with_model_override("gpt-5.4-mini");
+        committed(
+            mob.create(
+                create_with_spec(&format!("create-{name}"), before.clone()),
+                ALLOW,
+            )
+            .await,
+        );
+        let session = mob.session(name).await;
+        if name == "born" {
+            wake(&mob, name).await.expect("first build");
+            assert_eq!(builds_on(&mob, &session).await[0].model, "gpt-5.4-mini");
+        }
+        let mut moved = before.clone();
+        moved.profile = ProfileName::from("lead");
+        moved.clear_model_override();
+        let outcome = mob
+            .update(&format!("move-{name}"), moved, &spec_digest(&before))
+            .await
+            .expect("move");
+        assert_eq!(
+            answer_kind(outcome.applied.as_ref().unwrap()),
+            "role_migrated"
+        );
+        assert!(mob.seated_dormant(name));
+        assert_eq!(
+            builds_on(&mob, &session).await.len(),
+            usize::from(name == "born")
+        );
+        sessions.push((name, session));
+    }
+    mob.restart_as(MobCompositionAuthority::Authoritative).await;
+    for (name, session) in sessions {
+        wake(&mob, name).await.expect("build on the new role");
+        assert_eq!(mob.session(name).await, session);
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.len(), 1, "exactly one build after restarting {name}");
+        let last = &builds[0];
+        assert_eq!(last.model, "gpt-5.5", "{name}");
+        // Both requests name an existing seat id. Only a session whose
+        // first build already happened has a durable body to resume.
+        assert_eq!(
+            last.session_build_intent,
+            if name == "born" {
+                meerkat_core::SessionBuildIntent::Resume
+            } else {
+                meerkat_core::SessionBuildIntent::Mint
+            }
+        );
+    }
+}
+
+/// A stopped mob's lift can build a born successor before its first
+/// delivery. It owes the same session-bound handoff as an on-demand wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_move_survives_explicit_resume_before_first_wake() {
+    let (mob, _adapter) = tool_overrides::persistent_store_owned_mob(
+        model_selection_definition("model-lift"),
+        MobStorage::in_memory(),
+        |builder| builder.with_host_required_members([id("alpha")]),
+    )
+    .await;
+    let before = spec("alpha", "worker").with_model_override("gpt-5.4-mini");
+    committed(
+        mob.create(create_with_spec("create", before.clone()), ALLOW)
+            .await,
+    );
+    wake(&mob, "alpha").await.unwrap();
+    let session = mob.session("alpha").await;
+    let moved = mob
+        .update(
+            "move",
+            inheriting_role(&before, "lead"),
+            &spec_digest(&before),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        answer_kind(moved.applied.as_ref().unwrap()),
+        "role_migrated"
+    );
+    assert!(mob.seated_dormant("alpha"));
+    mob.handle.stop().await.unwrap();
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
+    mob.handle
+        .resume()
+        .await
+        .expect("resume with the new role required");
+    assert_eq!(mob.session("alpha").await, session);
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 2, "the lift rebuilt the required member");
+    assert_eq!(
+        builds[1].session_build_intent,
+        meerkat_core::SessionBuildIntent::Resume
+    );
+    assert_eq!(builds[1].model, "gpt-5.5");
+}
+
+// The old model is removed by the move. Its first build, not the row's
+// new profile name, is what retires the reset on the retained session.
+#[derive(Default)]
+struct DestinationDraft {
+    declared: AtomicBool,
+    profile: Option<crate::Profile>,
+    binding: Option<meerkat_core::AuthBindingRef>,
+}
+
+impl SpawnMemberCustomizer for DestinationDraft {
+    fn customize_spawn(
+        &self,
+        _: &SpawnCustomizationContext,
+        _: &mut SpawnMemberSpec,
+    ) -> Result<(), MobError> {
+        Ok(())
+    }
+
+    fn customize_resume(
+        &self,
+        _: &SpawnCustomizationContext,
+        _: &ResumedMemberView,
+        spec: &mut SpawnMemberSpec,
+    ) -> Result<(), MobError> {
+        if spec.role_name.as_str() == "lead" {
+            self.declared.store(true, Ordering::SeqCst);
+            spec.declare_resume_from_role("worker")?;
+            if let Some(profile) = &self.profile {
+                spec.override_profile = Some(profile.clone());
+            }
+            if let Some(binding) = &self.binding {
+                spec.auth_binding = Some(binding.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn selected_successor(
+    selected: bool,
+    binding: Option<meerkat_core::AuthBindingRef>,
+    configure: impl FnOnce(MobBuilder) -> MobBuilder,
+) -> (StoreOwnedMob, SessionId) {
+    let mut definition = model_selection_definition("selected-successor");
+    for profile in definition.profiles.values_mut() {
+        let profile = profile.as_inline_mut().unwrap();
+        profile.auth_binding.clone_from(&binding);
+    }
+    definition
+        .profiles
+        .get_mut(&ProfileName::from("worker"))
+        .unwrap()
+        .as_inline_mut()
+        .unwrap()
+        .model = "gpt-5.4".into();
+    let (mob, _adapter) =
+        tool_overrides::persistent_store_owned_mob(definition, MobStorage::in_memory(), configure)
+            .await;
+    let mut before = spec("alpha", "worker");
+    if selected {
+        before = before.with_model_override("gpt-5.4-mini");
+    }
+    committed(
+        mob.create(create_with_spec("create", before.clone()), ALLOW)
+            .await,
+    );
+    wake(&mob, "alpha").await.unwrap();
+    let session = mob.session("alpha").await;
+    if let Some(binding) = binding {
+        mob.service
+            .record_session_auth_binding(&session, binding)
+            .await;
+    }
+    let answer = mob
+        .update(
+            "move",
+            inheriting_role(&before, "lead"),
+            &spec_digest(&before),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        answer_kind(answer.applied.as_ref().unwrap()),
+        "role_migrated"
+    );
+    assert!(mob.seated_dormant("alpha"));
+    assert_eq!(mob.session("alpha").await, session);
+    assert_eq!(builds_on(&mob, &session).await.len(), 1);
+    let row = mob.spawn_row("alpha").await;
+    assert_eq!(row.resume_from_role().unwrap().as_str(), "worker");
+    assert_eq!(
+        row.seat_build_inputs()
+            .and_then(|inputs| inputs.model_reset.as_deref())
+            .map(|reset| &reset.session_id),
+        selected.then_some(&session)
+    );
+    (mob, session)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_planned_lift_with_only_the_predecessor() {
+    for selected in [false, true] {
+        let host = Arc::new(DestinationDraft::default());
+        let (mob, session) = selected_successor(selected, None, |builder| {
+            builder
+                .with_host_required_members([id("alpha")])
+                .with_spawn_member_customizer(host.clone())
+        })
+        .await;
+        mob.handle.stop().await.unwrap();
+        let member = crate::machines::mob_machine::AgentIdentity::from_domain(&id("alpha"));
+        {
+            let stopped = mob.handle.machine_state_watch_rx.borrow();
+            assert!(!stopped.member_seat_session_unborn.contains(&member));
+            assert!(
+                stopped.member_peer_endpoints.contains_key(&member),
+                "the planned lift requires a durable endpoint"
+            );
+        }
+        // Planning the role move can ask the same customizer. Observe the
+        // required lift independently of any earlier composition.
+        host.declared.store(false, Ordering::SeqCst);
+        let probe = super::super::actor::probe_explicit_resume_observations_for_test(&mob.mob_id());
+        probe.release(1);
+        mob.handle.resume().await.expect("lift the required member");
+        assert_eq!(
+            probe.arrived(),
+            1,
+            "required member went through the explicit lift, not ordinary wake"
+        );
+        assert!(host.declared.load(Ordering::SeqCst));
+        assert_eq!(mob.session("alpha").await, session);
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.len(), 2, "no delivery after resume");
+        assert_eq!(builds[1].mob_member_binding.as_ref().unwrap().role, "lead");
+        assert_eq!(
+            builds[1].model,
+            if selected { "gpt-5.5" } else { "gpt-5.4" }
+        );
+    }
+}
+
+/// A fork reads the retained overlay and dispatch marker. Neither can
+/// become the proposed build's while the lift is still judging its route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_explicit_lift_retains_fork_inputs_only_after_acceptance() {
+    struct LiftDraft {
+        armed: AtomicBool,
+        incompatible: bool,
+        profile: crate::Profile,
+    }
+    impl SpawnMemberCustomizer for LiftDraft {
+        fn customize_spawn(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            Ok(())
+        }
+
+        fn customize_resume(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &ResumedMemberView,
+            spec: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            if self.armed.load(Ordering::SeqCst) {
+                spec.declare_resume_from_role("worker")?;
+                spec.external_tools = Some(Arc::new(EchoBundleDispatcher));
+                spec.tool_dispatch_admission = Some(Arc::new(AdmitEveryDispatch));
+                if self.incompatible {
+                    spec.override_profile = Some(self.profile.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    // A lift can also keep a clean registration that became live before
+    // its observation. Its unused draft is not evidence of a provision.
+    for (reopen, incompatible) in [(false, true), (true, true), (true, false)] {
+        let mut profile = model_selection_definition("lift-draft")
+            .resolve_inline_profile(&ProfileName::from("lead"))
+            .unwrap()
+            .clone();
+        profile.provider = Some(meerkat_core::Provider::Anthropic);
+        profile.model = "claude-sonnet-4-6".into();
+        let host = Arc::new(LiftDraft {
+            armed: AtomicBool::new(false),
+            incompatible,
+            profile,
+        });
+        let configure = |builder: MobBuilder| {
+            builder
+                .with_host_required_members([id("alpha")])
+                .with_spawn_member_customizer(host.clone())
+        };
+        let (mut mob, session) = selected_successor(true, None, configure).await;
+        mob.handle.stop().await.unwrap();
+        if reopen {
+            mob.restart_configured(MobCompositionAuthority::Authoritative, configure)
+                .await;
+            assert_eq!(mob.handle.status().await.unwrap(), MobState::Stopped);
+            assert!(!mob.service.has_live_session(&session).await.unwrap());
+        }
+        let identity = id("alpha");
+        let retained = async || {
+            let inputs = mob.handle.per_spawn_external_tools.read().await;
+            (
+                inputs.get(&identity).is_some(),
+                inputs.origin(&identity),
+                inputs.dispatch_admission(&identity),
+            )
+        };
+        let before = retained().await;
+        assert!(!before.0 && before.2 != Some(true));
+        assert_eq!(
+            builds_on(&mob, &session).await.len(),
+            usize::from(!reopen),
+            "cold restart retains the session, not the old service's requests"
+        );
+        let stored = mob
+            .service
+            .persisted_session_clone(&session)
+            .await
+            .unwrap()
+            .session_metadata()
+            .unwrap();
+        assert_eq!(stored.mob_member_binding.as_ref().unwrap().role, "worker");
+        assert_eq!(stored.model, "gpt-5.4-mini");
+        host.armed.store(true, Ordering::SeqCst);
+        let probe = super::super::actor::probe_explicit_resume_observations_for_test(&mob.mob_id());
+        let (resumed, (during, live)) = tokio::join!(mob.handle.resume(), async {
+            tokio::time::timeout(STEP, probe.wait_for_arrivals(1))
+                .await
+                .expect("explicit observation");
+            let during = retained().await;
+            let live = mob.service.has_live_session(&session).await.unwrap();
+            probe.release(1);
+            (during, live)
+        });
+        let after = retained().await;
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(probe.arrived(), 1);
+        let new_builds = &builds[usize::from(!reopen)..];
+        if incompatible {
+            assert_eq!(
+                after, before,
+                "the lift retained an unused draft: {resumed:?}, reopen={reopen}, live={live}"
+            );
+            assert!(
+                seat(&mob, "alpha")
+                    .await
+                    .effective_profile_override
+                    .is_none()
+            );
+            if live {
+                // A clean registration was already present. The lift may
+                // keep it, but never publish the draft it did not build.
+                assert_eq!(new_builds.len(), 1);
+                let rebuilt = &new_builds[0];
+                assert_eq!(rebuilt.mob_member_binding.as_ref().unwrap().role, "lead");
+                assert_eq!(rebuilt.model, "gpt-5.5");
+                assert!(!rebuilt.tool_dispatch_admission);
+                assert!(
+                    !rebuilt
+                        .external_tool_names
+                        .iter()
+                        .any(|name| name == "bundle_echo")
+                );
+            } else {
+                assert!(
+                    new_builds.is_empty(),
+                    "a conflicting route cannot be provisioned"
+                );
+            }
+        } else {
+            resumed.expect("accept the compatible draft");
+            assert!(!live, "exercise a provision, not reuse of a registration");
+            assert_eq!(new_builds.len(), 1);
+            assert_eq!(new_builds[0].model, "gpt-5.5");
+            assert!(new_builds[0].tool_dispatch_admission);
+            assert!(
+                new_builds[0]
+                    .external_tool_names
+                    .iter()
+                    .any(|name| name == "bundle_echo")
+            );
+            assert_eq!(
+                after,
+                (
+                    true,
+                    super::super::fork_build::RetainedOverlayOrigin::Own,
+                    Some(true)
+                )
+            );
+        }
+        assert_eq!(
+            during, before,
+            "the proposed inputs were visible before acceptance"
+        );
+    }
+}
+
+/// A missing session can be replaced by an independently built one on the
+/// prior role. Its model is not the choice that the original member removed.
+async fn missing_selected_session() -> (StoreOwnedMob, SessionId, SessionId) {
+    let (mob, old) = selected_successor(true, None, |builder| builder).await;
+    let mut metadata = mob
+        .service
+        .persisted_session_clone(&old)
+        .await
+        .unwrap()
+        .session_metadata()
+        .unwrap();
+    assert_eq!(metadata.model, "gpt-5.4-mini");
+    assert_eq!(metadata.mob_member_binding.as_ref().unwrap().role, "worker");
+    metadata.model = "gpt-5.4".into();
+    let mut other = meerkat_core::Session::new();
+    let successor = other.id().clone();
+    assert_ne!(old, successor);
+    other.set_session_metadata(metadata).unwrap();
+    let other = mock_minted_visibility(other, None);
+    mob.service.delete_persisted_session(&old).await;
+    // `list` in this mock enumerates live_session_data separately from
+    // registered actors. Include the cold body in that list, as a real
+    // service does. No actor is running for the replacement.
+    mob.service.replace_live_session(other).await;
+    assert!(!mob.service.has_live_session(&successor).await.unwrap());
+    (mob, old, successor)
+}
+
+async fn check_repointed_model(eager: bool) {
+    let (mut mob, old, successor) = missing_selected_session().await;
+    if eager {
+        mob.restart_listing(
+            MobCompositionAuthority::Authoritative,
+            Some(&successor),
+            |builder| builder.with_host_required_members([id("alpha")]),
+        )
+        .await;
+    } else {
+        assert!(mob.seated_dormant("alpha"));
+        wake(&mob, "alpha")
+            .await
+            .expect("wake using the persisted successor");
+    }
+    assert_eq!(mob.session("alpha").await, successor);
+    let builds = builds_on(&mob, &successor).await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(
+        builds[0].session_build_intent,
+        meerkat_core::SessionBuildIntent::Resume
+    );
+    assert_eq!(builds[0].mob_member_binding.as_ref().unwrap().role, "lead");
+    assert_eq!(
+        builds[0].model, "gpt-5.4",
+        "a reset of {old} is not a reset of {successor}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_cold_successor_keeps_its_own_model() {
+    check_repointed_model(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_lazy_successor_keeps_its_own_model() {
+    check_repointed_model(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_repoint_then_restart_before_provision() {
+    let (mut mob, _, successor) = missing_selected_session().await;
+    let host = ScriptedPreparer::new();
+    host.answer(Err(crate::runtime::MemberBuildPreparationRefusal::Final {
+        reason: "stop after the journaled repoint".into(),
+    }));
+    mob.restart_listing(
+        MobCompositionAuthority::Authoritative,
+        Some(&successor),
+        |builder| {
+            builder
+                .with_host_required_members([id("alpha")])
+                .with_member_build_preparer(host.clone())
+        },
+    )
+    .await;
+    assert_eq!(host.asked(), [(id("alpha"), successor.clone())]);
+    assert_eq!(mob.session("alpha").await, successor);
+    assert!(builds_on(&mob, &successor).await.is_empty());
+    mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+        builder.with_host_required_members([id("alpha")])
+    })
+    .await;
+    assert_eq!(mob.session("alpha").await, successor);
+    let builds = builds_on(&mob, &successor).await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(builds[0].model, "gpt-5.4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_cold_late_route_refusal_never_publishes_the_draft() {
+    let (mut mob, session) = selected_successor(true, None, |builder| builder).await;
+    let before = seat(&mob, "alpha").await;
+    let mut profile = mob
+        .handle
+        .definition()
+        .resolve_inline_profile(&before.role)
+        .unwrap()
+        .clone();
+    profile.provider = Some(meerkat_core::Provider::Anthropic);
+    profile.model = "claude-sonnet-4-6".into();
+    let host = Arc::new(DestinationDraft {
+        profile: Some(profile),
+        ..Default::default()
+    });
+    mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+        builder
+            .with_host_required_members([id("alpha")])
+            .with_spawn_member_customizer(host.clone())
+    })
+    .await;
+    assert!(host.declared.load(Ordering::SeqCst));
+    assert!(builds_on(&mob, &session).await.is_empty());
+    let refused = seat(&mob, "alpha").await;
+    assert_eq!(
+        refused.effective_model_override,
+        before.effective_model_override
+    );
+    assert_eq!(
+        refused.effective_profile_override, before.effective_profile_override,
+        "no rejected profile in the fork source"
+    );
+    mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+        builder.with_host_required_members([id("alpha")])
+    })
+    .await;
+    let rebuilt = builds_on(&mob, &session).await;
+    assert_eq!(rebuilt.len(), 1);
+    assert_eq!(rebuilt[0].model, "gpt-5.5");
+}
+
+/// The request's separate member binding wins over the profile binding.
+/// Changing it is no more authorized by a model reset than a profile change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_final_binding_has_the_same_check_as_profile_binding() {
+    for selected in [false, true] {
+        for (member, different) in [(true, false), (false, true), (true, true)] {
+            let (mut mob, session) =
+                selected_successor(selected, Some(scoped_auth_binding()), |builder| builder).await;
+            let before = seat(&mob, "alpha").await;
+            let requested = if different {
+                other_auth_binding()
+            } else {
+                scoped_auth_binding()
+            };
+            let mut draft = DestinationDraft::default();
+            if member {
+                draft.binding = Some(requested.clone());
+            } else {
+                let mut profile = mob
+                    .handle
+                    .definition()
+                    .resolve_inline_profile(&before.role)
+                    .unwrap()
+                    .clone();
+                profile.auth_binding = Some(requested.clone());
+                draft.profile = Some(profile);
+            }
+            let host = Arc::new(draft);
+            mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+                builder
+                    .with_host_required_members([id("alpha")])
+                    .with_spawn_member_customizer(host.clone())
+            })
+            .await;
+            assert!(host.declared.load(Ordering::SeqCst));
+            let builds = builds_on(&mob, &session).await;
+            if selected && different {
+                assert!(
+                    builds.is_empty(),
+                    "a changed binding reached the service, separate member binding={member}"
+                );
+            } else {
+                assert_eq!(
+                    builds.len(),
+                    1,
+                    "selected={selected}, member={member}, different={different}"
+                );
+                assert_eq!(builds[0].auth_binding.as_ref(), Some(&requested));
+                assert_eq!(
+                    builds[0].model,
+                    if selected { "gpt-5.5" } else { "gpt-5.4" }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_pending_reset_survives_archive_edit_before_revival() {
+    let (mob, before, session) = model_move_member("pending-selection", true, |_| {}).await;
+    committed(mob.archive("archive", "alpha").await);
+    mob.unseated_for("alpha", UnseatedEntryCause::Archived)
+        .await;
+    let moved = inheriting_role(&before, "lead");
+    mob.update("move", moved.clone(), &spec_digest(&before))
+        .await
+        .unwrap();
+    let pending = mob.row("alpha").await.pending_role_migration.unwrap();
+    assert_eq!(pending.from.as_str(), "worker");
+    let reset = pending.model_reset.as_deref().unwrap();
+    assert_eq!(reset.session_id, session);
+    assert_eq!(reset.from, pending.from);
+    mob.update(
+        "rename",
+        moved.clone().with_display_name("Archived"),
+        &spec_digest(&moved),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mob.row("alpha").await.pending_role_migration, Some(pending));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_combined_first_new_event_is_the_reset_not_an_ordinary_launch_or_read() {
+    for selected in [false, true] {
+        let (mob, _) = selected_successor(selected, None, |builder| builder).await;
+        let before = mob.journal().await;
+        let _ = mob.row("alpha").await;
+        let _ = mob.handle.get_member(&id("alpha")).await.unwrap();
+        let after = mob.journal().await;
+        assert_eq!(
+            before.len(),
+            after.len(),
+            "reading an identity writes nothing"
+        );
+        let mut fenced = Vec::new();
+        for event in after {
+            let bytes = crate::event::encode_stored_mob_event(&event).unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if stored["schema_version"] == 12 {
+                fenced.push(stored["event"]["kind"]["type"].as_str().unwrap().to_owned());
+            } else {
+                assert_eq!(stored["schema_version"], 9);
+            }
+        }
+        if selected {
+            assert_eq!(fenced, ["member_retirement_started", "member_spawned"]);
+        } else {
+            assert!(fenced.is_empty());
+        }
+    }
+}
+
+/// Each case starts with a session that really ran under the old role.
+/// The unselected control deliberately has a different durable model from
+/// the destination, so changing the default resume rule would be visible.
+async fn model_move_member(
+    label: &str,
+    selected: bool,
+    destination: impl FnOnce(&mut crate::Profile),
+) -> (StoreOwnedMob, CreatedIdentitySpec, SessionId) {
+    let mut definition = model_selection_definition(label);
+    definition
+        .profiles
+        .get_mut(&ProfileName::from("worker"))
+        .unwrap()
+        .as_inline_mut()
+        .unwrap()
+        .model = "gpt-5.4".into();
+    destination(
+        definition
+            .profiles
+            .get_mut(&ProfileName::from("lead"))
+            .unwrap()
+            .as_inline_mut()
+            .unwrap(),
+    );
+    let (mob, _adapter) = tool_overrides::persistent_store_owned_mob(
+        definition,
+        MobStorage::in_memory(),
+        |builder| builder,
+    )
+    .await;
+    mob.service.set_keep_alive_turns_complete_immediately(true);
+    let mut before = spec("alpha", "worker");
+    if selected {
+        before = before.with_model_override("gpt-5.4-mini");
+    }
+    committed(
+        mob.create(create_with_spec("create-alpha", before.clone()), ALLOW)
+            .await,
+    );
+    wake(&mob, "alpha").await.unwrap();
+    let session = mob.session("alpha").await;
+    mob.handle
+        .member(&id("alpha"))
+        .await
+        .unwrap()
+        .internal_turn("First turn")
+        .await
+        .unwrap();
+    let first = builds_on(&mob, &session).await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        first[0].model,
+        if selected { "gpt-5.4-mini" } else { "gpt-5.4" }
+    );
+    (mob, before, session)
+}
+
+fn inheriting_role(before: &CreatedIdentitySpec, role: &str) -> CreatedIdentitySpec {
+    let mut after = before.clone();
+    after.profile = ProfileName::from(role);
+    after.clear_model_override();
+    after
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_review_return_before_wake_cannot_revive_a_discarded_choice() {
+    let (mut mob, before, session) = model_move_member("return-before-wake", true, |_| {}).await;
+    let lead = inheriting_role(&before, "lead");
+    let worker = inheriting_role(&lead, "worker");
+    let moved = mob
+        .update("out", lead.clone(), &spec_digest(&before))
+        .await
+        .unwrap();
+    assert_eq!(
+        answer_kind(moved.applied.as_ref().unwrap()),
+        "role_migrated"
+    );
+    assert!(mob.seated_dormant("alpha"));
+    let held = mob.row("alpha").await;
+    let generation = mob.generation("alpha").await;
+    assert_eq!(
+        builds_on(&mob, &session).await.len(),
+        1,
+        "no intermediate build"
+    );
+    for reopened in [false, true] {
+        if reopened {
+            mob.restart_as(MobCompositionAuthority::Authoritative).await;
+            assert!(mob.seated_dormant("alpha"));
+            assert!(builds_on(&mob, &session).await.is_empty());
+        }
+        let preview = mob
+            .handle
+            .check_identity_model_move(&id("alpha"), &worker.profile)
+            .await;
+        let back = mob
+            .update("back", worker.clone(), &spec_digest(&lead))
+            .await;
+        assert!(matches!(
+            refusal(preview),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert!(matches!(
+            refusal(back),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert_eq!(mob.row("alpha").await, held);
+        assert_eq!(mob.generation("alpha").await, generation);
+        assert!(
+            mob.handle
+                .identity_operation("back")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mob.session("alpha").await, session);
+    }
+    wake(&mob, "alpha").await.unwrap();
+    assert_eq!(mob.session("alpha").await, session);
+    let builds = builds_on(&mob, &session).await;
+    assert_eq!(builds.len(), 1);
+    assert_eq!(
+        builds[0].session_build_intent,
+        meerkat_core::SessionBuildIntent::Resume
+    );
+    assert_eq!(builds[0].model, "gpt-5.5");
+    assert!(
+        mob.handle
+            .roster
+            .read()
+            .await
+            .next_build(&id("alpha"))
+            .is_some_and(|build| build.inputs.model_reset.is_some()),
+        "the generation still carries the original input"
+    );
+    // Unlike the gateway, this mock stamps only the role on resume. Test
+    // admission here and the actual next turn on the persistent service.
+    mob.handle
+        .check_identity_model_move(&id("alpha"), &worker.profile)
+        .await
+        .unwrap();
+    let back = mob
+        .update("back", worker, &spec_digest(&lead))
+        .await
+        .unwrap();
+    assert_eq!(answer_kind(back.applied.as_ref().unwrap()), "role_migrated");
+    assert_eq!(mob.session("alpha").await, session);
+    assert!(
+        mob.spawn_row("alpha")
+            .await
+            .seat_build_inputs()
+            .is_none_or(|inputs| inputs.model_reset.is_none())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_update_cannot_add_clear_transfer_or_replace_a_choice() {
+    for selected in [false, true] {
+        let (mob, before, session) = model_move_member("update-model", selected, |_| {}).await;
+        let original = mob.row("alpha").await;
+        for (op, candidate) in [
+            ("replace", before.clone().with_model_override("gpt-5.5")),
+            ("clear", inheriting_role(&before, "worker")),
+            (
+                "transfer",
+                inheriting_role(&before, "lead").with_model_override("gpt-5.4-mini"),
+            ),
+        ] {
+            if !selected && op == "clear" {
+                continue;
+            }
+            let answer = mob.update(op, candidate, &spec_digest(&before)).await;
+            assert!(matches!(
+                refusal(answer),
+                IdentityChangeRefusal::Unsupported { .. }
+            ));
+            assert!(mob.handle.identity_operation(op).await.unwrap().is_none());
+            assert_eq!(mob.row("alpha").await, original);
+            assert_eq!(mob.session("alpha").await, session);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_review_provider_move_is_refused_before_a_mismatched_build() {
+    for (model, provider, server) in [
+        (
+            "claude-sonnet-4-6",
+            Some(meerkat_core::Provider::Anthropic),
+            None,
+        ),
+        ("claude-sonnet-4-6", None, None),
+        (
+            "claude-sonnet-4-6",
+            Some(meerkat_core::Provider::OpenAI),
+            None,
+        ),
+        (
+            "gpt-5.5",
+            Some(meerkat_core::Provider::OpenAI),
+            Some("other"),
+        ),
+    ] {
+        let (mob, before, session) = model_move_member("model-route", true, |profile| {
+            profile.model = model.into();
+            profile.provider = provider;
+            profile.self_hosted_server_id = server.map(str::to_owned);
+        })
+        .await;
+        let original = mob.row("alpha").await;
+        let previous = seat(&mob, "alpha").await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&seen);
+        mob.service
+            .set_member_build_hook(Arc::new(move |req: &mut CreateSessionRequest| {
+                recorded.lock().unwrap().push((
+                    req.model.clone(),
+                    req.build.as_ref().and_then(|build| build.provider),
+                ));
+            }));
+        let preview = mob
+            .handle
+            .check_identity_model_move(&id("alpha"), &ProfileName::from("lead"))
+            .await;
+        assert!(matches!(
+            refusal(preview),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        let result = mob
+            .update(
+                "change-route",
+                inheriting_role(&before, "lead"),
+                &spec_digest(&before),
+            )
+            .await;
+        if result.is_ok() {
+            let wake_result = wake(&mob, "alpha").await;
+            panic!(
+                "unsupported route committed, wake={wake_result:?}, actual model/provider={:?}",
+                seen.lock().unwrap()
+            );
+        }
+        assert!(matches!(
+            refusal(result),
+            IdentityChangeRefusal::Unsupported { .. }
+        ));
+        assert_eq!(mob.row("alpha").await, original);
+        assert_eq!(mob.session("alpha").await, session);
+        assert_eq!(seat(&mob, "alpha").await.generation, previous.generation);
+        assert!(
+            mob.handle
+                .identity_operation("change-route")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_model_review_rejected_boot_override_is_not_a_fork_source_or_retry_input() {
+    struct WrongModel {
+        called: AtomicBool,
+        full: Option<crate::Profile>,
+    }
+    impl SpawnMemberCustomizer for WrongModel {
+        fn customize_spawn(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            Ok(())
+        }
+        fn customize_resume(
+            &self,
+            _: &SpawnCustomizationContext,
+            _: &ResumedMemberView,
+            spec: &mut SpawnMemberSpec,
+        ) -> Result<(), MobError> {
+            self.called.store(true, Ordering::SeqCst);
+            if let Some(profile) = &self.full {
+                spec.override_profile = Some(profile.clone());
+            } else {
+                spec.model_override = Some("gpt-5.4".into());
+            }
+            Ok(())
+        }
+    }
+    for full in [false, true] {
+        let (mut mob, _, session) = model_move_member("refused-boot-model", true, |_| {}).await;
+        let before = seat(&mob, "alpha").await;
+        let original = mob.row("alpha").await;
+        let overlay = full.then(|| {
+            let mut other = mob
+                .handle
+                .definition()
+                .resolve_inline_profile(&before.role)
+                .unwrap()
+                .clone();
+            other.model = "gpt-5.5".into();
+            other.provider = Some(meerkat_core::Provider::Anthropic);
+            other
+        });
+        let host = Arc::new(WrongModel {
+            called: AtomicBool::new(false),
+            full: overlay,
+        });
+        mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+            builder
+                .with_host_required_members([id("alpha")])
+                .with_spawn_member_customizer(host.clone())
+        })
+        .await;
+        assert!(host.called.load(Ordering::SeqCst));
+        assert!(builds_on(&mob, &session).await.is_empty());
+        assert_eq!(mob.row("alpha").await, original);
+        let rejected = seat(&mob, "alpha").await;
+        assert_eq!(
+            rejected.effective_model_override,
+            before.effective_model_override
+        );
+        assert_eq!(
+            rejected.effective_profile_override,
+            before.effective_profile_override
+        );
+        if let Ok(profile) = mob.handle.effective_member_profile(&id("alpha")).await {
+            assert_eq!(profile.model, "gpt-5.4-mini");
+            assert_eq!(profile.provider, Some(meerkat_core::Provider::OpenAI));
+        }
+        mob.restart_configured(MobCompositionAuthority::Authoritative, |builder| {
+            builder.with_host_required_members([id("alpha")])
+        })
+        .await;
+        wake(&mob, "alpha")
+            .await
+            .expect("a clean retry builds the original choice");
+        assert_eq!(mob.session("alpha").await, session);
+        let builds = builds_on(&mob, &session).await;
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].model, "gpt-5.4-mini");
+    }
 }
 
 /// Row (RED): the host composes the seat of a store-owned identity before

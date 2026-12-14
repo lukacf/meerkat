@@ -1394,22 +1394,38 @@ profile `assistant`, for both:
 ] } }
 ```
 
-New agent is offered without regard to these rules. A profile whose create
-by the caller no rule covers gets the policy's default, `deny` unless the
-policy sets another, and then reads **Not allowed** in the form, without a
-reason. Where no rule covers a create by the caller at all, that is every
-profile (see [On the Console](/reference/identity-policy#on-the-console)).
+You can see **New agent** even when every listed profile is **Not allowed**.
+In that case a notice above the profiles points you to the host's identity
+policy. If the directory reports the same known cause for all of them, the
+notice explains it. For example, the host may deny creation by default for
+an unlisted name without authority labels. Check how the policy covers the
+[Console caller and the profiles](/reference/identity-policy#on-the-console).
 
-- **New agent**, in the roster's header, asks for a profile of the team and
-  a name, and takes a display name, instructions, the agents it can message
-  (its peers) and a first message. Each profile and each peer is shown with
-  what the host's rules give a new agent of it: allowed, needs a decision,
-  or not allowed (such an entry cannot be picked). A peer's entry carries
-  the reason its peer rule states, where the rule states one; a profile's
-  entry carries no reason. A name cannot be changed later. A first
-  message is given to the agent once, when it starts; what an agent does at
-  its start, with or without one, follows from how it runs, which its
-  profile decides unless you choose.
+The directory shows the most generous answer the rules
+give this caller for any agent of each profile. If a rule allows only
+certain names, you can pick the profile, but the host still checks the
+name you enter. A profile can also read **Needs approval** because the
+rules would accept a request with a particular authority label for a
+decision. New agent has no field for arbitrary authority labels. If the
+rules require one that the form cannot send, the host refuses the request.
+
+- Open **New agent** in the roster's header. Choose an existing **Profile**
+  and enter a name. You cannot rename the agent later. You can also give it
+  a display name, instructions, peers it can message and a first message.
+  Each profile and peer reads **Allowed**, **Needs approval** or **Not
+  allowed**. You cannot pick a blocked entry. A peer can also show the
+  reason its rule gives. The agent gets its first message once, when it
+  starts. Its profile decides how it runs unless you choose otherwise.
+- **Model**. The new agent inherits the profile's model. If
+  the host offers alternatives, leave **Use profile default** selected or
+  pick a model ID for this agent alone. Only choices the host permits for
+  this profile appear. With no alternatives, the form shows the default
+  without a picker. Changing the profile resets **Model** to the new
+  profile's default, even if both profiles offer the same ID.
+- **Preview** asks the gateway to check the draft, including
+  the model choice. It creates no agent and requests no approval. Editing
+  the draft clears the preview. Choose **Create agent** to submit the
+  request. The gateway checks it again.
 - New agent and Edit list two more settings, each choice in words.
   **Reachability**: the agent can receive messages, or it is internal only
   (nobody messages it, and it works only on what the team itself hands
@@ -1518,7 +1534,10 @@ profile (see [On the Console](/reference/identity-policy#on-the-console)).
   for an agent that was asked for at run time, who asked for it, when, and
   whether the host's rules allowed it or a person decided it. It says how
   many requests wait for the agent (a change held for a person's decision,
-  for one); their ids are among its technical details.
+  for one); their ids are among its technical details. When the record
+  names a model, **Configured model** shows its ID and either
+  **Profile default** or **Agent override**. It does not tell you which
+  model a running session is using.
 - An agent whose record says `roster_listing_superseded` (the host's
   configuration lists its name while the agent runs from its own record)
   reads a note at its status in the details pane: that entry is not

@@ -112,6 +112,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   carried out as before, and so is every prune on a runtime whose value
   says nothing of audiences. See `docs/api/rpc.mdx`, and the upgrade note.
 
+- **Profile verdicts.** The identity directory now reports the best
+  outcome the caller can obtain for a valid name and authority labels
+  under each profile's rules. A profile previously shown as **Not allowed**
+  can now be selectable when a rule permits a particular name. The gateway
+  still checks each submitted name and label and enforces approval.
+- **Downgrades after model selection.** Stop writers and back up the store
+  and matching configuration before upgrading. Meta 0.9.23 cannot read
+  affected identity rows or replay a mob's journal past a model reset.
+  To roll back, restore the backup and configuration together.
+
+### Added
+
+- **New agent** explains why every listed profile is denied and where to
+  check the policy. The directory reports the requester kind and a cause
+  for each denied profile. See the [identity policy](docs/reference/identity-policy.mdx#what-the-directory-says-of-a-profile).
+- Keep the profile's default model or choose an alternative the host
+  offers for this agent. Use **Preview** to check the model and tools
+  before creating an agent. Built-in tools now show their descriptions.
+  The Python and TypeScript SDKs also expose the profile's model choices,
+  the agent's configured model and its explicit override if present.
+  See [Long-term agents](docs/guides/console.mdx#long-term-agents).
+
 ### Changed
 
 - **WorkGraph** opens large lists of mostly independent tasks in

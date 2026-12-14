@@ -51,9 +51,11 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       META_FIXTURE_LIVE_IMAGES: liveImages ? "1" : "0", META_FIXTURE_LIVE_MODEL: liveModel ? "1" : "0",
       META_FIXTURE_ROUTINE_TOOLS: routineTools ? "1" : "0",
       // The fixture's identity policy (identity mode only): the runtime
-      // serves the changes of its long-term agents to the console.
-      META_FIXTURE_IDENTITY_POLICY: identityPolicy ? "1" : "0",
-      META_FIXTURE_IDENTITY_TOOL_CHOICES: identityToolChoices ? "1" : "0",
+      // serves the changes of its long-term agents to the console. With
+      // `identityPolicy: "sdk-host"` every rule of that policy is written
+      // for the SDK host alone, so none covers a caller of the console.
+      META_FIXTURE_IDENTITY_POLICY: identityPolicy === "sdk-host" ? "sdk-host" : identityPolicy ? "1" : "0",
+      META_FIXTURE_IDENTITY_TOOL_CHOICES: identityToolChoices === "team" ? "team" : identityToolChoices ? "1" : "0",
       // A second profile, `prepared`, whose new agents the host prepares
       // before their first use (the policy's `preparation`): a new one
       // waits until the fixture's host settles it.

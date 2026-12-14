@@ -1274,6 +1274,7 @@ impl MobActor {
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             system_prompt_override: None,
             resume_from_role: None,
+            model_reset: None,
             resume_id: work.session_id.clone(),
             prompt: ContentInput::from(
                 self.fallback_spawn_prompt(&work.entry.role, &work.entry.agent_identity),

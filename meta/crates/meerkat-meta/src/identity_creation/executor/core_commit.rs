@@ -464,16 +464,32 @@ pub(super) async fn create(
     identities: &[CreatedSpec],
 ) -> Result<ChangeCommitted, ExecutorError> {
     let mut requests = Vec::with_capacity(identities.len());
+    let mut models: std::collections::BTreeMap<_, _> = commit.request.selected_models().collect();
+    if models.len() != commit.request.selected_models().count() {
+        return Ok(ChangeCommitted::refused(
+            super::super::model_choice::malformed(0),
+        ));
+    }
     for (index, created) in identities.iter().enumerate() {
         let memory_bound = executor.specs.as_ref().is_some_and(|specs| {
             specs.memory_bound(commit.mob.definition(), created.spec.profile.as_str())
         });
         match create_request(created, index, commit.mob.definition(), memory_bound) {
-            Ok(request) => requests.push(
-                request.with_preparation(preparation_of(commit, created.spec.profile.as_str())),
-            ),
+            Ok(mut request) => {
+                if let Some(model) = models.remove(created.spec.identity.as_str()) {
+                    request.spec = request.spec.with_model_override(model.as_str());
+                }
+                requests.push(
+                    request.with_preparation(preparation_of(commit, created.spec.profile.as_str())),
+                );
+            }
             Err(refusal) => return Ok(ChangeCommitted::refused(refusal)),
         }
+    }
+    if !models.is_empty() {
+        return Ok(ChangeCommitted::refused(
+            super::super::model_choice::malformed(0),
+        ));
     }
     let grant = matches!(commit.requester, ChangeRequester::Agent { .. })
         .then(|| IdentityGrantRequest::for_specs(requests.iter().map(|request| &request.spec)));

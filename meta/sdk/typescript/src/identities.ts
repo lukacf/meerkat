@@ -46,10 +46,11 @@
  * newer than this SDK may still send one this SDK does not
  * list: it reaches you as its token, never as a throw. Advisory values (an
  * agent's `readiness`, a change's `state`, a provenance's `entered` and
- * consent, a directory verdict, a plan's `outcome` and `change`, an agent's
- * `addressability` and `runtimeModeOverride` as read back, the `effect` on
- * an agent's schedules) are open: a value this SDK does not know is kept as
- * the gateway sent it.
+ * consent, a directory verdict, the `cause` of a profile the directory
+ * refuses and the `kind` of its requester, a plan's `outcome` and `change`,
+ * an agent's `addressability` and `runtimeModeOverride` as read back, the
+ * `effect` on an agent's schedules) are open: a value this SDK does not
+ * know is kept as the gateway sent it.
  */
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError, parseIdentityRefusal, type IdentityRefusal } from "./errors.js";
@@ -167,7 +168,7 @@ export interface IdentityChangeOptions {
  *
  * `name` is unique in the mob and never available again once the agent is
  * removed. `profile` is one of the mob's profiles: it gives the agent's
- * model, tools and skills. Optional: `displayName`; `instructions`, its
+ * default model, tools and skills. Optional: `displayName`; `instructions`, its
  * standing brief; `context`, descriptive and never authority; `labels`;
  * `firstMessage`, its first turn, run once (text, or a list of content
  * blocks); `peers`, the agents it can message, by name (agents of the mob,
@@ -180,6 +181,8 @@ export interface IdentityChangeOptions {
 export interface AgentSpec {
   name: string;
   profile: string;
+  /** Explicit model ID, subject to host policy. Omit to inherit the profile's model. */
+  model?: string;
   displayName?: string;
   instructions?: readonly string[];
   context?: unknown;
@@ -368,6 +371,12 @@ function envelope(
 
 function agentSpecParams(agent: AgentSpec): Record<string, unknown> {
   const params: Record<string, unknown> = { name: agent.name, profile: agent.profile };
+  if (agent.model !== undefined) {
+    if (typeof agent.model !== "string" || agent.model.trim() === "") {
+      throw new TypeError("model must be a non-empty string");
+    }
+    params.model = agent.model;
+  }
   if (agent.displayName !== undefined) params.display_name = agent.displayName;
   if (agent.instructions !== undefined && agent.instructions.length > 0) {
     params.instructions = [...agent.instructions];
@@ -932,6 +941,10 @@ export function parseAgentSummary(raw: unknown): AgentSummary {
  * or an update may set, under the names they set it by.
  */
 export interface AgentRecord extends AgentSummary {
+  /** The configured model ID, when reported by the gateway. */
+  readonly model?: string;
+  /** The explicit model ID, absent when the agent inherits its model. */
+  readonly modelOverride?: string;
   readonly instructions: readonly string[];
   readonly context: unknown;
   readonly labels: Readonly<Record<string, string>>;
@@ -956,12 +969,16 @@ export function parseAgentRecord(raw: unknown): AgentRecord {
     }
   }
   const displayGroup = (labels[DISPLAY_GROUP_LABEL] ?? "").replace(OUTER_SPACE, "");
+  const model = optionalText(data, "model");
+  const modelOverride = optionalText(data, "model_override");
   return {
     ...parseAgentSummaryOf(data, what),
     instructions: strings(data.instructions),
     context: data.context ?? null,
     labels,
     peers: strings(data.peers),
+    ...(model === null ? {} : { model }),
+    ...(modelOverride === null ? {} : { modelOverride }),
     ...(displayGroup.length > 0 ? { displayGroup } : {}),
   };
 }
@@ -989,20 +1006,35 @@ export function parseAgentPage(raw: unknown): AgentPage {
 /**
  * One profile of the directory, with what the host's rules give a create of
  * an agent of it. `verdict` is advisory (today `allowed`; `needs_decision`,
- * with the `lines` the decision shows; `not_allowed`, with the rule's
- * `reason` when it gives one).
+ * with the `lines` the decision shows; `not_allowed`).
+ *
+ * `cause` on a `not_allowed` entry explains the refusal for an unlisted
+ * name without authority labels. Advisory; today `no_rule` (no rule covers
+ * that create, so the default denies it), `rule_denies` (a rule denies it),
+ * `approval_unavailable` (the rules ask for a person for the create, by a
+ * rule that covers it or by the default where none does, and nobody can be
+ * named for this caller) and `no_policy` (the launch gives no identity
+ * policy, or a disabled one). It is absent on every other entry, and from
+ * a gateway that does not send it. A gateway gives a profile's entry no
+ * `reason`.
  */
 export interface DirectoryProfile {
   readonly profile: string;
+  /** The model ID inherited when a create omits the model. */
+  readonly model?: string;
+  /** Explicit choices, not permission to create an agent. */
+  readonly modelChoices?: readonly string[];
   readonly verdict: string;
   readonly lines: readonly string[];
   readonly reason: string | null;
+  readonly cause?: string;
 }
 
 /**
  * One agent of the directory, with what the host's rules give listing it as
- * a peer: `verdict`, `lines` and `reason` as on a {@link DirectoryProfile}.
- * `rosterListingSuperseded` is as on an {@link AgentSummary}.
+ * a peer: `verdict` and `lines` as on a {@link DirectoryProfile}, and the
+ * rule's `reason` on an entry that is `not_allowed` when the rule gives
+ * one. `rosterListingSuperseded` is as on an {@link AgentSummary}.
  */
 export interface DirectoryPeer {
   readonly name: string;
@@ -1015,14 +1047,41 @@ export interface DirectoryPeer {
 }
 
 /**
+ * Who the caller of a directory read is for the host's rules: what a rule's
+ * `requester` selects the caller by. `kind` is advisory (today `agent`,
+ * `host`, `human`). `surface` is the host's surface (`rpc` for a host on the
+ * stdio gateway, which is what this SDK is; `console` for the Console);
+ * `null` for an agent and for a person. It names neither the agent nor the
+ * person.
+ */
+export interface DirectoryRequester {
+  readonly kind: string;
+  readonly surface: string | null;
+}
+
+/**
  * A page of what the caller may name in a create or an update: the mob's
  * profiles, and the agents it may list as peers. `next` is the name to read
  * the next page after; `null` on the last page.
+ *
+ * `requester` is who the caller is for the host's rules
+ * ({@link DirectoryRequester}); it is absent from a gateway that does not
+ * send it. For `no_rule`, the default denies a create by this caller with
+ * an unlisted name and no authority labels. A rule may still match this
+ * caller for a particular name.
  */
 export interface AgentDirectoryPage {
   readonly profiles: readonly DirectoryProfile[];
   readonly peers: readonly DirectoryPeer[];
   readonly next: string | null;
+  readonly requester?: DirectoryRequester;
+}
+
+function parseDirectoryRequester(raw: unknown): DirectoryRequester | null {
+  if (raw === undefined || raw === null) return null;
+  const what = "a directory requester";
+  const data = object(raw, what);
+  return { kind: text(data, "kind", what), surface: optionalText(data, "surface") };
 }
 
 /** @internal */
@@ -1030,15 +1089,24 @@ export function parseAgentDirectoryPage(raw: unknown): AgentDirectoryPage {
   const data = object(raw, "a directory page");
   const profiles = Array.isArray(data.profiles) ? data.profiles : [];
   const peers = Array.isArray(data.peers) ? data.peers : [];
+  const requester = parseDirectoryRequester(data.requester);
   return {
+    ...(requester === null ? {} : { requester }),
     profiles: profiles.map((entry) => {
       const what = "a directory profile";
       const profile = object(entry, what);
+      const model = optionalText(profile, "model");
+      const cause = optionalText(profile, "cause");
       return {
         profile: text(profile, "profile", what),
         verdict: text(profile, "verdict", what),
         lines: strings(profile.lines),
         reason: optionalText(profile, "reason"),
+        ...(model === null ? {} : { model }),
+        ...(Array.isArray(profile.model_choices)
+          ? { modelChoices: strings(profile.model_choices) }
+          : {}),
+        ...(cause === null ? {} : { cause }),
       };
     }),
     peers: peers.map((entry) => {

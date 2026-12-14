@@ -8,6 +8,15 @@
 //!
 //! These tools are enabled by default when built-in tools are enabled.
 
+// The human summary is part of the model's description, not text parsed
+// out of it. Join the literals at compile time, just as for a single string.
+macro_rules! utility_description {
+    ($summary:literal, $details:literal) => {
+        pub(in crate::builtin) const SUMMARY: &'static str = $summary;
+        const DESCRIPTION: &'static str = concat!($summary, " ", $details);
+    };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod apply_patch;
 #[cfg(not(target_arch = "wasm32"))]

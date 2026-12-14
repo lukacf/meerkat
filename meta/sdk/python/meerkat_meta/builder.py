@@ -626,6 +626,10 @@ class MetaBuilder:
                 }]},
             })
 
+        The optional ``model_choices`` policy member maps profile names to
+        lists of explicit model IDs. An absent or empty map permits only
+        inheritance. Listing IDs does not grant permission to create agents.
+
         The outcomes of this release are ``allow``, ``require_approval``
         (with an ``approver``) and ``deny``; a policy that names ``notify``
         or ``review`` is refused at init. The policy needs a persistent

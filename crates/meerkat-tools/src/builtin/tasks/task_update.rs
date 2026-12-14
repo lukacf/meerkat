@@ -61,6 +61,8 @@ pub struct TaskUpdateTool {
 }
 
 impl TaskUpdateTool {
+    pub(in crate::builtin) const SUMMARY: &'static str = "Update an existing task";
+
     /// Create a new TaskUpdateTool with the given store
     pub fn new(store: Arc<dyn TaskStore>) -> Self {
         Self {
@@ -96,7 +98,7 @@ impl BuiltinTool for TaskUpdateTool {
         ToolDef {
             audience: Default::default(),
             name: "task_update".into(),
-            description: "Update an existing task".into(),
+            description: Self::SUMMARY.into(),
             input_schema: crate::schema::schema_for::<TaskUpdateParams>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

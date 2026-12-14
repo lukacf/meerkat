@@ -91334,12 +91334,31 @@ function verdictOf2(entry) {
     ...reason ? { reason } : {}
   };
 }
+function directoryRequesterOf(value) {
+  const raw = rawOf2(value);
+  const kind = textOf7(raw?.kind);
+  if (!raw || !kind) return void 0;
+  const surface = textOf7(raw.surface);
+  return { kind, ...surface ? { surface } : {} };
+}
+function isModelId(value) {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
 function parseIdentityDirectory(value) {
   const page = rawOf2(value) ?? {};
   const profiles = (Array.isArray(page.profiles) ? page.profiles : []).flatMap((entry) => {
     const raw = rawOf2(entry);
     const profile = textOf7(raw?.profile);
-    return raw && profile ? [{ profile, ...verdictOf2(raw) }] : [];
+    if (!raw || !profile) return [];
+    const cause = textOf7(raw.cause);
+    const modelChoices = Array.isArray(raw.model_choices) ? [...new Set(raw.model_choices.filter(isModelId))] : [];
+    return [{
+      profile,
+      ...verdictOf2(raw),
+      ...cause ? { cause } : {},
+      ...isModelId(raw.model) ? { model: raw.model } : {},
+      ...modelChoices.length ? { modelChoices } : {}
+    }];
   });
   const peers = (Array.isArray(page.peers) ? page.peers : []).flatMap((entry) => {
     const raw = rawOf2(entry);
@@ -91349,7 +91368,8 @@ function parseIdentityDirectory(value) {
     return [{ name: name2, ...displayName ? { displayName } : {}, profile: textOf7(raw.profile) ?? "", ...verdictOf2(raw) }];
   });
   const next = textOf7(page.next);
-  return { profiles, peers, ...next ? { next } : {} };
+  const requester = directoryRequesterOf(page.requester);
+  return { profiles, peers, ...next ? { next } : {}, ...requester ? { requester } : {} };
 }
 function provenanceOf(value) {
   const raw = rawOf2(value);
@@ -91403,6 +91423,8 @@ function parseAgentRecord(value) {
   }
   return {
     ...summary,
+    ...isModelId(raw.model) ? { model: raw.model } : {},
+    ...isModelId(raw.model_override) ? { modelOverride: raw.model_override } : {},
     instructions: textsOf(raw.instructions),
     ...raw.context !== void 0 && raw.context !== null ? { context: raw.context } : {},
     labels: labels2,
@@ -91582,6 +91604,7 @@ function createAgentsRequest(draft, toolOverrides) {
     agents: [{
       name: draft.name.trim(),
       profile: draft.profile,
+      ...draft.model ? { model: draft.model } : {},
       ...displayName ? { display_name: displayName } : {},
       ...draft.instructions.trim() ? { instructions: [draft.instructions] } : {},
       ...group ? { labels: { [DISPLAY_GROUP_LABEL]: group } } : {},
@@ -91675,6 +91698,7 @@ function requestIdFor(slot, change, request, mint) {
 var CREATE_FIELDS = {
   name: "name",
   profile: "profile",
+  model: "model",
   display_name: "display_name",
   instructions: "instructions",
   first_message: "first_message",
@@ -91999,6 +92023,76 @@ function verdictWords(entry) {
       return { label: "Not allowed", tone: "neutral", detail: entry.reason ? [entry.reason] : [], pickable: false };
     default:
       return { label: entry.verdict || "Unknown", tone: "neutral", detail: [...entry.lines, ...entry.reason ? [entry.reason] : []], pickable: true };
+  }
+}
+function directoryRequesterWords(requester) {
+  switch (requester?.kind) {
+    case "human":
+      return { asks: "a signed-in person asks", reported: '{"kind": "human"}' };
+    case "agent":
+      return { asks: "an agent asks", reported: '{"kind": "agent"}' };
+    case "host": {
+      const surface = requester.surface;
+      if (!surface) return { asks: "the host asks", reported: '{"kind": "host"}' };
+      const reported = '{"kind": "host", "surface": '.concat(JSON.stringify(surface), "}");
+      if (surface === "console") return { asks: "this console asks", reported };
+      if (surface === "rpc") return { asks: "the host's own code asks", reported };
+      return { asks: "the host's surface ".concat(JSON.stringify(surface), " asks"), reported };
+    }
+    default:
+      return { asks: "you ask" };
+  }
+}
+function noPickableProfileWords(directory) {
+  const { profiles } = directory;
+  if (profiles.length === 0 || profiles.some((entry) => verdictWords(entry).pickable)) return null;
+  const title = "None of these profiles can be picked.";
+  const policy = 'the host\'s identity policy ("identity_creation")';
+  const { asks, reported } = directoryRequesterWords(directory.requester);
+  const cause = profiles.every((entry) => entry.cause === profiles[0].cause) ? profiles[0].cause : void 0;
+  switch (cause) {
+    case "no_rule": {
+      const guidance = "Check how ".concat(policy, " covers this caller and these profiles.");
+      return {
+        title,
+        lines: [
+          "For an unlisted name without authority labels, the host denies the request by default.",
+          reported ? "".concat(guidance, " Reported requester: ").concat(reported, ".") : guidance
+        ]
+      };
+    }
+    case "rule_denies":
+      return {
+        title,
+        lines: [
+          "A rule of the host denies a new agent of each of these profiles when ".concat(asks, " for one."),
+          "To allow it, that rule is changed in ".concat(policy, ".")
+        ]
+      };
+    case "approval_unavailable":
+      return {
+        title,
+        lines: [
+          "The host needs an approver when ".concat(asks, " for a new agent of these profiles, but cannot identify one."),
+          "Check the approver specified by the rule or default in ".concat(policy, ".")
+        ]
+      };
+    case "no_policy":
+      return {
+        title,
+        lines: [
+          "This team runs without an enabled identity policy, so no agent is created or changed while it runs.",
+          'To allow it, the team is started with an identity policy ("identity_creation") that is enabled.'
+        ]
+      };
+    default:
+      return {
+        title,
+        lines: [
+          "The host's rules do not allow a new agent of any of these profiles when ".concat(asks, " for one."),
+          "That is changed in ".concat(policy, ".")
+        ]
+      };
   }
 }
 var CONSENT_WORDS = {
@@ -92552,6 +92646,14 @@ function ProfilePicker({
     listed2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-form__hint", children: "This team lists no profile." }) : null
   ] });
 }
+function NoPickableProfileNotice({ directory }) {
+  const words3 = noPickableProfileWords(directory);
+  if (!words3) return null;
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-no-profile", className: "identity-notice", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: words3.title }),
+    words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: line }, index3))
+  ] });
+}
 function SettingPicker({
   label: label2,
   choices,
@@ -92664,7 +92766,11 @@ function IdentityResultNotice({
         action: onRetry ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { "data-outcome": "failed", className: "identity-notice__title", children: "The console got no answer" }),
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: "The change may or may not have been made. Trying again sends the same request, so nothing is done twice." }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("span", { className: "identity-notice__line", children: [
+            "The change may or may not have been made.",
+            " ",
+            onRetry ? "Trying again sends the same request, so nothing is done twice." : "Check the roster before submitting a new request."
+          ] }),
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", children: result.message })
         ]
       }
@@ -92847,11 +92953,18 @@ function useDirectory(api, about) {
 function NewAgentForm({ api, onClose }) {
   const [draft, setDraft] = import_react102.default.useState(EMPTY_NEW_AGENT_DRAFT);
   const [errors, setErrors] = import_react102.default.useState({});
+  const [preview3, setPreview] = import_react102.default.useState(null);
+  const previewVersion = import_react102.default.useRef(0);
+  const clearPreview = import_react102.default.useCallback(() => {
+    previewVersion.current += 1;
+    setPreview(null);
+  }, []);
   const [toolsDraft, setToolsDraft] = import_react102.default.useState(null);
   const toolsSectionNow = import_react102.default.useRef(null);
   const setToolsSection = import_react102.default.useCallback((section) => {
+    if (toolsSectionNow.current !== section) clearPreview();
     toolsSectionNow.current = section;
-  }, []);
+  }, [clearPreview]);
   const [toolsError, setToolsError] = import_react102.default.useState(null);
   const toolsField = import_react102.default.useRef(null);
   const [toolsDropped, setToolsDropped] = import_react102.default.useState(false);
@@ -92860,14 +92973,23 @@ function NewAgentForm({ api, onClose }) {
   const loadRecord = import_react102.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const { directory, error: directoryError } = useDirectory(api);
+  const selected = directory?.profiles.find((entry) => entry.profile === draft.profile && verdictWords(entry).pickable);
+  const choices = selected?.modelChoices ?? [];
+  const complete2 = Boolean(draft.name.trim() && selected && (!draft.model || choices.includes(draft.model)));
   const shownName = draft.displayName.trim() || draft.name.trim();
   const sender2 = useChangeSender(api, "create", shownName);
+  const [submitted, setSubmitted] = import_react102.default.useState(null);
+  const canRetry = submitted?.draft === draft && submitted.tools === toolsDraft;
   const set3 = (key, field, value) => {
+    if (sender2.busy) return;
+    clearPreview();
     setDraft((current) => ({ ...current, [key]: value }));
     setErrors((current) => current[field] ? { ...current, [field]: void 0 } : current);
   };
   const chooseProfile = (profile) => {
+    if (sender2.busy) return;
     if (profile !== draft.profile) {
+      set3("model", "model", "");
       if (toolsDraft && hasToolOverrides(toolsDraft)) setToolsDropped(true);
       setToolsDraft(null);
       setToolsError(null);
@@ -92876,7 +92998,11 @@ function NewAgentForm({ api, onClose }) {
     }
     set3("profile", "profile", profile);
   };
-  const submit = async () => {
+  const open = keepsForm(sender2.result);
+  const canSubmit = open && api.flags.canCreate && Boolean(directory) && complete2 && !sender2.busy;
+  const submit = async (action = "create") => {
+    if (!canSubmit) return;
+    clearPreview();
     setErrors({});
     setToolsError(null);
     setToolsSaid({ stored: null, reading: false, refusedAs: null });
@@ -92889,6 +93015,17 @@ function NewAgentForm({ api, onClose }) {
     }
     const carried = tools.kind === "member";
     const request = createAgentsRequest(draft, carried ? tools.value : void 0);
+    if (action === "preview") {
+      const version2 = previewVersion.current;
+      setPreview("loading");
+      const answer2 = await api.plan("create", request);
+      if (version2 !== previewVersion.current) return;
+      const fieldError = answer2.kind === "refused" ? fieldErrorOf("create", answer2.refusal) : null;
+      if (fieldError) setErrors(fieldError);
+      setPreview(fieldError ? null : answer2);
+      return;
+    }
+    setSubmitted({ draft, tools: toolsDraft });
     const answer = await sender2.send(request);
     if (carried && answer.kind === "outcome" && answer.outcome.outcome === "done") {
       setToolsSaid({ stored: null, reading: true, refusedAs: null });
@@ -92927,8 +93064,7 @@ function NewAgentForm({ api, onClose }) {
       }
     }
   };
-  const complete2 = Boolean(draft.name.trim() && draft.profile);
-  const open = keepsForm(sender2.result);
+  const planned = preview3 && preview3 !== "loading" && preview3.kind === "plan" ? planWords(preview3.plan) : null;
   const formRef = useFieldErrorFocus(errors, toolsError);
   return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
     "form",
@@ -92939,15 +93075,44 @@ function NewAgentForm({ api, onClose }) {
       "aria-label": "New agent",
       onSubmit: (event) => {
         event.preventDefault();
-        if (open && directory && complete2 && !sender2.busy) void submit();
+        void submit();
       },
       children: [
         open ? directoryError ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-directory-error", children: [
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__title", children: "The team's profiles could not be read." }),
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "identity-notice__line", children: directoryError.sentence }),
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: directoryError.detail })
-        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
+        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("fieldset", { className: "identity-form__inputs", disabled: sender2.busy, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(NoPickableProfileNotice, { directory }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its default model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
+          selected ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
+            Field,
+            {
+              field: "model",
+              label: "Model",
+              error: errors.model,
+              hint: choices.length ? "Applies only to this agent. Choosing another profile resets the model." : void 0,
+              children: (ids) => choices.length ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(
+                "select",
+                {
+                  className: "cc-input",
+                  id: ids.inputId,
+                  "data-testid": "identity-field:model",
+                  "aria-describedby": ids.describedBy,
+                  "aria-invalid": ids.invalid || void 0,
+                  value: draft.model ?? "",
+                  onChange: (event) => {
+                    const id = event.currentTarget.value;
+                    if (id === "" || choices.includes(id)) set3("model", "model", id);
+                  },
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("option", { value: "", children: selected.model ? "Use profile default (".concat(selected.model, ")") : "Use profile default" }),
+                    choices.map((id) => /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("option", { value: id, children: id }, id))
+                  ]
+                }
+              ) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("output", { id: ids.inputId, "aria-describedby": ids.describedBy, children: selected.model ? "Profile default: ".concat(selected.model) : "Uses the profile default" })
+            }
+          ) : null,
           api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
             AgentToolsField,
             {
@@ -92957,6 +93122,8 @@ function NewAgentForm({ api, onClose }) {
               error: toolsError ?? void 0,
               dropped: toolsDropped,
               onDraft: (next) => {
+                if (sender2.busy) return;
+                clearPreview();
                 setToolsDraft(next);
                 setToolsError(null);
                 setToolsDropped(false);
@@ -93047,6 +93214,14 @@ function NewAgentForm({ api, onClose }) {
             }
           ) })
         ] }) : null,
+        open && preview3 ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("div", { className: "identity-form__plan", role: "status", "data-testid": "identity-create-plan", children: preview3 === "loading" ? "Checking this request..." : preview3.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: "crit", variant: "quiet", children: "Not allowed" }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: refusalSentence(preview3.refusal) }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RefusalDetails, { detail: refusalDetail(preview3.refusal) })
+        ] }) : planned ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: planned.tone, variant: "quiet", children: planned.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { children: planned.line })
+        ] }) : "Preview unavailable. The gateway checks the request when you submit it." }) : null,
         sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
           IdentityResultNotice,
           {
@@ -93054,7 +93229,7 @@ function NewAgentForm({ api, onClose }) {
             result: sender2.result,
             name: shownName,
             busy: sender2.busy,
-            onRetry: () => void submit(),
+            onRetry: canRetry && api.flags.canCreate ? () => void submit() : void 0,
             onWithdraw: () => void sender2.withdraw(),
             refusedAs: toolsSaid.refusedAs,
             savedLines: toolsSaid.stored,
@@ -93062,7 +93237,10 @@ function NewAgentForm({ api, onClose }) {
           }
         ) : null,
         /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { type: "submit", variant: "primary", disabled: !complete2 || sender2.busy || !directory, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }) : null,
+          open ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { type: "submit", variant: "primary", disabled: !canSubmit, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }),
+            /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { type: "button", variant: "ghost", onClick: () => void submit("preview"), disabled: !canSubmit || preview3 === "loading", "data-testid": "identity-preview", children: "Preview" })
+          ] }) : null,
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
@@ -93795,6 +93973,10 @@ function AgentRecordFacts({
             } : null,
             provenance ? { label: "When", value: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("time", { dateTime: new Date(provenance.atMs).toISOString(), children: formatAbsoluteTime(provenance.atMs) }) } : null,
             provenance?.consentForm ? { label: "Consent", value: consentWords(provenance.consentForm) } : null,
+            record15.model ? {
+              label: "Configured model",
+              value: "".concat(record15.model, " (").concat(record15.modelOverride ? "Agent override" : "Profile default", ")")
+            } : null,
             // How the agent runs, as its record says; who reaches it is
             // the status's word, in the pane's overview.
             { label: "How it runs", value: runModeWords(record15.runtimeMode) },
@@ -94894,14 +95076,16 @@ function useIdentityChanges({
       mintRequestId: () => createConsoleId("agent-change"),
       loadDirectory: async (about) => {
         const profiles = [];
+        let requester;
         const peers = await readAllPages(async (after) => {
           const page = parseIdentityDirectory(await ask("listAgentDirectory", after ? { after } : {}, about));
+          requester ?? (requester = page.requester);
           for (const profile of page.profiles) {
             if (!profiles.some((known) => known.profile === profile.profile)) profiles.push(profile);
           }
           return { items: page.peers, next: page.next };
         });
-        return { profiles, peers };
+        return { profiles, peers, ...requester ? { requester } : {} };
       },
       loadRecord,
       loadTools: async (asked) => {
@@ -118207,7 +118391,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "c45f260e1df0".trim() : "";
+  const named = true ? "98429575eed3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

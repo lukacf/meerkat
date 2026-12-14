@@ -31,6 +31,8 @@ pub struct TaskGetTool {
 }
 
 impl TaskGetTool {
+    pub(in crate::builtin) const SUMMARY: &'static str = "Get a task by its ID";
+
     /// Create a new TaskGetTool with the given store
     pub fn new(store: Arc<dyn TaskStore>) -> Self {
         Self { store }
@@ -48,7 +50,7 @@ impl BuiltinTool for TaskGetTool {
         ToolDef {
             audience: Default::default(),
             name: "task_get".into(),
-            description: "Get a task by its ID".into(),
+            description: Self::SUMMARY.into(),
             input_schema: crate::schema::schema_for::<TaskGetParams>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

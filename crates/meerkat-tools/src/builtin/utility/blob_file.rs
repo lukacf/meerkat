@@ -64,6 +64,11 @@ pub struct BlobSaveFileTool {
 }
 
 impl BlobSaveFileTool {
+    utility_description!(
+        "Save blob bytes from the session blob store to a file inside the project root.",
+        "For generated-image requests, first call generate_image, then call this tool with the returned blob id. Does not transcode formats and never returns raw bytes."
+    );
+
     /// The tool rooted at `project_root`. It never writes
     /// `<project_root>/.rkat`.
     pub fn new(project_root: PathBuf, blob_store: Arc<dyn BlobStore>) -> Self {
@@ -92,6 +97,11 @@ pub struct BlobLoadFileTool {
 }
 
 impl BlobLoadFileTool {
+    utility_description!(
+        "Read a file from inside the project root and store its bytes in the session blob store.",
+        "Returns a blob id that other blob-aware tools can use."
+    );
+
     pub fn new(project_root: PathBuf, blob_store: Arc<dyn BlobStore>) -> Self {
         Self {
             project_root,
@@ -113,6 +123,11 @@ pub struct BlobInspectTool {
 }
 
 impl BlobInspectTool {
+    utility_description!(
+        "Inspect a blob in the session blob store without returning raw bytes.",
+        "Returns blob id, media type, and decoded byte size."
+    );
+
     pub fn new(blob_store: Arc<dyn BlobStore>) -> Self {
         Self { blob_store }
     }
@@ -327,7 +342,7 @@ impl BuiltinTool for BlobSaveFileTool {
         ToolDef {
             audience: Default::default(),
             name: self.name().into(),
-            description: "Save blob bytes from the session blob store to a file inside the project root. For generated-image requests, first call generate_image, then call this tool with the returned blob id. Does not transcode formats and never returns raw bytes.".into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: crate::schema::schema_for::<BlobSaveFileArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,
@@ -471,7 +486,7 @@ impl BuiltinTool for BlobLoadFileTool {
         ToolDef {
             audience: Default::default(),
             name: self.name().into(),
-            description: "Read a file from inside the project root and store its bytes in the session blob store. Returns a blob id that other blob-aware tools can use.".into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: crate::schema::schema_for::<BlobLoadFileArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,
@@ -578,7 +593,7 @@ impl BuiltinTool for BlobInspectTool {
         ToolDef {
             audience: Default::default(),
             name: self.name().into(),
-            description: "Inspect a blob in the session blob store without returning raw bytes. Returns blob id, media type, and decoded byte size.".into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: crate::schema::schema_for::<BlobInspectArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

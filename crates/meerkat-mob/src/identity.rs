@@ -1676,7 +1676,6 @@ impl IdentityIntentRecord {
 }
 
 mod created;
-pub(crate) use created::SeatLabelRow;
 pub use created::{
     CREATED_IDENTITY_SCHEMA_VERSION, CreatedIdentityObservation, CreatedIdentityPresence,
     CreatedIdentityProvenance, CreatedIdentityRecord, CreatedIdentitySpec,
@@ -1689,6 +1688,7 @@ pub use created::{
     IdentityToolSwitch, OwnedEdgeAdmission, OwnedIdentityEdge, PendingRoleMigration,
     classify_created_identity_row, identity_single_tool_family, identity_single_tool_names,
 };
+pub(crate) use created::{SeatLabelRow, SelectedModelReset};
 mod created_set;
 pub(crate) use created_set::created_set_digest_of_rows;
 pub use created_set::{

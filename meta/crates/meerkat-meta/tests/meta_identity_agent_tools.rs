@@ -2503,6 +2503,28 @@ async fn an_agent_creates_changes_archives_and_removes_an_agent_under_the_hosts_
         "the policy allows the worker profile"
     );
     assert_eq!(verdict_of(MAKER), "not_allowed", "and no other");
+    // The profile the rules refuse says why, and the answer says who asks:
+    // no rule covers a create of an agent of that profile by this agent,
+    // and the rules read the caller as an agent, by its kind alone.
+    let maker = directory.content["profiles"]
+        .as_array()
+        .expect("the profiles")
+        .iter()
+        .find(|entry| entry["profile"] == MAKER)
+        .cloned()
+        .unwrap_or_else(|| panic!("{MAKER} is in the directory: {}", directory.content));
+    assert_eq!(
+        maker,
+        json!({"profile": MAKER, "verdict": "not_allowed", "cause": "no_rule"}),
+        "{}",
+        directory.content
+    );
+    assert_eq!(
+        directory.content["requester"],
+        json!({"kind": "agent"}),
+        "{}",
+        directory.content
+    );
 
     // Create: the agent exists, dormant, with nothing built.
     let created = rig

@@ -92,6 +92,7 @@ mod escape;
 mod executor;
 mod family;
 mod gate;
+pub(crate) mod model_choice;
 mod operation;
 mod outcome;
 mod parts;
@@ -149,10 +150,10 @@ pub use executor::{MOVE_INTO_PREPARED_PROFILE, PreparationSettle};
 pub use family::{
     AgentEntered, AgentPage, AgentProvenance, AgentReadiness, AgentRecord, AgentRef, AgentSet,
     AgentSpec, AgentSummary, ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary,
-    CreateAgents, DirectoryPage, DirectoryPeer, DirectoryProfile, DirectoryVerdict, GetAgent,
-    IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityRead, IdentityReadAnswer,
-    ListAgents, OperationRef, OperationState, ReadDirectory, ToolsChangePlan, UpdateAgent,
-    WithdrawRequest, Withdrawn,
+    CreateAgents, DirectoryCause, DirectoryPage, DirectoryPeer, DirectoryProfile,
+    DirectoryRequester, DirectoryVerdict, GetAgent, IdentityChangeCall, IdentityChangeSpec,
+    IdentityFamily, IdentityRead, IdentityReadAnswer, ListAgents, OperationRef, OperationState,
+    ReadDirectory, ToolsChangePlan, UpdateAgent, WithdrawRequest, Withdrawn,
 };
 pub use family::{SettlePreparation, SettlePreparationCall};
 pub(crate) use gate::IdentityGate;
@@ -170,6 +171,10 @@ pub(crate) use gate::PrivateMembers;
 pub use gate::{
     FIRST_MESSAGE_IN_GOVERNED_REALM, IdentityFamilyOptions, IdentityFamilySlot, IdentityHostHooks,
     PeerVisibility,
+};
+pub use model_choice::{
+    AgentModelChoice, AgentModelSelection, AgentWithModel, CreateWithModels, DirectoryWithModels,
+    ProfileModelChoices, ProfileWithModels,
 };
 pub use operation::{OperationId, REQUEST_ID_MAX_BYTES, ToolCallOrigin};
 pub use outcome::{

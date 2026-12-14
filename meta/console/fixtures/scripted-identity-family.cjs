@@ -623,8 +623,13 @@ function createScriptedIdentityFamily(options = {}) {
   const profiles = options.profiles || [
     { profile: "worker", verdict: "allowed" },
     { profile: "reviewer", verdict: "needs_decision", lines: ["A person decides each new reviewer."] },
-    { profile: "operator", verdict: "not_allowed", reason: "The host's rules keep operators to its configuration." },
+    { profile: "operator", verdict: "not_allowed", cause: "rule_denies" },
   ];
+  // Who the caller is for the host's rules, as the directory says it: a
+  // person by the kind alone, the host with its surface.
+  const directoryRequester = requester.kind === "host"
+    ? { kind: "host", surface: requester.id }
+    : { kind: requester.kind };
   const agents = new Map();
   // What the host's rules give a change of an agent's profile to one
   // profile (`allow`, `require_approval`, `deny`), and what the directory
@@ -756,6 +761,7 @@ function createScriptedIdentityFamily(options = {}) {
     const tools = chosenTools(agent.tool_overrides.families);
     return sha256(stable({
       name: agent.name, profile: agent.profile, display_name: agent.display_name ?? null,
+      ...(agent.model_override ? { model: agent.model_override } : {}),
       instructions: agent.instructions, context: agent.context ?? null, labels: agent.labels, peers: agent.peers,
       addressability: agent.addressability, runtime_mode_override: agent.runtime_mode_override ?? null,
       // Written only where the agent has a choice of its own: an agent
@@ -769,6 +775,7 @@ function createScriptedIdentityFamily(options = {}) {
       name: agent.name,
       display_name: agent.display_name,
       profile: agent.profile || "worker",
+      model_override: agent.model_override,
       spec_revision: agent.spec_revision ?? 1,
       archived: agent.archived === true,
       readiness: agent.readiness || (agent.archived ? "unseated" : "dormant"),
@@ -909,8 +916,11 @@ function createScriptedIdentityFamily(options = {}) {
   // the agent has a choice, so a reset takes it off the record.
   function record(agent) {
     const tools = chosenTools(agent.tool_overrides.families);
+    const model = agent.model_override ?? profiles.find(entry => entry.profile === agent.profile)?.model;
     return {
       ...summary(agent),
+      ...(model ? { model } : {}),
+      ...(agent.model_override ? { model_override: agent.model_override } : {}),
       instructions: agent.instructions,
       ...(agent.context !== undefined ? { context: agent.context } : {}),
       labels: agent.labels,
@@ -1383,6 +1393,7 @@ function createScriptedIdentityFamily(options = {}) {
     const commit = (preparation, consent) => specs.map((spec) => {
       const agent = seed({
         name: spec.name, display_name: spec.display_name, profile: spec.profile,
+        model_override: spec.model,
         instructions: spec.instructions || [], context: spec.context, labels: spec.labels || {},
         peers: spec.peers || [], provenance: provenance(consent),
         addressability: spec.addressability, runtime_mode_override: spec.runtime_mode_override,
@@ -1962,7 +1973,7 @@ function createScriptedIdentityFamily(options = {}) {
             ...(peerVerdicts.get(agent.name) || { verdict: "allowed" }),
           }));
         const { shown, next } = page(peers, params.after, "name");
-        return { result: { profiles: params.after ? [] : profiles, peers: shown, ...(next ? { next } : {}) } };
+        return { result: { requester: directoryRequester, profiles: params.after ? [] : profiles, peers: shown, ...(next ? { next } : {}) } };
       }
       case "meta/identity/plan":
         return plan(params);

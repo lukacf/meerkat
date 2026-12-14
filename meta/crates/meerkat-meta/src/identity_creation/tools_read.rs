@@ -858,7 +858,12 @@ fn family_unit(
             ToolEntry {
                 name: name.to_owned(),
                 title: name.to_owned(),
-                description: None,
+                description: match family {
+                    ToolFamily::Builtins => {
+                        meerkat_tools::builtin::task_or_utility_description(name).map(str::to_owned)
+                    }
+                    _ => None,
+                },
                 profile: UnitState::of(preset),
                 stored: stored.then_some(StoredEntry::Add),
                 add,
@@ -2142,9 +2147,7 @@ mod entry_rows {
     /// saves nothing.)
     #[test]
     fn every_tool_has_an_entry_that_answers_its_adding_and_its_handing_back() {
-        let mut names = family_tool_names(ToolFamily::Builtins);
-        names.sort_unstable();
-        let (first, second) = (names[0], names[1]);
+        let (first, second) = ("apply_patch", "blob_inspect");
         let shell_tool = family_tool_names(ToolFamily::Shell)[0];
         let off = ToolConfig {
             comms: true,
@@ -2164,6 +2167,7 @@ mod entry_rows {
             serde_json::to_value(entry(&page, "builtins", first)).expect("an entry"),
             json!({
                 "name": first, "title": first, "profile": "off", "stored": "add",
+                "description": "Apply a patch that adds, deletes, updates, or moves files.",
                 "add": {"allowed": false}, "hand_back": {"allowed": true},
             })
         );
@@ -2171,6 +2175,7 @@ mod entry_rows {
             serde_json::to_value(entry(&page, "builtins", second)).expect("an entry"),
             json!({
                 "name": second, "title": second, "profile": "off",
+                "description": "Inspect a blob in the session blob store without returning raw bytes.",
                 "add": {"allowed": true}, "hand_back": {"allowed": true},
             })
         );

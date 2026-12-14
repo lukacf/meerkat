@@ -133,6 +133,7 @@ export type {
   DirectoryOptions,
   DirectoryPeer,
   DirectoryProfile,
+  DirectoryRequester,
   IdentityChange,
   IdentityChangeOptions,
   IdentityChangePlan,

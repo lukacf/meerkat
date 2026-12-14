@@ -635,7 +635,7 @@ impl MobActor {
                 })?
         };
         let at_ms = now_ms();
-        let row = entry_change_row(
+        let mut row = entry_change_row(
             &self.definition.id,
             &commit,
             verdict,
@@ -643,6 +643,45 @@ impl MobActor {
             archived_session,
             at_ms,
         )?;
+        // Retirement drops the incarnation's inputs. Keep its handoff on
+        // an archive between the rotation and the kept session's first
+        // build, not on one after that build has restamped its binding.
+        if let Some(write) = &mut row
+            && let crate::identity::CreatedIdentityPresence::Archived {
+                archived_session: Some(session),
+            } = &write.record.presence
+            && write.record.pending_role_migration.is_none()
+        {
+            let reset = self
+                .roster
+                .read()
+                .await
+                .next_build(&commit.identity)
+                .and_then(|build| build.inputs.model_reset.clone())
+                .filter(|reset| reset.session_id == *session);
+            if let Some(reset) = reset
+                && let Some(binding) = self
+                    .session_service
+                    .load_retained_session_metadata(session)
+                    .await
+                    .map_err(MobError::SessionError)?
+                    .and_then(|view| view.session_metadata)
+                    .and_then(|metadata| metadata.mob_member_binding)
+                && binding.mob_id == self.definition.id.as_str()
+                && binding.member == commit.identity.as_str()
+                && binding.role == reset.from.as_str()
+            {
+                let mut pending = crate::identity::PendingRoleMigration::new(reset.from.clone());
+                pending.model_reset = Some(reset);
+                write.record = write
+                    .record
+                    .clone()
+                    .with_pending_role_migration(Some(pending))
+                    .map_err(|err| {
+                        MobError::Internal(format!("the archived model migration: {err}"))
+                    })?;
+            }
+        }
         // A removal ends the identity's owned edges: the rows of their other
         // owners, written without them in the removal's own transaction.
         let owner_rows = if matches!(

@@ -59,6 +59,20 @@ fn known_words() -> String {
 pub struct NoActionTool;
 
 impl NoActionTool {
+    utility_description!(
+        "End this turn without acting.",
+        "Call it when you have looked at what woke you \
+                          and the right thing is to do nothing. Give the reason: nothing_to_do (it \
+                          needs nothing done), already_done (it has been done already), \
+                          not_addressed_to_me (it is not for you), waiting_on_another (it waits on \
+                          someone or something else first), superseded (something newer replaced \
+                          it). The call ends the turn at once: you are not asked again, so say \
+                          anything you want on record in the same reply. The reason is recorded as \
+                          what you declared, whatever else you did in this turn. Not for a turn \
+                          that answers a prompt a person or a caller sent you: they wait for an \
+                          answer, so the call is refused there and you answer in prose."
+    );
+
     pub fn new() -> Self {
         Self
     }
@@ -75,18 +89,7 @@ impl BuiltinTool for NoActionTool {
         ToolDef {
             audience: Default::default(),
             name: NO_ACTION_TOOL_NAME.into(),
-            description:
-                "End this turn without acting. Call it when you have looked at what woke you \
-                          and the right thing is to do nothing. Give the reason: nothing_to_do (it \
-                          needs nothing done), already_done (it has been done already), \
-                          not_addressed_to_me (it is not for you), waiting_on_another (it waits on \
-                          someone or something else first), superseded (something newer replaced \
-                          it). The call ends the turn at once: you are not asked again, so say \
-                          anything you want on record in the same reply. The reason is recorded as \
-                          what you declared, whatever else you did in this turn. Not for a turn \
-                          that answers a prompt a person or a caller sent you: they wait for an \
-                          answer, so the call is refused there and you answer in prose."
-                    .into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: crate::schema::schema_for::<NoActionArgs>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

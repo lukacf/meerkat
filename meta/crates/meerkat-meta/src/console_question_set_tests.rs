@@ -982,6 +982,9 @@ async fn a_set_asked_in_a_call_with_a_long_id_survives_a_restart() {
     assert_eq!(notices[0].result.outcome, AskUserOutcome::Answered);
 }
 
+#[path = "console_idle_decision_driver_tests.rs"]
+mod idle_decision_drivers;
+
 /// Several first sets arriving together start one driver: every call is
 /// answered `asked`, none waits for another, and each set's end reaches its
 /// asker exactly once.

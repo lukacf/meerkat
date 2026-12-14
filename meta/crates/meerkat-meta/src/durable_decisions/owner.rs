@@ -154,12 +154,12 @@ impl RuntimeDecisions {
         &self.owner
     }
 
-    /// Say that a decision of this runtime changed in a way that may owe
-    /// work: one was held, decided or withdrawn. The executors the runtime
-    /// drives make a pass; with none, nothing happens. A surface that
-    /// writes a decision through [`Self::owner`] calls it after the write.
+    /// Tell the drivers a decision was held, decided or withdrawn.
+    /// Drivers for different kinds share this signal. Wake them all so
+    /// a driver for another kind cannot take the only notification.
+    /// A surface that writes through [`Self::owner`] calls this after the write.
     pub fn notify_work(&self) {
-        self.work.notify_one();
+        self.work.notify_waiters();
     }
 
     /// The signal [`Self::notify_work`] raises.

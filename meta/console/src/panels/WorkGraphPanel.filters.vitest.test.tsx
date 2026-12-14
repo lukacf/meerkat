@@ -86,7 +86,7 @@ function rest(view: View) {
 }
 
 /// Ticks or unticks one entry of the holder or label menu, and closes the menu.
-function choose(view: View, menu: "holder" | "label", id: string) {
+function choose(view: View, menu: "holder" | "label" | "priority", id: string) {
   const trigger = () => view.getByTestId(`workgraph-filter-${menu}`);
   if (trigger().getAttribute("aria-expanded") !== "true") fireEvent.click(trigger());
   fireEvent.click(view.getByTestId(`workgraph-filter-${menu}:${id}`));
@@ -609,8 +609,8 @@ describe("WorkGraph panel, the drawer when an item's dependencies open", () => {
     lay({ left: 520, width: 340 }, { left: 0, width: 860 }, 860);
     const narrow = panel(ledger);
     rest(narrow);
-    fireEvent.click(narrow.getByTestId("workgraph-show-cards"));
-    // Card view begins at the start of the picture: the
+    fireEvent.click(narrow.getByTestId("workgraph-show-diagram"));
+    // The diagram begins at the start of the picture: the
     // item's card is not on the canvas there.
     await settled();
     expect(onCanvas(narrow, "first13")).toBe(false);
@@ -766,7 +766,7 @@ describe("WorkGraph panel, the Graph's cards when an item is opened", () => {
 
   it("moves no card when a card is selected", async () => {
     const { view, card, places, settled, title } = graphOfPairs();
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     await settled();
     const before = places();
     expect(Object.keys(before).includes("first13")).toBe(true);
@@ -952,7 +952,7 @@ describe("WorkGraph panel at colony scale", () => {
     fireEvent.click(view.getByTestId("workgraph-view-toggle:graph"));
     expect(view.getByTestId("workgraph-overview").textContent).toContain("520 items");
     expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     fireEvent.click(view.getByTestId("workgraph-graph-overflow"));
     expect(pager().value).toBe("0");
     expect(view.getByTestId("workgraph-view-toggle:tree")).toBe(document.activeElement);
@@ -1035,5 +1035,108 @@ describe("WorkGraph panel at colony scale", () => {
     expect(outlineIds(view)).toEqual(["task-520"]);
     fireEvent.click(within(view.getByRole("dialog", { name: "Filter by label" })).getByText("Done"));
     rest(view);
+  });
+});
+
+describe("WorkGraph card browser", () => {
+  beforeEach(() => __workGraphPanelTest.resetPageMemory());
+  afterEach(() => __workGraphPanelTest.resetPageMemory());
+
+  function open(snapshot = data()) {
+    const view = panel(snapshot);
+    const id = (name: string) => view.getByTestId(`workgraph-${name}`);
+    fireEvent.click(id("view-toggle:cards"));
+    const tasks = () => Array.from(id("card-items").querySelectorAll<HTMLButtonElement>("[data-item-id]"));
+    const keys = () => tasks().map(task => task.dataset.itemId);
+    const pick = (option: string, value: string) => fireEvent.change(id(`card-${option}`), { target: { value } });
+    return { view, id, tasks, keys, pick };
+  }
+
+  it("opens compact, presents each match once and keeps status and order across size changes", () => {
+    const { view, id, tasks, keys, pick } = open();
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
+    expect(id("cards").dataset.size).toBe("25");
+    expect(keys()).toEqual(["sign", "tag", "triage", "build", "ship"]);
+    expect(tasks()[0].textContent).toContain("Waiting on 1");
+    expect(tasks()[3].textContent).toContain("Blocks 1");
+    pick("order", "blocking");
+    expect(keys()[0]).toBe("build");
+    fireEvent.click(id("graph-zoom:in"));
+    expect(id("cards").dataset.size).toBe("50");
+    fireEvent.wheel(tasks()[0], { ctrlKey: true, deltaY: -120 });
+    expect(id("cards").dataset.size).toBe("100");
+    expect(tasks().find(task => task.dataset.itemId === "sign")?.textContent).toContain("hardware key");
+    fireEvent.keyDown(tasks()[0], { key: "-" });
+    expect(id("cards").dataset.size).toBe("50");
+    pick("size", "25");
+    expect(keys()[0]).toBe("build");
+    pick("order", "newest");
+    expect(keys()[0]).toBe("triage");
+    pick("order", "oldest");
+    expect(keys()[0]).toBe("ship");
+  });
+
+  it("keeps all grouping modes reachable and leaves a vanished group after refresh", () => {
+    const { view, id, keys, pick } = open();
+    const group = (key: string) => id("card-groups").querySelector<HTMLButtonElement>(`[data-group="${key}"]`)!;
+    fireEvent.click(group("holder:agent:planner"));
+    expect(keys()).toEqual(["triage", "ship"]);
+    pick("by", "status");
+    fireEvent.click(group("status:ready"));
+    expect(keys()).toEqual(["tag", "triage"]);
+    fireEvent.click(id("card-clear"));
+    expect(keys()).toHaveLength(5);
+    pick("by", "goal");
+    fireEvent.click(group("goal:ship"));
+    expect(keys()).toEqual(["sign", "tag", "build", "ship"]);
+    fireEvent.click(id("view-toggle:tree"));
+    fireEvent.click(id("view-toggle:cards"));
+    expect(keys()).toEqual(["sign", "tag", "build", "ship"]);
+    view.rerender(<WorkGraphPanel data={data({ edges: [] })} canManage={false} onRefresh={() => {}} />);
+    expect(keys()).toHaveLength(5);
+    expect(view.queryByTestId("workgraph-card-clear")).toBeNull();
+    pick("by", "none");
+    expect(view.queryByTestId("workgraph-card-groups")).toBeNull();
+    expect(keys()).toHaveLength(5);
+  });
+
+  it("scopes priority, holder and status counts, clears filters, and jumps directly to failures", () => {
+    const items = ITEMS.map(row => row.id === "sign" || row.id === "tag" ? { ...row, priority: "high" } : row);
+    const { view, id, keys, pick } = open(data({ items }));
+    choose(view, "priority", "high");
+    expect(keys()).toEqual(["sign", "tag"]);
+    expect(id("filter:ready").textContent).toContain("1");
+    fireEvent.click(id("filter:blocked"));
+    expect(keys()).toEqual(["sign"]);
+    expect(scope(view)).toContain("Showing 1 of 5");
+    fireEvent.click(id("filters-clear"));
+    expect(keys()).toHaveLength(5);
+    pick("by", "priority");
+    fireEvent.click(id("card-groups").querySelector<HTMLButtonElement>('[data-group="priority:high"]')!);
+    expect(keys()).toEqual(["sign", "tag"]);
+    fireEvent.click(id("card-failures"));
+    expect(keys()).toEqual(["broken"]);
+    expect(pressed(view, "workgraph-show-finished")).toBe(true);
+    fireEvent.click(id("show-finished"));
+    expect(keys()).toHaveLength(5);
+  });
+
+  it("steps through matching items inside the drawer and returns focus to the current card", () => {
+    const { view, id, tasks, pick } = open();
+    pick("order", "oldest");
+    fireEvent.click(tasks()[0]);
+    expect(id("graph-detail").textContent).toContain("Ship the release");
+    fireEvent.click(view.getByLabelText("Next work item"));
+    expect(id("graph-detail").textContent).toContain("Build the binaries");
+    fireEvent.keyDown(id("graph-detail").querySelector("h3")!, { key: "ArrowDown" });
+    expect(id("graph-detail").textContent).toContain("Sign the binaries");
+    fireEvent.keyDown(id("graph-detail"), { key: "Escape" });
+    expect(document.activeElement).toBe(tasks()[2]);
+    fireEvent.keyDown(tasks()[2], { key: "End" });
+    expect(document.activeElement).toBe(tasks().at(-1));
+    fireEvent.click(tasks()[1]);
+    fireEvent.change(id("search"), { target: { value: "binaries" } });
+    expect(view.queryByTestId("workgraph-graph-detail")).toBeNull();
+    expect(tasks().map(task => task.dataset.itemId)).toEqual(["build", "sign"]);
   });
 });

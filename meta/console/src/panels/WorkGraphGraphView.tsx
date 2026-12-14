@@ -1,4 +1,7 @@
 import React from "react";
+import { CardNavigation, useWorkCardData, WorkGraphCards, type CardView } from "./WorkGraphCards";
+import type { CardListHandle } from "./WorkCardList";
+import type { CardGrouping } from "../lib/workgraph-cards";
 import { groupCardPage, WorkGraphDependencyMap, WorkGraphOverview } from "./WorkGraphOverview";
 import { RangePager } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { buildWorkGraphOverview, findWorkGroup, WORKGRAPH_OVERVIEW_THRESHOLD } from "../lib/workgraph-overview";
@@ -652,6 +655,7 @@ interface DrawerProps {
   /// Draw this item alone with all that blocks it and all it blocks.
   onFocus?: (itemId: string) => void;
   returnFocus?: () => void;
+  autoFocus?: boolean;
 }
 
 /// How the read of the ledger's events stands, as the drawer and the
@@ -706,7 +710,7 @@ function ItemActivity({ events, activity, itemId, titleOf }: {
 /// The drawer for a selected item (or a goal: its progress, agents and
 /// items first). Exactly one heading, one [data-status], one <details> and
 /// one <code> (the item id), which the scenarios pin.
-function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canManage, handlers, onSelect, onFollow, onFocus, returnFocus }: DrawerProps) {
+function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canManage, handlers, onSelect, onFollow, onFocus, returnFocus, autoFocus }: DrawerProps) {
   const directory = useAgentDirectory();
   const entry = model.items.get(itemId);
   const item = entry?.item;
@@ -743,6 +747,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
       subtitle={subtitle}
       onClose={() => onSelect?.(null)}
       returnFocus={returnFocus}
+      autoFocus={autoFocus}
     >
       <div className="workgraph-drawer__facts">
         {priority ? <Chip tone={priority} variant="outline">{humanizeEnum(item?.priority)}</Chip> : null}
@@ -947,6 +952,9 @@ export interface WorkGraphGraphViewProps {
   /// folded header).
   onToggleGoal?: (goalId: string) => void;
   onShowOutline?: () => void;
+  cardView?: CardView;
+  onBrowse?: (by?: CardGrouping, group?: string, anchor?: string) => void;
+  onGraph?: () => void;
   /** Reset the view on explicit filter changes, retaining zoom on a refresh. */
   filterKey?: string;
   /// Draw this item alone with all that blocks it and all it blocks.
@@ -1143,6 +1151,9 @@ export function WorkGraphGraphView({
   openedGoals,
   onToggleGoal,
   onShowOutline,
+  cardView,
+  onBrowse,
+  onGraph,
   filterKey,
   focusId = null,
   onFocus,
@@ -1179,14 +1190,30 @@ export function WorkGraphGraphView({
   }, [canGroup, cards, focusId, key, selectedId]);
   const autoGroup = visible && (visible.size > WORKGRAPH_OVERVIEW_THRESHOLD || tooLarge === key);
   const keepOverview = canGroup && !revealRequest && (cards === null ? autoGroup : !cards);
-  const overview = keepOverview && !focusId;
+  const browsing = !!(cardView && visible && !focusId);
+  const cardList = React.useRef<CardListHandle>(null);
+  const cardData = useWorkCardData(model, browsing ? visible : undefined, context, cardView?.options);
+  const cardIndex = React.useMemo(() => selectedId ? cardData.cards.findIndex(row => row.key === selectedId) : -1,
+    [cardData.cards, selectedId]);
+  const [paged, setPaged] = React.useState<string>();
+  React.useLayoutEffect(() => {
+    if (paged && (selectedId !== paged || !browsing)) setPaged(undefined);
+  }, [selectedId, paged, browsing]);
+  const returnToCard = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!selectedId && browsing && returnToCard.current) cardList.current?.focus(returnToCard.current);
+    returnToCard.current = null;
+  }, [selectedId, browsing]);
+  const overview = keepOverview && !focusId && !browsing;
   // Only a switch from the overview has a return point. Keep its page,
   // trace and grouping state, without mounting a second set of work rows.
   const [cardOrigin, setCardOrigin] = React.useState<{
     key: string; group?: string; anchor?: string; page?: number;
   } | null>(null);
   const fromMap = !!(cards && canGroup && !revealRequest && cardOrigin?.key === key);
-  const needMap = keepOverview || fromMap;
+  const visitedMap = React.useRef(false);
+  React.useLayoutEffect(() => { if (overview) visitedMap.current = true; }, [overview]);
+  const needMap = (keepOverview || fromMap) && (!browsing || visitedMap.current);
   const map = React.useMemo(() => needMap && visible
     ? buildWorkGraphOverview(model, visible, context, hiddenRelations, directory) : null,
     [needMap, visible, model, context, hiddenRelations, directory]);
@@ -1196,7 +1223,7 @@ export function WorkGraphGraphView({
   const groupPage = React.useMemo(() => group && groupCardPage(group, cardOrigin?.anchor, cardOrigin?.page),
     [group, cardOrigin]);
   const outsideGroup = !!(selectedId && groupPage && !groupPage.ids.has(selectedId));
-  const cardGroup = !focusId && !outsideGroup ? group : undefined;
+  const cardGroup = !browsing && !focusId && !outsideGroup ? group : undefined;
   const page = cardGroup ? groupPage : undefined;
   React.useLayoutEffect(() => {
     if (!cardOrigin) return;
@@ -1223,7 +1250,7 @@ export function WorkGraphGraphView({
     detailTarget.current = null;
   }, [focusId]);
   const graph = React.useMemo(
-    () => trace ? { ...NO_CANVAS, focus: trace.focus } : overview ? NO_CANVAS : buildWorkGraphGraph(model, {
+    () => trace ? { ...NO_CANVAS, focus: trace.focus } : overview || browsing ? NO_CANVAS : buildWorkGraphGraph(model, {
       selectedId: selectedId ?? null,
       showDone,
       showCancelled,
@@ -1237,11 +1264,11 @@ export function WorkGraphGraphView({
       focusId,
       crossFrameLinks,
     }),
-    [overview, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, page, visible, context, openedGoals, focusId, crossFrameLinks],
+    [overview, browsing, trace, model, selectedId, showDone, showCancelled, highlightCriticalPath, directory, minute, doneBy, page, visible, context, openedGoals, focusId, crossFrameLinks],
   );
   const graphRef = React.useRef<GraphViewHandle | null>(null);
   const mainRef = React.useRef<HTMLDivElement>(null);
-  const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace), Boolean(selectedId || aside));
+  const rememberPosition = useMapPosition(mainRef, Boolean(overview || trace || browsing), Boolean(selectedId || aside));
   const switched = React.useRef(false);
   const switchView = (individual: boolean, group?: string, anchor?: string) => {
     switched.current = true;
@@ -1255,7 +1282,7 @@ export function WorkGraphGraphView({
   React.useLayoutEffect(() => {
     if (!switched.current) return;
     switched.current = false;
-    const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-cards" : "workgraph-show-overview";
+    const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-diagram" : "workgraph-show-overview";
     mainRef.current?.querySelector<HTMLElement>(`[data-testid="${target}"]`)?.focus();
     if (dependencies && !trace) graphRef.current?.reveal(dependencies.focus.id);
   }, [overview, dependencies, trace]);
@@ -1347,6 +1374,10 @@ export function WorkGraphGraphView({
     const focusLost = () => typeof document !== "undefined"
       && (document.activeElement === null || document.activeElement === document.body);
     if (leaving) {
+      if (browsing) {
+        if (focusLost()) cardList.current?.focus(selectedId ?? from ?? undefined);
+        return undefined;
+      }
       if (overview) {
         if (focusLost()) (returnTarget.current?.isConnected ? returnTarget.current
           : mainRef.current?.querySelector<HTMLElement>(".work-map"))?.focus();
@@ -1391,6 +1422,10 @@ export function WorkGraphGraphView({
   // zoom stays). A selection that went elsewhere drops the wish.
   const followed = React.useRef<string | null>(null);
   const follow = (itemId: string) => {
+    if (browsing) {
+      onSelect?.(itemId);
+      return;
+    }
     if (trace) setDetailReveal({ id: itemId });
     else {
       if (overview) {
@@ -1451,7 +1486,20 @@ export function WorkGraphGraphView({
   // An item opened from Activity sits above it. Keep the event list
   // mounted so Back preserves the search, page and reading position.
   const drawer = selectedId || aside ? (
-    <div className="workgraph-drawer" data-testid="workgraph-drawer">
+    <div className="workgraph-drawer" data-testid="workgraph-drawer" onKeyDown={event => {
+      if (!browsing || !selectedId || event.defaultPrevented || event.nativeEvent.isComposing) return;
+      if (event.key === "Escape" && (event.target as HTMLElement).closest(".work-cards__nav")) {
+        returnToCard.current = selectedId;
+        onSelect?.(null);
+      } else {
+        if (cardIndex < 0 || !(event.target as HTMLElement).closest(".work-cards__nav, .workgraph-graph__detail-title")
+          || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+        const row = cardData.cards[cardIndex + (event.key === "ArrowDown" ? 1 : -1)];
+        if (row) onSelect?.(row.key);
+      }
+      event.preventDefault();
+      event.stopPropagation();
+    }}>
       {aside ? (
         <div className="workgraph-activity-host" hidden={Boolean(selectedId)}>
           <DetailDrawer
@@ -1464,7 +1512,12 @@ export function WorkGraphGraphView({
           </DetailDrawer>
         </div>
       ) : null}
+      {browsing && selectedId && !aside ? (
+        <CardNavigation cards={cardData.cards} index={cardIndex}
+          onChange={id => { setPaged(id); onSelect?.(id); }} />
+      ) : null}
       {selectedId ? <WorkItemDrawer
+        autoFocus={!paged || paged !== selectedId}
         model={model}
         itemId={selectedId}
         events={events}
@@ -1478,7 +1531,8 @@ export function WorkGraphGraphView({
         onFocus={onFocus && graph.focus?.id !== selectedId ? onFocus : undefined}
         returnFocus={() => {
           if (aside) return;
-          if (trace) {
+          if (browsing) returnToCard.current = selectedId;
+          else if (trace) {
             const button = detailTarget.current;
             if (button?.isConnected && button.dataset.itemId === selectedId) button.focus({ preventScroll: true });
             else mainRef.current?.querySelector<HTMLButtonElement>(".work-map--focus .work-links__center button")?.focus();
@@ -1509,7 +1563,7 @@ export function WorkGraphGraphView({
               item's drawer beside the picture, the drawer lies over the
               right of this bar. */}
           <Button size="sm" data-testid="workgraph-focus-exit" onClick={() => onFocus?.(null)}>
-            Back to all work
+            {cardView ? "Back to cards" : "Back to all work"}
           </Button>
           <span className="workgraph-graph__focus-text">
             <span className="workgraph-graph__focus-label">Dependencies of</span>
@@ -1523,7 +1577,7 @@ export function WorkGraphGraphView({
             </span>
           </span>
           {trace ? (
-            <Button size="sm" data-testid="workgraph-focus-cards" onClick={() => switchView(true)}>Card view</Button>
+            <Button size="sm" data-testid="workgraph-focus-cards" onClick={() => switchView(true)}>Diagram</Button>
           ) : null}
         </div>
       ) : null}
@@ -1561,7 +1615,8 @@ export function WorkGraphGraphView({
           model={model}
           map={map}
           context={context}
-          inCards={fromMap}
+          inCards={fromMap || browsing}
+          onBrowse={onBrowse}
           highlightCriticalPath={highlightCriticalPath}
           onSelect={onSelect}
           selectedId={selectedId}
@@ -1571,7 +1626,15 @@ export function WorkGraphGraphView({
           footer={footer}
         />
       ) : null}
-      {!overview && !trace ? (<>
+      {browsing && cardView && visible ? (
+        <WorkGraphCards model={model} data={cardData} filterKey={key}
+          view={cardView} selectedId={selectedId} onSelect={onSelect} now={minute * 60_000}
+          listRef={cardList} footer={footer} onGraph={() => {
+            onGraph?.();
+            mainRef.current?.closest(".workgraph")?.querySelector<HTMLElement>('[data-testid="workgraph-view-toggle:graph"]')?.focus();
+          }} />
+      ) : null}
+      {!browsing && !overview && !trace ? (<>
         <div className="workgraph-graph__canvas" ref={canvasRef}>
           <GraphView
             ref={graphRef}
@@ -1667,11 +1730,13 @@ export function WorkGraphGraphView({
         drawer={drawer}
         open={Boolean(drawer)}
         onClose={() => {
-          if (selectedId) onSelect?.(null);
-          else aside?.onClose();
+          if (selectedId) {
+            if (browsing && !aside) returnToCard.current = selectedId;
+            onSelect?.(null);
+          } else aside?.onClose();
         }}
         persistKey="workgraph"
-        backLabel={selectedId && aside ? "Back to activity" : "Back to the graph"}
+        backLabel={selectedId && aside ? "Back to activity" : browsing ? "Back to cards" : "Back to the graph"}
         testId="workgraph-graph-layout"
       />
     </div>

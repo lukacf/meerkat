@@ -349,7 +349,7 @@ describe("WorkGraphGraphView movement", () => {
     expect(nodeIds(view.container)).toHaveLength(tasks.length);
     fireEvent.click(view.getByTestId("workgraph-graph-fit"));
     expect(view.getByTestId("workgraph-overview")).toBeTruthy();
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     expect(scaleOf(transformOf(view))).toBeGreaterThanOrEqual(0.85);
     view.unmount();
 
@@ -388,7 +388,7 @@ describe("WorkGraphGraphView movement", () => {
     const here = first();
     expect(here).toBeTruthy();
     overview.scrollTop = 90;
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     expect(view.getByTestId("workgraph-card-group").textContent).toContain("50 items");
     expect(nodeIds(view.container)).toEqual(tasks.slice(0, 50).map(task => task.id!).sort());
     expect(first()).toBeUndefined();
@@ -396,7 +396,7 @@ describe("WorkGraphGraphView movement", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(first()).toBe(here);
     expect(overview.scrollTop).toBe(90);
-    expect(document.activeElement).toBe(view.getByTestId("workgraph-show-cards"));
+    expect(document.activeElement).toBe(view.getByTestId("workgraph-show-diagram"));
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(document.activeElement).toBe(goal());
   });
@@ -414,7 +414,7 @@ describe("WorkGraphGraphView movement", () => {
     fireEvent.change(view.getByLabelText("Select range of group items"), { target: { value: "21" } });
     const reading = [...overview.querySelectorAll("[data-item-id]")].map(node => node.getAttribute("data-item-id"));
     expect(reading).toHaveLength(16);
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     const ranges = view.getByLabelText("Select range of cards in this group") as HTMLSelectElement;
     expect(ranges.value).toBe("4");
     const last = nodeIds(view.container);
@@ -437,7 +437,7 @@ describe("WorkGraphGraphView movement", () => {
     const view = render(<WorkGraphGraphView {...props} items={tasks(20)} />);
     const open = () => {
       fireEvent.click(view.getByRole("button", { name: /^Open Office,/ }));
-      fireEvent.click(view.getByTestId("workgraph-show-cards"));
+      fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     };
     open();
     expect(nodeIds(view.container)).toHaveLength(20);
@@ -453,7 +453,7 @@ describe("WorkGraphGraphView movement", () => {
     fireEvent.click(view.getByTestId("workgraph-all-cards"));
     expect(nodeIds(view.container)).toHaveLength(40);
     fireEvent.click(view.getByTestId("workgraph-show-overview"));
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     expect(nodeIds(view.container)).toHaveLength(20);
     view.rerender(<WorkGraphGraphView {...props} items={tasks(20)} filterKey="different" />);
     expect(nodeIds(view.container)).toHaveLength(40);
@@ -467,7 +467,7 @@ describe("WorkGraphGraphView movement", () => {
     const under = many.slice(1).map(task => parent(task.id!, "goal"));
     const view = render(<WorkGraphGraphView items={many} visible={visible} edges={under} attention={[]} />);
     expect(view.getByTestId("workgraph-overview").querySelectorAll(".work-map__item")).toHaveLength(5);
-    fireEvent.click(view.getByTestId("workgraph-show-cards"));
+    fireEvent.click(view.getByTestId("workgraph-show-diagram"));
     fireEvent.keyDown(node(view.container, "goal"), { key: "Enter" });
     expect(scaleOf(transformOf(view))).toBeGreaterThanOrEqual(0.85);
   });

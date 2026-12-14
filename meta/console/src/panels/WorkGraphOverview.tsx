@@ -46,6 +46,7 @@ type WorkGraphOverviewProps = {
   context?: ReadonlySet<string>;
   highlightCriticalPath: boolean;
   onCards: (groupKey?: string, anchor?: string) => void;
+  onBrowse?: (by?: WorkGroup["type"], groupKey?: string, anchor?: string) => void;
   inCards: boolean;
   footer?: React.ReactNode;
   hidden: boolean;
@@ -146,7 +147,7 @@ const GROUP_OPTIONS = [
 ] as const;
 
 export function WorkGraphOverview({
-  model, map, context, filterKey, highlightCriticalPath, hidden, inCards, onCards, footer, selectedId, onSelect, returnTarget,
+  model, map, context, filterKey, highlightCriticalPath, hidden, inCards, onCards, onBrowse, footer, selectedId, onSelect, returnTarget,
 }: WorkGraphOverviewProps) {
   const [by, setBy] = React.useState<WorkGroupBy>(map.groupBy);
   const [open, setOpen] = React.useState<string | null>(null);
@@ -210,7 +211,7 @@ export function WorkGraphOverview({
     }
   };
 
-  const openCards = () => {
+  const openCards = (browse: boolean) => {
     const surface = scroll.current && scrollSurface(scroll.current);
     beforeCards.current = surface?.scrollTop ?? null;
     // The first task on a later page can be well outside the canvas.
@@ -224,7 +225,9 @@ export function WorkGraphOverview({
         return rect.bottom > bounds.top && rect.top < bounds.bottom;
       })?.dataset.itemId;
     }
-    onCards(group?.key, anchor ?? items[detail.start]?.id);
+    const id = anchor ?? items[detail.start]?.id;
+    if (browse && onBrowse) onBrowse(group?.type, group?.key, id);
+    else onCards(group?.key, id);
   };
 
   const page = (key: string, count: number, size: number, label: string) => {
@@ -341,9 +344,12 @@ export function WorkGraphOverview({
             {group ? group.name : map.links.length || map.goalCount ? "Overview" : "No visible links"}
             {" · "}{plural(group ? items.length : map.goalCount + map.otherCount, "item")}
           </span>
-          <Button size="sm" data-testid="workgraph-show-cards" onClick={openCards}>
-            <KitGlyph name="graph" /> Card view
+          <Button size="sm" data-testid="workgraph-show-diagram" onClick={() => openCards(false)}>
+            <KitGlyph name="graph" /> Diagram
           </Button>
+          {onBrowse && <Button size="sm" data-testid="workgraph-show-cards" onClick={() => openCards(true)}>
+            <KitGlyph name="cards" /> Cards
+          </Button>}
         </div>
         {footer}
       </div>}

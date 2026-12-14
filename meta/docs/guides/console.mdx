@@ -2009,18 +2009,18 @@ record among them, each once: a kickoff recorded before the reader began is
 not lost to it. A kickoff that lies further back than that in a journal such
 a reader meets has no frame.
 
-### WorkGraph panel - Outline and Graph views
+### WorkGraph panel
 
 Open **WorkGraph** in the sidebar to see the shared ledger. This entry
-appears when the runtime offers WorkGraph. **Graph** and **Outline** share
-filters. A pane at least 720 pixels wide opens in Graph when it has three
+appears when the runtime offers WorkGraph. **Graph**, **Cards** and **Outline**
+share filters. A pane at least 720 pixels wide opens in Graph when it has three
 or more items. Smaller sets and narrower panes open in Outline. Resizing
 keeps your view and page.
 
 #### Reading the totals
 
 The panel starts with open, in-progress and blocked work. Use **Filters**
-in a narrow or short pane to see the status, holder and label controls.
+in a narrow or short pane to see the status, priority, holder and label controls.
 The line below them shows how many items match, how many finished items
 are hidden and how many of those failed. Filtering changes the list and
 graph. The figures above the filters still describe the work the panel
@@ -2065,7 +2065,8 @@ chip. Choose the failure count to show finished work and select **Failed**.
 Showing finished work adds Completed, Cancelled and Failed to the available
 filters.
 
-**Holder** includes Unassigned and **Label** lists tags. Long menus
+**Holder** includes Unassigned and **Label** lists tags. When work has
+different priorities, choose **Priority** to narrow the results. Long menus
 have a search box. Press Enter or tap an option to toggle it, then choose
 **Done** to return to the list. Filters combine and **Clear** removes them.
 
@@ -2073,6 +2074,35 @@ If a matching item belongs to a goal that falls outside the filter, the
 panel keeps the goal heading for context. A finished goal with no open
 items stays folded until you open it or one of its items matches a filter.
 Search covers the items the gateway has returned for your account.
+
+#### Cards
+
+Choose **Cards** to find work across the entire loaded ledger. At
+**25% · Compact**, the most urgent items appear first. Read the title,
+holder, status and age, then select an item to inspect it. Use the
+arrows above the details to move through the results in order. **Escape**
+closes the drawer and returns to the current card.
+
+- **Group by** shows the workload by holder, goal, status or priority.
+  Each item belongs to one group. For example, an expired claim appears
+  under **Ready to reclaim**. Bars compare each group with the largest
+  one. Choose a group to focus on its work, or **None** to hide the groups.
+- Open **All work** to search groups by name or ID. This also works in a
+  narrow pane where the groups appear only in the picker. Clear the
+  selected group to see all matches again.
+- **Attention first** puts blocked and failed items first, then work
+  ready to reclaim or start. **Most blocking** ranks items by how many
+  unfinished tasks they directly hold up. You can also sort by priority,
+  title, creation date or latest update.
+- Use the size control below the cards to switch between **Compact**,
+  **Standard** and **Detailed**. Detailed cards add a description when
+  available. Changing size keeps the current work in view.
+- Use the arrow keys to move, **Home** or **End** to jump and **Enter**
+  to open a card. In the drawer, use the up and down arrows on the title
+  to step through adjacent results.
+
+To see the summary figures above the cards, turn on **Summary figures**
+in the panel menu. In a short or narrow pane, select **Show summary**.
 
 #### Outline
 
@@ -2152,10 +2182,10 @@ When only some items have visible links, **Work outside these links**
 lets you browse the rest without losing your place in the trace. It
 lists blocked and failed items first and respects the current filters.
 
-#### Card view
+#### Diagram
 
-**Card view** shows individual items on a canvas. Small graphs open here
-directly, as do links to specific items. From an open group, **Card view**
+In Graph, **Diagram** shows individual items on a canvas. Small graphs open
+here directly, as do links to specific items. From an open group, **Diagram**
 shows that group's work. Groups with more than 120 items open at the
 range containing the row you were reading. Use the arrows or select a
 range to move between cards. Goal headings stay with their tasks.
@@ -2165,7 +2195,7 @@ choose **Overview** or **Fit** to return to the groups. When only a few
 groups have work and there are no links, previews show up to five items
 per group.
 
-Each goal in card view is a frame holding its items. On wide screens,
+Each goal in the diagram is a frame holding its items. On wide screens,
 neighboring goals with one item can share a row. Follow `blocks` links
 from left to right. Independent items wrap across the pane. With
 **Comfortable** density, long titles can take two lines. **Compact**
@@ -2181,7 +2211,7 @@ the drawer to bring the next card into view at the same zoom.
 Choose **Show its dependencies** in either drawer to focus on one item
 and the work it blocks or waits on, even across goals. For more than four
 items, the panel opens **Trace** so you can follow the full chain beyond
-the 300-card canvas limit. **Card view** switches to the canvas. **Fit**
+the 300-card canvas limit. **Diagram** switches to the canvas. **Fit**
 returns to the trace.
 
 In panes narrower than 900 pixels, opening the dependency view closes
@@ -2213,7 +2243,7 @@ zoom each card shows one title line. Zoom in to see the holder and other
 details. After a search, the graph refits to its matches. A background
 refresh preserves the zoom.
 
-Card view prioritizes goal headers, work in progress, blocked items and
+The diagram prioritizes goal headers, work in progress, blocked items and
 the critical path. At the 300-card limit the graph says how many items
 it left out, both overall and under each affected goal. Choose the
 **Outline** button beside that count to browse the list, or narrow the
@@ -2222,8 +2252,8 @@ graph with filters.
 #### WorkGraph activity
 
 The panel reads events separately from work items.
-Choose **Show activity** below Graph or in Outline's Activity section
-to see up to 200 recent events. Graph opens the list in a drawer. Search
+Choose **Show activity** below Graph or Cards, or in Outline's Activity section
+to see up to 200 recent events. Graph and Cards open the list in a drawer. Search
 activity by title, agent or action in the event descriptions. The page
 selector jumps through 20 events at a time. Open a row with an arrow to
 inspect the item, then press Escape to return to the same event. When space

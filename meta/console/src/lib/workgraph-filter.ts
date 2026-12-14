@@ -1,6 +1,6 @@
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { AgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
-import { joinMeta, plural } from "../../../packages/console-components/src/panel-kit/format";
+import { humanizeEnum, joinMeta, plural } from "../../../packages/console-components/src/panel-kit/format";
 import { isWorkGraphTerminal, workGraphItemOwner } from "./workgraph-layout";
 import type { WorkGraphModel, WorkGraphModelItem } from "./workgraph-layout";
 
@@ -27,6 +27,8 @@ export interface WorkGraphFilter {
   statuses: readonly WorkGraphStatusChip[];
   /// Narrow to these holders (WORKGRAPH_NOBODY for unassigned items).
   holders: readonly string[];
+  /// Absent wire priorities have the ledger's medium priority.
+  priorities: readonly string[];
   /// Narrow to items with any of these labels.
   labels: readonly string[];
   /// Narrow to items whose words hold this text.
@@ -39,15 +41,16 @@ export const WORKGRAPH_DEFAULT_FILTER: WorkGraphFilter = Object.freeze({
   showFinished: false,
   statuses: Object.freeze([]) as readonly WorkGraphStatusChip[],
   holders: Object.freeze([]) as readonly string[],
+  priorities: Object.freeze([]) as readonly string[],
   labels: Object.freeze([]) as readonly string[],
   text: "",
   openedGoals: Object.freeze([]) as readonly string[],
 });
 
-/// Whether nothing narrows the default: no status, holder, label or text.
+/// Whether status, priority, holder, label and text are all unfiltered.
 /// Showing finished items and opening a goal widen it; they are not filters.
 export function workGraphFilterNarrows(filter: WorkGraphFilter): boolean {
-  return filter.statuses.length > 0 || filter.holders.length > 0 || filter.labels.length > 0 || filter.text.trim() !== "";
+  return filter.statuses.length > 0 || filter.holders.length > 0 || filter.priorities.length > 0 || filter.labels.length > 0 || filter.text.trim() !== "";
 }
 
 /// Whether the filter is the one the panel opens with.
@@ -66,7 +69,7 @@ export function workGraphFilterShowFinished(filter: WorkGraphFilter, show: boole
 }
 
 /// The filter with one value of a list added or taken out.
-export function workGraphFilterToggle<Key extends "statuses" | "holders" | "labels" | "openedGoals">(
+export function workGraphFilterToggle<Key extends "statuses" | "holders" | "labels" | "priorities" | "openedGoals">(
   filter: WorkGraphFilter,
   key: Key,
   value: WorkGraphFilter[Key][number],
@@ -77,10 +80,10 @@ export function workGraphFilterToggle<Key extends "statuses" | "holders" | "labe
   return { ...filter, [key]: on ? [...without, value] : without };
 }
 
-/// The filter without its narrowing: status, holder, label and text cleared.
+/// The filter with status, priority, holder, label and text cleared.
 /// Whether finished items are shown stays as the person set it.
 export function workGraphFilterCleared(filter: WorkGraphFilter): WorkGraphFilter {
-  return { ...filter, statuses: [], holders: [], labels: [], text: "" };
+  return { ...filter, statuses: [], holders: [], labels: [], priorities: [], text: "" };
 }
 
 /// Who holds an item: the owner's or claimant's name, with the key as the
@@ -119,6 +122,7 @@ export interface WorkGraphFilterView {
   statuses: WorkGraphFacet<WorkGraphStatusChip>[];
   /// The holders to choose from, most items first.
   holders: WorkGraphFacet[];
+  priorities: WorkGraphFacet[];
   /// The labels to choose from, most items first.
   labels: WorkGraphFacet[];
 }
@@ -225,6 +229,7 @@ function filterWork(
   const statusCounts = new Map<WorkGraphStatusChip, number>(offered.map((chip) => [chip, 0]));
   const holderCounts = new Map<string, { name: string; count: number }>();
   const labelCounts = new Map<string, number>();
+  const priorityCounts = new Map<string, number>();
 
   // The runtime's counts say how many items finished while their rows are
   // not held. A finished item the model holds all the same (one a person has
@@ -261,6 +266,11 @@ function filterWork(
     const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
     const passesLabel = labelFilter.size === 0 || labels.some((label) => labelFilter.has(label));
     // Each facet's counts stand under the other filters, never under itself.
+    const priority = entry.item.priority || "medium";
+    if (passesStatus && passesHolder && passesLabel) {
+      priorityCounts.set(priority, (priorityCounts.get(priority) ?? 0) + 1);
+    }
+    if (filter.priorities.length && !filter.priorities.includes(priority)) continue;
     if (passesHolder && passesLabel) {
       for (const chip of offered) {
         if (chipMatches(chip, entry)) statusCounts.set(chip, (statusCounts.get(chip) ?? 0) + 1);
@@ -305,6 +315,8 @@ function filterWork(
     inScope,
     statuses: offered.map((chip) => ({ id: chip, label: CHIP_WORDS[chip], count: statusCounts.get(chip) ?? 0 })),
     holders: [...holderCounts.entries()].map(([id, value]) => ({ id, label: value.name, count: value.count })).sort(byCountThenLabel),
+    priorities: [...priorityCounts].map(([id, count]) => ({ id, label: humanizeEnum(id), count }))
+      .sort((a, b) => ["low", "medium", "high"].indexOf(b.id) - ["low", "medium", "high"].indexOf(a.id)),
     labels: [...labelCounts.entries()].map(([label, count]) => ({ id: label, label, count })).sort(byCountThenLabel),
   };
 }

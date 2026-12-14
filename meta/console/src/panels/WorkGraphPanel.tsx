@@ -107,9 +107,12 @@ import {
 } from "./WorkGraphGraphView";
 import type { WorkGraphActionHandlers, WorkGraphBindingHandlers, WorkGraphItemHandlers } from "./WorkGraphGraphView";
 
+import { DEFAULT_CARD_OPTIONS, type CardOptions, type CardView } from "./WorkGraphCards";
+import type { CardBookmark } from "./WorkCardList";
+
 export { WORKGRAPH_EVENTS_LIMIT, WORKGRAPH_SNAPSHOT_LIMIT };
 
-export type WorkGraphViewMode = "tree" | "graph";
+export type WorkGraphViewMode = "tree" | "graph" | "cards";
 
 // Module-level so view choices survive dock remounts (same trick as the
 // conversation card's expansion registries - dock panels are torn down and
@@ -117,6 +120,7 @@ export type WorkGraphViewMode = "tree" | "graph";
 // default rule until the person chooses. The filters, and whether finished
 // items are shown, are kept the same way: for as long as the page lives.
 let workGraphViewModeMemory: WorkGraphViewMode | null = null;
+let workGraphCardMemory = DEFAULT_CARD_OPTIONS;
 let workGraphCriticalPathMemory: boolean | null = null;
 let workGraphFilterMemory: WorkGraphFilter = WORKGRAPH_DEFAULT_FILTER;
 let workGraphAllLinksMemory = false;
@@ -506,6 +510,7 @@ export const __workGraphPanelTest = {
   /// a row starts as a page that was just opened does.
   resetPageMemory(): void {
     workGraphViewModeMemory = null;
+    workGraphCardMemory = DEFAULT_CARD_OPTIONS;
     workGraphCriticalPathMemory = null;
     workGraphFilterMemory = WORKGRAPH_DEFAULT_FILTER;
     workGraphAllLinksMemory = false;
@@ -911,7 +916,7 @@ function ActivityStrip({
     );
   }
   return (
-    <div className="workgraph-strip" data-testid="workgraph-activity-strip">
+    <div className={cx("workgraph-strip", !latest.length && "is-empty")} data-testid="workgraph-activity-strip">
       <div className="workgraph-strip__chart">
         <span className="workgraph-strip__label">Activity · 7 days</span>
         <ActivityBars days={days} />
@@ -1034,7 +1039,8 @@ export function WorkGraphPanel({
   // narrowed by their filters. Both views draw from the same set.
   const [filter, setFilterState] = React.useState<WorkGraphFilter>(workGraphFilterMemory);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
-  const filterCount = filter.statuses.length + filter.holders.length + filter.labels.length;
+  const [cardSummary, setCardSummary] = React.useState(false);
+  const filterCount = filter.statuses.length + filter.holders.length + filter.labels.length + filter.priorities.length;
   const [outlinePage, setOutlinePage] = React.useState(0);
   const listRef = React.useRef<HTMLDivElement>(null);
   const firstRow = () => {
@@ -1046,10 +1052,27 @@ export function WorkGraphPanel({
       setOutlinePage(0);
       firstRow();
     }
+    if (viewMode === "cards" && next.openedGoals === filter.openedGoals) {
+      if (selectedId) setSelectedId(null);
+      if (focusChoice) setFocusChoice(null);
+    }
     workGraphFilterMemory = next;
     setFilterState(next);
   };
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
+  const [cardOptions, setCardOptions] = React.useState<CardOptions>(workGraphCardMemory);
+  const cardBookmark = React.useRef<CardBookmark | null>(null);
+  const cardView: CardView = {
+    options: cardOptions,
+    bookmark: cardBookmark,
+    change(patch) {
+      const next = { ...cardOptions, ...patch };
+      // Keep display preferences for the page. A group belongs to one
+      // ledger, so never carry its identity to another panel or host.
+      workGraphCardMemory = { ...next, group: undefined };
+      setCardOptions(next);
+    },
+  };
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const returnRow = React.useRef<HTMLButtonElement | null>(null);
   const eventRow = React.useRef<HTMLButtonElement | null>(null);
@@ -1352,7 +1375,7 @@ export function WorkGraphPanel({
   }, [canLoadMore]);
 
   const shellProps = {
-    className: "workgraph",
+    className: viewMode === "cards" ? "workgraph is-cards" : "workgraph",
     testId: "workgraph-panel",
     density,
     showTechnicalIds,
@@ -1564,7 +1587,7 @@ export function WorkGraphPanel({
     );
   } else if (measuring) {
     content = null;
-  } else if (viewMode === "graph") {
+  } else if (viewMode !== "tree") {
     content = (
       <WorkGraphGraphView
         items={data.items}
@@ -1576,11 +1599,20 @@ export function WorkGraphPanel({
         model={model}
         selectedId={selected ?? undefined}
         onSelect={select}
+        cardView={viewMode === "cards" ? cardView : undefined}
+        onBrowse={(by, group, anchor) => {
+          if (by) cardView.change({ by, group });
+          else cardView.change({ group: undefined });
+          cardBookmark.current = anchor ? { scope: "", key: anchor } : null;
+          setFocusChoice(null);
+          setViewMode("cards");
+        }}
+        onGraph={() => setViewMode("graph")}
         onShowOutline={() => {
           setViewMode("tree");
           measureRef.current?.closest(".workgraph")?.querySelector<HTMLElement>('[data-testid="workgraph-view-toggle:tree"]')?.focus();
         }}
-        filterKey={JSON.stringify([applied.text, applied.statuses, applied.holders, applied.labels, applied.showFinished])}
+        filterKey={JSON.stringify([applied.text, applied.statuses, applied.holders, applied.labels, applied.priorities, applied.showFinished])}
         visible={visibleSet}
         context={contextSet}
         openedGoals={unfoldedGoals}
@@ -1757,7 +1789,7 @@ export function WorkGraphPanel({
     setViewMode("graph");
   };
   const viewOptions: MenuEntry[] = [
-    viewMode === "tree" ? {
+    viewMode !== "graph" ? {
       kind: "item",
       id: "critical-path",
       label: "Show critical path",
@@ -1774,6 +1806,10 @@ export function WorkGraphPanel({
       testId: "workgraph-menu:critical-path",
     },
   ];
+  if (viewMode === "cards") {
+    viewOptions.push({ kind: "checkbox", id: "summary", label: "Summary figures", checked: cardSummary,
+      onChange: setCardSummary, testId: "workgraph-menu:summary" });
+  }
   // The legend's work, without a chip on the picture: the Graph's link kinds
   // (the ones it has) can be hidden and shown again here, and the links
   // between goals drawn for every item instead of the selected one.
@@ -1805,7 +1841,7 @@ export function WorkGraphPanel({
   // ── Filters ──────────────────────────────────────────────────────────
   const showFilters = !data.denied && !loading && ledgerHasItems;
   const facetMenu = (
-    kind: "holder" | "label",
+    kind: "holder" | "label" | "priority",
     word: string,
     facets: readonly WorkGraphFacet[],
     chosen: readonly string[],
@@ -1818,12 +1854,12 @@ export function WorkGraphPanel({
     }
     if (!options.size) return null;
     const listed = [...options.values()];
-    const key = kind === "holder" ? "holders" : "labels";
+    const key = kind === "holder" ? "holders" : kind === "priority" ? "priorities" : "labels";
     const caption = !chosen.length
       ? word
       : `${word}: ${options.get(chosen[0])?.label ?? chosen[0]}${chosen.length > 1 ? ` +${chosen.length - 1}` : ""}`;
     const trigger = cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed");
-    if (listed.length > 12) {
+    if (listed.length > 12 && kind !== "priority") {
       return (
         <SearchPicker
           noun={kind}
@@ -1926,11 +1962,15 @@ export function WorkGraphPanel({
         view={{
           ariaLabel: "WorkGraph view mode",
           value: viewMode,
-          onChange: setViewMode,
+          onChange: (mode: WorkGraphViewMode) => {
+            if (mode === "cards") setFocusChoice(null);
+            setViewMode(mode);
+          },
           options: [
             // The kit shows the glyph alone in a narrow header; the words
             // stay the accessible name and the tooltip.
             { id: "graph", label: "Graph", glyph: "graph", ariaLabel: "Graph", testId: "workgraph-view-toggle:graph" },
+            { id: "cards", label: "Cards", glyph: "cards", ariaLabel: "Cards", testId: "workgraph-view-toggle:cards" },
             { id: "tree", label: "Outline", glyph: "tree", ariaLabel: "Outline", testId: "workgraph-view-toggle:tree" },
           ],
         }}
@@ -1967,7 +2007,7 @@ export function WorkGraphPanel({
           }),
         }}
       />
-      {showFigures ? (
+      {showFigures && (viewMode !== "cards" || cardSummary) ? (
         <GlanceStrip ariaLabel="Work at a glance" testId="workgraph-glance" className="workgraph__glance">
           {finishedHeld && !hiddenHistory ? (
             <FigureTile
@@ -2064,12 +2104,12 @@ export function WorkGraphPanel({
                 variant="ghost"
                 className="workgraph__critical-toggle"
                 aria-pressed={viewMode === "graph" ? highlightCriticalPath : undefined}
-                title={viewMode === "tree" ? "Show the critical path in Graph" : "Highlight the longest chain of unfinished items"}
+                title={viewMode !== "graph" ? "Show the critical path in Graph" : "Highlight the longest chain of unfinished items"}
                 data-testid="workgraph-critical-path"
-                disabled={viewMode === "tree" && nothingShown}
-                onClick={viewMode === "tree" ? showPath : () => setHighlightCriticalPath(!highlightCriticalPath)}
+                disabled={viewMode !== "graph" && nothingShown}
+                onClick={viewMode !== "graph" ? showPath : () => setHighlightCriticalPath(!highlightCriticalPath)}
               >
-                {viewMode === "tree" ? <><KitGlyph name="graph" /> View path</> : (
+                {viewMode !== "graph" ? <><KitGlyph name="graph" /> View path</> : (
                   <>{highlightCriticalPath ? <KitGlyph name="check" /> : null} Critical path</>
                 )}
               </Button>
@@ -2139,6 +2179,8 @@ export function WorkGraphPanel({
           >
             {facetMenu("holder", "Holder", shownView.holders, filter.holders)}
             {facetMenu("label", "Label", shownView.labels, filter.labels)}
+            {shownView.priorities.length > 1 || filter.priorities.length
+              ? facetMenu("priority", "Priority", shownView.priorities, filter.priorities) : null}
           </FilterBar>
           <div className={cx("workgraph__scope", narrowed && "is-filtered")}>
             {viewMode === "tree" && range.total > 1 ? (
@@ -2171,13 +2213,17 @@ export function WorkGraphPanel({
                 ? `${plural(shownView.inScope, "open item")} · reading finished items…`
                 : workGraphScopeText(shownView, applied, Boolean(data.truncated))}
             </span>
-            {viewMode === "graph" && !narrowed && !filter.showFinished && !filter.openedGoals.length &&
+            {viewMode !== "tree" && !narrowed && !filter.showFinished && !filter.openedGoals.length &&
               shownView.hidden.total > 0 && !shownView.hidden.unknown ? (
                 <span className="workgraph__scope-short" aria-hidden="true">
                   {shownView.inScope.toLocaleString()} open · {shownView.hidden.total.toLocaleString()} hidden
                   {shownView.hidden.failed ? ` (${shownView.hidden.failed.toLocaleString()} failed)` : ""}
                 </span>
               ) : null}
+            {viewMode === "cards" && !cardSummary && !filter.showFinished && failures ? (
+              <Button size="sm" variant="ghost" className="workgraph__show-failures" data-testid="workgraph-card-failures"
+                onClick={failureFilter.onActivate}>View failed</Button>
+            ) : null}
             {shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? (
               <Button
                 size="sm"
@@ -2210,8 +2256,8 @@ export function WorkGraphPanel({
           "workgraph__body",
           // The Graph, and the Outline beside its drawer, fill the body and
           // scroll inside it.
-          showsItems && viewMode === "graph" && "is-graph",
-          showsItems && viewMode !== "graph" && "is-split",
+          showsItems && viewMode !== "tree" && "is-graph",
+          showsItems && viewMode === "tree" && "is-split",
           // A state on its own (no access, failed, nothing yet, nothing
           // shown) sits mid-pane.
           (data.denied

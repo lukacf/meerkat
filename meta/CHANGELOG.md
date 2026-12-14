@@ -11,9 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **WorkGraph** opens a grouped overview when a graph is too large to
   read at once. Follow a dependency in **Trace**, rank blockers by the
-  open work they hold up in **Impact**, or switch to **Card view** or
-  **Outline**. The counts distinguish work outside the current page from
-  work hidden by a filter.
+  open work they hold up in **Impact**, or switch to **Cards** or
+  **Outline**. Cards groups the loaded work by holder, goal, status or
+  priority. Sort by urgency, impact, age, title or priority, then step
+  through results without closing the details. At 25% the compact layout
+  keeps task titles readable.
 - **Today** groups events that land in the same part of the chart. Open
   a mark to inspect individual turns or follow a handoff. **History**
   shows how many agents have been checked and lets you load the next

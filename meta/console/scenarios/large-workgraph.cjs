@@ -38,7 +38,7 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     // Keep the activity action beside the view switch, including on a
     // short screen where the overview scrolls with the whole panel.
     const action = id("workgraph-activity-read");
-    const showCards = id("workgraph-show-cards");
+    const showCards = id("workgraph-show-diagram");
     const sameRow = async () => {
       const [a, b] = await Promise.all([action.boundingBox(), showCards.boundingBox()]);
       return a && b && Math.abs(a.y + a.height / 2 - b.y - b.height / 2) < 2;
@@ -127,7 +127,7 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     assert.equal(await overview.locator(".work-map__item").count(), 13);
     const groupItems = overview.locator('[data-section="items"] [data-item-id]');
     const itemIds = await groupItems.evaluateAll(rows => rows.map(row => row.dataset.itemId).sort());
-    await id("workgraph-show-cards").press("Enter");
+    await id("workgraph-show-diagram").press("Enter");
     await id("workgraph-card-group").waitFor();
     assert.deepEqual(await id("workgraph-graph-node").evaluateAll(rows => rows.map(row => row.dataset.itemId).sort()), itemIds);
     assert.equal(await groupItems.count(), 0);
@@ -135,12 +135,12 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     assert.equal(await groupItems.count(), 13);
     await page.keyboard.press("Escape");
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-group")), key);
-    await id("workgraph-show-cards").click();
+    await id("workgraph-show-diagram").click();
     await id("workgraph-graph-fit").click();
     await overview.waitFor();
     assert.equal(await overview.getByLabel("Select range of goals").inputValue(), "3");
     assert.equal(await overview.locator("[data-group]").count(), 4);
-    await id("workgraph-show-cards").click();
+    await id("workgraph-show-diagram").click();
     await id("workgraph-graph-overflow").waitFor();
     const frame = id("workgraph-graph-frame");
     await frame.locator(".cc-viz-glyph--card").first().waitFor();

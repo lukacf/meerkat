@@ -18,6 +18,10 @@ export function workState(entry: WorkGraphModelItem): WorkState {
   return states.find(state => state === entry.status) ?? "other";
 }
 
+export function workStateRank(state: WorkState) {
+  return states.indexOf(state);
+}
+
 export function workStateLabel(state: WorkState) {
   return state === "reclaim" ? "Ready to reclaim" : workGraphStatusWord(state);
 }
@@ -139,7 +143,7 @@ export function orderWorkLinks(model: WorkGraphModel, visible: readonly WorkGrap
 /** A goal opens with its own item. Within it or a workload, make it easy to
  * find the blockers, then work that can start. Preserve creation order on ties. */
 export function orderedGroupItems(group: WorkGroup) {
-  const rank = (item: WorkGraphModelItem) => item.isGoal ? -1 : states.indexOf(workState(item));
+  const rank = (item: WorkGraphModelItem) => item.isGoal ? -1 : workStateRank(workState(item));
   return [...group.items].sort((a, b) => rank(a) - rank(b));
 }
 

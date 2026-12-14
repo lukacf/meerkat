@@ -29790,6 +29790,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 abandon_reason != Some(InputAbandonReason::MaxAttemptsExhausted)
                 || attempt_count >= self.max_stage_attempts
             }
+            // Recovery rolls unbound staged rows back to Queued before
+            // restoring the lifecycle. A row still staged belongs to a run.
+            guard "recovered_staged_input_has_run" {
+                phase != InputPhase::Staged || run_id != None
+            }
             update {
                 self.input_phases.insert(input_id, phase);
                 // A controller hold is live only: the registration holds the

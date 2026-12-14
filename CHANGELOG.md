@@ -112,6 +112,11 @@ them.
 
 ### Fixed
 
+- Recovery now rejects a staged input that has no associated run before
+  it can change the machine. When a stored row has no run, registration
+  returns it to the queue. The [recovery model study](docs/reference/machine-authority.mdx#can-recovery-verification-use-a-smaller-model)
+  explains why verification keeps its existing bounds.
+
 - WorkGraph named audiences: the attention projection a bound session's turn
   is given was read through the surface's WorkGraph value as the host holds
   it, not as the session. On a value with a grant the host set by hand, a

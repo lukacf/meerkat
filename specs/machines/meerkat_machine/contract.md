@@ -1410,11 +1410,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `SteerAcceptedRunning`: `not_already_tracked`, `live_admission_authorized_steer_lane`
   - `SteerAcceptedRetired`: `not_already_tracked`, `live_admission_authorized_steer_lane`
   - `SteerAcceptedStopped`: `not_already_tracked`, `live_admission_authorized_steer_lane`
-  - `RecoverInputLifecycleIdle`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleAttached`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleRunning`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleRetired`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleStopped`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
+  - `RecoverInputLifecycleIdle`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleAttached`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleRunning`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleRetired`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleStopped`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
 - Command Effects: `IngressAccepted`
 - Emitted By Transitions: `IngressAccepted`, `InputLifecycleNotice`
 
@@ -13350,6 +13350,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -13366,6 +13367,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -13382,6 +13384,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -13398,6 +13401,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -13414,6 +13418,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 

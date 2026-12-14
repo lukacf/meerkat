@@ -506,6 +506,168 @@ assert.deepEqual(
 }
 const gate = readStep(workflow, "gate", "Check lane results");
 
+// The gate sees one result for a matrix job. Check what produces that
+// result too: evaluating the job's if alone cannot detect a missing leg.
+const ratchets = jobs.find((job) => job.name === "ratchets");
+assert.deepEqual(ratchets.needs, ["changes", "stagger"]);
+assert.equal(ratchets.if, null);
+const ratchetText = workflow.split("\n  ratchets:\n")[1].split(/\n  [\w-]+:\n/)[0];
+const matrix = ratchetText.match(/^    strategy:\n      fail-fast: false\n      matrix:\n        part: \$\{\{ fromJSON\((.+)\) \}\}\n    env:$/m);
+assert.ok(matrix, "ratchets has one part axis and does not cancel a sibling on failure");
+assert.doesNotMatch(ratchetText, /^\s*continue-on-error:/m);
+const contracts = [
+  "verify-schema-freshness", "verify-sdk-codegen-freshness", "verify-sdk-event-inventory",
+  "verify-rpc-surface-alignment", "verify-rest-surface-alignment", "verify-sdk-wrapper-freshness",
+];
+const drift = ["machine-check-drift", "protocol-check-drift"];
+const audits = ["runtime-authority-bypass", "wrapper-forwarding-gate"];
+const posters = "verify-machine-poster-coverage";
+const diagnostics = new Map([
+  [contracts[0], "fresh-contract-schemas"],
+  [drift[0], "fresh-machine-artifacts"],
+  [drift[1], "fresh-protocol-artifacts"],
+]);
+// Read every list item, not just the ones beginning with `- name:`. Refuse
+// an unfamiliar form instead of counting only the first make in a block.
+function ratchetSteps(text) {
+  const [header, ...items] = text.split(/^      -(?: |$)/m);
+  assert.match(header.trimEnd(), /\n    steps:$/);
+  return items.map((item) => {
+    const lines = item.split("\n").filter((line) => line.trim() && !/^\s*#/.test(line));
+    assert.match(lines[0], /^name: \S/, "ratchet step must start with a name");
+    const name = lines[0].slice(6);
+    const condition = item.match(/^        if: \$\{\{ (.+) \}\}$/m)?.[1];
+    assert.equal(item.match(/^        if:/gm)?.length ?? 0, Number(condition !== undefined), `${name}: unreadable or repeated condition`);
+    const id = item.match(/^        id: (\w+)$/m)?.[1];
+    const artifact = item.match(/^          name: (fresh-[\w-]+)$/m)?.[1];
+    const actions = lines.filter((line) => /^        (?:run|uses):/.test(line));
+    assert.equal(actions.length, 1, `${name}: exactly one run or uses`);
+    const [action] = actions;
+    if (artifact) assert.match(action, /^        uses: actions\/upload-artifact@/);
+    let command;
+    if (action.startsWith("        run:")) {
+      const at = lines.indexOf(action);
+      const keyIndent = action.search(/\S/);
+      let end = at + 1;
+      while (end < lines.length && lines[end].search(/\S/) > keyIndent) end++;
+      const block = lines.slice(at + 1, end).map((line) => line.replace(/^ {10}/, ""));
+      if (name === "Report selected ratchets") {
+        assert.equal(action, "        run: |");
+        assert.deepEqual(block, [
+          'echo "generated contract paths changed: ${GENERATED_CONTRACT}"',
+          'echo "machine authority paths changed: ${MACHINE_AUTHORITY}"',
+          'echo "machine poster inputs changed: ${MACHINE_POSTERS}"',
+        ]);
+      } else if (id === "machine_drift" || id === "protocol_drift") {
+        const kind = id.split("_")[0];
+        command = `${kind}-check-drift`;
+        assert.equal(action, "        run: |");
+        assert.deepEqual(block, [`if make ${command}; then`, "  exit 0", "fi", `make ${kind}-codegen`, "exit 1"], name);
+      } else {
+        command = action.match(/^        run: make ([\w-]+)$/)?.[1];
+        assert.ok(command && !block.length, `${name}: expected one make command`);
+      }
+    }
+    if (!command && !artifact) assert.equal(condition, undefined, `${name}: setup runs in every leg`);
+    return { condition, command, artifact, id };
+  });
+}
+const steps = ratchetSteps(ratchetText);
+assert.deepEqual(steps.flatMap((s) => s.command ? [s.command] : []), [...contracts, ...drift, posters, ...audits], "the complete ratchet command inventory");
+assert.deepEqual(steps.filter((s) => s.artifact).map((s) => s.artifact), [...diagnostics.values()]);
+const ordinary = "        run: make verify-sdk-event-inventory";
+assert.throws(
+  () => ratchetSteps(ratchetText.replace(ordinary, "        run: |\n          make verify-sdk-event-inventory\n          make verify-sdk-event-inventory")),
+  /expected one make command/,
+);
+assert.throws(
+  () => ratchetSteps(ratchetText.replace(ordinary, `${ordinary}\n${" ".repeat(9)}&& make verify-sdk-event-inventory`)),
+  /expected one make command/,
+);
+assert.throws(() => ratchetSteps(ratchetText.replace(ordinary, `${ordinary}\n      - run: make verify-sdk-event-inventory`)), /must start with a name/);
+const flags = ["generated_contract", "machine_authority", "machine_posters", "rust_changed", "governance_gates"];
+function ratchetLegs(event, outputs, failures = []) {
+  const context = contextFor(event, changes.outputs, outputs, new Map());
+  const parts = JSON.parse(evaluate(matrix[1], context));
+  return parts.map((part) => {
+    const checks = [];
+    const uploads = [];
+    const outcomes = new Map();
+    let failed = failures.includes(`setup:${part}`);
+    const leg = {
+      lookup(key) {
+        if (key === "matrix.part") return part;
+        if (outcomes.has(key)) return outcomes.get(key);
+        return context.lookup(key);
+      },
+      call: (key) => key === "failure" ? failed : context.call(key),
+    };
+    for (const { command, condition, artifact, id } of steps) {
+      // Without a status function, Actions implicitly requires success().
+      const runs = (!failed || condition?.includes("failure()")) && (!condition || truthy(evaluate(condition, leg)));
+      if (runs && command) {
+        checks.push(command);
+        if (failures.includes(command)) failed = true;
+      }
+      if (id) outcomes.set(`steps.${id}.outcome`, !runs ? "skipped" : failed ? "failure" : "success");
+      if (runs && artifact) uploads.push(artifact);
+    }
+    return { part, display: render(ratchets.display, leg), checks, uploads, failed };
+  });
+}
+for (const event of ["pull_request", "push", "workflow_dispatch"]) {
+  for (let bits = 0; bits < 2 ** flags.length; bits++) {
+    const outputs = new Map(flags.map((flag, i) => [flag, String(Boolean(bits & (1 << i)))]));
+    const [generated, machine, poster, rust, governance] = flags.map((key) => outputs.get(key) === "true");
+    const split = event === "pull_request" && generated && machine;
+    const legs = ratchetLegs(event, outputs);
+    const label = `ratchets ${event} ${bits}`;
+    assert.deepEqual(legs.map((row) => row.part), split ? ["contracts", "drift"] : ["all"], label);
+    for (const { part, display, checks, uploads } of legs) {
+      assert.equal(display, part === "all" ? "Generation ratchets" : `Generation ratchets (${part})`, label);
+      const expected = [
+        ...(generated ? contracts : []), ...(machine ? drift : []), ...(machine || poster ? [posters] : []),
+        ...(rust || governance ? audits : []),
+      ].filter((command) => !split || (drift.includes(command) === (part === "drift")));
+      assert.deepEqual(checks, expected, `${label} ${part}: every selected check, once and in order`);
+      assert.deepEqual(uploads, [], `${label}: no diagnostic on success`);
+    }
+  }
+}
+
+// Exercise both single-leg failures through the actual gate shell. The
+// matrix has no soft failures and its job result covers all of its legs.
+{
+  const event = "pull_request";
+  const outputs = planOutputs(event, ["--candidate-only", "--", "artifacts/schemas/version.json", "crates/meerkat-machine-schema/src/lib.rs"]);
+  const results = simulate(jobs, event, changes.outputs, outputs);
+  const legs = ratchetLegs(event, outputs);
+  assert.equal(legs.length, 2);
+  assert.equal(runGate(gate, event, changes.outputs, outputs, results).status, 0);
+  for (const { part, checks } of legs) {
+    for (const command of checks) {
+      const rows = ratchetLegs(event, outputs, [command]);
+      assert.deepEqual(rows.filter((row) => row.failed).map((row) => row.part), [part], command);
+      assert.deepEqual(rows.flatMap((row) => row.uploads), diagnostics.has(command) ? [diagnostics.get(command)] : [], command);
+      const sibling = rows.find((row) => row.part !== part);
+      assert.deepEqual(sibling, legs.find((row) => row.part !== part), `${command}: the sibling still runs`);
+      const failed = new Map(results).set("ratchets", rows.some((row) => row.failed) ? "failure" : "success");
+      const verdict = runGate(gate, event, changes.outputs, outputs, failed);
+      assert.equal(verdict.status, 1, `${command}: a failed leg fails the gate`);
+      assert.ok(verdict.errors.some((error) => error.includes("Generation ratchets")), command);
+    }
+  }
+  // A setup failure on the drift runner must not compete for the schema
+  // artifact. Independent failures must retain both sets of diagnostics.
+  const setup = ratchetLegs(event, outputs, ["setup:drift"]);
+  assert.deepEqual(setup.flatMap((row) => row.uploads), []);
+  for (const check of drift) {
+    const both = ratchetLegs(event, outputs, [contracts[0], check]);
+    assert.deepEqual(both.map((row) => row.failed), [true, true]);
+    assert.deepEqual(both.flatMap((row) => row.uploads), [diagnostics.get(contracts[0]), diagnostics.get(check)]);
+  }
+}
+
 const unnoticedUsed = new Set();
 for (const [label, event, args] of SCENARIOS) {
   const outputs = planOutputs(event, args);

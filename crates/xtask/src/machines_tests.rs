@@ -1046,6 +1046,34 @@ fn witness_model_pruning_keeps_exactly_the_reachable_definitions() {
     }
 }
 
+// Index the exact `\n{operator} ==` text checked below, independently of
+// the pruner's parser. A cfg operator here never contains a space, so the
+// first " ==" on each line suffices. The module header has no leading LF.
+#[cfg(feature = "machine-authority")]
+fn witness_root_names(module: &str) -> BTreeSet<&str> {
+    module
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(" ==").map(|(name, _)| name))
+        .collect()
+}
+
+#[cfg(feature = "machine-authority")]
+#[test]
+fn witness_model_pruning_root_index_matches_literal_lookups() {
+    let module = "Header == TRUE\nRoot == x == y\r\nLongRoot == FALSE\n  Nested == x\nParam(x) == y\nLast == TRUE";
+    let names = witness_root_names(module);
+    for name in [
+        "Header", "Root", "Long", "LongRoot", "Nested", "Param", "Last", "Absent",
+    ] {
+        assert_eq!(
+            names.contains(name),
+            module.contains(&format!("\n{name} ==")),
+            "{name}"
+        );
+    }
+}
+
 #[cfg(feature = "machine-authority")]
 #[test]
 fn witness_model_pruning_keeps_every_cfg_root_of_every_canonical_witness() {
@@ -1056,6 +1084,9 @@ fn witness_model_pruning_keeps_every_cfg_root_of_every_canonical_witness() {
         }
         let slug = composition_slug(&schema.name);
         let model = fs::read_to_string(composition_model_path(&root, &slug)).expect("read model");
+        // A single composition can have hundreds of roots in each of
+        // several witnesses. Scan each full and pruned module just once.
+        let full_roots = witness_root_names(&model);
         for witness in &schema.witnesses {
             let cfg_path = composition_witness_path(&root, &slug, witness.name.as_str());
             let cfg = fs::read_to_string(&cfg_path).expect("read witness cfg");
@@ -1066,6 +1097,7 @@ fn witness_model_pruning_keeps_every_cfg_root_of_every_canonical_witness() {
                 "{slug}/{}",
                 witness.name
             );
+            let pruned_roots = witness_root_names(&pruned);
             for line in cfg.lines().map(str::trim) {
                 let operator = line.split("<-").nth(1).map(str::trim).unwrap_or(line);
                 if operator.is_empty()
@@ -1077,9 +1109,9 @@ fn witness_model_pruning_keeps_every_cfg_root_of_every_canonical_witness() {
                 {
                     continue;
                 }
-                if model.contains(&format!("\n{operator} ==")) {
+                if full_roots.contains(operator) {
                     assert!(
-                        pruned.contains(&format!("\n{operator} ==")),
+                        pruned_roots.contains(operator),
                         "{slug}/{}: pruning dropped cfg root {operator}",
                         witness.name
                     );

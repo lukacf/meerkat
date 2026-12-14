@@ -97,9 +97,7 @@ fn registered() -> MeerkatMachineAuthority {
     authority
 }
 
-/// Recover `row` as a Queued peer message on `authority`, as recovery does:
-/// the admission witness, then the lifecycle.
-fn recover_on(authority: &mut MeerkatMachineAuthority, row: RecoveredRow) {
+fn recover_admission(authority: &mut MeerkatMachineAuthority, lane: InputLane) {
     apply(
         authority,
         MeerkatMachineInput::RecoverAdmittedInput {
@@ -108,9 +106,15 @@ fn recover_on(authority: &mut MeerkatMachineAuthority, row: RecoveredRow) {
             runtime_boundary: RecoveredRunApplyBoundary::RunCheckpoint,
             runtime_execution_kind: RecoveredRuntimeExecutionKind::ContentTurn,
             runtime_peer_response_terminal_apply_intent: None,
-            lane: row.lane,
+            lane,
         },
     );
+}
+
+/// Recover `row` as a Queued peer message on `authority`, as recovery does:
+/// the admission witness, then the lifecycle.
+fn recover_on(authority: &mut MeerkatMachineAuthority, row: RecoveredRow) {
+    recover_admission(authority, row.lane);
     apply(
         authority,
         MeerkatMachineInput::RecoverInputLifecycle {
@@ -155,6 +159,40 @@ fn tracked_class(authority: &MeerkatMachineAuthority) -> Option<LiveBoundaryDeli
 // ---------------------------------------------------------------------------
 // Rows written by hand, one per condition.
 // ---------------------------------------------------------------------------
+
+#[test]
+fn a_recovered_staged_steer_requires_its_run_even_at_zero_attempts() {
+    let mut authority = registered();
+    recover_admission(&mut authority, InputLane::Steer);
+    let staged = |run_id| MeerkatMachineInput::RecoverInputLifecycle {
+        input_id: STEER.to_string(),
+        phase: InputPhase::Staged,
+        terminal_kind: None,
+        superseded_by: None,
+        aggregate_id: None,
+        abandon_reason: None,
+        abandon_attempt_count: 0,
+        attempt_count: 0,
+        run_id,
+        boundary_sequence: None,
+        admission_sequence: Some(7),
+        admission_sequence_recovery: None,
+        recovery_lane: Some(InputLane::Steer),
+        lane: None,
+        runtime_boundary: None,
+        runtime_execution_kind: None,
+        runtime_peer_response_terminal_apply_intent: None,
+        is_prompt: false,
+        live_boundary_delivery: None,
+    };
+    let before = authority.state().clone();
+    assert!(MeerkatMachineMutator::apply(&mut authority, staged(None)).is_err());
+    assert_eq!(authority.state(), &before);
+
+    apply(&mut authority, staged(Some(run())));
+    assert_eq!(authority.state().input_phases[STEER], InputPhase::Staged);
+    assert_eq!(authority.state().input_run_associations[STEER], run());
+}
 
 #[test]
 fn a_recovered_steer_that_never_left_its_lane_keeps_its_delivery_class() {

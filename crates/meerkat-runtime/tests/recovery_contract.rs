@@ -961,6 +961,45 @@ async fn compaction_outbox_transaction_contract_is_shared_across_supported_backe
 }
 
 #[tokio::test]
+async fn recovery_requeues_a_stored_staged_input_without_a_run() {
+    for harness in supported_store_harnesses() {
+        let session_id = SessionId::new();
+        let runtime_id = LogicalRuntimeId::for_session(&session_id);
+        let input = make_prompt("staged without a run");
+        let mut row = accepted_unbound_state(&input);
+        row.seed.phase = InputLifecycleState::Staged;
+        row.seed.attempt_count = 1;
+        // Seed the stored phase directly. The migration helper would
+        // normalize it before the registration under test.
+        let record = InputStatePersistenceRecord::stored_row_for_test(row).unwrap();
+        harness
+            .store
+            .persist_input_state(&runtime_id, &record)
+            .await
+            .unwrap();
+
+        let machine =
+            MeerkatMachine::persistent(harness.store.clone(), memory_blob_store()).unwrap();
+        machine.register_session(session_id.clone()).await.unwrap();
+        let recovered = machine
+            .input_state(&session_id, input.id())
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = harness
+            .store
+            .load_input_state(&runtime_id, input.id())
+            .await
+            .unwrap()
+            .unwrap();
+        for seed in [&recovered.seed, &stored.seed] {
+            assert_eq!(seed.phase, InputLifecycleState::Queued, "{}", harness.name);
+            assert!(seed.last_run_id.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovery_persistent_driver_contract_replays_missing_receipts_and_persists_retire_across_supported_backends()
  {
     for harness in supported_store_harnesses() {

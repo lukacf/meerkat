@@ -72,9 +72,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use meerkat_core::{
+    InstructionActiveRef, InstructionEffect, InstructionSlot, InstructionTargetOwner, Session,
+    SessionId,
+};
 
-use crate::WorkGraphError;
-use crate::order::{WorkActor, WorkMemberSeat, WorkOrderDesignation, WorkOrderParty};
+use crate::order::{
+    WorkActor, WorkActorRecord, WorkActorSource, WorkMemberSeat, WorkOrderDesignation,
+    WorkOrderParty,
+};
 use crate::order_service::{WorkOrderHoldAnswer, holds_item};
 use crate::register::{
     WorkDeciderBinding, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
@@ -97,6 +103,7 @@ use crate::register_store::{
 };
 use crate::service::WorkGraphService;
 use crate::types::{WorkAdmission, WorkEdgeKind, WorkItemId, WorkNamespace, WorkOwnerKey};
+use crate::{WorkAdmissionKey, WorkGraphError, WorkOwnerKind, WorkProposalCommitment};
 
 /// The answers about register inputs that only the host has.
 ///
@@ -319,6 +326,164 @@ impl Writes {
             held_work: Vec::new(),
         }
     }
+}
+
+/// The host's source for one session. Bind this to the session owner and
+/// the current authenticated request, never to a caller-supplied document.
+/// A register role is not session access. The owner must enforce its own
+/// access rules and return `None` when it cannot provide a current,
+/// authorized session for this exact principal and subject. Neither method
+/// grants access. There is deliberately no implementation for `Session`.
+///
+/// The borrow is a snapshot. The host must keep the source and its access
+/// current for the operation; the register cannot fence the session store.
+pub trait WorkInstructionSource: Sync {
+    /// The principal may share these words with the responsibility's readers
+    /// in this decision scope. Merely being able to read them is not enough.
+    fn for_proposal(
+        &self,
+        principal: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        scope: &WorkDecisionScope,
+        slot: &InstructionSlot,
+    ) -> Option<&Session>;
+
+    /// The principal may read the current source of this particular citation.
+    fn for_citation(
+        &self,
+        principal: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+        slot: &InstructionSlot,
+    ) -> Option<&Session>;
+}
+
+/// Original authorship as recorded by the operator instruction itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkInstructionSpeaker {
+    /// Session-owned instruction entries record no original speaker.
+    Unavailable,
+}
+
+/// A host-attested operator instruction with an unconditional approval for
+/// the responsibility's own work. A read at one point in time, not a grant:
+/// resolve it again before relying on it after a change of session or ruling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkInstructionCitation {
+    session_id: SessionId,
+    instruction: InstructionActiveRef,
+    proposal: WorkProposal,
+    approval: WorkRuling,
+}
+
+impl WorkInstructionCitation {
+    /// The session whose own operator entry supplied the words.
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// The slot, revision, digest and byte count verified against that entry.
+    pub fn instruction(&self) -> &InstructionActiveRef {
+        &self.instruction
+    }
+
+    /// The exact instruction, not the decider's statement or an interpretation.
+    pub fn words(&self) -> &str {
+        &self.proposal.question
+    }
+
+    /// Neither the proposer nor the decider identifies who originally
+    /// wrote the instruction. Only the operator record can say that.
+    pub const fn original_speaker(&self) -> WorkInstructionSpeaker {
+        WorkInstructionSpeaker::Unavailable
+    }
+
+    /// The host principal who proposed the verified instruction.
+    pub fn proposed_by(&self) -> &WorkActorRecord {
+        &self.proposal.proposer
+    }
+
+    /// Participants' attributed interpretations. None is a decision.
+    pub fn answers(&self) -> &[WorkProposalAnswer] {
+        &self.proposal.answers
+    }
+
+    /// The operative decision, including the proposal, work, scope, decider
+    /// and grant on which the decider ruled.
+    pub fn approval(&self) -> &WorkRuling {
+        &self.approval
+    }
+}
+
+/// Why a host could not propose or cite a session instruction.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkInstructionCitationError {
+    /// Only a host-authenticated principal can propose or cite the source.
+    #[error("proposing or citing an operator instruction requires a host principal")]
+    HostPrincipalRequired,
+    /// No applied, session-owned instruction matches the recorded target.
+    #[error("the operator instruction is not available for citation")]
+    Unavailable,
+    /// The session could not validate its target or instruction entries.
+    #[error(transparent)]
+    InvalidSource(#[from] meerkat_core::InstructionStateError),
+    /// No stored proposal receipt binds these words to this exact source.
+    #[error("the proposal does not attest to this operator instruction")]
+    Unrelated,
+    /// Silence, answers, a rejection, exceptions or a superseded ruling do
+    /// not establish unconditional approval.
+    #[error("the proposal has no operative unconditional approval")]
+    NotApproved,
+    /// The register refused the input or read, or the store failed.
+    #[error(transparent)]
+    Register(#[from] WorkRegisterError),
+}
+
+/// Require both the current target and the verified origin-local entry. A
+/// pending replacement or revocation disqualifies the old entry even before
+/// a fresh run has applied the change. Other slots may still be pending.
+fn current_instruction(
+    session: &Session,
+    slot: &InstructionSlot,
+) -> Result<(InstructionActiveRef, String), WorkInstructionCitationError> {
+    use WorkInstructionCitationError::Unavailable;
+
+    let target = session.instruction_target_state()?.ok_or(Unavailable)?;
+    let recorded = target.slot(slot).ok_or(Unavailable)?;
+    if target.owner() != &InstructionTargetOwner::Session
+        || recorded.effect != InstructionEffect::Active
+        || recorded.pending_body.is_some()
+    {
+        return Err(Unavailable);
+    }
+    let effective = session
+        .effective_operator_instruction_set()
+        .map_err(meerkat_core::InstructionStateError::MalformedHistory)?;
+    let entry = effective.slot(slot).ok_or(Unavailable)?;
+    let body = entry.body().ok_or(Unavailable)?;
+    let digest = entry.content_sha256().ok_or(Unavailable)?;
+    if entry.revision() != recorded.revision
+        || recorded.content_sha256.as_ref() != Some(digest)
+        || recorded.body_bytes != body.len() as u64
+    {
+        return Err(Unavailable);
+    }
+    Ok((
+        InstructionActiveRef {
+            namespace: slot.namespace.clone(),
+            key: slot.key.clone(),
+            revision: entry.revision(),
+            content_sha256: digest.clone(),
+            body_bytes: recorded.body_bytes,
+        },
+        body.to_owned(),
+    ))
 }
 
 /// The responsibility register of one WorkGraph realm and namespace.
@@ -607,15 +772,66 @@ impl WorkRegisterService {
         self.require_answer_work(&current, &related).await
     }
 
+    fn instruction_principal(&self) -> Result<&WorkOwnerKey, WorkInstructionCitationError> {
+        let actor = self.actor()?;
+        actor
+            .owner_key()
+            .filter(|key| {
+                actor.source() == WorkActorSource::HostPrincipal
+                    && key.kind == WorkOwnerKind::Principal
+            })
+            .ok_or(WorkInstructionCitationError::HostPrincipalRequired)
+    }
+
+    /// Propose the exact words of an effective, session-owned instruction
+    /// for this responsibility's own work. Only the host supplies `source`.
+    /// The bound principal attests to this source, not to a decision. This
+    /// uses ordinary proposal limits and visibility: every register reader
+    /// will be able to read the words. The source owner must independently
+    /// authorize sharing. Cite by responsibility and proposal IDs.
+    pub async fn propose_operator_instruction(
+        &self,
+        key: WorkAdmissionKey,
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        scope: WorkDecisionScope,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+    ) -> Result<WorkRegisterOutcome, WorkInstructionCitationError> {
+        let principal = self.instruction_principal()?;
+        let (realm, namespace) = self.scope()?;
+        let session = source
+            .for_proposal(principal, &realm, &namespace, &responsibility, &scope, slot)
+            .ok_or(WorkInstructionCitationError::Unavailable)?;
+        let (instruction, words) = current_instruction(session, slot)?;
+        let input = WorkRegisterInput::propose(responsibility, expected_version, scope, words);
+        Ok(self
+            .submit(
+                WorkRegisterRequest::new(key, input),
+                Some((session.id(), &instruction)),
+            )
+            .await?)
+    }
+
     /// Make one keyed input to the register.
     pub async fn input(
         &self,
         request: WorkRegisterRequest,
     ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
+        self.submit(request, None).await
+    }
+
+    async fn submit(
+        &self,
+        request: WorkRegisterRequest,
+        source: Option<(&SessionId, &InstructionActiveRef)>,
+    ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
         let actor = self.actor()?.clone();
         request.input.validate()?;
         let (realm_id, namespace) = self.scope()?;
-        let digest = request.input.digest(&realm_id, &namespace, actor.party());
+        let digest = request
+            .input
+            .scoped_digest(&realm_id, &namespace, actor.party(), source);
         if let Some(recorded) = self
             .store
             .register_input(&realm_id, &namespace, actor.party(), &request.key)
@@ -2059,11 +2275,119 @@ impl WorkRegisterService {
         self.readback_for_work(work).await
     }
 
+    /// Resolve a proposal on this responsibility for a participating host
+    /// principal. Only the host provides `source`, not the reader. The IDs
+    /// and slot only locate the records: the session the source owner lets
+    /// this reader see must reproduce the original admission of the stored
+    /// proposer. Only an operative approval without exceptions on the
+    /// responsibility's own work qualifies. This read grants nothing.
+    pub async fn cite_operator_instruction(
+        &self,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+    ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
+
+        let principal = self.instruction_principal()?;
+        self.bound_seat_stands().await?;
+        let (owner, role) = self.load(responsibility).await?;
+        let (read, recorded) = self
+            .read_with_commitment(owner, role, Some(proposal_id))
+            .await?;
+        let recorded = recorded.ok_or(Unrelated)?;
+        let proposal = read
+            .proposals
+            .into_iter()
+            .find(|proposal| &proposal.id == proposal_id)
+            .ok_or(Unrelated)?;
+        if &read.responsibility.id != responsibility
+            || &proposal.responsibility != responsibility
+            || proposal.affects.as_slice() != std::slice::from_ref(&read.responsibility.work)
+        {
+            return Err(Unrelated);
+        }
+        // The source owner answers for the current reader, never the
+        // recorded proposer or decider. No further register reads follow.
+        let (realm, namespace) = self.scope()?;
+        let session = source
+            .for_citation(
+                principal,
+                &realm,
+                &namespace,
+                responsibility,
+                proposal_id,
+                slot,
+            )
+            .ok_or(Unavailable)?;
+        let (instruction, words) = current_instruction(session, slot)?;
+        if proposal.question != words {
+            return Err(Unrelated);
+        }
+        // RecordProposalStep advanced the version once. Rebuild the original
+        // request (implicit own work), not the version after answers or rulings.
+        let input = WorkRegisterInput::propose(
+            proposal.responsibility.clone(),
+            recorded
+                .responsibility_version
+                .checked_sub(1)
+                .ok_or(Unrelated)?,
+            proposal.scope.clone(),
+            words,
+        );
+        let digest = input.scoped_digest(
+            &realm,
+            &namespace,
+            &proposal.proposer.party,
+            Some((session.id(), &instruction)),
+        );
+        if recorded.request_digest != digest {
+            return Err(Unrelated);
+        }
+        let approval = read
+            .operative
+            .into_iter()
+            .find(|row| {
+                row.inherited_from.is_none() && Some(&row.ruling.id) == proposal.ruling.as_ref()
+            })
+            .ok_or(NotApproved)?
+            .ruling;
+        register_lifecycle::state_of(&proposal, Some(&approval))?;
+        if approval.responsibility != proposal.responsibility
+            || approval.scope != proposal.scope
+            || approval.affects != proposal.affects
+            || approval.verdict != WorkVerdict::Approved
+            || approval.superseded_by.is_some()
+            || !approval.exceptions.is_empty()
+        {
+            return Err(NotApproved);
+        }
+        Ok(WorkInstructionCitation {
+            session_id: session.id().clone(),
+            instruction,
+            proposal,
+            approval,
+        })
+    }
+
     async fn read(
         &self,
         responsibility: WorkResponsibility,
         reader_role: WorkRegisterRole,
     ) -> Result<WorkRegisterReadback, WorkRegisterError> {
+        let (read, _) = self
+            .read_with_commitment(responsibility, reader_role, None)
+            .await?;
+        Ok(read)
+    }
+
+    async fn read_with_commitment(
+        &self,
+        responsibility: WorkResponsibility,
+        reader_role: WorkRegisterRole,
+        lookup: Option<&WorkProposalId>,
+    ) -> Result<(WorkRegisterReadback, Option<WorkProposalCommitment>), WorkRegisterError> {
         let (realm_id, namespace) = self.scope()?;
         let mut delegated = Vec::new();
         let mut related = BTreeSet::new();
@@ -2142,6 +2466,30 @@ impl WorkRegisterService {
         for proposal in &proposals {
             related.extend(proposal.affects.iter().cloned());
         }
+        // The admission belongs to the recorded proposer, not the reader.
+        // Finish this read before checking the version, audience and seat.
+        let recorded = if let Some(id) = lookup
+            && let Some(proposal) = proposals.iter().find(|p| &p.id == id)
+            && proposal.responsibility == responsibility.id
+            && proposal.proposer.source == WorkActorSource::HostPrincipal
+            && proposal
+                .proposer
+                .party
+                .owner_key()
+                .is_some_and(|key| key.kind == WorkOwnerKind::Principal)
+        {
+            self.store
+                .proposal_commitment(
+                    &realm_id,
+                    &namespace,
+                    &proposal.proposer.party,
+                    &responsibility.id,
+                    id,
+                )
+                .await?
+        } else {
+            None
+        };
         // A takeover can change the reader's role, while a change to a
         // child's audience need not change this responsibility at all. Judge
         // the work in the assembled answer together, including ancestors.
@@ -2154,14 +2502,17 @@ impl WorkRegisterService {
             )
             .into());
         }
-        Ok(WorkRegisterReadback {
-            responsibility,
-            reader_role,
-            delegated,
-            operative,
-            superseded,
-            proposals,
-        })
+        Ok((
+            WorkRegisterReadback {
+                responsibility,
+                reader_role,
+                delegated,
+                operative,
+                superseded,
+                proposals,
+            },
+            recorded,
+        ))
     }
 }
 

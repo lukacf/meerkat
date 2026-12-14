@@ -90,6 +90,12 @@ them.
   question a surface asks before it binds a caller to a call. An inherent
   method; no released type grows.
 
+- Rust hosts using the WorkGraph register can propose a session's current
+  operator instruction and cite its exact words after explicit approval.
+  The citation distinguishes the proposer and the decision maker from the
+  original speaker, who is unknown. A reply alone is not approval, and a
+  changed or revoked instruction no longer matches the citation.
+
 ### Changed
 
 - Core and its SDKs advance together for the paired Meta Console release.

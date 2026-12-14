@@ -227,6 +227,613 @@ mod tests {
             .collect()
     }
 
+    mod instruction_citation {
+        use super::{
+            FactoryAgentBuilder, PersistentSessionService, Session, build_service, materialize,
+            run_prompt, stand_down,
+        };
+        use meerkat_core::service::SessionServiceInstructionExt;
+        use meerkat_core::{
+            InstructionEffect, InstructionKey, InstructionNamespace, InstructionRevision,
+            InstructionSlot, InstructionWriteDisposition, SessionId, SessionInstructionChange,
+            SessionInstructionWrite,
+        };
+        use meerkat_workgraph::{
+            ClaimWorkItemRequest, CreateWorkItemRequest, SqliteWorkGraphStore, WorkActor,
+            WorkAdmissionKey, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
+            WorkDecisionTopic, WorkGrantRef, WorkGrantSource, WorkGraphService,
+            WorkInstructionCitation, WorkInstructionCitationError as CitationError,
+            WorkInstructionSource, WorkInstructionSpeaker, WorkItemId, WorkNamespace,
+            WorkOrderHoldAnswer, WorkOrderParty, WorkOwner, WorkOwnerKey, WorkParticipantRole,
+            WorkProposalId, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput,
+            WorkRegisterOutcome, WorkRegisterReceipt, WorkRegisterRequest, WorkRegisterSeatAnswer,
+            WorkRegisterService, WorkResponsibilityId, WorkSuccessionAnswer,
+            WorkSuccessionUseAnswer, WorkVerdict,
+        };
+        use std::sync::Arc;
+
+        type Service = PersistentSessionService<FactoryAgentBuilder>;
+        const WORDS: &str = "  Preserve the release notes.\nCheck café labels.  ";
+
+        fn slot() -> InstructionSlot {
+            InstructionSlot {
+                namespace: InstructionNamespace::new("release").unwrap(),
+                key: InstructionKey::new("notes").unwrap(),
+            }
+        }
+
+        async fn record(
+            service: &Arc<Service>,
+            id: &SessionId,
+            revision: u64,
+            words: Option<&str>,
+        ) {
+            let change = match words {
+                Some(body) => SessionInstructionChange::Activate {
+                    body: body.to_owned(),
+                    content_sha256: None,
+                },
+                None => SessionInstructionChange::Revoke,
+            };
+            let receipt = service
+                .clone()
+                .set_session_instruction(
+                    id,
+                    SessionInstructionWrite {
+                        slot: slot(),
+                        revision: InstructionRevision::new(revision).unwrap(),
+                        change,
+                    },
+                )
+                .await
+                .expect("commit the session-owned target");
+            assert_eq!(receipt.disposition, InstructionWriteDisposition::Recorded);
+        }
+
+        const REALM: &str = "restart-realm";
+        const PARAPHRASE: &str = "Keep the wording and verify the labels.";
+
+        fn scope() -> WorkDecisionScope {
+            WorkDecisionScope::new([WorkDecisionTopic::new("release.cut").unwrap()]).unwrap()
+        }
+
+        // The same synthetic release-chair declaration used in the register rows.
+        // Only one party, item and scope stand on it. There are no mob seats.
+        struct Chair {
+            party: WorkOrderParty,
+            item: WorkItemId,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkRegisterHostFacts for Chair {
+            async fn member_seat(&self, _: &WorkOwnerKey) -> WorkRegisterSeatAnswer {
+                WorkRegisterSeatAnswer::NotSeated
+            }
+
+            async fn decision_grant(
+                &self,
+                party: &WorkOrderParty,
+                item: &WorkItemId,
+                requested: &WorkDecisionScope,
+            ) -> WorkDecisionGrantAnswer {
+                if party != &self.party || item != &self.item || requested != &scope() {
+                    return WorkDecisionGrantAnswer::NotGranted;
+                }
+                WorkDecisionGrantAnswer::Granted(WorkDecisionGrant::new(
+                    WorkGrantRef::new("grant-release-chair").unwrap(),
+                    WorkGrantSource::host_declaration("mob-definition/alpha").unwrap(),
+                ))
+            }
+
+            async fn succession(
+                &self,
+                _: &WorkItemId,
+                _: &WorkOrderParty,
+                _: &WorkOrderParty,
+            ) -> WorkSuccessionAnswer {
+                WorkSuccessionAnswer::DoesNotSucceed
+            }
+
+            async fn use_succession(
+                &self,
+                _: &WorkItemId,
+                _: &WorkOrderParty,
+                _: &WorkOrderParty,
+                _: u64,
+            ) -> WorkSuccessionUseAnswer {
+                WorkSuccessionUseAnswer::NotServed
+            }
+
+            fn commit_while_current(
+                &self,
+                _: &[WorkRegisterHostAnswer],
+                commit: &mut dyn FnMut(),
+            ) -> WorkOrderHoldAnswer {
+                // The fixture's one declaration is immutable for the whole test.
+                commit();
+                WorkOrderHoldAnswer::Held
+            }
+        }
+
+        // Host permissions, independent of the register. No transcript, words or
+        // decision are kept here. This host serializes its writes and reads.
+        struct Owner {
+            session: SessionId,
+            responsibility: WorkResponsibilityId,
+            share: Option<WorkOwnerKey>,
+            read: Option<(WorkOwnerKey, WorkProposalId)>,
+        }
+
+        struct Current<'a> {
+            owner: &'a Owner,
+            document: Session,
+        }
+
+        impl WorkInstructionSource for Current<'_> {
+            fn for_proposal(
+                &self,
+                principal: &WorkOwnerKey,
+                realm: &str,
+                namespace: &WorkNamespace,
+                responsibility: &WorkResponsibilityId,
+                requested: &WorkDecisionScope,
+                source: &InstructionSlot,
+            ) -> Option<&Session> {
+                (self.owner.share.as_ref() == Some(principal)
+                    && requested == &scope()
+                    && realm == REALM
+                    && namespace == &WorkNamespace::default()
+                    && responsibility == &self.owner.responsibility
+                    && source == &slot())
+                    .then_some(&self.document)
+            }
+
+            fn for_citation(
+                &self,
+                principal: &WorkOwnerKey,
+                realm: &str,
+                namespace: &WorkNamespace,
+                responsibility: &WorkResponsibilityId,
+                proposal: &WorkProposalId,
+                source: &InstructionSlot,
+            ) -> Option<&Session> {
+                let (reader, allowed) = self.owner.read.as_ref()?;
+                (principal == reader
+                    && proposal == allowed
+                    && realm == REALM
+                    && namespace == &WorkNamespace::default()
+                    && responsibility == &self.owner.responsibility
+                    && source == &slot())
+                    .then_some(&self.document)
+            }
+        }
+
+        impl Owner {
+            // Use the same verified committed document read as instruction status.
+            // Never retain it across calls, or assemble one from status fields.
+            async fn current(&self, service: &Service) -> Current<'_> {
+                let document = service
+                    .load_committed_session_tolerating_tail(&self.session)
+                    .await
+                    .expect("verified committed read")
+                    .expect("the host's session");
+                assert_eq!(document.id(), &self.session);
+                Current {
+                    owner: self,
+                    document,
+                }
+            }
+
+            async fn propose(
+                &self,
+                service: &Service,
+                writer: &WorkRegisterService,
+                version: u64,
+                key: &str,
+            ) -> Result<WorkRegisterOutcome, CitationError> {
+                writer
+                    .propose_operator_instruction(
+                        WorkAdmissionKey::new(key).unwrap(),
+                        self.responsibility.clone(),
+                        version,
+                        scope(),
+                        &self.current(service).await,
+                        &slot(),
+                    )
+                    .await
+            }
+
+            async fn cite(
+                &self,
+                service: &Service,
+                reader: &WorkRegisterService,
+                proposal: &WorkProposalId,
+            ) -> Result<WorkInstructionCitation, CitationError> {
+                reader
+                    .cite_operator_instruction(
+                        &self.current(service).await,
+                        &slot(),
+                        &self.responsibility,
+                        proposal,
+                    )
+                    .await
+            }
+        }
+
+        fn committed(outcome: WorkRegisterOutcome) -> WorkRegisterReceipt {
+            let WorkRegisterOutcome::Committed { receipt, .. } = outcome else {
+                panic!("expected a new register step, got {outcome:?}");
+            };
+            receipt
+        }
+
+        async fn submit(
+            actor: &WorkRegisterService,
+            key: &str,
+            input: WorkRegisterInput,
+        ) -> WorkRegisterReceipt {
+            committed(
+                actor
+                    .input(WorkRegisterRequest::new(
+                        WorkAdmissionKey::new(key).unwrap(),
+                        input,
+                    ))
+                    .await
+                    .unwrap(),
+            )
+        }
+
+        fn open_register(root: &std::path::Path) -> (WorkGraphService, WorkRegisterService) {
+            let path = meerkat_store::realm_paths_in(root, REALM)
+                .root
+                .join("workgraph.sqlite3");
+            let store = Arc::new(SqliteWorkGraphStore::open(path).unwrap());
+            let graph =
+                WorkGraphService::with_scope(store.clone(), REALM, WorkNamespace::default());
+            let register = WorkRegisterService::new(graph.clone(), store);
+            (graph, register)
+        }
+
+        async fn open_responsibility(
+            graph: &WorkGraphService,
+            register: WorkRegisterService,
+            proposer: &WorkActor,
+            reader: &WorkActor,
+            chair: &WorkActor,
+        ) -> (WorkRegisterService, WorkRegisterReceipt) {
+            let item = graph
+                .create(CreateWorkItemRequest {
+                    title: "Release notes".to_owned(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let held = graph
+                .claim(ClaimWorkItemRequest {
+                    id: item.id,
+                    expected_revision: item.revision,
+                    owner: WorkOwner::new(proposer.owner_key().unwrap().clone()),
+                    namespace: None,
+                    realm_id: None,
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .unwrap();
+            let register = register.with_host_facts(Arc::new(Chair {
+                party: chair.party().clone(),
+                item: held.id.clone(),
+            }));
+            let writer = register.clone().bound_to(proposer.clone());
+            let opened = submit(&writer, "open", WorkRegisterInput::open(held.id)).await;
+            let id = opened.responsibility_id;
+            let named = submit(
+                &writer,
+                "consult",
+                WorkRegisterInput::name(
+                    id.clone(),
+                    opened.responsibility_version,
+                    reader.party().designation(),
+                    WorkParticipantRole::Consulted,
+                ),
+            )
+            .await;
+            let bound = submit(
+                &writer,
+                "bind",
+                WorkRegisterInput::bind_decider(
+                    id,
+                    named.responsibility_version,
+                    chair.party().designation(),
+                    scope(),
+                ),
+            )
+            .await;
+            (register, bound)
+        }
+
+        async fn approve(
+            chair: &WorkRegisterService,
+            key: &str,
+            version: &WorkRegisterReceipt,
+            proposal: &WorkProposalId,
+        ) -> WorkRegisterReceipt {
+            submit(
+                chair,
+                key,
+                WorkRegisterInput::rule(
+                    version.responsibility_id.clone(),
+                    version.responsibility_version,
+                    proposal.clone(),
+                    WorkVerdict::Approved,
+                    PARAPHRASE,
+                ),
+            )
+            .await
+        }
+
+        #[tokio::test]
+        async fn operator_instruction_citation_requires_current_committed_session() {
+            let temp = tempfile::tempdir().unwrap();
+            let principal = |name: &str| {
+                WorkActor::host_principal(WorkOwnerKey::principal(name).unwrap()).unwrap()
+            };
+            let proposer = principal("release-office");
+            let reader = principal("proofreader");
+            let chair = principal("chair");
+            let (mut owner, proposal, ruling) = {
+                let (service, machine) = build_service(temp.path()).await;
+                let session = Session::new();
+                let id = session.id().clone();
+                materialize(&service, &machine, session).await;
+                record(&service, &id, 1, Some(WORDS)).await;
+                let pending = service.read_session_instructions(&id).await.unwrap();
+                assert!(pending.effective.is_empty());
+                run_prompt(&machine, &id, "Review the release.").await;
+
+                let (graph, register) = open_register(temp.path());
+                let (register, bound) =
+                    open_responsibility(&graph, register, &proposer, &reader, &chair).await;
+                let writer = register.clone().bound_to(proposer.clone());
+                let reviewer = register.clone().bound_to(reader.clone());
+                let mut owner = Owner {
+                    session: id,
+                    responsibility: bound.responsibility_id,
+                    share: None,
+                    read: None,
+                };
+                let version = bound.responsibility_version;
+                // Register participation alone does not authorize sharing. The same
+                // key and version must still commit after the owner allows it.
+                assert!(matches!(
+                    owner.propose(&service, &writer, version, "source").await,
+                    Err(CitationError::Unavailable)
+                ));
+                owner.share = proposer.owner_key().cloned();
+                let proposed = committed(
+                    owner
+                        .propose(&service, &writer, version, "source")
+                        .await
+                        .unwrap(),
+                );
+                let proposal = proposed.proposal_id.unwrap();
+                let answered = submit(
+                    &reviewer,
+                    "answer",
+                    WorkRegisterInput::answer(
+                        owner.responsibility.clone(),
+                        proposed.responsibility_version,
+                        proposal.clone(),
+                        PARAPHRASE,
+                    ),
+                )
+                .await;
+                owner.read = Some((reader.owner_key().unwrap().clone(), proposal.clone()));
+                assert!(matches!(
+                    owner.cite(&service, &reviewer, &proposal).await,
+                    Err(CitationError::NotApproved)
+                ));
+                let ruled = approve(
+                    &register.bound_to(chair.clone()),
+                    "rule",
+                    &answered,
+                    &proposal,
+                )
+                .await;
+
+                #[cfg(feature = "session-compaction")]
+                {
+                    use meerkat_core::types::TranscriptUserRole;
+                    use meerkat_core::{Message, TranscriptRewriteSemantic};
+                    use meerkat_runtime::CompactionRequestReceipt;
+
+                    let has_summary = |session: &Session| {
+                        session.messages().iter().any(|message| {
+                            matches!(message, Message::User(user)
+                                if user.transcript_role == TranscriptUserRole::CompactionSummary)
+                        })
+                    };
+                    let before = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    assert!(!has_summary(&owner.current(&service).await.document));
+                    assert_eq!(
+                        machine.request_compaction(&owner.session).await.unwrap(),
+                        CompactionRequestReceipt::Requested
+                    );
+                    run_prompt(&machine, &owner.session, "Continue the review.").await;
+
+                    // A request alone is not proof that the live session compacted.
+                    let compacted = owner.current(&service).await.document;
+                    assert!(has_summary(&compacted));
+                    let history = compacted.transcript_history_state().unwrap().unwrap();
+                    assert!(history.commits().any(|commit| {
+                        commit.selection.semantic() == TranscriptRewriteSemantic::Compaction
+                    }));
+                    let after = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    assert_eq!(after, before);
+                    assert_eq!(after.instruction().revision.get(), 1);
+                    assert_eq!(after.words(), WORDS);
+                    assert_eq!(Some(&after.approval().id), ruled.ruling_id.as_ref());
+                    owner.read = None;
+                    assert!(matches!(
+                        owner.cite(&service, &reviewer, &proposal).await,
+                        Err(CitationError::Unavailable)
+                    ));
+                }
+                stand_down(&service, &machine).await;
+                (owner, proposal, ruled.ruling_id.unwrap())
+            };
+
+            // No service, document or register handle crosses the restart. The
+            // reader must obtain a current source even for an operative ruling.
+            let (service, machine) = build_service(temp.path()).await;
+            let (_, register) = open_register(temp.path());
+            let reviewer = register.clone().bound_to(reader.clone());
+            let writer = register.clone().bound_to(proposer.clone());
+            let applied = service
+                .read_session_instructions(&owner.session)
+                .await
+                .unwrap();
+            let entry = applied.effective.slot(&slot()).unwrap();
+            assert_eq!(entry.body(), Some(WORDS));
+            let before = reviewer.readback(&owner.responsibility).await.unwrap();
+            owner.read = None;
+            assert!(matches!(
+                owner.cite(&service, &reviewer, &proposal).await,
+                Err(CitationError::Unavailable)
+            ));
+            owner.read = Some((reader.owner_key().unwrap().clone(), proposal.clone()));
+            let citation = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+            assert_eq!(citation.session_id(), &owner.session);
+            assert_eq!(citation.instruction().revision, entry.revision());
+            assert_eq!(
+                Some(&citation.instruction().content_sha256),
+                entry.content_sha256()
+            );
+            assert_eq!(citation.words(), WORDS);
+            assert_eq!(
+                citation.original_speaker(),
+                WorkInstructionSpeaker::Unavailable
+            );
+            assert_eq!(citation.proposed_by(), &proposer.record());
+            assert_eq!(citation.answers()[0].by, reader.record());
+            assert_eq!(citation.answers()[0].text, PARAPHRASE);
+            assert_eq!(citation.approval().id, ruling);
+            assert_eq!(citation.approval().decider, chair.record());
+            assert_eq!(citation.approval().statement, PARAPHRASE);
+            assert_eq!(citation.approval().verdict, WorkVerdict::Approved);
+
+            // Neither permission implies the other, and a past read buys no future read.
+            let version = before.responsibility.version;
+            assert!(matches!(
+                owner.propose(&service, &reviewer, version, "reader").await,
+                Err(CitationError::Unavailable)
+            ));
+            assert!(matches!(
+                owner.cite(&service, &writer, &proposal).await,
+                Err(CitationError::Unavailable)
+            ));
+            let allowed = owner.read.take();
+            assert!(matches!(
+                owner.cite(&service, &reviewer, &proposal).await,
+                Err(CitationError::Unavailable)
+            ));
+            assert_eq!(
+                reviewer.readback(&owner.responsibility).await.unwrap(),
+                before
+            );
+            owner.read = allowed;
+            assert_eq!(
+                owner.cite(&service, &reviewer, &proposal).await.unwrap(),
+                citation
+            );
+
+            // The dormant write invalidates the citation before the next run.
+            // Applying the exact paraphrase in both answer and ruling cannot
+            // transfer the original approval to the changed instruction.
+            record(&service, &owner.session, 2, Some(PARAPHRASE)).await;
+            assert!(matches!(
+                owner.cite(&service, &reviewer, &proposal).await,
+                Err(CitationError::Unavailable)
+            ));
+            let resume = service
+                .load_authoritative_session(&owner.session)
+                .await
+                .unwrap()
+                .unwrap();
+            materialize(&service, &machine, resume).await;
+            run_prompt(&machine, &owner.session, "Review the change.").await;
+            assert!(matches!(
+                owner.cite(&service, &reviewer, &proposal).await,
+                Err(CitationError::Unrelated)
+            ));
+
+            let revised = committed(
+                owner
+                    .propose(&service, &writer, version, "revision")
+                    .await
+                    .unwrap(),
+            );
+            let replacement = revised.proposal_id.as_ref().unwrap();
+            assert_ne!(replacement, &proposal);
+            owner.read = Some((reader.owner_key().unwrap().clone(), replacement.clone()));
+            // The original ruling still stands, but only for its own proposal.
+            let pending = reviewer.readback(&owner.responsibility).await.unwrap();
+            assert!(
+                pending
+                    .operative
+                    .iter()
+                    .any(|row| { row.ruling.id == ruling && row.ruling.proposal == proposal })
+            );
+            assert!(matches!(
+                owner.cite(&service, &reviewer, replacement).await,
+                Err(CitationError::NotApproved)
+            ));
+            let decider = register
+                .with_host_facts(Arc::new(Chair {
+                    party: chair.party().clone(),
+                    item: before.responsibility.work,
+                }))
+                .bound_to(chair);
+            let second = approve(&decider, "second-rule", &revised, replacement).await;
+            let cited = owner.cite(&service, &reviewer, replacement).await.unwrap();
+            assert_eq!(cited.words(), PARAPHRASE);
+            assert_ne!(cited.approval().id, ruling);
+            assert_eq!(Some(&cited.approval().id), second.ruling_id.as_ref());
+            assert_eq!(&cited.approval().proposal, replacement);
+
+            // The target revokes the source before the next run applies the change.
+            record(&service, &owner.session, 3, None).await;
+            let withdrawal = service
+                .read_session_instructions(&owner.session)
+                .await
+                .unwrap();
+            let target = withdrawal.target.as_ref().unwrap().slot(&slot()).unwrap();
+            assert_eq!(target.revision.get(), 3);
+            assert_eq!(target.effect, InstructionEffect::Absent);
+            let effective = withdrawal.effective.slot(&slot()).unwrap();
+            assert_eq!(effective.revision().get(), 2);
+            assert_eq!(effective.body(), Some(PARAPHRASE));
+            assert!(matches!(
+                owner.cite(&service, &reviewer, replacement).await,
+                Err(CitationError::Unavailable)
+            ));
+            run_prompt(&machine, &owner.session, "Review after withdrawal.").await;
+            let revoked = service
+                .read_session_instructions(&owner.session)
+                .await
+                .unwrap();
+            let effective = revoked.effective.slot(&slot()).unwrap();
+            assert_eq!(effective.revision().get(), 3);
+            assert_eq!(effective.effect(), InstructionEffect::Absent);
+            assert_eq!(effective.body(), None);
+            assert!(matches!(
+                owner.cite(&service, &reviewer, replacement).await,
+                Err(CitationError::Unavailable)
+            ));
+            stand_down(&service, &machine).await;
+        }
+    }
+
     /// Exact physical authority regression: changing persisted message bytes
     /// without advancing the store-issued head token must fail closed.
     ///

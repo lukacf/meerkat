@@ -6948,8 +6948,10 @@ impl SessionRuntime {
     /// or seats it nowhere the server reads as a party with no part until
     /// the host binds the member's present seat. Nothing is bound unless a
     /// host calls this, and a server with none answers
-    /// `workgraph/register/read` with the typed refusal `actor_required`
-    /// and reads nothing.
+    /// `workgraph/register/read` and `workgraph/register/cite` with `actor_required`
+    /// and reads nothing. Citation also requires a host principal and an
+    /// explicit `WorkRegisterService::with_instruction_reader`. Each call
+    /// opens a new read from the source owner.
     pub fn set_work_register_service(&self, service: Option<meerkat::WorkRegisterService>) {
         *self
             .work_register_service
@@ -6959,7 +6961,7 @@ impl SessionRuntime {
 
     /// The responsibility register service the host bound
     /// ([`Self::set_work_register_service`]), if it bound one. Read by the
-    /// `workgraph/register/read` handler only: the bound service also makes
+    /// register read handlers only: the bound service also makes
     /// inputs, so it is handed to nobody else.
     pub(crate) fn work_register_service(&self) -> Option<meerkat::WorkRegisterService> {
         self.work_register_service

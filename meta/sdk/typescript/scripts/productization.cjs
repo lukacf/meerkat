@@ -74,6 +74,7 @@ function runGatewayCases() {
       "tests/schedule-fire-gated-real-gateway.test.ts",
       "tests/session-identity-config-root-real-gateway.test.ts",
       "tests/console-allowed-origins-real-gateway.test.ts",
+      "tests/console-mcp-real-gateway.test.ts",
       // Three of this file's rows. Its other twenty-seven need an rkat built from
       // the tree, which this check does not name, and are skipped here.
       "tests/mob-hosts-real-gateway.test.ts",
@@ -162,6 +163,9 @@ function runGatewayCases() {
     "get, list, the directory and a plan say when the roster lists an agent",
     "a declared agent's changed labels are read the same everywhere after a restart",
     "directory lists what a change may name",
+    "a model choice stays with one sibling across restart",
+    "a withdrawn model choice refuses plan and create before either agent",
+    "the directory says why a profile is refused and who asks",
     "plan answers the outcome and writes nothing",
     "a policy the gateway cannot read refuses the launch",
     "a launch without the policy refuses every change",
@@ -177,6 +181,8 @@ function runGatewayCases() {
     "keeps the agent's key pair under the root the builder names",
     "answers a listed origin's preflight and refuses its request while access control is off",
     "a launch that lists a value that is no origin is refused by the gateway",
+    "a gateway launched with the option serves the Console's MCP door",
+    "a gateway launched without the option has no MCP door",
     "a mob without hosts lists none",
     "a bind that reaches no host leaves a requested host that a revoke clears",
     "a mob this gateway does not serve is refused before any bind",

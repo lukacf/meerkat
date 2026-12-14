@@ -3088,8 +3088,15 @@ error type for all of them.
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
 | `request_id` | `string` | yes | The caller's id of the operation |
-| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?, tool_overrides?}` |
+| `agents` | `array` | yes | 1 to 256 agents, each `{name, profile, model?, display_name?, instructions?, context?, labels?, first_message?, peers?, addressability?, runtime_mode_override?, tool_overrides?}` |
 | `proposer`, `source_evidence` | | no | Recorded, never authority |
+
+Since 0.9.24, omit `agents[i].model` to use the profile default, or
+pass an exact model ID from that profile's `model_choices` in the
+directory. The create plan accepts the same field. A selected model must
+be allowed by the host and compatible with the profile's provider,
+server and authentication binding. The gateway rechecks pending choices
+before committing them. A move to another profile clears the override.
 
 `name` is unique in the mob. A create under a taken name is refused
 `name_taken`: when it is asked for, or, where a person decides the create
@@ -3551,6 +3558,10 @@ runtime_mode_override?}`.
 answers the same members and `instructions`, `context?`, `labels` and
 `peers`.
 
+Since 0.9.24, `get` returns the configured `model` when known. Only
+an agent with its own model choice also returns `model_override`.
+A running session may be using a different model.
+
 `addressability` and `runtime_mode_override` read back what a create or an
 update set, each only when it is not the default: `addressability` is
 written as `internal_only` and left out for an addressable agent, and
@@ -3691,14 +3702,52 @@ name. Nothing was built or run for it.
 
 ### `meta/identity/directory` and `meta/identity/plan`
 
-`meta/identity/directory` takes `{query?, after?}` and answers `{profiles,
-peers, next?}`: each profile of the mob with whether the caller may create
-an agent of it, and each agent with whether the caller may list it as a
-peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
-`not_allowed` (with `reason`, when the rule gives one). It is advisory: the
-change itself is judged when it is asked. On the Console, a caller who
-views agents only through a rule with a resource selector reads `profiles`
-empty (see [on the Console](#on-the-console)).
+`meta/identity/directory` takes `{query?, after?}` and answers `{requester,
+profiles, peers, next?}`: each profile of the mob with whether the caller
+may create an agent of it, and each agent with whether the caller may list
+it as a peer. A verdict is `allowed`, `needs_decision` (with `lines`) or
+`not_allowed`; a peer that is not allowed carries `reason` when its rule
+gives one. It is advisory: the change itself is judged when it is asked. On
+the Console, a caller who views agents only through a rule with a resource
+selector reads `profiles` empty (see [on the Console](#on-the-console)).
+
+Since 0.9.24, each profile reports its default `model` when known and
+`model_choices`, the IDs the host offers to this caller for a new agent.
+An absent or empty list means the caller should omit `model`.
+
+Since 0.9.24, a profile's verdict is the most generous one the host's
+rules give a create, by the caller, of any agent of the profile. Where a
+rule covers a create of certain agents only, by name or by an authority
+label, the profile reads `allowed` if the rules allow a create of one of
+them, else `needs_decision` if they ask a person to decide one, else
+`not_allowed`. Only valid names and declared authority values count.
+Creation still checks the name and labels supplied and refuses a name
+that is already taken (see
+[Identity policy](/reference/identity-policy#what-the-directory-says-of-a-profile)).
+
+After Meta 0.9.23, a refused profile carries `cause`. When all candidates
+are refused, this explains the refusal for an unlisted name without
+authority labels:
+
+| `cause` | What answered |
+|---------|---------------|
+| `no_rule` | No rule covers that create by this caller, so the default denies it |
+| `rule_denies` | A rule that covers the create denies it |
+| `approval_unavailable` | The rules ask for a person for the create (a rule that covers it, or the default where none does), and nobody can be named for this caller |
+| `no_policy` | The launch gives no identity policy, or a disabled one: no agent is created at run time, whoever asks |
+
+`requester` is who the caller is for those rules, as a rule's `requester`
+selects it: `{"kind": "agent"}`, `{"kind": "human"}`, or `{"kind": "host",
+"surface": ...}` with the host's surface (`rpc` for the stdio gateway's
+host, `console` for a Console caller its sign-in does not name as a
+person). It names neither the agent nor the person. For `no_rule`, no
+`create` rule matches this caller and profile for an unlisted name without
+authority labels, so the default denies that request. A rule can still
+cover the same caller for a particular name (see
+[Identity policy](/reference/identity-policy#what-the-directory-says-of-a-profile)).
+Both members are advisory: a caller treats a `cause` or a `kind` it does
+not know as one it cannot act on, and a gateway up to 0.9.23 sends
+neither.
 
 `meta/identity/plan` takes a change's own params and `change` (`create`,
 `update`, `archive`, `unarchive`, `remove` or `adopt`) and answers what the
@@ -8157,6 +8206,60 @@ namespace `default`) for every member whose profile sets
 (`-32602`) on every method for the same reason: the service is realm-scoped at
 construction and agent tool calls are scope-pinned to it.
 
+**Named audiences and the caller.** Where the WorkGraph value the runtime was
+handed says something of
+[named audiences](https://docs.rkat.ai/reference/workgraph-reference#named-audiences-and-stores)
+(a membership source installed with
+`WorkGraphService::with_audience_membership`, or a grant set on the value by
+hand, whatever it names), both the runtime's own Console and a Console
+shared by several runtimes read items as the caller. The shared Console is
+read-only. The runtime's own Console also permits writes subject to the
+caller's access rules. A signed-in caller is bound for each call under its
+principal key (`{"kind": "principal", "id": "<authenticated principal>"}`).
+The caller's view includes items with no audience and items in the audiences
+the membership source gives that key. A grant set on the value by hand is
+the host's own and gives a Console caller nothing.
+A read or a write that names an item outside the caller's audiences answers
+exactly what an id that names nothing answers, and so does a call that
+names the binding of a goal outside them. `list`, `snapshot`, `ready`,
+`events`, `facts` and `attention/list` answer without such an item and
+without the binding of such a goal, and `goal/status` answers for that
+binding what a binding id that names nothing answers. A target holds one
+goal, whoever may read it: a goal made for a target that a goal outside the
+caller's audiences holds, and a binding moved onto it, are refused as
+occupied, and the refusal names neither the occupying binding nor its
+state. The events a bound caller's writes append carry that key as their
+`actor`. A Console caller with no sign-in belongs to no audience.
+
+`attention/prune` deletes the ended bindings of the whole graph up to its
+bound, whatever audience a binding's goal belongs to. At the Console of such
+a runtime it is therefore an access administrator's alone, as
+`attention/reconcile` is: a caller who holds `workgraph.manage` and is no
+administrator of the access configuration is refused (`access_denied`) and
+nothing is deleted, a member of an audience included, and so is every caller
+of a Console with no access configuration, where nobody is an administrator.
+The stdio gateway's prune is carried out as before: for a host with no
+access administrator the host's own door is the way to prune on such a
+runtime. It matters because ended bindings are kept until a prune, and
+`attention/list` is refused (`-32602`) when more than 1,000 bindings match
+it: a list with no `status` counts the ended bindings too, and stops
+answering past that number until a prune.
+
+Where the membership source cannot be read for a caller, the caller is
+answered as a caller of no audience, and every answer and every refusal of
+the door for that caller says so: the answer's object, and a refusal's
+`data`, carry `"audience_membership": "unreadable"`, the member the
+WorkGraph tools use. Such a caller's view may be incomplete, so an id it is
+refused as unknown may name an item it is given. The Console's RPC door
+alone carries the member. The stdio gateway binds no caller and never
+carries it, so the WorkGraph methods of both SDKs, which call the stdio
+gateway, are never answered it; both SDKs keep a refusal's `data` whole.
+
+The stdio gateway authenticates nobody. Its item methods bind no caller and
+read the value as it was handed in; its work order methods act as the host
+principal ([Which door has which](#which-door-has-which)). A runtime whose
+value says nothing of audiences answers every caller as before.
+
 **Filter semantics that are easy to get wrong.**
 
 - `labels` matches ALL: every listed label must be present on the item
@@ -8218,7 +8321,7 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/attention/pause` | `{binding_id, expected_revision, until?, namespace?}` | `{attention}` |
 | `meta/workgraph/attention/resume` | `{binding_id, expected_revision, namespace?}` | `{attention}` |
 | `meta/workgraph/attention/reassign` | `{binding_id, expected_revision, target (as goal/create), namespace?}`; coordinate-mode bindings only | `{previous, attention}` |
-| `meta/workgraph/attention/prune` | `{updated_before?: RFC3339, namespace?}`; deletes terminal (superseded/stopped) binding rows only | `{pruned}` |
+| `meta/workgraph/attention/prune` | `{updated_before?: RFC3339, namespace?}`; deletes terminal (superseded/stopped) binding rows only; at the Console of a runtime whose value says something of audiences, access admins only | `{pruned}` |
 | `meta/workgraph/attention/break_glass_reassign` | console surface only: `{binding_id, expected_revision, target, reason (required, non-empty), namespace?}`; the principal is the authenticated console principal, never a wire param (a caller without one gets `-32030`, and `meta/capabilities` does not list the method to it) | `{previous, attention}` |
 | `meta/workgraph/attention/reconcile` | console surface only, access admins only: `{binding_id, expected_revision, item_revision, starts, reason (required, non-empty), namespace?}`; reconciles the one attention ledger record it names, while the gateway runs (the offline form is `meta_gateway storage-reconcile-attention`; see the configuration reference, "WorkGraph"). `expected_revision` is the binding's revision, `item_revision` the item's and `starts` the record's start count, as `goal/status` shows them; the ledger compares them with what the store holds. The principal is the authenticated console principal, never a wire param. A caller that is not an access admin, and every caller of a console with no access configuration, gets `-32030`, and `meta/capabilities` does not list the method to it | `{reconciled: {record, item_revision, starts}}` |
 
@@ -12145,6 +12248,15 @@ a store that fails answers `-32603` (`query_events failed: ...`).
 ## Console ingress
 
 The older `console.route` style is not the stock console contract. Use `GET /console/experience`, `GET /console/timeline`, and `POST /console/rpc` instead.
+
+From 0.9.24 a gateway whose launch asked for it (`runtime_options.console_mcp`
+on `rpc_gateway`, the `console_mcp` init param on `meta_gateway`) also serves
+the Console's operations as MCP tools at `POST /console/mcp`, and then lists
+`console_mcp` in `meta/capabilities.feature_capabilities`, on the stdio
+surface and on the Console route. A gateway that does not list it has no
+route at that path. Each tool is one of the Console methods on this page,
+answered for the caller the Console takes the request for, and no tool
+decides an approval. See [The Console over MCP](/guides/console-mcp).
 
 ## Mob announcements (optional)
 

@@ -4,8 +4,8 @@
  * The responsibility register records who answers for a piece of work and
  * what stands decided about it: the responsible party and the parties before
  * it, what was delegated, who is consulted or informed, who may decide, the
- * proposals put to the decider and its rulings. The RPC serves one register
- * method, the readback (`workgraph/register/read`), made for the party the
+ * proposals put to the decider and its rulings. The RPC serves history and fresh
+ * citation reads, made for the party the
  * HOST bound on the server: a party reads a responsibility it takes part in
  * and no other. No request names the party. The read is served where a host
  * binds one; a plain `rkat-rpc` binds none and refuses `actor_required`.
@@ -30,6 +30,7 @@
  *   affected work, statements, exception and answer texts are text.
  */
 
+import { createHash } from "node:crypto";
 import { MeerkatError } from "./generated/errors.js";
 import {
   WORK_PARTICIPANT_ROLES,
@@ -42,6 +43,8 @@ import {
 } from "./generated/types.js";
 import type {
   WireWorkRegisterRefusal,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadback,
   WorkRulingState,
 } from "./generated/types.js";
@@ -250,6 +253,41 @@ function delegation(value: unknown, context: string): void {
   str(data, "responsibility", context);
   str(data, "work", context);
   parseWorkOrderParty(data.responsible, `${context}.responsible`);
+}
+
+/** Check the approved work, topic, slot, origin and verbatim UTF-8 bytes. */
+export function parseWorkRegisterCitation(
+  value: unknown,
+  request: WorkRegisterCiteParams,
+): WorkRegisterCitation {
+  const context = "WorkRegisterCitation";
+  const data = record(value, context);
+  const approval = ruling(data.approval, context + ".approval");
+  const proposer = record(data.proposed_by, context + ".proposed_by");
+  const party = parseWorkOrderParty(proposer.party, context + ".proposed_by.party");
+  const { words, revision } = data;
+  if (typeof words !== "string") throw invalid(context, "words must be a string");
+  const body = Buffer.from(words, "utf8");
+  if (
+    typeof data.session_id !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(data.session_id) ||
+    !String(record(approval.grant, context + ".approval.grant").reference).trim() ||
+    typeof revision !== "string" || !/^[1-9][0-9]{0,19}$/.test(revision) ||
+    BigInt(revision) > 18446744073709551615n ||
+    data.namespace !== request.namespace || data.key !== request.key ||
+    body.toString("utf8") !== words || data.body_bytes !== body.length ||
+    data.content_sha256 !== "sha256:" + createHash("sha256").update(body).digest("hex") ||
+    data.original_speaker !== "unavailable" || proposer.source !== "host_principal" ||
+    party.kind !== "local" || party.key.kind !== "principal" || present(party.seat) ||
+    approval.id !== request.ruling_id || approval.proposal !== request.proposal_id ||
+    approval.responsibility !== request.responsibility_id ||
+    !Array.isArray(approval.affects) || approval.affects.length !== 1 || approval.affects[0] !== request.work_id ||
+    !Array.isArray(approval.scope) || !approval.scope.includes(request.topic) ||
+    approval.state !== "operative" || approval.verdict !== "approved" ||
+    present(approval.superseded_by) || (Array.isArray(approval.exceptions) && approval.exceptions.length !== 0)
+  ) {
+    throw invalid(context, "expected current, unconditional approval of the requested instruction");
+  }
+  return data as unknown as WorkRegisterCitation;
 }
 
 /**

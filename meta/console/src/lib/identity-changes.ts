@@ -108,6 +108,15 @@ export interface DirectoryVerdict {
 
 export interface DirectoryProfile extends DirectoryVerdict {
   profile: string;
+  /** The configured default is information, not an offer to override it. */
+  model?: string;
+  /** Exact IDs this caller may select on this profile alone. */
+  modelChoices?: readonly string[];
+  /** Why the host refuses a create with an unlisted name and no authority
+   * labels: `no_rule` (the default denies that request), `rule_denies`,
+   * `approval_unavailable` or `no_policy`. Unknown causes are preserved.
+   * Absent on other entries and from a gateway that does not say. */
+  cause?: string;
 }
 
 export interface DirectoryPeer extends DirectoryVerdict {
@@ -116,10 +125,21 @@ export interface DirectoryPeer extends DirectoryVerdict {
   profile: string;
 }
 
+/** Who the caller is for the host's rules, as the directory says it: the
+ * kind a rule's `requester` selects by (`agent`, `host`, `human`; advisory)
+ * and, for the host, its surface (`console` for a console whose sign-in
+ * names no person). */
+export interface DirectoryRequester {
+  kind: string;
+  surface?: string;
+}
+
 export interface IdentityDirectoryPage {
   profiles: DirectoryProfile[];
   peers: DirectoryPeer[];
   next?: string;
+  /** Absent from a gateway that does not say. */
+  requester?: DirectoryRequester;
 }
 
 function verdictOf(entry: Raw): DirectoryVerdict {
@@ -131,13 +151,37 @@ function verdictOf(entry: Raw): DirectoryVerdict {
   };
 }
 
+/** The directory's requester: an object that names its kind, or none. */
+function directoryRequesterOf(value: unknown): DirectoryRequester | undefined {
+  const raw = rawOf(value);
+  const kind = textOf(raw?.kind);
+  if (!raw || !kind) return undefined;
+  const surface = textOf(raw.surface);
+  return { kind, ...(surface ? { surface } : {}) };
+}
+
+/** Never turn a blank or padded choice into a different model ID. */
+function isModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
 /** A page of `meta/identity/directory`. */
 export function parseIdentityDirectory(value: unknown): IdentityDirectoryPage {
   const page = rawOf(value) ?? {};
   const profiles = (Array.isArray(page.profiles) ? page.profiles : []).flatMap((entry): DirectoryProfile[] => {
     const raw = rawOf(entry);
     const profile = textOf(raw?.profile);
-    return raw && profile ? [{ profile, ...verdictOf(raw) }] : [];
+    if (!raw || !profile) return [];
+    // The cause is a profile's: a peer's entry carries none.
+    const cause = textOf(raw.cause);
+    const modelChoices = Array.isArray(raw.model_choices) ? [...new Set(raw.model_choices.filter(isModelId))] : [];
+    return [{
+      profile,
+      ...verdictOf(raw),
+      ...(cause ? { cause } : {}),
+      ...(isModelId(raw.model) ? { model: raw.model } : {}),
+      ...(modelChoices.length ? { modelChoices } : {}),
+    }];
   });
   const peers = (Array.isArray(page.peers) ? page.peers : []).flatMap((entry): DirectoryPeer[] => {
     const raw = rawOf(entry);
@@ -147,7 +191,8 @@ export function parseIdentityDirectory(value: unknown): IdentityDirectoryPage {
     return [{ name, ...(displayName ? { displayName } : {}), profile: textOf(raw.profile) ?? "", ...verdictOf(raw) }];
   });
   const next = textOf(page.next);
-  return { profiles, peers, ...(next ? { next } : {}) };
+  const requester = directoryRequesterOf(page.requester);
+  return { profiles, peers, ...(next ? { next } : {}), ...(requester ? { requester } : {}) };
 }
 
 /** How, when and at whose request an agent came to exist, as its record
@@ -188,6 +233,9 @@ export interface AgentSummary {
 }
 
 export interface AgentRecord extends AgentSummary {
+  /** Configuration, not a report of a running session. */
+  model?: string;
+  modelOverride?: string;
   instructions: string[];
   context?: unknown;
   labels: Record<string, string>;
@@ -260,6 +308,8 @@ export function parseAgentRecord(value: unknown): AgentRecord | null {
   }
   return {
     ...summary,
+    ...(isModelId(raw.model) ? { model: raw.model } : {}),
+    ...(isModelId(raw.model_override) ? { modelOverride: raw.model_override } : {}),
     instructions: textsOf(raw.instructions),
     ...(raw.context !== undefined && raw.context !== null ? { context: raw.context } : {}),
     labels,
@@ -564,6 +614,8 @@ export type IdentityChangeKind = "create" | "update" | "archive" | "unarchive" |
 
 export interface NewAgentDraft {
   profile: string;
+  /** An explicit choice only. Empty or absent follows the profile. */
+  model?: string;
   name: string;
   displayName: string;
   /** One text area: one section. */
@@ -600,6 +652,7 @@ export function createAgentsRequest(draft: NewAgentDraft, toolOverrides?: Raw): 
     agents: [{
       name: draft.name.trim(),
       profile: draft.profile,
+      ...(draft.model ? { model: draft.model } : {}),
       ...(displayName ? { display_name: displayName } : {}),
       ...(draft.instructions.trim() ? { instructions: [draft.instructions] } : {}),
       ...(group ? { labels: { [DISPLAY_GROUP_LABEL]: group } } : {}),
@@ -768,6 +821,7 @@ export function requestIdFor(slot: RequestIdSlot | null, change: IdentityChangeK
 export type IdentityFormField =
   | "name"
   | "profile"
+  | "model"
   | "display_name"
   | "instructions"
   | "first_message"
@@ -781,6 +835,7 @@ export type IdentityFormField =
 const CREATE_FIELDS: Readonly<Record<string, IdentityFormField>> = {
   name: "name",
   profile: "profile",
+  model: "model",
   display_name: "display_name",
   instructions: "instructions",
   first_message: "first_message",
@@ -1319,6 +1374,98 @@ export function verdictWords(entry: DirectoryVerdict): VerdictWords {
       // A verdict this console does not know: shown as it is, and it
       // disables nothing.
       return { label: entry.verdict || "Unknown", tone: "neutral", detail: [...entry.lines, ...(entry.reason ? [entry.reason] : [])], pickable: true };
+  }
+}
+
+/** What New agent says over its profiles when none of them can be picked. */
+export interface NoPickableProfileWords {
+  title: string;
+  /** Why none can be picked and where to check the host's policy. */
+  lines: string[];
+}
+
+/** Describe the caller the directory reports. Omit the requester detail
+ * when the kind is absent or unknown. */
+function directoryRequesterWords(requester: DirectoryRequester | undefined): { asks: string; reported?: string } {
+  switch (requester?.kind) {
+    case "human":
+      return { asks: "a signed-in person asks", reported: '{"kind": "human"}' };
+    case "agent":
+      return { asks: "an agent asks", reported: '{"kind": "agent"}' };
+    case "host": {
+      const surface = requester.surface;
+      if (!surface) return { asks: "the host asks", reported: '{"kind": "host"}' };
+      const reported = `{"kind": "host", "surface": ${JSON.stringify(surface)}}`;
+      if (surface === "console") return { asks: "this console asks", reported };
+      if (surface === "rpc") return { asks: "the host's own code asks", reported };
+      return { asks: `the host's surface ${JSON.stringify(surface)} asks`, reported };
+    }
+    default:
+      return { asks: "you ask" };
+  }
+}
+
+/**
+ * New agent explains why no profile can be picked and where to check the
+ * policy. `no_rule` describes the default for an unlisted name without
+ * authority labels. A rule can still cover this caller for a listed name.
+ *
+ * Null while a profile can be picked, and for a team that lists no profile:
+ * that has a hint of its own. The cause is said when every profile is
+ * refused for the same one, and this console knows it; causes that differ,
+ * a cause it does not know and a gateway that gives none leave what is
+ * common to them.
+ */
+export function noPickableProfileWords(directory: { profiles: DirectoryProfile[]; requester?: DirectoryRequester }): NoPickableProfileWords | null {
+  const { profiles } = directory;
+  if (profiles.length === 0 || profiles.some((entry) => verdictWords(entry).pickable)) return null;
+  const title = "None of these profiles can be picked.";
+  const policy = "the host's identity policy (\"identity_creation\")";
+  const { asks, reported } = directoryRequesterWords(directory.requester);
+  const cause = profiles.every((entry) => entry.cause === profiles[0].cause) ? profiles[0].cause : undefined;
+  switch (cause) {
+    case "no_rule": {
+      const guidance = `Check how ${policy} covers this caller and these profiles.`;
+      return {
+        title,
+        lines: [
+          "For an unlisted name without authority labels, the host denies the request by default.",
+          reported ? `${guidance} Reported requester: ${reported}.` : guidance,
+        ],
+      };
+    }
+    case "rule_denies":
+      return {
+        title,
+        lines: [
+          `A rule of the host denies a new agent of each of these profiles when ${asks} for one.`,
+          `To allow it, that rule is changed in ${policy}.`,
+        ],
+      };
+    case "approval_unavailable":
+      return {
+        title,
+        lines: [
+          `The host needs an approver when ${asks} for a new agent of these profiles, but cannot identify one.`,
+          `Check the approver specified by the rule or default in ${policy}.`,
+        ],
+      };
+    case "no_policy":
+      return {
+        title,
+        lines: [
+          "This team runs without an enabled identity policy, so no agent is created or changed while it runs.",
+          "To allow it, the team is started with an identity policy (\"identity_creation\") that is enabled.",
+        ],
+      };
+    default:
+      return {
+        title,
+        lines: [
+          `The host's rules do not allow a new agent of any of these profiles when ${asks} for one.`,
+          `That is changed in ${policy}.`,
+        ],
+      };
   }
 }
 

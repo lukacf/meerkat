@@ -693,6 +693,7 @@ impl UnifiedRuntime {
             self.console_attention(),
             self.console_allowed_origins().clone(),
             self.console_listed_gateways().clone(),
+            self.console_mcp_door,
         )
         // The console's request doors resolve the mob a request addresses
         // with this resolver: they hold no runtime.

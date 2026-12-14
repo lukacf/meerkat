@@ -1256,6 +1256,21 @@ impl WorkRegisterInput {
         namespace: &WorkNamespace,
         caller: &WorkOrderParty,
     ) -> String {
+        self.scoped_digest(realm_id, namespace, caller, None)
+    }
+
+    /// Only a host-attested proposal supplies a source. A plain proposal of
+    /// the very same words is a different input, including on a key replay.
+    pub(crate) fn scoped_digest(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        caller: &WorkOrderParty,
+        source: Option<(
+            &meerkat_core::SessionId,
+            &meerkat_core::InstructionActiveRef,
+        )>,
+    ) -> String {
         let mut hasher = Sha256::new();
         let mut put = |label: &str, value: &str| {
             hasher.update((label.len() as u64).to_le_bytes());
@@ -1263,7 +1278,20 @@ impl WorkRegisterInput {
             hasher.update((value.len() as u64).to_le_bytes());
             hasher.update(value.as_bytes());
         };
-        put("domain", WORK_REGISTER_INPUT_DIGEST_DOMAIN);
+        if let Some((session, instruction)) = source {
+            put(
+                "domain",
+                "meerkat-workgraph.register-operator-instruction.v1",
+            );
+            put("session", &session.to_string());
+            put("instruction_namespace", instruction.namespace.as_str());
+            put("instruction_key", instruction.key.as_str());
+            put("revision", &instruction.revision.get().to_string());
+            put("content_sha256", instruction.content_sha256.as_str());
+            put("body_bytes", &instruction.body_bytes.to_string());
+        } else {
+            put("domain", WORK_REGISTER_INPUT_DIGEST_DOMAIN);
+        }
         put("realm", realm_id);
         put("namespace", namespace.as_str());
         put("caller", &caller.canonical());

@@ -565,6 +565,7 @@ impl WakeFixture {
             MobStorage::in_memory(),
             Some(host_workgraph),
             |store| store,
+            |builder| builder,
         )
         .await
     }
@@ -592,6 +593,7 @@ impl WakeFixture {
             storage,
             None,
             wrap,
+            |builder| builder,
         )
         .await
     }
@@ -610,6 +612,7 @@ impl WakeFixture {
         wrap: impl FnOnce(
             Arc<dyn meerkat_runtime::RuntimeStore>,
         ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+        configure_mob: impl FnOnce(MobBuilder) -> MobBuilder,
     ) -> Self {
         let root = tempfile::Builder::new()
             .prefix("meerkat-member-wake-")
@@ -669,7 +672,7 @@ impl WakeFixture {
                     .expect("the factory's session comms identity root"),
             );
         }
-        let handle = mob.create().await.expect("create the mob");
+        let handle = configure_mob(mob).create().await.expect("create the mob");
         Self {
             _root: root,
             handle,
@@ -6473,6 +6476,392 @@ async fn an_unlisted_identity_listed_again_wakes_on_its_archived_session_with_it
         "both turns are on the one session"
     );
     fixture.finish().await;
+}
+
+/// A completed migration leaves its input on this generation. A following
+/// child in the same lift needs its source's new overlay, not the one
+/// retained through release. Neither member may reuse a live registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_settled_source_and_following_fork_rebuild_with_the_same_overlay() {
+    use super::store_owned_identity_rows::{ALLOW, committed, create_with_spec, operation, spec};
+    use crate::runtime::{IdentityChangeRequesterInput, StoreOwnedIdentityUpdate};
+    let suffix = Uuid::new_v4().simple().to_string();
+    let source = AgentIdentity::from(format!("zz-source-{suffix}"));
+    let child = AgentIdentity::from(format!("aa-child-{suffix}"));
+    let fixture = WakeFixture::build_with_storage_and_workgraph(
+        "lift-after-move",
+        |_| {},
+        |definition| {
+            for name in ["worker", "lead"] {
+                let profile = definition
+                    .profiles
+                    .get_mut(&ProfileName::from(name))
+                    .and_then(ProfileBinding::as_inline_mut)
+                    .unwrap();
+                profile.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+                profile.tools = ToolConfig {
+                    comms: true,
+                    ..Default::default()
+                };
+                profile.model = "gpt-5.5".into();
+                profile.provider = Some(meerkat_core::Provider::OpenAI);
+                assert!(profile.resume_overrides.is_empty());
+            }
+        },
+        true,
+        None,
+        MobStorage::in_memory(),
+        None,
+        |store| store,
+        |builder| {
+            builder
+                .with_host_required_members([source.clone(), child.clone()])
+                .with_resume_restore_concurrency(2)
+        },
+    )
+    .await;
+    let handle = &fixture.handle;
+    let before = spec(source.as_str(), "worker").with_model_override("gpt-5.4-mini");
+    committed(
+        handle
+            .create_store_owned_identities(create_with_spec("create", before.clone()), ALLOW)
+            .await
+            .map(|created| created.change),
+    );
+    fixture.ensure_live(&source).await.unwrap();
+    let session = fixture.session(&source).await;
+    fixture
+        .host_turn(&source, &token("old-role"), HandlingMode::Queue)
+        .await;
+    wait_for_fork_source_settled(handle, &session).await;
+    fixture.customizer.set_overlay_tools(&["original_overlay"]);
+    let mut moved = before.clone();
+    moved.profile = ProfileName::from("lead");
+    moved.clear_model_override();
+    handle
+        .update_store_owned_identity(
+            StoreOwnedIdentityUpdate::new(
+                operation("move"),
+                IdentityChangeRequesterInput::host("console"),
+                moved,
+                before.spec_digest().unwrap(),
+            ),
+            ALLOW,
+        )
+        .await
+        .unwrap();
+    fixture.ensure_live(&source).await.unwrap();
+    let first = token("lead-first");
+    fixture
+        .host_turn(&source, &first, HandlingMode::Queue)
+        .await;
+    let tools = |label: &str| {
+        fixture
+            .client
+            .tools_of_request_mentioning(label)
+            .into_iter()
+            .filter(|name| name.ends_with("_overlay"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tools(&first), ["original_overlay"]);
+    let metadata = MobSessionService::load_persisted_session_metadata(&*fixture.service, &session)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_metadata
+        .unwrap();
+    assert_eq!(metadata.mob_member_binding.as_ref().unwrap().role, "lead");
+    assert_eq!(metadata.model, "gpt-5.5");
+    assert!(
+        handle
+            .roster
+            .read()
+            .await
+            .next_build(&source)
+            .is_some_and(|build| build.inputs.model_reset.is_some())
+    );
+    wait_for_fork_source_settled(handle, &session).await;
+    fixture.customizer.set_overlay_tools(&[]);
+    let fork = handle
+        .fork_member(&source, SpawnMemberSpec::new("lead", child.clone()), None)
+        .await
+        .unwrap();
+    let child_first = token("child-first");
+    fixture
+        .host_turn(&child, &child_first, HandlingMode::Queue)
+        .await;
+    assert_eq!(tools(&child_first), ["original_overlay"]);
+    assert_eq!(
+        handle.per_spawn_external_tools.read().await.origin(&child),
+        super::super::fork_build::RetainedOverlayOrigin::Inherited
+    );
+    wait_for_fork_source_settled(handle, &fork.session_id).await;
+    let source_generation = fixture.entry(&source).await.generation;
+    let child_generation = fixture.entry(&child).await.generation;
+    fixture.release(&child).await;
+    fixture.release(&source).await;
+    handle.stop().await.unwrap();
+    {
+        let stopped = handle.machine_state_watch_rx.borrow();
+        for identity in [&source, &child] {
+            let key = mob_dsl::AgentIdentity::from_domain(identity);
+            assert!(!stopped.member_seat_session_unborn.contains(&key));
+            assert!(stopped.member_peer_endpoints.contains_key(&key));
+        }
+    }
+    let prepared = fixture.preparer.prepared_count();
+    fixture
+        .customizer
+        .set_overlay_tools(&["replacement_overlay"]);
+    let probe = super::actor::probe_explicit_resume_observations_for_test(handle.mob_id());
+    probe.release(2);
+    tokio::time::timeout(WAIT, handle.resume())
+        .await
+        .expect("lift finished")
+        .unwrap();
+    assert_eq!(probe.arrived(), 2);
+    assert_eq!(fixture.preparer.prepared_count(), prepared + 2);
+    assert_eq!(fixture.session(&source).await, session);
+    assert_eq!(fixture.session(&child).await, fork.session_id);
+    assert_eq!(fixture.entry(&source).await.generation, source_generation);
+    assert_eq!(fixture.entry(&child).await.generation, child_generation);
+    // The host would also offer B to a child rebuilt on its own. Equal
+    // request tools alone cannot prove that the child followed its source.
+    assert_eq!(
+        handle.per_spawn_external_tools.read().await.origin(&child),
+        super::super::fork_build::RetainedOverlayOrigin::Inherited
+    );
+    for member in [&source, &child] {
+        assert_eq!(
+            fixture.residency(member),
+            Some(mob_dsl::MemberMaterializationPhase::Live)
+        );
+        let label = token("on-lift");
+        fixture.host_turn(member, &label, HandlingMode::Queue).await;
+        assert_eq!(tools(&label), ["replacement_overlay"], "rebuilt {member}");
+    }
+    fixture.finish().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveOrder {
+    ArchiveThenMove,
+    ArchiveMoveAndEdit,
+    MoveThenArchive,
+}
+
+/// Use the persistent service here: the ordinary member mock has no
+/// machine-authorized revival of an archived body. Read the model that
+/// actually received the next turn, not the profile or the identity row.
+async fn check_model_after_archived_move(order: ArchiveOrder) {
+    use super::store_owned_identity_rows::{ALLOW, committed, create_with_spec, operation, spec};
+    use crate::runtime::{
+        EntryStanding, IdentityArchiveChange, IdentityChangeRequesterInput, IdentityEntryRead,
+        StoreOwnedIdentityUpdate, UnseatedEntryCause,
+    };
+
+    for selected in [false, true] {
+        let fixture = WakeFixture::build(
+            "archived-model",
+            |_| {},
+            |definition| {
+                for (role, model) in [("worker", "gpt-5.4"), ("lead", "gpt-5.5")] {
+                    let profile = definition
+                        .profiles
+                        .get_mut(&ProfileName::from(role))
+                        .and_then(ProfileBinding::as_inline_mut)
+                        .expect("inline role");
+                    profile.model = model.into();
+                    profile.provider = Some(meerkat_core::Provider::OpenAI);
+                    profile.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+                    profile.tools = ToolConfig {
+                        comms: true,
+                        ..ToolConfig::default()
+                    };
+                    assert!(profile.resume_overrides.is_empty());
+                }
+            },
+            true,
+        )
+        .await;
+        let handle = &fixture.handle;
+        let name = format!("model-{}", Uuid::new_v4().simple());
+        let mut before = spec(&name, "worker");
+        if selected {
+            before = before.with_model_override("gpt-5.4-mini");
+        }
+        let identity = &before.identity;
+        let requester = || IdentityChangeRequesterInput::host("console");
+        let archive = |op| IdentityArchiveChange::new(operation(op), requester(), identity.clone());
+        committed(
+            handle
+                .create_store_owned_identities(create_with_spec("create", before.clone()), ALLOW)
+                .await
+                .map(|outcome| outcome.change),
+        );
+        fixture.ensure_live(identity).await.unwrap();
+        let session = fixture.session(identity).await;
+        let first = token("before-archive");
+        fixture
+            .host_turn(identity, &first, HandlingMode::Queue)
+            .await;
+        let retire = async || {
+            committed(handle.archive_identity(archive("archive"), ALLOW).await);
+            let archived = EntryStanding::Unseated(UnseatedEntryCause::Archived);
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let state = handle.identity_entry(identity).unwrap();
+                    if matches!(state, IdentityEntryRead::Entry(view) if view.standing == archived)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the retirement finishes");
+        };
+        if order != ArchiveOrder::MoveThenArchive {
+            retire().await;
+        }
+        let mut moved = before.clone();
+        moved.profile = ProfileName::from("lead");
+        moved.clear_model_override();
+        let update = StoreOwnedIdentityUpdate::new(
+            operation("move"),
+            requester(),
+            moved.clone(),
+            before.spec_digest().unwrap(),
+        );
+        let answer = handle
+            .update_store_owned_identity(update, ALLOW)
+            .await
+            .unwrap();
+        if order == ArchiveOrder::MoveThenArchive {
+            assert!(matches!(
+                answer.applied,
+                Some(crate::runtime::DeclaredEntryOutcome::RoleMigrated { .. })
+            ));
+            assert_eq!(
+                fixture.residency(identity),
+                Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            );
+            retire().await;
+        } else {
+            assert!(answer.applied.is_none());
+        }
+        if order == ArchiveOrder::ArchiveMoveAndEdit {
+            let update = StoreOwnedIdentityUpdate::new(
+                operation("rename"),
+                requester(),
+                moved.clone().with_display_name("Renamed while archived"),
+                moved.spec_digest().unwrap(),
+            );
+            assert!(
+                handle
+                    .update_store_owned_identity(update, ALLOW)
+                    .await
+                    .unwrap()
+                    .applied
+                    .is_none()
+            );
+        }
+        committed(handle.unarchive_identity(archive("return"), ALLOW).await);
+        assert_eq!(fixture.session(identity).await, session);
+        assert_eq!(
+            fixture.entry(identity).await.role,
+            ProfileName::from("lead")
+        );
+        let build = handle.roster.read().await.next_build(identity);
+        if selected {
+            let inputs = &build.as_ref().expect("revived seat handoff").inputs;
+            let reset = inputs.model_reset.as_ref().expect("the admitted reset");
+            assert_eq!(reset.session_id, session);
+            assert_eq!(reset.from, ProfileName::from("worker"));
+            assert_eq!(
+                inputs,
+                &crate::runtime::SeatBuildInputs {
+                    model_reset: Some(reset.clone()),
+                    ..Default::default()
+                }
+            );
+        } else {
+            assert!(
+                build.is_none(),
+                "ordinary revival replays no first-build inputs"
+            );
+        }
+        fixture
+            .ensure_live(identity)
+            .await
+            .expect("revive the archived session");
+        let second = token("after-archive");
+        fixture
+            .host_turn(identity, &second, HandlingMode::Queue)
+            .await;
+        assert_eq!(fixture.session(identity).await, session);
+        assert_eq!(
+            fixture.client.requests_mentioning_all(&[&first, &second]),
+            1
+        );
+        {
+            let requests = fixture.client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].model,
+                if selected { "gpt-5.4-mini" } else { "gpt-5.4" }
+            );
+            assert_eq!(
+                requests[1].model,
+                if selected { "gpt-5.5" } else { "gpt-5.4" },
+                "selected={selected}, order={order:?}"
+            );
+        }
+        if order == ArchiveOrder::ArchiveThenMove {
+            // This time the destination built. A return is an ordinary
+            // unmasked move: keep its durable model, not the old selection
+            // and not a second forced reset to the worker default.
+            let mut returned = moved.clone();
+            returned.profile = ProfileName::from("worker");
+            let back = StoreOwnedIdentityUpdate::new(
+                operation("back"),
+                requester(),
+                returned,
+                moved.spec_digest().unwrap(),
+            );
+            handle
+                .update_store_owned_identity(back, ALLOW)
+                .await
+                .expect("return after wake");
+            fixture
+                .ensure_live(identity)
+                .await
+                .expect("ordinary return");
+            fixture
+                .host_turn(identity, &token("returned"), HandlingMode::Queue)
+                .await;
+            assert_eq!(fixture.session(identity).await, session);
+            let requests = fixture.client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2].model, requests[1].model);
+        }
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_review_archived_move_keeps_the_session_not_the_selection() {
+    check_model_after_archived_move(ArchiveOrder::ArchiveThenMove).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_review_archived_move_survives_an_intervening_edit() {
+    check_model_after_archived_move(ArchiveOrder::ArchiveMoveAndEdit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_move_then_archive_before_wake_keeps_the_reset() {
+    check_model_after_archived_move(ArchiveOrder::MoveThenArchive).await;
 }
 
 /// The declared apply on a durable store: an identity a complete roster

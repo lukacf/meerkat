@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 use super::{JSONRPC_VERSION, JsonRpcError, JsonRpcResponse};
 use crate::access::AccessView;
 use crate::identity_creation::{
-    AgentRef, AgentSummary, ChangeRequester, ChangesHoldRequest, CreateAgents, GetAgent,
+    AgentRef, AgentSummary, ChangeRequester, ChangesHoldRequest, CreateWithModels, GetAgent,
     IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityOutcome, IdentityRead,
     IdentityReadAnswer, IdentityRefusal, IdentityRefusalKind, ListAgents, OperationId,
     OperationRef, OperationState, ReadDirectory, ReadTools, RequestProblem, ToolsChangeRefusal,
@@ -214,13 +214,11 @@ fn create_refused_for_its_tools(
         return None;
     };
     let change = match method {
-        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_CREATE => IdentityChangeSpec::from(CreateWithModels::parse(params.clone()).ok()?),
         IDENTITY_PLAN => planned_change(params).ok()?,
         _ => return None,
     };
-    let IdentityChangeSpec::Create(create) = change else {
-        return None;
-    };
+    let create = change.create_agents()?;
     if !create
         .agents
         .iter()
@@ -523,13 +521,14 @@ impl CarriedToolOverrides {
 /// spelled.
 fn typed_tool_overrides(method: &str, params: &Value) -> Option<CarriedToolOverrides> {
     let change = match method {
-        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_CREATE => IdentityChangeSpec::from(CreateWithModels::parse(params.clone()).ok()?),
         IDENTITY_UPDATE => IdentityChangeSpec::Update(parse::<UpdateAgent>(params).ok()?),
         IDENTITY_PLAN => planned_change(params).ok()?,
         _ => return None,
     };
     match change {
-        IdentityChangeSpec::Create(create) => create
+        IdentityChangeSpec::Create(create)
+        | IdentityChangeSpec::CreateWithModels(CreateWithModels { create, .. }) => create
             .agents
             .iter()
             .any(|agent| agent.tool_overrides.is_some())
@@ -765,7 +764,7 @@ pub(crate) async fn handle_identity_family_rpc(
         IDENTITY_GET => get(surface, params).await,
         IDENTITY_LIST => list(surface, params).await,
         IDENTITY_OPERATION => operation(surface, params).await,
-        IDENTITY_CREATE => change_of(surface, params, IdentityChangeSpec::Create).await,
+        IDENTITY_CREATE => create(surface, params).await,
         IDENTITY_UPDATE => change_of(surface, params, IdentityChangeSpec::Update).await,
         IDENTITY_ARCHIVE => {
             change_of(surface, params, |agent: AgentRef| {
@@ -927,6 +926,20 @@ fn outcome_answer(
         outcome if surface.lists_schedules() => Ok(outcome.to_json()),
         outcome => Ok(outcome.without_schedule_lists().to_json()),
     }
+}
+
+async fn create(
+    surface: &IdentityFamilySurface<'_>,
+    params: &Value,
+) -> Result<Value, IdentityRefusal> {
+    let call = change_call(surface, CreateWithModels::parse(params.clone())?.into())?;
+    outcome_answer(
+        surface,
+        surface
+            .family
+            .change(surface.mob, &surface.requester, call)
+            .await,
+    )
 }
 
 /// One change: `params` read as the change's request `T`, asked of the
@@ -1119,13 +1132,12 @@ async fn get(
     params: &Value,
 ) -> Result<Value, IdentityRefusal> {
     let params: GetAgent = parse(params)?;
-    match read(surface, IdentityRead::Get(params)).await? {
-        IdentityReadAnswer::Get(mut record) => {
-            surface.shown_operations(&mut record.agent);
-            serialized(&record)
-        }
-        _ => Err(unexpected_answer()),
-    }
+    let mut agent = surface
+        .family
+        .get_with_model(surface.mob, &surface.requester, params)
+        .await?;
+    surface.shown_operations(&mut agent.record.agent);
+    serialized(&agent)
 }
 
 async fn list(
@@ -1192,25 +1204,20 @@ async fn directory(
     params: &Value,
 ) -> Result<Value, IdentityRefusal> {
     let params: ReadDirectory = parse(params)?;
-    match read(surface, IdentityRead::Directory(params)).await? {
-        IdentityReadAnswer::Directory(mut page) => {
-            if let Some(view) = surface.access {
-                page.peers
-                    .retain(|peer| view.allows_agent(crate::access::ACTION_AGENT_VIEW, &peer.name));
-                // The mob's profiles are named to a caller whose rules give
-                // it `agent.view` with no resource selector, as they were
-                // while the Console's door admitted no other caller to this
-                // read. A caller the door admits because it views some
-                // agents by a selector is named those agents and no
-                // profile.
-                if !view.allows(crate::access::ACTION_AGENT_VIEW) {
-                    page.profiles.clear();
-                }
-            }
-            serialized(&page)
+    let mut page = surface
+        .family
+        .directory_with_models(surface.mob, &surface.requester, params)
+        .await?;
+    if let Some(view) = surface.access {
+        page.peers
+            .retain(|peer| view.allows_agent(crate::access::ACTION_AGENT_VIEW, &peer.name));
+        // Profiles and their models travel together. A selector-only view
+        // sees just the agents selected by its rules, not the profiles.
+        if !view.allows(crate::access::ACTION_AGENT_VIEW) {
+            page.profiles.clear();
         }
-        _ => Err(unexpected_answer()),
     }
+    serialized(&page)
 }
 
 /// The read of an agent's tools, or of a profile's alone: `{name?,
@@ -1281,7 +1288,7 @@ fn planned_change(params: &Value) -> Result<IdentityChangeSpec, IdentityRefusal>
         .and_then(PlannedChange::named)
         .ok_or_else(unnamed)?;
     Ok(match change {
-        PlannedChange::Create => IdentityChangeSpec::Create(parse::<CreateAgents>(&body)?),
+        PlannedChange::Create => CreateWithModels::parse(body)?.into(),
         PlannedChange::Update => IdentityChangeSpec::Update(parse::<UpdateAgent>(&body)?),
         PlannedChange::Archive => IdentityChangeSpec::Archive(parse::<AgentRef>(&body)?),
         PlannedChange::Unarchive => IdentityChangeSpec::Unarchive(parse::<AgentRef>(&body)?),

@@ -86,6 +86,27 @@ describe("the classifier speaks Today's words", () => {
       expect(classified.snippet, f.event).toBe(today.snippet);
     }
   });
+
+  it("says after the agent's name that a request came through MCP", () => {
+    // A send through the Console's MCP door: the door sets the origin, and
+    // the gateway names the sender it authenticated.
+    const viaMcp = frame("user_input", {
+      content: "Status, please.",
+      origin: "mcp",
+      origin_kind: "operator",
+      idempotency_key: "mcp:someone-else",
+      sender: { kind: "person", display_name: "bob@example.test", caller_scope: "console-caller:v1:bob" },
+    });
+    expect(sentence(viaMcp)).toBe("bob@example.test asked domain:billing through MCP");
+    const onThePage = frame("user_input", {
+      content: "Status, please.",
+      origin: "console:pane-1",
+      origin_kind: "operator",
+      idempotency_key: "someone-else",
+      sender: { kind: "person", display_name: "bob@example.test", caller_scope: "console-caller:v1:bob" },
+    });
+    expect(sentence(onThePage)).toBe("bob@example.test asked domain:billing");
+  });
 });
 
 describe("payload-aware severity", () => {

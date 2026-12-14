@@ -113,11 +113,11 @@ pub fn spawn_runtime_backed_schedule_host<B: SessionAgentBuilder + 'static>(
 /// host stops. See [`spawn_schedule_host`].
 ///
 /// With a `workgraph_service`, the host also serves the waits of that
-/// service's store ([`SharedScheduleTargetAdapter::with_workgraph_waits`]):
-/// while it runs, `workgraph_wait` is offered by the tool surfaces over the
-/// same store handle, each deadline is a schedule of `schedule_service`, and
-/// each owed wake is delivered once through `service`. The surface writes
-/// nothing more for it.
+/// service's store. While it runs, tool surfaces over the same store handle
+/// offer `workgraph_wait` and each deadline is a schedule of `schedule_service`.
+/// The host judges each wake using the service's audience membership source
+/// and session resolver. Without a source, no recipient inherits an audience
+/// from the host.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'static>(
     service: Arc<PersistentSessionService<B>>,
@@ -130,7 +130,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'st
     workgraph_service: Option<WorkGraphService>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
-    let workgraph_store = served_workgraph_store(workgraph_service.as_ref());
     spawn_schedule_session_host(
         RuntimeBackedScheduleSessionHost::new(
             service,
@@ -141,7 +140,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'st
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
         owner_id,
     )
 }
@@ -171,7 +169,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs_and_continuations<
     continuations: Arc<crate::ContinuationHostBindings>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
-    let workgraph_store = served_workgraph_store(workgraph_service.as_ref());
     spawn_schedule_session_host(
         RuntimeBackedScheduleSessionHost::new(
             service,
@@ -183,16 +180,8 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs_and_continuations<
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
         owner_id,
     )
-}
-
-/// The WorkGraph store whose waits a host over `workgraph_service` serves.
-fn served_workgraph_store(
-    workgraph_service: Option<&WorkGraphService>,
-) -> Option<Arc<dyn meerkat_workgraph::WorkGraphStore>> {
-    workgraph_service.map(|service| Arc::clone(service.store()))
 }
 
 fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
@@ -200,7 +189,6 @@ fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
     if !schedule_host_supported(schedule_service.store().kind()) {
@@ -212,7 +200,6 @@ fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
         schedule_service.clone(),
         mob_host,
         runnable_host,
-        workgraph_store,
     );
     Some(spawn_schedule_host(
         schedule_service,
@@ -231,46 +218,44 @@ fn compose_schedule_target_adapter<B: SessionAgentBuilder + 'static>(
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
 ) -> SharedScheduleTargetAdapter {
-    let wake_reader = session_host.wake_reader();
-    compose_schedule_target_adapter_over(
-        Arc::new(session_host),
-        wake_reader,
+    let session_host = Arc::new(session_host);
+    let adapter = compose_schedule_target_adapter_over(
+        session_host.clone(),
+        session_host.wake_reader(),
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
-    )
+    );
+    // Membership and the session resolver belong to the service, not its store.
+    #[cfg(not(target_arch = "wasm32"))]
+    let adapter = match session_host.workgraph_service.as_ref() {
+        Some(service) if service.audience_membership_installed() => {
+            adapter.with_workgraph_waits_judged_by(service)
+        }
+        Some(service) => adapter.with_workgraph_waits(Arc::clone(service.store())),
+        None => adapter,
+    };
+    adapter
 }
 
-/// [`compose_schedule_target_adapter`] over a session host and the reader
-/// that host made.
+/// Compose the session host and its wake reader before attaching any waits.
 fn compose_schedule_target_adapter_over(
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
     wake_reader: Option<Arc<dyn meerkat_schedule::ScheduleWakeReader>>,
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
 ) -> SharedScheduleTargetAdapter {
     let adapter = SharedScheduleTargetAdapter::new(schedule_service, session_host, mob_host);
     let adapter = match runnable_host {
         Some(runnable_host) => adapter.with_runnable_host(runnable_host),
         None => adapter,
     };
-    let adapter = match wake_reader {
+    match wake_reader {
         Some(wake_reader) => adapter.with_wake_reader(wake_reader),
         None => adapter,
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let adapter = match workgraph_store {
-        Some(store) => adapter.with_workgraph_waits(store),
-        None => adapter,
-    };
-    #[cfg(target_arch = "wasm32")]
-    let _ = workgraph_store;
-    adapter
+    }
 }
 
 struct RuntimeBackedScheduleSessionHost<B: SessionAgentBuilder> {
@@ -1589,7 +1574,6 @@ mod tests {
                     "mob targets unsupported in this test",
                 )),
                 None,
-                None,
             );
             assert_eq!(
                 adapter.has_wake_reader(),
@@ -1597,6 +1581,158 @@ mod tests {
                 "the adapter holds a wake reader exactly when the host has a WorkGraph service"
             );
         }
+    }
+
+    /// A host's own grant gives neither holder a wake. When the runtime host
+    /// is composed with a membership source over the same store, only the
+    /// holder in the audience is admitted, under the original wake key.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn runtime_waits_judge_each_holder_by_the_hosts_membership_source() {
+        use meerkat_workgraph::{
+            ClaimWorkItemRequest, MemoryWorkGraphStore, WorkAudience, WorkGraphAudienceGrant,
+            WorkGraphAudienceMembership, WorkGraphError, WorkGraphStore as _, WorkNamespace,
+            WorkOwner, WorkOwnerKey,
+        };
+        use serde_json::json;
+
+        struct OneMember(WorkOwnerKey, WorkAudience);
+
+        #[async_trait]
+        impl WorkGraphAudienceMembership for OneMember {
+            async fn grant_for(
+                &self,
+                caller: &WorkOwnerKey,
+            ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+                Ok(if caller == &self.0 {
+                    WorkGraphAudienceGrant::member_of([self.1.clone()])
+                } else {
+                    WorkGraphAudienceGrant::outside_every_audience()
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (host, service, _continuations) = build_announcing_schedule_host(&temp);
+        let runtime = &host.runtime_adapter;
+        let mut create = sample_materialization_spec();
+        create.comms_name = None;
+        let session = || async {
+            host.materialize_session(&sample_occurrence(), &create)
+                .await
+                .expect("materialize a live session")
+        };
+        let waiter = session().await;
+        let inside = session().await;
+        let outside = session().await;
+        let owner = |id: &SessionId| WorkOwnerKey::session(id.to_string()).expect("session key");
+
+        let store = MemoryWorkGraphStore::new();
+        store.opt_into_named_audiences().await.expect("opt in");
+        let audience = WorkAudience::new("finance").expect("audience");
+        let writer =
+            WorkGraphService::with_scope(Arc::new(store), "realm-a", WorkNamespace::default())
+                .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+        let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+        let wait_for = |holder| async {
+            let item = writer
+                .create_with_audience(
+                    serde_json::from_value(json!({"title": "held report"}))
+                        .expect("create request"),
+                    audience.clone(),
+                )
+                .await
+                .expect("create an item in the audience");
+            writer
+                .claim(ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    owner: WorkOwner::new(holder),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("claim the item for its holder");
+            let wait = writer
+                .open_wait(
+                    serde_json::from_value(json!({
+                        "id": item.id,
+                        "until": "closed",
+                        "deadline_at": deadline,
+                        "waiter": {"kind": "session", "session_id": waiter},
+                    }))
+                    .expect("wait request"),
+                )
+                .await
+                .expect("open the wait");
+            format!("workgraph-wait:{}:owner", wait.wait_id)
+        };
+        let inside_key = wait_for(owner(&inside)).await;
+        let outside_key = wait_for(owner(&outside)).await;
+        let schedules =
+            ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new()));
+        let adapter_for = |workgraph: WorkGraphService| {
+            compose_schedule_target_adapter(
+                RuntimeBackedScheduleSessionHost::new(
+                    Arc::clone(&service),
+                    Arc::clone(runtime),
+                    SessionBuildOptions::default(),
+                    Some(workgraph),
+                ),
+                schedules.clone(),
+                Arc::new(NoopScheduleMobHost::new("session targets only")),
+                None,
+            )
+        };
+
+        // Observe the deadlines directly. The store-only path serves waits,
+        // but the writer's own standing is not a grant to either holder.
+        let first = adapter_for(writer.clone())
+            .observe_and_deliver_workgraph_wakes(deadline + chrono::Duration::seconds(1))
+            .await
+            .expect("a host without a membership source serves waits");
+        assert!(first.failures.is_empty(), "{first:?}");
+        for (holder, key) in [(&inside, &inside_key), (&outside, &outside_key)] {
+            assert!(
+                first.still_owed.iter().any(|owed| &owed.wake_key == key),
+                "{first:?}"
+            );
+            assert_eq!(durable_wake_admission(runtime, holder, key).await, None);
+        }
+
+        let judging =
+            writer.with_audience_membership(Arc::new(OneMember(owner(&inside), audience)));
+        let pass = adapter_for(judging)
+            .deliver_owed_workgraph_wakes()
+            .await
+            .expect("the recomposed runtime host serves waits");
+        assert!(pass.failures.is_empty(), "{pass:?}");
+        assert!(!pass.delivered.contains(&outside_key), "{pass:?}");
+        assert!(
+            pass.still_owed
+                .iter()
+                .any(|owed| owed.wake_key == outside_key),
+            "{pass:?}"
+        );
+        assert!(
+            runtime
+                .meerkat_machine_spine_snapshot(&outside)
+                .await
+                .expect("the outside session is registered")
+                .inputs
+                .admission_order
+                .is_empty(),
+            "the outside holder receives no input, not even a reduced notice"
+        );
+        assert!(
+            durable_wake_admission(runtime, &inside, &inside_key)
+                .await
+                .is_some(),
+            "the in-audience holder must be admitted under its wake key: {pass:?}"
+        );
+        assert!(pass.delivered.contains(&inside_key), "{pass:?}");
     }
 
     /// The stock composition attaches no expiry host of its own: no stock
@@ -1625,7 +1761,6 @@ mod tests {
             Arc::new(NoopScheduleMobHost::new(
                 "mob targets unsupported in this test",
             )),
-            None,
             None,
         );
         assert!(
@@ -1914,7 +2049,6 @@ mod tests {
             Arc::new(NoopScheduleMobHost::new(
                 "mob targets unsupported in this test",
             )),
-            None,
             None,
         );
         let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);

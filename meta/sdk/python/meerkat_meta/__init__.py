@@ -60,6 +60,7 @@ from .identities import (
     CreateAgents,
     DirectoryPeer,
     DirectoryProfile,
+    DirectoryRequester,
     IdentityChangePlan,
     IdentityChangeRequest,
     IdentityChangeResult,
@@ -367,6 +368,7 @@ from ._adopted_gateway import (
 
 # Typed return models
 from .types import (
+    CONSOLE_MCP,
     EVENT_LOG_RETENTION,
     FLOW_ROLE_TARGETS,
     FLOW_RUN_IDEMPOTENCY_KEY,
@@ -434,6 +436,7 @@ from .types import (
     SourceItemOutcome,
     SourceStreamPhase,
     supports_announcement_sources,
+    supports_console_mcp,
     supports_flow_role_targets,
     supports_flow_run_idempotency_key,
     supports_hosted_mobs,
@@ -666,6 +669,7 @@ __all__ = [
     "CreateAgents",
     "DirectoryPeer",
     "DirectoryProfile",
+    "DirectoryRequester",
     "IdentityChangePlan",
     "IdentityChangeRequest",
     "IdentityChangeResult",
@@ -1084,6 +1088,7 @@ __all__ = [
     "WorkGraphEdge",
     "WorkGraphAttentionBinding",
     "WorkGraphSnapshotResult",
+    "CONSOLE_MCP",
     "EVENT_LOG_RETENTION",
     "FLOW_ROLE_TARGETS",
     "FLOW_RUN_IDEMPOTENCY_KEY",
@@ -1151,6 +1156,7 @@ __all__ = [
     "SourceItemOutcome",
     "SourceStreamPhase",
     "supports_announcement_sources",
+    "supports_console_mcp",
     "supports_flow_role_targets",
     "supports_flow_run_idempotency_key",
     "supports_hosted_mobs",

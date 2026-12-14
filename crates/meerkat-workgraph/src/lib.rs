@@ -210,10 +210,15 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
-pub use register_service::{WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService};
+pub use register_service::{
+    WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionReader,
+    WorkInstructionSource, WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkRegisterService,
+};
 pub use register_store::{
-    MemoryWorkRegisterStore, WorkRegisterCommitHold, WorkRegisterHeldStepOutcome,
-    WorkRegisterHeldWork, WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
+    MemoryWorkRegisterStore, WorkProposalCommitment, WorkRegisterCommitHold,
+    WorkRegisterHeldStepOutcome, WorkRegisterHeldWork, WorkRegisterStepCommit,
+    WorkRegisterStepOutcome, WorkRegisterStore,
 };
 
 pub use feed::{WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage};

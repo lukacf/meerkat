@@ -198,6 +198,10 @@ meerkat-contracts = { workspace = true, default-features = true }
 meerkat-mob = { workspace = true }
 meerkat-mob-mcp = { workspace = true }
 meerkat-mcp = { workspace = true }
+# The Console's MCP door (`POST /console/mcp`, `http_console::mcp_door`):
+# rmcp's streamable HTTP server, mounted in the Console's own router. The
+# workspace's lock already holds rmcp and every package these features need.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 meerkat-models = { workspace = true }
 # Meerkat split session memory out of `memory-store` (which now only maps
 # to meerkat-store/memory); explicit `memory` enables need `memory-store-session`.

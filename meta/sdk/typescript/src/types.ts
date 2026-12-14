@@ -7378,6 +7378,28 @@ export function supportsHostedMobs(
 
 /**
  * The `meta/capabilities` feature capability that says the gateway serves
+ * the Console's MCP door (`POST /console/mcp`).
+ */
+export const CONSOLE_MCP = "console_mcp" as const;
+
+/**
+ * Whether this gateway serves the Console's MCP door: its
+ * `featureCapabilities` name `"console_mcp"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`. A gateway serves
+ * the door only when its launch asked for it (`MetaBuilder.consoleMcp`);
+ * `MetaRuntime.consoleMcpUrl` is the door's address.
+ */
+export function supportsConsoleMcp(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(CONSOLE_MCP);
+}
+
+/**
+ * The `meta/capabilities` feature capability that says the gateway serves
  * work orders for the mob to this caller (`meta/workgraph/orders/*`).
  */
 export const WORK_ORDERS_V1 = "work_orders.v1" as const;

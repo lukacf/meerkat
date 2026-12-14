@@ -835,16 +835,16 @@ impl IdentityToolOverrides {
 /// The declared spec of an identity: what a host's roster row declares for a
 /// roster-owned identity, field for field, and what a store-owned identity's
 /// row holds. Its profile is bound directly: the identity's tools, model and
-/// skills come from that profile and the host's build at each build. The one
-/// thing a spec binds beside its profile is the families or individual tools
-/// the identity adds ([`Self::tool_overrides`]).
+/// skills come from that profile and the host's build at each build. A spec
+/// can select a different model ([`Self::model_override`]) without changing
+/// the profile's route, and add tools ([`Self::tool_overrides`]).
 ///
 /// Its JSON is the roster row's: the same fields under the same names, each
 /// one written (an absent value as `null`), so [`Self::spec_digest`] equals
 /// the digest a host computes over its roster row of the same spec. The
-/// tool overrides are the exception: omit the key when both the families
-/// and the individual tools are empty. Such a spec has exactly its earlier
-/// keys, bytes and digest. A host computing the digest does the same.
+/// two optional keys are the exception: omit `model_override` when following
+/// the profile and `tool_overrides` when adding no tools. A spec with neither
+/// retains its earlier keys, bytes and digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -881,6 +881,34 @@ pub struct CreatedIdentitySpec {
     /// omits the key and keeps its digest on older releases.
     #[serde(default, skip_serializing_if = "IdentityToolOverrides::is_inherit")]
     pub tool_overrides: IdentityToolOverrides,
+    // Separate from every public, replaceable field. A release through
+    // 0.9.23 rejects the unknown key rather than running the bare profile.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "explicit_model"
+    )]
+    model_override: Option<String>,
+}
+
+// The serde default handles absence. A present field must be an id, never
+// null: otherwise the stored spec could read back as a different request.
+fn explicit_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let model = String::deserialize(deserializer)?;
+    validate_model_override(&model).map_err(serde::de::Error::custom)?;
+    Ok(Some(model))
+}
+
+fn validate_model_override(model: &str) -> Result<(), IdentityIntentError> {
+    validate_text("model_override", model)?;
+    if model.chars().any(char::is_control) {
+        return Err(IdentityIntentError::InvalidText {
+            field: "model_override",
+        });
+    }
+    Ok(())
 }
 
 impl CreatedIdentitySpec {
@@ -901,6 +929,7 @@ impl CreatedIdentitySpec {
             binding: None,
             placement: None,
             tool_overrides: IdentityToolOverrides::default(),
+            model_override: None,
         }
     }
 
@@ -973,6 +1002,26 @@ impl CreatedIdentitySpec {
         self
     }
 
+    /// The model to use instead of following the declared profile's model.
+    /// The provider, server and binding are still the profile's.
+    #[must_use]
+    pub fn model_override(&self) -> Option<&str> {
+        self.model_override.as_deref()
+    }
+
+    /// Select a model for this identity alone. The host authorizes the
+    /// choice before submitting the create, as it does the profile.
+    #[must_use]
+    pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
+        self.model_override = Some(model.into());
+        self
+    }
+
+    /// Return to inheritance, for instance when changing roles.
+    pub fn clear_model_override(&mut self) {
+        self.model_override = None;
+    }
+
     /// The spec's canonical digest: SHA-256 over its JSON with object keys
     /// sorted, as `sha256:<hex>`. A change's expected spec digest is checked
     /// against it, and it equals the digest of the roster row of the same
@@ -997,6 +1046,14 @@ impl CreatedIdentitySpec {
         }
         for key in self.labels.keys() {
             validate_text("label_key", key)?;
+        }
+        if let Some(model) = self.model_override() {
+            validate_model_override(model)?;
+            if self.is_hosted() {
+                return Err(IdentityIntentError::InvalidCreatedIdentity(
+                    "a model override requires a local identity".to_owned(),
+                ));
+            }
         }
         self.tool_overrides.validate()?;
         if self.is_hosted() && !self.tool_overrides.is_inherit() {
@@ -1291,12 +1348,29 @@ impl CreatedIdentityProvenance {
 #[non_exhaustive]
 pub struct PendingRoleMigration {
     pub from: ProfileName,
+    // A role can move again before its first build. The seated predecessor
+    // above need not be the one the kept session was actually built under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_reset: Option<Box<SelectedModelReset>>,
+}
+
+/// A sealed choice was removed from this session's predecessor. The
+/// enclosing update or successor seat supplies the identity and destination.
+/// This is a build input, not a grant and not the old model id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedModelReset {
+    pub(crate) session_id: SessionId,
+    pub(crate) from: ProfileName,
 }
 
 impl PendingRoleMigration {
     #[must_use]
     pub fn new(from: impl Into<ProfileName>) -> Self {
-        Self { from: from.into() }
+        Self {
+            from: from.into(),
+            model_reset: None,
+        }
     }
 }
 
@@ -1458,8 +1532,10 @@ impl IdentityRemovalRecord {
 /// overrides no tool family, so those rows and their digests are byte for
 /// byte what an earlier release wrote; a row whose spec carries it reads
 /// unreadable to a release that does not know the member, for its identity
-/// alone, until the overrides are reset). Any other change of its shape
-/// takes a new schema version.
+/// alone, until the overrides are reset). The same rule applies to the
+/// optional `model_override` of a local spec: earlier readers refuse that
+/// identity alone rather than build it with a different model. Any other
+/// change of its shape takes a new schema version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1640,8 +1716,8 @@ impl CreatedIdentityRecord {
                 .ok_or(IdentityIntentError::CounterExhausted {
                     counter: "created identity revision",
                 })?;
-        self.spec = Some(spec);
         self.pending_role_migration = pending_role_migration;
+        self.spec = Some(spec);
         self.label_restamp_owed = label_restamp_owed;
         self.resealed()
     }
@@ -2638,6 +2714,134 @@ mod tests {
             alpha_row().authority_digest,
             "sha256:0c67b480ecd87a386407d5d02ea364d0e2cf96e0da127b3374032ed5ec1204c9"
         );
+    }
+
+    /// The v0.9.23 reader's exact fields and defaults. This frozen type
+    /// guards the downgrade behavior without running a previous binary.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct SpecAsRelease0923Reads {
+        identity: AgentIdentity,
+        profile: ProfileName,
+        #[serde(default)]
+        addressability: IdentityAddressability,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        labels: BTreeMap<String, String>,
+        #[serde(default)]
+        context: Option<serde_json::Value>,
+        #[serde(default)]
+        additional_instructions: Vec<String>,
+        #[serde(default)]
+        initial_message: Option<ContentInput>,
+        #[serde(default)]
+        runtime_mode_override: Option<crate::MobRuntimeMode>,
+        #[serde(default)]
+        backend: Option<crate::MobBackendKind>,
+        #[serde(default)]
+        binding: Option<meerkat_contracts::WireRuntimeBinding>,
+        #[serde(default)]
+        placement: Option<meerkat_contracts::WireHostRef>,
+        #[serde(default)]
+        tool_overrides: IdentityToolOverrides,
+    }
+
+    #[test]
+    fn selected_model_pending_reset_requires_a_reader_that_understands_it() {
+        #[derive(Debug, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PendingAsRelease0923Reads {
+            from: ProfileName,
+        }
+        let previous = br#"{"from":"worker"}"#;
+        let mut migration: PendingRoleMigration = serde_json::from_slice(previous).unwrap();
+        assert_eq!(migration, PendingRoleMigration::new("worker"));
+        assert_eq!(serde_json::to_vec(&migration).unwrap(), previous);
+        let prior: PendingAsRelease0923Reads = serde_json::from_slice(previous).unwrap();
+        assert_eq!(serde_json::to_vec(&prior).unwrap(), previous);
+        migration.model_reset = Some(Box::new(SelectedModelReset {
+            session_id: SessionId::new(),
+            from: prior.from,
+        }));
+        let bytes = serde_json::to_vec(&migration).unwrap();
+        assert!(
+            serde_json::from_slice::<PendingAsRelease0923Reads>(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `model_reset`")
+        );
+        assert_eq!(
+            serde_json::from_slice::<PendingRoleMigration>(&bytes).unwrap(),
+            migration
+        );
+        let old = alpha_row();
+        let new = old
+            .clone()
+            .with_pending_role_migration(Some(migration))
+            .unwrap();
+        assert_ne!(old.authority_digest, new.authority_digest);
+    }
+
+    #[test]
+    fn a_spec_seals_the_model_separately_from_tools_and_keeps_it_on_a_tool_edit() {
+        let inherited = CreatedIdentitySpec::new("beta", "worker");
+        let mut spec = inherited.clone().with_model_override("gpt-5.4-mini");
+        assert!(spec.validate().is_ok());
+        assert!(spec.tool_overrides.is_inherit());
+        let closed = IdentityToolChoiceGate::closed();
+        assert!(closed.admits(None, &spec.tool_overrides));
+        assert!(closed.admits(Some(&spec.tool_overrides), &inherited.tool_overrides));
+        let mut expected = beta_spec_json();
+        expected["model_override"] = serde_json::json!("gpt-5.4-mini");
+        assert_eq!(serde_json::to_value(&spec).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<CreatedIdentitySpec>(expected.clone()).unwrap(),
+            spec
+        );
+        assert_ne!(
+            inherited.spec_digest().unwrap(),
+            spec.spec_digest().unwrap()
+        );
+        for plain in [beta_spec_json(), beta_spec_json_with_tool_overrides()] {
+            serde_json::from_value::<SpecAsRelease0923Reads>(plain)
+                .expect("an inherited row still reads");
+        }
+        let refused = serde_json::from_value::<SpecAsRelease0923Reads>(expected.clone())
+            .expect_err("0.9.23 cannot silently ignore a selected model");
+        assert!(
+            refused
+                .to_string()
+                .contains("unknown field `model_override`"),
+            "{refused}"
+        );
+        let mut both = beta_spec_json_with_tool_overrides();
+        let plain_tools: CreatedIdentitySpec = serde_json::from_value(both.clone()).unwrap();
+        spec.tool_overrides = plain_tools.tool_overrides;
+        both["model_override"] = serde_json::json!("gpt-5.4-mini");
+        assert_eq!(serde_json::to_value(&spec).unwrap(), both);
+        let mut stored = serde_json::from_value::<CreatedIdentitySpec>(both).unwrap();
+        assert_eq!(stored.model_override(), Some("gpt-5.4-mini"));
+        stored.tool_overrides = IdentityToolOverrides::default();
+        assert_eq!(serde_json::to_value(&stored).unwrap(), expected);
+        stored.clear_model_override();
+        assert_eq!(stored, inherited);
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!(1),
+            serde_json::json!(" padded"),
+        ] {
+            expected["model_override"] = value;
+            assert!(serde_json::from_value::<CreatedIdentitySpec>(expected.clone()).is_err());
+        }
+        let mut unknown = beta_spec_json();
+        unknown["model"] = serde_json::json!("gpt-5.4-mini");
+        assert!(serde_json::from_value::<CreatedIdentitySpec>(unknown).is_err());
+        let mut nested = beta_spec_json_with_tool_overrides();
+        nested["tool_overrides"]["model_override"] = serde_json::json!("gpt-5.4-mini");
+        assert!(serde_json::from_value::<CreatedIdentitySpec>(nested).is_err());
     }
 
     /// A spec's tool overrides are one optional member: a stored spec that

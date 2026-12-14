@@ -945,7 +945,7 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 
 | Call | Sends | Resolves |
 | --- | --- | --- |
-| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`) | outcome |
+| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`, `model`) | outcome |
 | `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`) | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, { expectedSpecDigest, requestId })` | the agent and the spec digest you read | outcome |
 | `settlePreparation(name, { requestId })` | the agent your host has prepared | outcome |
@@ -954,10 +954,16 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 | `list({ profile?, includeArchived?, after? })` | | `AgentPage` of `AgentSummary` |
 | `get(name)` | | `AgentRecord` |
 | `operation({ requestId } \| { operationId })` | exactly one of the two | `IdentityOperation` |
-| `directory({ query?, after? })` | | `AgentDirectoryPage` |
+| `directory({ query?, after? })` | | `AgentDirectoryPage`. After Meta 0.9.23 a `DirectoryProfile` that is `not_allowed` has `cause` (`no_rule`, `rule_denies`, `approval_unavailable`, `no_policy`), and the page has `requester` (`DirectoryRequester`: `kind`, and `surface` for the host), who the caller is for the host's rules; both are absent from a gateway that does not send them. A profile's `verdict` is the most generous one the rules give a create of any agent of it; the create is judged by the name it gives |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools({ name?, profile? })` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
 | `launchPreview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+Since 0.9.24, plan and create accept `AgentSpec.model`. Omit it to
+inherit the profile's model or choose an ID from `DirectoryProfile.modelChoices`.
+The gateway rechecks the choice when it applies the request. Read
+`AgentRecord.model` for the configured model and `AgentRecord.modelOverride`
+for the agent's own choice. A move to another profile clears that choice.
 
 `launchPreview` previews the roster this launch was given over the mob as it
 is stored, so it takes no roster. Each agent's `change.kind` is `create`,
@@ -2766,6 +2772,8 @@ The builder forwards `consoleConfig(path)` as `runtime_options.console_config_pa
 In 0.9.22, `consoleLog({ retentionMs })` declares how long the console log keeps the frames retention removes (`runtime_options.console_log.retention_ms`, a whole number of milliseconds, at least 3600000): the gateway removes older frames and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call nothing is sent and the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention). The Python twin is `.console_log(retention_ms=N)`.
 
 From 0.9.23, `consoleAllowedOrigins(origins)` lists the origins of other gateways' console pages that this gateway's console answers (`runtime_options.console_allowed_origins`, at most 32, each an `http` or `https` origin with no path). Listing an origin lets that origin's pages act at this gateway as whoever is signed in here, within its rules, and a request from a listed origin is answered only while access control is on. The setter passes the strings on as they are, and the gateway refuses the launch for a value outside the form; a value that is not an array, or an entry that is not a non-empty string, throws. Without the call, or with an empty list, nothing is sent and no origin is listed. See [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway). The Python twin is `.console_allowed_origins(origins)`.
+
+From 0.9.24, `consoleMcp()` asks the gateway to serve the [Console's MCP door](/guides/console-mcp) (`runtime_options.console_mcp`): the Console's operations as MCP tools at `POST /console/mcp`, for the caller the Console takes the request for. Without the call the path has no route. `runtime.consoleMcpUrl` is the door's address, `rustHttpPublicBaseUrl` with `/console/mcp` (`null` before a gateway is started), and `supportsConsoleMcp(capabilities)` reads from a `meta/capabilities` answer whether the gateway serves it (`CONSOLE_MCP` is the capability's name). The door takes the Console's own credentials, so pair it with `auth(...)` wherever the listener is reachable by more than this host. `MetaBuilderConfig.consoleMcp` is optional: a config written out by hand may leave it out. The Python twin is `.console_mcp()`.
 
 `DurableAgentSpec` carries the two per-identity knobs the Rust type deserializes: `runtimeModeOverride` (`"autonomous_host"` or `"turn_driven"`; `null` defers to the profile's `runtime_mode`, whose meerkat default is `autonomous_host`) and `initialMessage` (the first turn a fresh `autonomous_host` member runs on: a string or `DispatchContentBlock[]`, Rust `ContentInput`; `null` leaves meerkat's fallback spawn prompt). Both are omitted from the roster payload when unset. `durableAgentSpecToDict` and `parseDurableAgentSpec` translate them (`runtime_mode_override`, `initial_message`). The Python twins are `runtime_mode_override` and `initial_message` on `DurableAgentSpec`.
 

@@ -402,5 +402,6 @@ pub use usage::{WireTurnUsage, WireUsage};
 pub use workgraph::{
     WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkEventsResult, WorkItemsResult,
     WorkOrderErrorData, WorkOrderIdParams, WorkOrderRefusalNotOnWire, WorkOrdersResult,
-    WorkRegisterErrorData, WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
+    WorkRegisterCitation, WorkRegisterCiteParams, WorkRegisterErrorData, WorkRegisterReadParams,
+    WorkRegisterRefusalNotOnWire,
 };

@@ -1839,6 +1839,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Console schedules: whether this gateway lists them and lets this
   // console change them (`meta/schedule/*` in `meta/capabilities`).
   const [scheduleOffer, setScheduleOffer] = React.useState<ConsoleScheduleOffer>(NO_CONSOLE_SCHEDULES);
+  // Token management is offered only by the signed-in, writable Console.
+  const [personalMcpOffered, setPersonalMcpOffered] = React.useState(false);
   // Whether the gateway serves the read of an agent's inbox
   // (`meta/member_inbox` in `meta/capabilities`).
   const [inboxOffered, setInboxOffered] = React.useState(false);
@@ -4119,6 +4121,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.forkMember)),
         );
         setScheduleOffer(consoleScheduleOffer(capabilities.methods));
+        setPersonalMcpOffered(capabilities.featureCapabilities?.includes("console_mcp_personal") === true);
         setInboxOffered(memberInboxOffered(capabilities.methods));
         setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
         setAgentRecordOffered(
@@ -4136,6 +4139,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         capabilitiesFailedRef.current = true;
         setSideChatsOffered(false);
         setScheduleOffer(NO_CONSOLE_SCHEDULES);
+        setPersonalMcpOffered(false);
         setInboxOffered(false);
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setAgentRecordOffered(false);
@@ -4428,8 +4432,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
   const identityChip = React.useMemo<TopbarIdentity | undefined>(() => (caller ? {
     ...consoleCallerWords(caller),
+    ...(personalMcpOffered && !listedGateway && !consoleReadOnly && !transport && caller.actorKind === "person" && caller.callerScope
+      ? { personalMcp: { baseUrl, callerScope: caller.callerScope } } : {}),
     ...(signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}),
-  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole]);
+  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcpOffered, listedGateway, consoleReadOnly, transport, baseUrl]);
   React.useEffect(() => {
     setApprovalSnapshot(undefined);
     setSelectedApprovalId(undefined);

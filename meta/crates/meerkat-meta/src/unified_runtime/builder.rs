@@ -246,6 +246,8 @@ pub struct UnifiedRuntimeBuilder {
     /// See [`Self::mcp_accounts`].
     mcp_accounts: Option<crate::McpAccountsConfig>,
     flow_editor_host_deploy: bool,
+    /// See [`Self::console_mcp`].
+    console_mcp: bool,
     topology_control_policy: crate::topology_control::TopologyControlPolicy,
     live: Option<super::live_compose::LiveOptions>,
     #[cfg(feature = "openai-live")]
@@ -1612,6 +1614,15 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// Mount the Console's MCP door, `POST /console/mcp`, on the Console
+    /// routers the runtime builds: the Console's own operations as MCP
+    /// tools, for the caller the Console's own routes take the request for.
+    /// Off by default: a request for the path then finds no route.
+    pub fn console_mcp(mut self, enabled: bool) -> Self {
+        self.console_mcp = enabled;
+        self
+    }
+
     /// Enable access control backed by an existing TOML file
     /// (conventionally `config/access.toml`); admin edits from the console
     /// persist back to the same path. A missing path, a directory, or an
@@ -2888,6 +2899,7 @@ impl UnifiedRuntimeBuilder {
                 console_allowed_origins: self.console_allowed_origins,
                 console_listed_gateways: self.console_listed_gateways,
                 flow_editor_host_deploy: self.flow_editor_host_deploy,
+                console_mcp_door: crate::http_console::ConsoleMcpDoor::switched(self.console_mcp),
                 // A host deploy cannot carry the builder's credential store.
                 explicit_provider_credentials: self.provider_auth_persistence.is_some(),
                 post_spawn_hook: self.post_spawn_hook,

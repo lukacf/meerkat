@@ -131,6 +131,9 @@ struct GatewayRuntimeOptions {
     /// gateway serves lists the mobs nested under its own mob. Absent, it
     /// does.
     console_nested_mobs: crate::console_aggregator::NestedMobListing,
+    /// `runtime_options.console_mcp`: whether the console this gateway
+    /// serves mounts its MCP door, `POST /console/mcp`. Absent, it does not.
+    console_mcp: bool,
     /// `runtime_options.console_log = {"retention_ms": N}`: how long the
     /// console log keeps the frames retention removes. Absent, or an object
     /// without `retention_ms`, the log keeps every frame.
@@ -557,6 +560,7 @@ impl Default for GatewayRuntimeOptions {
             console_read_only: None,
             console_fetch_timeout_ms: None,
             console_nested_mobs: crate::console_aggregator::NestedMobListing::default(),
+            console_mcp: false,
             console_log_retention: None,
             console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins::none(),
             console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways::none(),
@@ -801,14 +805,14 @@ fn uncatalogued_provider_annotated_model_warnings(
 }
 
 /// `meta/init` params that are `runtime_options` fields on this binary: the
-/// first seven are top-level init params on `meta_gateway`, and the member
+/// first eight are top-level init params on `meta_gateway`, and the member
 /// route options exist only here. A host that sends one at the top level is
 /// told so, with the field's home named, instead of being bound to loopback
 /// with the default config (or its members to the default binding, its
-/// console log to no retention, or its console to no listed origin) in
-/// silence: the same refuse-only rule `meta_gateway` applies to a
-/// `runtime_options` object.
-const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 9] = [
+/// console log to no retention, its console to no listed origin, or its
+/// console to no MCP door) in silence: the same refuse-only rule
+/// `meta_gateway` applies to a `runtime_options` object.
+const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 10] = [
     "http_listen",
     "allow_remote",
     "http_public_base_url",
@@ -816,6 +820,7 @@ const RUNTIME_OPTIONS_ONLY_KEYS: [&str; 9] = [
     "provider_credentials_root",
     "console_log",
     "console_allowed_origins",
+    "console_mcp",
     "native_realm",
     "member_auth_binding",
 ];
@@ -2186,6 +2191,28 @@ default_binding = "local"
                 .unwrap_or_default();
             assert!(error.contains(&format!("runtime_options.{key}")), "{error}");
         }
+    }
+
+    /// The Console's MCP door is a `runtime_options` field here and a
+    /// top-level init param on `meta_gateway`. The top-level form is refused
+    /// with its home named, as the other options of that kind are: a host
+    /// that sent it would otherwise get a gateway without the door and no
+    /// word of it.
+    #[test]
+    fn a_top_level_console_mcp_is_refused_and_pointed_at_runtime_options() {
+        for value in [json!(true), json!(false)] {
+            let error = refuse_misplaced_runtime_options(&json!({ "console_mcp": value }))
+                .err()
+                .unwrap_or_default();
+            assert!(error.contains("runtime_options.console_mcp"), "{error}");
+            assert!(error.contains("meta_gateway"), "{error}");
+        }
+        assert_eq!(
+            refuse_misplaced_runtime_options(&json!({
+                "runtime_options": { "console_mcp": true }
+            })),
+            Ok(())
+        );
     }
 
     /// 0.9.4 removed SDK-hosted continuity: each of its init params is refused
@@ -7256,6 +7283,34 @@ ingress_subjects = [{ ingress = "chat", subject = "U123" }]
         assert!(options.decisions.expect("decisions").console.read_only);
     }
 
+    /// `runtime_options.console_mcp` is a launch option of this gateway: a
+    /// boolean, read as given, and a value that is none refuses the launch
+    /// in the option's own name. A launch that does not name it asks for no
+    /// door.
+    #[test]
+    fn gateway_runtime_options_take_console_mcp() {
+        for value in [true, false] {
+            let params = json!({ "runtime_options": { "console_mcp": value } });
+            let refusal = parse_gateway_runtime_options(&params, None).err();
+            assert_eq!(refusal, None, "console_mcp: {value}");
+            let options = parse_gateway_runtime_options(&params, None).expect("runtime options");
+            assert_eq!(options.console_mcp, value, "console_mcp: {value}");
+        }
+        let unasked = parse_gateway_runtime_options(&json!({ "runtime_options": {} }), None)
+            .expect("runtime options");
+        assert!(!unasked.console_mcp);
+        let refusal = parse_gateway_runtime_options(
+            &json!({ "runtime_options": { "console_mcp": "yes" } }),
+            None,
+        )
+        .err()
+        .expect("a value that is no boolean is refused");
+        assert!(
+            refusal.contains("runtime_options.console_mcp must be a boolean"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     fn gateway_runtime_options_parse_console_fetch_timeout_ms() {
         let params = json!({
@@ -12283,6 +12338,7 @@ fn parse_gateway_runtime_options(
         "console_read_only",
         "console_fetch_timeout_ms",
         "console_list_nested_mobs",
+        "console_mcp",
         "console_log",
         "console_allowed_origins",
         "demo_llm",
@@ -12565,6 +12621,11 @@ fn parse_gateway_runtime_options(
             crate::console_aggregator::NestedMobListing::from_listed(value.as_bool().ok_or_else(
                 || "runtime_options.console_list_nested_mobs must be a boolean".to_string(),
             )?);
+    }
+    if let Some(value) = runtime_options.get("console_mcp") {
+        parsed.console_mcp = value
+            .as_bool()
+            .ok_or_else(|| "runtime_options.console_mcp must be a boolean".to_string())?;
     }
     if let Some(value) = runtime_options.get("console_log") {
         parsed.console_log_retention =
@@ -24227,6 +24288,9 @@ external_addressable = true
         );
         runtime.allow_flow_editor_host_deploy(true);
     }
+    // The console this gateway serves mounts its MCP door only where the
+    // launch asked for it (`runtime_options.console_mcp`).
+    runtime.serve_console_mcp(gateway_options.console_mcp);
     // A host deploy's `rkat` process could carry neither this launch's
     // provider credential store nor its members' native realm or binding,
     // so the runtime refuses one typed.

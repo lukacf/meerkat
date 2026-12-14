@@ -150,7 +150,8 @@ impl WakeRollback {
                 seat_session,
                 ..
             } => (receipt, *seat_session),
-            MemberRestoreProvisionOutcome::Failed(_)
+            MemberRestoreProvisionOutcome::RejectedDraft(_)
+            | MemberRestoreProvisionOutcome::Failed(_)
             | MemberRestoreProvisionOutcome::Retryable { .. }
             | MemberRestoreProvisionOutcome::AlreadyLive { .. } => return None,
         };
@@ -1018,7 +1019,8 @@ impl MobActor {
                 outcome: SeatedMemberRestoreOutcome::Provision(provision),
                 ..
             } => match &provision.outcome {
-                MemberRestoreProvisionOutcome::Failed(diagnostic) => {
+                MemberRestoreProvisionOutcome::RejectedDraft(diagnostic)
+                | MemberRestoreProvisionOutcome::Failed(diagnostic) => {
                     self.fail_member_wake_with(&run, diagnostic.clone()).await;
                     return;
                 }

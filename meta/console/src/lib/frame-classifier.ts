@@ -16,7 +16,7 @@ import { skillResolutionFailureWords } from "../../../packages/console-core/src/
 import { stripPeerTransportScaffold } from "./adapters";
 import { describeFailure, summarizeFailureData } from "./failure-summary";
 import { isOpenLoopNudge, quarantineVerdictWords } from "./memory-event-words";
-import { turnSender, turnSenderName, turnSenderWords } from "./turn-origin";
+import { turnSender, turnSenderName, turnSenderWords, turnVia } from "./turn-origin";
 import type { ConsoleFrame } from "../types";
 
 export type FrameFamily =
@@ -415,8 +415,9 @@ function classifyTurn(frame: ConsoleFrame, data: Data, who: FrameSegment): Parts
   const agent = frameAgent(frame);
   if (event === "user_input") {
     // The typed origin and the recorded sender name who sent it: you,
-    // another person by name, an operator, a scheduled run, a connector.
-    const words = turnSenderWords(turnSender(data), turnSenderName(data));
+    // another person by name, an operator, a scheduled run, a connector;
+    // and whether the send came through MCP.
+    const words = turnSenderWords(turnSender(data), turnSenderName(data), turnVia(data));
     return {
       family: "turn",
       tone: "info",

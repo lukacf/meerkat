@@ -298,6 +298,23 @@ impl ApprovalRule {
         self.requester.agent.names_identities() || self.target.names_identities()
     }
 
+    /// The agents the rule tells apart among those `requester` may ask a
+    /// create of, of the profile `profile`: the names its target lists
+    /// (none where it lists none) and the authority labels its target
+    /// selects (none where it selects by none). `None` where the rule
+    /// governs no create by `requester` of an agent of `profile`, whatever
+    /// the agent's name and labels are.
+    pub(crate) fn told_apart_for_a_create(
+        &self,
+        requester: &RequesterFacts,
+        profile: &str,
+    ) -> Option<(&BTreeSet<String>, &BTreeMap<String, String>)> {
+        (self.changes.contains(&ChangeClass::Create)
+            && self.requester.matches(requester)
+            && (self.target.profile.is_empty() || self.target.profile.contains(profile)))
+        .then_some((&self.target.identity, &self.target.labels))
+    }
+
     /// The outcome it gives.
     pub fn outcome(&self) -> &OutcomeRule {
         &self.outcome
@@ -425,11 +442,19 @@ impl PreparationRule {
     }
 }
 
+/// Profile-scoped inputs bound into the same revision as the existing
+/// identity rules. An empty model list never grants a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyRevision {
+    digest: Sha256Digest,
+    model_choices: BTreeMap<String, Vec<super::AgentModelChoice>>,
+}
+
 /// A validated, enabled identity policy: one change policy for every
 /// identity, whatever its origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityCreationPolicy {
-    revision: Sha256Digest,
+    revision: Box<PolicyRevision>,
     reserved_labels: BTreeSet<String>,
     authority_fields: BTreeMap<String, AuthorityFieldRule>,
     preparation: BTreeMap<String, PreparationRule>,
@@ -441,19 +466,62 @@ impl IdentityCreationPolicy {
     /// Parse and validate `runtime_options.identity_creation`. `Ok(None)`
     /// when the policy is disabled; it is validated all the same.
     pub fn parse(value: &Value) -> Result<Option<Self>, PolicyRefusal> {
+        let mut base = value.clone();
+        let choices = base
+            .as_object_mut()
+            .and_then(|object| object.remove("model_choices"));
+        let model_choices = match choices {
+            Some(choices) => serde_json::from_value(choices).map_err(|error| {
+                PolicyRefusal::new(
+                    "model_choices",
+                    PolicyRefusalKind::Malformed {
+                        detail: error.to_string(),
+                    },
+                )
+            })?,
+            None => BTreeMap::new(),
+        };
         let config: IdentityCreationConfig =
-            serde_json::from_value(value.clone()).map_err(|error| {
+            serde_json::from_value(base.clone()).map_err(|error| {
                 let (path, detail) =
-                    locate_malformed(value).unwrap_or_else(|| (String::new(), error.to_string()));
+                    locate_malformed(&base).unwrap_or_else(|| (String::new(), error.to_string()));
                 PolicyRefusal::new(path, PolicyRefusalKind::Malformed { detail })
             })?;
-        Self::from_config(config)
+        Self::from_config_with_models(config, model_choices)
     }
 
     /// Validate the policy's Rust form. `Ok(None)` when it is disabled; it
     /// is validated all the same.
     pub fn from_config(config: IdentityCreationConfig) -> Result<Option<Self>, PolicyRefusal> {
-        let revision = policy_revision(&config)?;
+        Self::from_config_with_models(config, BTreeMap::new())
+    }
+
+    /// Validate the same identity policy with optional model choices by
+    /// profile. No listed choice admits a create the policy would refuse.
+    pub fn from_config_with_models(
+        config: IdentityCreationConfig,
+        model_choices: BTreeMap<String, Vec<super::AgentModelChoice>>,
+    ) -> Result<Option<Self>, PolicyRefusal> {
+        for (profile, choices) in &model_choices {
+            if !is_plain_name(profile, NAME_MAX_BYTES) {
+                return Err(invalid("model_choices", profile));
+            }
+            let mut seen = BTreeSet::new();
+            for (index, choice) in choices.iter().enumerate() {
+                if !seen.insert(choice) {
+                    return Err(refusal(
+                        format!("model_choices.{profile}[{index}]"),
+                        PolicyRefusalKind::Duplicate {
+                            value: choice.as_str().to_owned(),
+                        },
+                    ));
+                }
+            }
+        }
+        let revision = Box::new(PolicyRevision {
+            digest: policy_revision(&config, &model_choices)?,
+            model_choices,
+        });
         let mut reserved_labels =
             reserved_keys(&config.reserved_keys.labels, "reserved_keys.labels")?;
         let peers = peer_policy(&config.peers)?;
@@ -477,7 +545,16 @@ impl IdentityCreationPolicy {
     /// The policy's revision: the digest of its canonical form. A reload
     /// that changes nothing keeps it.
     pub fn revision(&self) -> &Sha256Digest {
-        &self.revision
+        &self.revision.digest
+    }
+
+    /// The host's upper bound, before applying the caller's create rules
+    /// and the profile's build constraints. An omitted list permits none.
+    pub fn model_choices(&self, profile: &str) -> &[super::AgentModelChoice] {
+        self.revision
+            .model_choices
+            .get(profile)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Whether `key` is a reserved label key: Meta's own, the host's
@@ -641,6 +718,19 @@ impl IdentityCreationPolicy {
     /// misspelled one would seat that profile's identities unprepared, or
     /// leave a rule matching nothing.
     pub fn check_mob_profiles(&self, profiles: &BTreeSet<String>) -> Result<(), PolicyRefusal> {
+        if let Some(profile) = self
+            .revision
+            .model_choices
+            .keys()
+            .find(|profile| !profiles.contains(*profile))
+        {
+            return Err(refusal(
+                format!("model_choices.{profile}"),
+                PolicyRefusalKind::UnknownProfile {
+                    profile: profile.clone(),
+                },
+            ));
+        }
         if let Some(profile) = self
             .preparation
             .keys()
@@ -828,8 +918,22 @@ fn map_shape_error<T: DeserializeOwned>(value: &Value, path: &str) -> Option<(St
         .or_else(|| shape_error::<BTreeMap<String, T>>(value, path))
 }
 
-fn policy_revision(config: &IdentityCreationConfig) -> Result<Sha256Digest, PolicyRefusal> {
-    let value = serde_json::to_value(config).map_err(|error| {
+fn policy_revision(
+    config: &IdentityCreationConfig,
+    model_choices: &BTreeMap<String, Vec<super::AgentModelChoice>>,
+) -> Result<Sha256Digest, PolicyRefusal> {
+    #[derive(serde::Serialize)]
+    struct Revision<'a> {
+        #[serde(flatten)]
+        config: &'a IdentityCreationConfig,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        model_choices: &'a BTreeMap<String, Vec<super::AgentModelChoice>>,
+    }
+    let value = serde_json::to_value(Revision {
+        config,
+        model_choices,
+    })
+    .map_err(|error| {
         PolicyRefusal::new(
             "",
             PolicyRefusalKind::Malformed {

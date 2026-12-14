@@ -634,11 +634,11 @@ fi
 # explores, over two channels in Attached and (after a run starts) Running,
 # the admitted open, the begin, the recorded close, the abandoned open and
 # both arms of the end with each outcome, under every generated invariant
-# (the replay's two among them) plus four action properties of its own (a
-# channel enters the running set only while bound; an outcome is written
-# once; an end keeps an outcome only for a gone channel; the subject is the
-# channel admitted last). It proves seven states reachable and each of the
-# six arms firing by requiring a counterexample, and with --mutants refuses
+# (the replay's two among them) plus five action properties of its own.
+# A replay starts only while bound. A new outcome requires a running replay.
+# Outcomes are written once. An end keeps an outcome only for a gone channel.
+# The subject is the channel admitted last. Counterexamples prove all seven
+# goals reachable and all six arms firing. With --mutants the audit refuses
 # six seeded defects. Twenty TLC runs over 757 distinct states at the
 # default bound: 223 s locally with 4 TLC workers on a loaded host (load
 # above 400), nearly all of it JVM starts and model parses; not yet measured

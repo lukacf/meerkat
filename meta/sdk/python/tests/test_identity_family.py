@@ -826,6 +826,99 @@ async def test_withdraw_changes_hold_directory_and_plan_answers_are_typed():
     )
 
 
+async def _directory_read_of(answer):
+    """The directory page the SDK reads from ``answer``."""
+    identities, _ = make_identities(results={"meta/identity/directory": answer})
+    return await identities.directory()
+
+
+@pytest.mark.asyncio
+async def test_the_directory_says_why_a_profile_is_refused_and_who_asks():
+    """A profile's entry that is ``not_allowed`` says why (``cause``), and
+    the page says who the host's rules read the caller as (``requester``)."""
+    from meerkat_meta import AgentDirectoryPage, DirectoryProfile, DirectoryRequester
+
+    assert await _directory_read_of(
+        {
+            "requester": {"kind": "host", "surface": "rpc"},
+            "profiles": [
+                {"profile": "researcher", "verdict": "allowed"},
+                {"profile": "writer", "verdict": "not_allowed", "cause": "no_rule"},
+                {"profile": "operator", "verdict": "not_allowed", "cause": "rule_denies"},
+                {
+                    "profile": "auditor",
+                    "verdict": "not_allowed",
+                    "cause": "approval_unavailable",
+                },
+            ],
+            "peers": [],
+        }
+    ) == AgentDirectoryPage(
+        profiles=(
+            DirectoryProfile(profile="researcher", verdict="allowed"),
+            DirectoryProfile(profile="writer", verdict="not_allowed", cause="no_rule"),
+            DirectoryProfile(profile="operator", verdict="not_allowed", cause="rule_denies"),
+            DirectoryProfile(
+                profile="auditor", verdict="not_allowed", cause="approval_unavailable"
+            ),
+        ),
+        requester=DirectoryRequester(kind="host", surface="rpc"),
+    )
+
+    # A person has no surface, and a launch without an identity policy says
+    # that of every profile.
+    page = await _directory_read_of(
+        {
+            "requester": {"kind": "human"},
+            "profiles": [{"profile": "writer", "verdict": "not_allowed", "cause": "no_policy"}],
+            "peers": [],
+        }
+    )
+    assert page.requester == DirectoryRequester(kind="human")
+    assert page.requester.surface is None
+    assert page.profiles[0].cause == "no_policy"
+
+
+@pytest.mark.asyncio
+async def test_a_directory_without_a_cause_or_a_requester_reads_as_before():
+    """A gateway older than the two members sends neither: the page has no
+    ``requester`` and a refused profile no ``cause``."""
+    page = await _directory_read_of(
+        {
+            "profiles": [{"profile": "writer", "verdict": "not_allowed"}],
+            "peers": [{"name": "editor", "profile": "writer", "verdict": "not_allowed"}],
+        }
+    )
+    assert page.requester is None
+    assert page.profiles[0].cause is None
+    assert page.profiles[0].reason is None
+
+
+@pytest.mark.asyncio
+async def test_a_cause_or_a_requester_kind_this_sdk_does_not_know_is_kept():
+    """Both are advisory: a value newer than this SDK reaches the caller as
+    the gateway sent it."""
+    page = await _directory_read_of(
+        {
+            "requester": {"kind": "service", "surface": "batch", "tenant": "north"},
+            "profiles": [
+                {"profile": "writer", "verdict": "not_allowed", "cause": "quota_reached"}
+            ],
+            "peers": [],
+        }
+    )
+    assert (page.requester.kind, page.requester.surface) == ("service", "batch")
+    assert page.profiles[0].cause == "quota_reached"
+
+
+@pytest.mark.asyncio
+async def test_a_requester_that_names_no_kind_is_a_contract_mismatch():
+    """A ``requester`` the gateway sends is an object with its ``kind``."""
+    for requester in ("host", {"surface": "rpc"}, {"kind": 7}):
+        with pytest.raises(ContractMismatchError):
+            await _directory_read_of({"requester": requester, "profiles": [], "peers": []})
+
+
 # ---------------------------------------------------------------------------
 # Refusals: one error type, a closed vocabulary
 # ---------------------------------------------------------------------------
@@ -1341,6 +1434,146 @@ def test_the_builder_sends_the_launch_policy_as_given():
 
     with pytest.raises(TypeError):
         Meta.builder().identity_creation(True)
+
+
+# ---------------------------------------------------------------------------
+# Per-agent model selection
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (None, None),
+        ("gpt-5.5", None),
+        (None, "gpt-5.4-mini"),
+        ("gpt-5.5", "gpt-5.4-mini"),
+    ],
+)
+async def test_agent_models_in_plan_and_create(left, right):
+    from meerkat_meta import AgentSpec, CreateAgents
+
+    identities, transport = make_identities(
+        results={
+            "meta/identity/plan": {
+                "outcome": "allow",
+                "change": "create",
+                "timeout_ms": 0,
+                "request_digest": DIGEST,
+                "subject_digest": NEXT_DIGEST,
+                "rendering": "create scout and editor",
+            },
+            "meta/identity/create": done(
+                {"name": "scout", "state": "committed"},
+                {"name": "editor", "state": "committed"},
+            ),
+        }
+    )
+    agents = [
+        AgentSpec("scout", "researcher", "Scout", model=left),
+        AgentSpec("editor", "researcher", model=right),
+    ]
+    await identities.plan("create", CreateAgents(agents, request_id="r"))
+    await identities.create(agents, request_id="r")
+    expected = [
+        {"name": "scout", "profile": "researcher", "display_name": "Scout"},
+        {"name": "editor", "profile": "researcher"},
+    ]
+    if left is not None:
+        expected[0]["model"] = left
+    if right is not None:
+        expected[1]["model"] = right
+    assert transport.calls == [
+        ("meta/identity/plan", {"change": "create", "request_id": "r", "agents": expected}),
+        ("meta/identity/create", {"request_id": "r", "agents": expected}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["", "   ", 7])
+async def test_invalid_agent_model_is_not_sent(model):
+    from meerkat_meta import AgentSpec, CreateAgents
+
+    identities, transport = make_identities()
+    agents = [AgentSpec("scout", "researcher", model=model)]
+    with pytest.raises(ValueError, match="model"):
+        await identities.plan("create", CreateAgents(agents, request_id="r"))
+    with pytest.raises(ValueError, match="model"):
+        await identities.create(agents, request_id="r")
+    assert not transport.calls
+
+
+@pytest.mark.asyncio
+async def test_agent_model_directory_distinguishes_missing_and_empty_choices():
+    profiles = [
+        {"profile": "legacy", "verdict": "allowed"},
+        {"profile": "writer", "verdict": "allowed", "model": "gpt-5.5"},
+        {"profile": "reviewer", "verdict": "allowed", "model_choices": []},
+        {
+            "profile": "researcher",
+            "verdict": "not_allowed",
+            "model": "gpt-5.5",
+            "model_choices": ["gpt-5.4-mini", "gpt-5.5"],
+        },
+    ]
+    identities, _ = make_identities(results={"meta/identity/directory": {"profiles": profiles}})
+    page = await identities.directory()
+    assert [(p.model, p.model_choices, p.verdict) for p in page.profiles] == [
+        (None, None, "allowed"),
+        ("gpt-5.5", None, "allowed"),
+        (None, (), "allowed"),
+        ("gpt-5.5", ("gpt-5.4-mini", "gpt-5.5"), "not_allowed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_model_get_preserves_an_explicit_selection_only_when_reported():
+    for fields in (
+        {},
+        {"model": "gpt-5.5"},
+        {"model": "gpt-5.5", "model_override": "gpt-5.5"},
+        # Decoder control: neither optional ID is a fallback for the other.
+        {"model_override": "gpt-5.4-mini"},
+    ):
+        identities, _ = make_identities(results={"meta/identity/get": summary(**fields)})
+        record = await identities.get("scout")
+        assert record.model == fields.get("model")
+        assert record.model_override == fields.get("model_override")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["change_denied", "invalid_request"])
+async def test_agent_model_refusal_preserves_the_field_and_kind(kind):
+    from meerkat_meta import AgentSpec, CreateAgents, IdentityRefusedError
+
+    agents = [AgentSpec("scout", "researcher"), AgentSpec("editor", "researcher", model="gpt-5.5")]
+    for verb in ("plan", "create"):
+        method = f"meta/identity/{verb}"
+        error = refusal_error(kind, field="agents[1].model", retryable=False)
+        identities, _ = make_identities(errors={method: error})
+        with pytest.raises(IdentityRefusedError) as raised:
+            if verb == "plan":
+                await identities.plan("create", CreateAgents(agents, request_id="r"))
+            else:
+                await identities.create(agents, request_id="r")
+        assert raised.value.code == -32058
+        assert raised.value.kind == kind
+        assert raised.value.field == "agents[1].model"
+
+
+def test_agent_model_choices_are_copied_as_part_of_the_host_policy():
+    import copy
+
+    from meerkat_meta import Meta
+
+    for choices in ({}, {"researcher": ["gpt-5.5"], "writer": []}):
+        policy = {"enabled": False, "model_choices": choices}
+        expected = copy.deepcopy(policy)
+        builder = Meta.builder().identity_creation(policy)
+        choices.setdefault("researcher", []).append("gpt-5.4-mini")
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["identity_creation"] == expected
 
 
 # ---------------------------------------------------------------------------

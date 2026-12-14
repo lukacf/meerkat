@@ -13,7 +13,8 @@
 //! (list, get, operation, directory) and refuses every change and every
 //! plan `change_denied`, with a detail that says the launch gives no
 //! identity creation policy; its directory answers every entry not
-//! allowed. The slot says which of the two a launch is
+//! allowed, and says of every profile that the launch has no policy. The
+//! slot says which of the two a launch is
 //! ([`IdentityFamilySlot::changes_enabled`]): the agents' identity tools are
 //! mounted, the Console offers changes and a decision is driven exactly
 //! when it is true.
@@ -101,8 +102,8 @@ use crate::durable_decisions::DecisionExecutorDriver;
 use crate::identity_first::{AgentIdentity, DurableAgentSpec, IdentityRuntime};
 
 use super::approval::{
-    PlanRequest, PlanTarget, PlannedOutcome, ToolsApprovalPlan, plan_approval,
-    plan_approval_with_tools, plan_tools_approval,
+    PlanRefused, PlanRequest, PlanTarget, PlannedOutcome, ToolsApprovalPlan, plan_approval,
+    plan_approval_told, plan_approval_with_tools, plan_tools_approval,
 };
 use super::config::{ChangeClass, PreparationMode, RequesterKind};
 use super::consequences::{ConsequenceHook, ConsequenceLine, HookRefusal, host_consequences_of};
@@ -120,10 +121,11 @@ use super::executor::{
 use super::family::SettlePreparationCall;
 use super::family::{
     AgentEntered, AgentPage, AgentProvenance, AgentReadiness, AgentRecord, AgentSummary,
-    ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary, DirectoryPage, DirectoryPeer,
-    DirectoryProfile, DirectoryVerdict, GetAgent, IdentityChangeCall, IdentityChangeSpec,
-    IdentityFamily, IdentityRead, IdentityReadAnswer, ListAgents, OperationState, ReadDirectory,
-    ToolsChangePlan, UpdateAgent, WithdrawRequest, Withdrawn,
+    ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary, DirectoryCause, DirectoryPage,
+    DirectoryPeer, DirectoryProfile, DirectoryRequester, DirectoryVerdict, GetAgent,
+    IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityRead, IdentityReadAnswer,
+    ListAgents, OperationState, ReadDirectory, ToolsChangePlan, UpdateAgent, WithdrawRequest,
+    Withdrawn,
 };
 use super::operation::OperationId;
 use super::outcome::IdentityOutcome;
@@ -457,7 +459,8 @@ fn judges_by_private_members(
 ) -> bool {
     matches!(requester, ChangeRequester::Agent { .. })
         || change.is_some_and(|change| match change {
-            IdentityChangeSpec::Create(create) => {
+            IdentityChangeSpec::Create(create)
+            | IdentityChangeSpec::CreateWithModels(super::CreateWithModels { create, .. }) => {
                 create.agents.iter().any(|agent| !agent.peers.is_empty())
             }
             IdentityChangeSpec::Update(update) => !update.peers_add.is_empty(),
@@ -516,6 +519,8 @@ pub(crate) struct IdentityGate {
     /// holds or take it back, and the read of an agent's tools says that
     /// no change is taken.
     tool_choice_gate: meerkat_mob::IdentityToolChoiceGate,
+    /// The same profile store and model config as this mob's member builds.
+    models: super::model_choice::MemberModels,
 }
 
 /// Ends a drive of the owed seats, however its task ends.
@@ -832,7 +837,9 @@ fn provenance_of(record: &meerkat_mob::CreatedIdentityRecord) -> Option<AgentPro
 /// The change kind Core's receipt names for the change `change`.
 fn receipt_kind(change: &IdentityChangeSpec) -> IdentityChangeKind {
     match change {
-        IdentityChangeSpec::Create(_) => IdentityChangeKind::Create,
+        IdentityChangeSpec::Create(_) | IdentityChangeSpec::CreateWithModels(_) => {
+            IdentityChangeKind::Create
+        }
         IdentityChangeSpec::Update(_) => IdentityChangeKind::Update,
         IdentityChangeSpec::Archive(_) => IdentityChangeKind::Archive,
         IdentityChangeSpec::Unarchive(_) => IdentityChangeKind::Unarchive,
@@ -844,7 +851,8 @@ fn receipt_kind(change: &IdentityChangeSpec) -> IdentityChangeKind {
 /// The agents the change `change` names, in name order.
 fn named_agents(change: &IdentityChangeSpec) -> BTreeSet<String> {
     match change {
-        IdentityChangeSpec::Create(create) => create
+        IdentityChangeSpec::Create(create)
+        | IdentityChangeSpec::CreateWithModels(super::CreateWithModels { create, .. }) => create
             .agents
             .iter()
             .map(|agent| agent.name.clone())
@@ -920,7 +928,9 @@ pub(super) fn not_held_under_a_right(
 /// The change class a refusal of `change` names before any rule is read.
 fn class_of(change: &IdentityChangeSpec) -> ChangeClass {
     match change {
-        IdentityChangeSpec::Create(_) => ChangeClass::Create,
+        IdentityChangeSpec::Create(_) | IdentityChangeSpec::CreateWithModels(_) => {
+            ChangeClass::Create
+        }
         IdentityChangeSpec::Update(update) if update.set.profile.is_some() => ChangeClass::Profile,
         IdentityChangeSpec::Update(update)
             if !update.peers_add.is_empty() || !update.peers_remove.is_empty() =>
@@ -975,6 +985,32 @@ fn no_policy(kind: IdentityRefusalKind) -> IdentityRefusal {
     )
 }
 
+/// Why the rules refuse the create a directory asks them about, as a
+/// profile's entry says it: the default outcome denied it, because no rule
+/// governs it; a rule denied it; or the outcome that answers it, a rule's
+/// or the default's, needs a person and nobody can be named. A refusal of
+/// another kind has no cause a directory names.
+fn directory_cause(refused: &PlanRefused) -> Option<DirectoryCause> {
+    match &refused.refusal.kind {
+        IdentityRefusalKind::ChangeDenied { .. } if refused.denied_by_default => {
+            Some(DirectoryCause::NoRule)
+        }
+        IdentityRefusalKind::ChangeDenied { .. } => Some(DirectoryCause::RuleDenies),
+        IdentityRefusalKind::ApprovalUnavailable => Some(DirectoryCause::ApprovalUnavailable),
+        _ => None,
+    }
+}
+
+/// How generous a directory verdict is to its caller: allowed above a
+/// decision, a decision above a refusal.
+fn generosity(verdict: &DirectoryVerdict) -> u8 {
+    match verdict {
+        DirectoryVerdict::Allowed => 2,
+        DirectoryVerdict::NeedsDecision { .. } => 1,
+        DirectoryVerdict::NotAllowed { .. } => 0,
+    }
+}
+
 /// An entry of the mob whose record this build cannot read is left out of
 /// a page, and said once per read in the log: it is no agent this family
 /// can show or change.
@@ -1020,6 +1056,7 @@ impl IdentityGate {
             schedules: None,
             owned_mobs: None,
             tool_choice_gate: meerkat_mob::IdentityToolChoiceGate::closed(),
+            models: super::model_choice::MemberModels::default(),
         }
     }
 
@@ -1381,7 +1418,8 @@ impl IdentityGate {
     /// change kind and the agents it names, as the replay of a committed
     /// change is compared with its receipt. A decision that ended is the
     /// answer of its operation for good, whatever is asked under it.
-    fn names_the_held_change(&self, state: &IdentityOutcome, change: &IdentityChangeSpec) -> bool {
+    fn names_the_held_change(&self, state: &IdentityOutcome, call: &IdentityChangeCall) -> bool {
+        let change = &call.change;
         let IdentityOutcome::PendingDecision { decision_id, .. } = state else {
             return true;
         };
@@ -1390,8 +1428,10 @@ impl IdentityGate {
         };
         let same_kind = matches!(
             (change, &held.action),
-            (IdentityChangeSpec::Create(_), RequestAction::Create { .. })
-                | (IdentityChangeSpec::Update(_), RequestAction::Update(_))
+            (
+                IdentityChangeSpec::Create(_) | IdentityChangeSpec::CreateWithModels(_),
+                RequestAction::Create { .. }
+            ) | (IdentityChangeSpec::Update(_), RequestAction::Update(_))
                 | (
                     IdentityChangeSpec::Archive(_),
                     RequestAction::Archive { .. }
@@ -1409,7 +1449,27 @@ impl IdentityGate {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        same_kind && named_agents(change) == held_agents
+        if !same_kind || named_agents(change) != held_agents {
+            return false;
+        }
+        // Normalization failed. Comparing only the sets above would forgive
+        // duplicate names, including a repeat of one selected identity in
+        // place of a different identity's selection.
+        if let Some(create) = change.create_agents()
+            && create.agents.len() != held_agents.len()
+        {
+            return false;
+        }
+        match change {
+            IdentityChangeSpec::Create(_) => held.selected_models().next().is_none(),
+            IdentityChangeSpec::CreateWithModels(request) => {
+                let selected: BTreeMap<_, _> = held.selected_models().collect();
+                request
+                    .agents()
+                    .all(|(agent, choice)| selected.get(agent.name.as_str()).copied() == choice)
+            }
+            _ => true,
+        }
     }
 
     /// Whether the call `change`, of the held request's change kind and
@@ -1463,15 +1523,17 @@ impl IdentityGate {
                 update.set.tool_overrides.as_ref(),
                 updated.tool_overrides.as_ref(),
             ),
-            (IdentityChangeSpec::Create(create), RequestAction::Create { identities }) => {
-                create.agents.iter().any(|agent| {
-                    let held_set = identities
-                        .iter()
-                        .find(|created| created.spec.identity.as_str() == agent.name)
-                        .map(|created| &created.tool_overrides);
-                    other(agent.tool_overrides.as_ref(), held_set)
-                })
-            }
+            (
+                IdentityChangeSpec::Create(create)
+                | IdentityChangeSpec::CreateWithModels(super::CreateWithModels { create, .. }),
+                RequestAction::Create { identities },
+            ) => create.agents.iter().any(|agent| {
+                let held_set = identities
+                    .iter()
+                    .find(|created| created.spec.identity.as_str() == agent.name)
+                    .map(|created| &created.tool_overrides);
+                other(agent.tool_overrides.as_ref(), held_set)
+            }),
             _ => false,
         }
     }
@@ -1557,7 +1619,7 @@ impl IdentityGate {
         requester: &ChangeRequester,
         change: &IdentityChangeSpec,
     ) -> Result<(), IdentityRefusal> {
-        let IdentityChangeSpec::Create(create) = change else {
+        let Some(create) = change.create_agents() else {
             return Ok(());
         };
         let shown_everything = self.is_shown_every_agent(requester);
@@ -2138,7 +2200,7 @@ impl IdentityGate {
         &self,
         change: &IdentityChangeSpec,
     ) -> Result<(), IdentityRefusal> {
-        let IdentityChangeSpec::Create(create) = change else {
+        let Some(create) = change.create_agents() else {
             return Ok(());
         };
         if !self.governed_runtime {
@@ -2236,7 +2298,8 @@ impl IdentityGate {
         facts.tools_view = self.seen.clone().map(ToolsView);
         let envelope = change.envelope();
         match change {
-            IdentityChangeSpec::Create(create) => {
+            IdentityChangeSpec::Create(create)
+            | IdentityChangeSpec::CreateWithModels(super::CreateWithModels { create, .. }) => {
                 let mut specs = create.to_create_specs()?;
                 // The single tools as the request wrote them, agent by
                 // agent, before the fit leaves any out.
@@ -2279,7 +2342,7 @@ impl IdentityGate {
                         .collect()
                 };
                 let peers = self.peer_facts(mob, policy, &named).await?;
-                let normalized = normalize_create(
+                let mut normalized = normalize_create(
                     policy,
                     &RequestContext {
                         requester: &facts,
@@ -2295,6 +2358,11 @@ impl IdentityGate {
                     &written,
                     &normalized.request,
                 )?;
+                if let IdentityChangeSpec::CreateWithModels(request) = change {
+                    self.models
+                        .bind(mob, policy, request, &mut normalized.request)
+                        .await?;
+                }
                 Ok(Judged {
                     normalized: normalized.into(),
                     configured_target: false,
@@ -2363,6 +2431,17 @@ impl IdentityGate {
                     normalized.request(),
                 )?;
                 Self::refuse_move_into_prepared_profile(policy, &target, update)?;
+                // Model choices live on runtime-created rows. Looking up a host
+                // configuration there would mask the owner's read-only refusal
+                // with an unknown-identity error.
+                if !target.configured
+                    && let RequestAction::Update(update) = &normalized.request().action
+                    && let Some(profile) = &update.profile
+                {
+                    mob.check_identity_model_move(&target.spec.identity, &profile.to)
+                        .await
+                        .map_err(read_failed)?;
+                }
                 Ok(Judged::of(normalized, &target))
             }
             IdentityChangeSpec::Archive(agent) => {
@@ -2439,6 +2518,9 @@ impl IdentityGate {
             Ok(facts) => facts,
             Err(refusal) => return Some(refusal),
         };
+        if let Err(refusal) = self.models.recheck(mob, policy, request).await {
+            return Some(refusal);
+        }
         let authority = |labels: &BTreeMap<String, String>| -> BTreeMap<String, String> {
             labels
                 .iter()
@@ -2453,6 +2535,7 @@ impl IdentityGate {
         // targets the rules for a change of tools are asked, as the
         // agent's record stands now.
         let mut update_tools = None;
+        let mut model_move = None;
         let classes: BTreeSet<ChangeClass> = match &request.action {
             RequestAction::Create { identities } => {
                 for created in identities {
@@ -2482,6 +2565,11 @@ impl IdentityGate {
                     update.authority_fields.clone().unwrap_or(labels_now),
                 ));
                 update_tools = update.tools_targets(&row_tool_overrides(&current.spec));
+                if !current.configured
+                    && let Some(profile) = &update.profile
+                {
+                    model_move = Some((current.spec.identity, &profile.to));
+                }
                 update.change_classes()
             }
             RequestAction::Archive { identity, .. } | RequestAction::Unarchive { identity, .. } => {
@@ -2533,13 +2621,23 @@ impl IdentityGate {
             raise: false,
             authority_field: None,
         };
-        match (classes.is_empty(), tools.is_empty()) {
+        let denied = match (classes.is_empty(), tools.is_empty()) {
             (_, true) => plan_approval(policy.approval(), &facts, &asked).err(),
             (true, false) => plan_tools_approval(policy.approval(), &facts, &tools).err(),
             (false, false) => {
                 plan_approval_with_tools(policy.approval(), &facts, &asked, &tools).err()
             }
+        };
+        if denied.is_none()
+            && let Some((identity, destination)) = model_move
+        {
+            return mob
+                .check_identity_model_move(&identity, destination)
+                .await
+                .err()
+                .map(read_failed);
         }
+        denied
     }
 
     /// The receipt of the change that committed as `operation_id`, if one
@@ -2688,12 +2786,12 @@ impl IdentityGate {
                     // overrides other than the ones it holds: another
                     // request, answered what the judgment answered it.
                     Some(state)
-                        if self.names_the_held_change(&state, &call.change)
+                        if self.names_the_held_change(&state, call)
                             && self.names_other_tool_overrides(&state, &call.change) =>
                     {
                         Err(refusal)
                     }
-                    Some(state) if self.names_the_held_change(&state, &call.change) => Ok(state),
+                    Some(state) if self.names_the_held_change(&state, call) => Ok(state),
                     Some(_) => Err(IdentityRefusal::new(IdentityRefusalKind::OperationReused)),
                 };
             }
@@ -2858,40 +2956,159 @@ impl IdentityGate {
         Ok(AgentPage { agents, next })
     }
 
-    /// What the rules of `policy` give a create of an agent of `profile`
-    /// by `facts`.
-    fn profile_verdict(
+    /// The best verdict the create planner gives any agent of `profile`.
+    /// Ask about an unlisted name first and keep it on ties, including
+    /// its cause if every create is refused.
+    fn profile_entry(
+        policy: &IdentityCreationPolicy,
+        facts: &RequesterFacts,
+        profile: String,
+    ) -> DirectoryProfile {
+        let ask = |name: &str, labels: &BTreeMap<String, String>| {
+            Self::create_entry(policy, facts, &profile, name, labels)
+        };
+        let empty = BTreeMap::new();
+        let mut best = ask("", &empty);
+        if matches!(best.verdict, DirectoryVerdict::Allowed) {
+            return best;
+        }
+
+        // Two names listed by exactly the same rules match identically
+        // under every choice of labels. Keep one name per such group.
+        let mut memberships = BTreeMap::<&str, Vec<_>>::new();
+        let mut decisions = BTreeSet::new();
+        let mut bases = BTreeSet::new();
+        let mut tightenings = BTreeSet::new();
+        for (id, rule) in policy.approval().rules().iter().enumerate() {
+            let Some((names, labels)) = rule.told_apart_for_a_create(facts, &profile) else {
+                continue;
+            };
+            // Only declared authority fields reach the planner on a create.
+            if !labels.iter().all(|(key, value)| {
+                policy
+                    .authority_field(key)
+                    .is_some_and(|field| field.allows(value))
+            }) {
+                continue;
+            }
+            for name in names {
+                memberships.entry(name).or_default().push(id);
+            }
+            let tightens = policy.approval().names_agents_only_to_tighten() && rule.names_agents();
+            if rule.outcome().kind() == super::config::ApprovalKind::RequireApproval {
+                if !labels.is_empty() {
+                    decisions.insert(labels);
+                }
+                if tightens {
+                    tightenings.insert(labels);
+                }
+            } else if !tightens && !labels.is_empty() {
+                bases.insert(labels);
+            }
+        }
+        // A selector can list names a create rejects, such as runtime
+        // aliases. Keep looking until the group has one valid name.
+        let mut representatives = BTreeMap::new();
+        for (name, rules) in memberships {
+            if let std::collections::btree_map::Entry::Vacant(group) = representatives.entry(rules)
+                && core_member_name(name).is_some()
+            {
+                group.insert(name);
+            }
+        }
+        for &name in representatives.values() {
+            let entry = ask(name, &empty);
+            if matches!(entry.verdict, DirectoryVerdict::Allowed) {
+                return entry;
+            }
+            if generosity(&entry.verdict) > generosity(&best.verdict) {
+                best = entry;
+            }
+        }
+        // An authority field requires a decision, so labels can only
+        // improve on a refusal. The first decision ends this search.
+        if !matches!(best.verdict, DirectoryVerdict::NotAllowed { .. }) {
+            return best;
+        }
+
+        // Selectors only add conditions. Keep the labels of the rule
+        // giving the decision and removing any others cannot add a denial
+        // or a conflicting approver. Beside the launch mob a rule by name
+        // can only tighten, so also keep the labels of one rule it can
+        // tighten. If it tightens the default, no extra labels are needed.
+        // Merge each pair once, not once per name. A conflicting key keeps
+        // one legal value; the planner still checks both rules itself.
+        let mut candidates: BTreeSet<_> = decisions.into_iter().cloned().collect();
+        for labels in tightenings {
+            for &base in &bases {
+                let mut together = base.clone();
+                together.extend(labels.clone());
+                candidates.insert(together);
+            }
+        }
+        for labels in candidates {
+            for name in std::iter::once("").chain(representatives.values().copied()) {
+                let entry = ask(name, &labels);
+                if matches!(entry.verdict, DirectoryVerdict::NeedsDecision { .. }) {
+                    return entry;
+                }
+            }
+        }
+        best
+    }
+
+    /// The entry of `profile` as the rules of `policy` answer a create by
+    /// `facts` of the agent `identity` (an agent no rule names for `""`)
+    /// whose create sets the authority fields `authority`.
+    fn create_entry(
         policy: &IdentityCreationPolicy,
         facts: &RequesterFacts,
         profile: &str,
-    ) -> DirectoryVerdict {
+        identity: &str,
+        authority: &BTreeMap<String, String>,
+    ) -> DirectoryProfile {
         let classes = BTreeSet::from([ChangeClass::Create]);
-        let no_labels = BTreeMap::new();
         let targets = [PlanTarget {
-            identity: "",
+            identity,
             profile,
-            authority_labels: &no_labels,
+            authority_labels: authority,
         }];
-        match plan_approval(
+        let planned = plan_approval_told(
             policy.approval(),
             facts,
             &PlanRequest {
                 classes: &classes,
                 targets: &targets,
                 raise: false,
-                authority_field: None,
+                // A create that sets an authority field is planned with the
+                // field, as the create call plans it: it needs a person's
+                // decision whatever a rule gives.
+                authority_field: authority.keys().next().map(String::as_str),
             },
-        ) {
-            Ok(plan) => match plan.outcome {
-                PlannedOutcome::Allow | PlannedOutcome::Notify { .. } => DirectoryVerdict::Allowed,
-                _ => DirectoryVerdict::NeedsDecision { lines: Vec::new() },
+        );
+        match planned {
+            Ok(plan) => {
+                let verdict = match plan.outcome {
+                    PlannedOutcome::Allow | PlannedOutcome::Notify { .. } => {
+                        DirectoryVerdict::Allowed
+                    }
+                    _ => DirectoryVerdict::NeedsDecision { lines: Vec::new() },
+                };
+                DirectoryProfile::new(profile, verdict)
+            }
+            Err(refused) => match directory_cause(&refused) {
+                Some(cause) => DirectoryProfile::not_allowed(profile, cause),
+                None => {
+                    DirectoryProfile::new(profile, DirectoryVerdict::NotAllowed { reason: None })
+                }
             },
-            Err(_) => DirectoryVerdict::NotAllowed { reason: None },
         }
     }
 
-    /// The page of what `requester` may name `directory` names. Without a
-    /// policy nothing may be named: every entry is not allowed.
+    /// The page of what `requester` may name `directory` names, with who
+    /// `requester` is for the host's rules. Without a policy nothing may be
+    /// named: every entry is not allowed, and every profile's entry says
+    /// that the launch has no policy.
     async fn directory(
         &self,
         mob: &MobHandle,
@@ -2902,7 +3119,6 @@ impl IdentityGate {
             Some(policy) => Some((policy, self.requester_facts(mob, policy, requester).await?)),
             None => None,
         };
-        let not_allowed = || DirectoryVerdict::NotAllowed { reason: None };
         let query = directory.query.as_deref().map(str::to_lowercase);
         let query = query.as_deref();
         // The mob's profiles are few and are named on the first page.
@@ -2910,12 +3126,9 @@ impl IdentityGate {
             Self::profiles(mob)
                 .into_iter()
                 .filter(|profile| query_selects(query, profile, None))
-                .map(|profile| DirectoryProfile {
-                    verdict: match &rules {
-                        Some((policy, facts)) => Self::profile_verdict(policy, facts, &profile),
-                        None => not_allowed(),
-                    },
-                    profile,
+                .map(|profile| match &rules {
+                    Some((policy, facts)) => Self::profile_entry(policy, facts, profile),
+                    None => DirectoryProfile::not_allowed(profile, DirectoryCause::NoPolicy),
                 })
                 .collect()
         } else {
@@ -2958,6 +3171,7 @@ impl IdentityGate {
             }
         };
         Ok(DirectoryPage {
+            requester: Some(DirectoryRequester::of(&requester.recorded())),
             profiles,
             peers,
             next,
@@ -3478,6 +3692,63 @@ impl IdentityFamily for IdentityGate {
             Ok(outcome) => outcome,
             Err(refusal) => IdentityOutcome::Refused(refusal),
         }
+    }
+
+    async fn get_with_model(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        request: GetAgent,
+    ) -> Result<super::AgentWithModel, IdentityRefusal> {
+        self.owed_reads_awaited(mob, requester, None).await;
+        let agent = self.target(mob, requester, &request.name).await?;
+        let held = self.held_operations(mob, requester)?;
+        let model_override = agent
+            .spec
+            .model_override()
+            .map(|id| super::AgentModelChoice::try_from(id.to_owned()))
+            .transpose()
+            .map_err(|error| read_failed(MobError::Internal(error.to_owned())))?;
+        let model = match &model_override {
+            Some(choice) => Some(choice.as_str().to_owned()),
+            None => self
+                .models
+                .profile(mob, agent.spec.profile.as_str())
+                .await
+                .map(|profile| profile.model)
+                .filter(|model| !model.is_empty()),
+        };
+        Ok(super::AgentWithModel {
+            record: Box::new(
+                self.shown_record(mob, requester, agent.record(), &held)
+                    .await,
+            ),
+            selection: Some(super::AgentModelSelection {
+                model,
+                model_override,
+            }),
+        })
+    }
+
+    async fn directory_with_models(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        request: ReadDirectory,
+    ) -> Result<super::DirectoryWithModels, IdentityRefusal> {
+        self.owed_reads_awaited(mob, requester, None).await;
+        let mut page =
+            super::DirectoryWithModels::from(self.directory(mob, requester, &request).await?);
+        let models = self.models.on(mob);
+        for profile in &mut page.profiles {
+            let name = &profile.entry.profile;
+            let offered = match (&self.policy, &profile.entry.verdict) {
+                (_, DirectoryVerdict::NotAllowed { .. }) | (None, _) => &[][..],
+                (Some(policy), _) => policy.model_choices(name),
+            };
+            profile.models = Some(models.choices(name, offered).await);
+        }
+        Ok(page)
     }
 
     async fn read(
@@ -4137,6 +4408,13 @@ fn family_gate(
         .with_private_members(Arc::new(mob.private_owners().clone()))
         .with_agent_memory_profiles(Arc::clone(mob.agent_memory_profiles()))
         .on_governed_runtime(mob.native_work_governed());
+    gate.models = super::model_choice::MemberModels {
+        config: mob.member_model_config(),
+        realm_profiles: options.realm_profiles.clone().or_else(|| {
+            mob.agent_mob_mcp_state()
+                .and_then(|state| state.realm_profile_store().cloned())
+        }),
+    };
     if let Some(owned) = owned_mobs {
         gate = gate.with_owned_mobs(owned);
     }

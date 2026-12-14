@@ -68,6 +68,9 @@ pub struct TaskCreateTool {
 }
 
 impl TaskCreateTool {
+    pub(in crate::builtin) const SUMMARY: &'static str =
+        "Create a new task in the project task list";
+
     /// Create a new TaskCreateTool with the given store
     pub fn new(store: Arc<dyn TaskStore>) -> Self {
         Self {
@@ -106,7 +109,7 @@ impl BuiltinTool for TaskCreateTool {
         ToolDef {
             audience: Default::default(),
             name: "task_create".into(),
-            description: "Create a new task in the project task list".into(),
+            description: Self::SUMMARY.into(),
             input_schema: crate::schema::schema_for::<TaskCreateParams>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

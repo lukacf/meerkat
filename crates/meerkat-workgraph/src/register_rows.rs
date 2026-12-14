@@ -791,6 +791,1092 @@ impl Seated {
     }
 }
 
+use crate::WorkInstructionCitationError as CitationError;
+use meerkat_core::{
+    InstructionContentDigest, InstructionKey, InstructionLowering, InstructionNamespace,
+    InstructionRevision, InstructionRunStart, InstructionSlot, RunStartInstructionOutcome, Session,
+    SessionInstructionChange, SessionInstructionWrite,
+};
+
+const WORDS: &str = "  Keep the release notes verbatim.\nCheck café labels.  ";
+
+fn record_words(session: &mut Session, slot: &InstructionSlot, revision: u64) {
+    session
+        .set_session_instruction(SessionInstructionWrite {
+            slot: slot.clone(),
+            revision: InstructionRevision::new(revision).unwrap(),
+            change: SessionInstructionChange::Activate {
+                body: WORDS.to_owned(),
+                content_sha256: None,
+            },
+        })
+        .unwrap();
+}
+
+fn apply_words(session: &mut Session) {
+    assert!(matches!(
+        session
+            .apply_run_start_instructions(
+                InstructionRunStart::FreshRun,
+                InstructionLowering::MidConversation,
+                None,
+            )
+            .unwrap(),
+        RunStartInstructionOutcome::Applied { .. }
+    ));
+}
+
+/// The host fixture explicitly supplies its own synthetic session. Only the
+/// source owner may do this, independently of the register's reader checks.
+struct Source<'a>(&'a Session);
+
+impl crate::WorkInstructionSource for Source<'_> {
+    fn for_proposal(
+        &self,
+        _principal: &WorkOwnerKey,
+        realm: &str,
+        ns: &WorkNamespace,
+        _responsibility: &WorkResponsibilityId,
+        _scope: &WorkDecisionScope,
+        _slot: &InstructionSlot,
+    ) -> Option<&Session> {
+        assert_eq!(realm, REALM);
+        assert_eq!(ns, &namespace());
+        Some(self.0)
+    }
+
+    fn for_citation(
+        &self,
+        _principal: &WorkOwnerKey,
+        realm: &str,
+        ns: &WorkNamespace,
+        _responsibility: &WorkResponsibilityId,
+        _proposal: &WorkProposalId,
+        _slot: &InstructionSlot,
+    ) -> Option<&Session> {
+        assert_eq!(realm, REALM);
+        assert_eq!(ns, &namespace());
+        Some(self.0)
+    }
+}
+
+/// A principal participates as a consultant, not the chair. Keep no service
+/// or store handle outside the rig so a reopen really drops the old handle.
+struct OperatorRow {
+    seated: Seated,
+    host: WorkActor,
+    session: Session,
+    slot: InstructionSlot,
+}
+
+impl OperatorRow {
+    async fn on(kind: StoreKind) -> Self {
+        let mut seated = Seated::on(kind).await;
+        let key = WorkOwnerKey::principal("release-office").unwrap();
+        let host = WorkActor::host_principal(key.clone()).unwrap();
+        seated
+            .liaison(|id, version| {
+                WorkRegisterInput::name(
+                    id,
+                    version,
+                    WorkOrderDesignation::local(key),
+                    WorkParticipantRole::Consulted,
+                )
+            })
+            .await;
+        let slot = InstructionSlot {
+            namespace: InstructionNamespace::new("release").unwrap(),
+            key: InstructionKey::new("notes").unwrap(),
+        };
+        let mut session = Session::new();
+        record_words(&mut session, &slot, 3);
+        apply_words(&mut session);
+        Self {
+            seated,
+            host,
+            session,
+            slot,
+        }
+    }
+
+    fn proposer(&self) -> WorkRegisterService {
+        self.seated.rig.unbound().bound_to(self.host.clone())
+    }
+
+    async fn propose_as(
+        &mut self,
+        actor: &WorkActor,
+        key: WorkAdmissionKey,
+    ) -> WorkRegisterReceipt {
+        let outcome = self
+            .seated
+            .rig
+            .unbound()
+            .bound_to(actor.clone())
+            .propose_operator_instruction(
+                key,
+                self.seated.responsibility.clone(),
+                self.seated.version,
+                scope(&["release.cut"]),
+                &Source(&self.session),
+                &self.slot,
+            )
+            .await
+            .unwrap();
+        let WorkRegisterOutcome::Committed { receipt } = outcome else {
+            panic!("expected a new operator proposal, got {outcome:?}");
+        };
+        self.seated.version = receipt.responsibility_version;
+        receipt
+    }
+
+    async fn propose(&mut self) -> WorkProposalId {
+        self.propose_as(&self.host.clone(), self.seated.rig.key())
+            .await
+            .proposal_id
+            .unwrap()
+    }
+
+    async fn approve(&mut self, proposal: &WorkProposalId) -> WorkRegisterReceipt {
+        self.seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::rule(
+                    id,
+                    version,
+                    proposal.clone(),
+                    WorkVerdict::Approved,
+                    "Agreed.",
+                )
+            })
+            .await
+    }
+
+    async fn cite(
+        &self,
+        proposal: &WorkProposalId,
+    ) -> Result<crate::WorkInstructionCitation, CitationError> {
+        self.proposer()
+            .cite_operator_instruction(
+                &Source(&self.session),
+                &self.slot,
+                &self.seated.responsibility,
+                proposal,
+            )
+            .await
+    }
+}
+
+/// An adapter with exactly the pre-citation store methods. In particular it
+/// does not override `proposal_commitment`, even if the inner store has it.
+struct BeforeProposalLookup(Arc<dyn WorkRegisterStore>);
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl WorkRegisterStore for BeforeProposalLookup {
+    async fn register_time_utc(&self) -> Result<chrono::DateTime<chrono::Utc>, WorkGraphError> {
+        self.0.register_time_utc().await
+    }
+
+    async fn commit_step(
+        &self,
+        step: WorkRegisterStepCommit,
+        hold: Option<&dyn crate::WorkRegisterCommitHold>,
+    ) -> Result<WorkRegisterHeldStepOutcome, WorkGraphError> {
+        self.0.commit_step(step, hold).await
+    }
+
+    async fn responsibility(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        id: &WorkResponsibilityId,
+    ) -> Result<Option<WorkResponsibility>, WorkGraphError> {
+        self.0.responsibility(realm, namespace, id).await
+    }
+
+    async fn responsibility_for_work(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        work: &WorkItemId,
+    ) -> Result<Option<WorkResponsibility>, WorkGraphError> {
+        self.0.responsibility_for_work(realm, namespace, work).await
+    }
+
+    async fn delegated_under(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        parent: &WorkResponsibilityId,
+    ) -> Result<Vec<WorkResponsibility>, WorkGraphError> {
+        self.0.delegated_under(realm, namespace, parent).await
+    }
+
+    async fn proposal(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        id: &WorkProposalId,
+    ) -> Result<Option<WorkProposal>, WorkGraphError> {
+        self.0.proposal(realm, namespace, id).await
+    }
+
+    async fn proposals_of(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        owner: &WorkResponsibilityId,
+    ) -> Result<Vec<WorkProposal>, WorkGraphError> {
+        self.0.proposals_of(realm, namespace, owner).await
+    }
+
+    async fn ruling(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        id: &WorkRulingId,
+    ) -> Result<Option<WorkRuling>, WorkGraphError> {
+        self.0.ruling(realm, namespace, id).await
+    }
+
+    async fn rulings_of(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        owner: &WorkResponsibilityId,
+    ) -> Result<Vec<WorkRuling>, WorkGraphError> {
+        self.0.rulings_of(realm, namespace, owner).await
+    }
+
+    async fn register_input(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+        caller: &WorkOrderParty,
+        key: &WorkAdmissionKey,
+    ) -> Result<Option<WorkRegisterReceipt>, WorkGraphError> {
+        self.0.register_input(realm, namespace, caller, key).await
+    }
+
+    async fn register_events(
+        &self,
+        realm: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<Vec<WorkRegisterEvent>, WorkGraphError> {
+        self.0.register_events(realm, namespace).await
+    }
+}
+
+async fn operator_instruction_citation_without_lookup_refuses_only_the_citation(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let legacy = |row: &OperatorRow| {
+        let rig = &row.seated.rig;
+        WorkRegisterService::new(
+            rig.graph(),
+            Arc::new(BeforeProposalLookup(rig.register.clone())),
+        )
+        .with_host_facts(rig.host.clone())
+        .bound_to(row.host.clone())
+    };
+    let owner = row.seated.responsibility.clone();
+    let plain = row.seated.rig.request(WorkRegisterInput::propose(
+        owner.clone(),
+        row.seated.version,
+        scope(&["release.cut"]),
+        WORDS,
+    ));
+    let first = committed(legacy(&row).input(plain.clone()).await);
+    let version = first.responsibility_version;
+    let key = row.seated.rig.key();
+    let written = legacy(&row)
+        .propose_operator_instruction(
+            key.clone(),
+            owner.clone(),
+            version,
+            scope(&["release.cut"]),
+            &Source(&row.session),
+            &row.slot,
+        )
+        .await
+        .unwrap();
+    let WorkRegisterOutcome::Committed { receipt } = written else {
+        panic!("the proposal does not require a lookup by proposal id");
+    };
+    row.seated.version = receipt.responsibility_version;
+    let id = receipt.proposal_id.clone().unwrap();
+    row.approve(&id).await;
+    row.seated.rig.reopen();
+    let reader = legacy(&row);
+    let before = row.seated.rig.steps().await;
+    let expected = row.proposer().readback(&owner).await.unwrap();
+    assert_eq!(reader.readback(&owner).await.unwrap(), expected);
+    assert!(matches!(
+        reader
+            .cite_operator_instruction(&Source(&row.session), &row.slot, &owner, &id)
+            .await,
+        Err(CitationError::Register(WorkRegisterError::Graph(
+            WorkGraphError::UnsupportedBackend(_)
+        )))
+    ));
+    assert_eq!(
+        reader.readback_for_work(&row.seated.plan.id).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        reader.input(plain).await.unwrap(),
+        WorkRegisterOutcome::Replayed { receipt: first }
+    );
+    assert_eq!(
+        reader
+            .propose_operator_instruction(
+                key,
+                owner,
+                version,
+                scope(&["release.cut"]),
+                &Source(&row.session),
+                &row.slot,
+            )
+            .await
+            .unwrap(),
+        WorkRegisterOutcome::Replayed { receipt }
+    );
+    assert_eq!(row.cite(&id).await.unwrap().words(), WORDS);
+    assert_eq!(before, row.seated.rig.steps().await);
+}
+
+async fn operator_instruction_citation_requires_the_source_owners_current_read(kind: StoreKind) {
+    struct ReadOnly<'a> {
+        row: &'a OperatorRow,
+        proposal: &'a WorkProposalId,
+        reader: &'a WorkOwnerKey,
+        available: bool,
+    }
+
+    impl crate::WorkInstructionSource for ReadOnly<'_> {
+        fn for_proposal(
+            &self,
+            principal: &WorkOwnerKey,
+            realm: &str,
+            ns: &WorkNamespace,
+            owner: &WorkResponsibilityId,
+            decision: &WorkDecisionScope,
+            slot: &InstructionSlot,
+        ) -> Option<&Session> {
+            assert_eq!(principal, self.reader);
+            assert_eq!(realm, REALM);
+            assert_eq!(ns, &namespace());
+            assert_eq!(owner, &self.row.seated.responsibility);
+            assert_eq!(decision, &scope(&["release.cut"]));
+            assert_eq!(slot, &self.row.slot);
+            None
+        }
+
+        fn for_citation(
+            &self,
+            principal: &WorkOwnerKey,
+            realm: &str,
+            ns: &WorkNamespace,
+            owner: &WorkResponsibilityId,
+            proposal: &WorkProposalId,
+            slot: &InstructionSlot,
+        ) -> Option<&Session> {
+            assert_eq!(principal, self.reader);
+            assert_eq!(realm, REALM);
+            assert_eq!(ns, &namespace());
+            assert_eq!(owner, &self.row.seated.responsibility);
+            assert_eq!(proposal, self.proposal);
+            assert_eq!(slot, &self.row.slot);
+            self.available.then_some(&self.row.session)
+        }
+    }
+
+    let mut row = OperatorRow::on(kind).await;
+    let reader = WorkOwnerKey::principal("proofreader").unwrap();
+    let actor = WorkActor::host_principal(reader.clone()).unwrap();
+    row.seated
+        .liaison(|id, version| {
+            WorkRegisterInput::name(
+                id,
+                version,
+                WorkOrderDesignation::local(reader.clone()),
+                WorkParticipantRole::Consulted,
+            )
+        })
+        .await;
+    let proposal = row.propose().await;
+    row.approve(&proposal).await;
+    row.seated.rig.reopen();
+    let rig = &row.seated.rig;
+    let owner = &row.seated.responsibility;
+    let service = rig.unbound().bound_to(actor.clone());
+    let before = service.readback(owner).await.unwrap();
+    let steps = rig.steps().await;
+    let mut source = ReadOnly {
+        row: &row,
+        proposal: &proposal,
+        reader: &reader,
+        available: true,
+    };
+    let cited = service
+        .cite_operator_instruction(&source, &row.slot, owner, &proposal)
+        .await
+        .unwrap();
+    assert_eq!(cited.proposed_by(), &row.host.record());
+    assert_eq!(
+        cited.original_speaker(),
+        crate::WorkInstructionSpeaker::Unavailable
+    );
+    let key = rig.key();
+    assert!(matches!(
+        service
+            .propose_operator_instruction(
+                key.clone(),
+                owner.clone(),
+                row.seated.version,
+                scope(&["release.cut"]),
+                &source,
+                &row.slot,
+            )
+            .await,
+        Err(CitationError::Unavailable)
+    ));
+    assert_eq!(
+        rig.register
+            .register_input(REALM, &namespace(), actor.party(), &key)
+            .await
+            .unwrap(),
+        None
+    );
+    source.available = false;
+    assert!(matches!(
+        service
+            .cite_operator_instruction(&source, &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Unavailable)
+    ));
+    assert_eq!(service.readback(owner).await.unwrap(), before);
+    assert_eq!(rig.steps().await, steps);
+}
+
+async fn operator_instruction_citation_requires_the_recorded_approval(kind: StoreKind) {
+    const READING: &str = "I interpret this as approval to publish.";
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    assert!(matches!(
+        row.cite(&proposal).await,
+        Err(CitationError::NotApproved)
+    ));
+    row.seated
+        .by("reviewer", 1, |id, version| {
+            WorkRegisterInput::answer(id, version, proposal.clone(), READING)
+        })
+        .await;
+    assert!(matches!(
+        row.cite(&proposal).await,
+        Err(CitationError::NotApproved)
+    ));
+    let ruling = row.approve(&proposal).await.ruling_id.unwrap();
+    row.seated.rig.reopen();
+    row.session =
+        Session::from_persisted_bytes(&row.session.to_persisted_bytes().unwrap()).unwrap();
+    let before = row.seated.rig.steps().await;
+    let cited = row.cite(&proposal).await.unwrap();
+    assert_eq!(cited.session_id(), row.session.id());
+    assert_eq!(cited.instruction().slot(), row.slot);
+    assert_eq!(cited.instruction().revision.get(), 3);
+    assert_eq!(
+        cited.instruction().content_sha256,
+        InstructionContentDigest::for_body(WORDS)
+    );
+    assert_eq!(cited.instruction().body_bytes, WORDS.len() as u64);
+    assert_eq!(cited.words(), WORDS);
+    assert_eq!(
+        cited.original_speaker(),
+        crate::WorkInstructionSpeaker::Unavailable
+    );
+    assert_eq!(cited.proposed_by(), &row.host.record());
+    assert_eq!(cited.answers().len(), 1);
+    assert_eq!(cited.answers()[0].text, READING);
+    assert_eq!(cited.answers()[0].by, actor("reviewer", 1).record());
+    assert_eq!(cited.approval().id, ruling);
+    assert_eq!(cited.approval().proposal, proposal);
+    assert_eq!(cited.approval().responsibility, row.seated.responsibility);
+    assert_eq!(cited.approval().scope, scope(&["release.cut"]));
+    assert_eq!(cited.approval().affects, [row.seated.plan.id.clone()]);
+    assert_eq!(cited.approval().decider, actor("chair", 5).record());
+    assert_eq!(cited.approval().grant, chair_grant());
+    assert_eq!(cited.approval().statement, "Agreed.");
+    assert_eq!(before, row.seated.rig.steps().await);
+}
+
+async fn operator_instruction_citation_requires_the_same_current_source(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    row.approve(&proposal).await;
+    let reader = row.proposer();
+    let owner = &row.seated.responsibility;
+    let before = row.seated.rig.steps().await;
+    let mut other = Session::new();
+    other.append_system_message(WORDS);
+    assert!(matches!(
+        reader
+            .cite_operator_instruction(&Source(&other), &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Unavailable)
+    ));
+    record_words(&mut other, &row.slot, 3);
+    apply_words(&mut other);
+    assert!(matches!(
+        reader
+            .cite_operator_instruction(&Source(&other), &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Unrelated)
+    ));
+    let other_slot = InstructionSlot {
+        key: InstructionKey::new("other").unwrap(),
+        ..row.slot.clone()
+    };
+    record_words(&mut row.session, &other_slot, 3);
+    row.cite(&proposal).await.unwrap(); // only the other slot is pending
+    apply_words(&mut row.session);
+    assert!(matches!(
+        reader
+            .cite_operator_instruction(&Source(&row.session), &other_slot, owner, &proposal)
+            .await,
+        Err(CitationError::Unrelated)
+    ));
+    record_words(&mut row.session, &row.slot, 4);
+    assert!(matches!(
+        row.cite(&proposal).await,
+        Err(CitationError::Unavailable)
+    ));
+    apply_words(&mut row.session);
+    assert!(matches!(
+        row.cite(&proposal).await,
+        Err(CitationError::Unrelated)
+    ));
+    assert_eq!(before, row.seated.rig.steps().await);
+
+    let replacement = row.propose().await;
+    row.approve(&replacement).await;
+    drop(reader);
+    row.seated.rig.reopen();
+    row.cite(&replacement).await.unwrap();
+    row.session
+        .set_session_instruction(SessionInstructionWrite {
+            slot: row.slot.clone(),
+            revision: InstructionRevision::new(5).unwrap(),
+            change: SessionInstructionChange::Revoke,
+        })
+        .unwrap();
+    assert!(matches!(
+        row.cite(&replacement).await,
+        Err(CitationError::Unavailable)
+    ));
+    apply_words(&mut row.session);
+    assert!(matches!(
+        row.cite(&replacement).await,
+        Err(CitationError::Unavailable)
+    ));
+}
+
+async fn operator_instruction_citation_requires_an_unconditional_operative_ruling(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let first = row.propose().await;
+    let previous = row.approve(&first).await.ruling_id.unwrap();
+    let replacement = row.propose().await;
+    // The existing approval on the same source does not decide a new proposal.
+    assert!(matches!(
+        row.cite(&replacement).await,
+        Err(CitationError::NotApproved)
+    ));
+    row.seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(
+                id,
+                version,
+                replacement.clone(),
+                WorkVerdict::Rejected,
+                "Approved in the minutes.",
+            )
+            .superseding(previous)
+        })
+        .await;
+    for proposal in [&first, &replacement] {
+        assert!(matches!(
+            row.cite(proposal).await,
+            Err(CitationError::NotApproved)
+        ));
+    }
+    let qualified = row.propose().await;
+    row.seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(
+                id,
+                version,
+                qualified.clone(),
+                WorkVerdict::Approved,
+                "Agreed.",
+            )
+            .with_exception(WorkRulingException::general("Not on a holiday."))
+        })
+        .await;
+    assert!(matches!(
+        row.cite(&qualified).await,
+        Err(CitationError::NotApproved)
+    ));
+}
+
+async fn operator_instruction_citation_separates_proposal_kinds_and_retries(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let id = row.seated.responsibility.clone();
+    let proposer = row.proposer();
+    let version = row.seated.version;
+    let before = row.seated.rig.steps().await;
+    let key = row.seated.rig.key();
+    let receipt = row.propose_as(&row.host.clone(), key.clone()).await;
+    let plain = WorkRegisterRequest::new(
+        key.clone(),
+        WorkRegisterInput::propose(id.clone(), version, scope(&["release.cut"]), WORDS),
+    );
+    assert!(matches!(
+        proposer.input(plain).await.unwrap(),
+        WorkRegisterOutcome::Conflict { .. }
+    ));
+    let replay = proposer
+        .propose_operator_instruction(
+            key.clone(),
+            id.clone(),
+            version,
+            scope(&["release.cut"]),
+            &Source(&row.session),
+            &row.slot,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        replay,
+        WorkRegisterOutcome::Replayed {
+            receipt: receipt.clone()
+        }
+    );
+    let mut other = Session::new();
+    record_words(&mut other, &row.slot, 3);
+    apply_words(&mut other);
+    assert!(matches!(
+        proposer
+            .propose_operator_instruction(
+                key,
+                id.clone(),
+                version,
+                scope(&["release.cut"]),
+                &Source(&other),
+                &row.slot,
+            )
+            .await
+            .unwrap(),
+        WorkRegisterOutcome::Conflict { .. }
+    ));
+    assert_eq!(before + 1, row.seated.rig.steps().await);
+
+    // A plain proposal by the very same principal wins before the store
+    // receives the typed one. Neither the late key hit nor retry may replay it.
+    let version = row.seated.version;
+    let winner = row.seated.rig.request(WorkRegisterInput::propose(
+        id.clone(),
+        version,
+        scope(&["release.cut"]),
+        WORDS,
+    ));
+    let race = row
+        .seated
+        .rig
+        .interleaved(
+            Some(RegisterCommitChange::CompetingInput(Box::new((
+                proposer.clone(),
+                winner.clone(),
+            )))),
+            None,
+        )
+        .bound_to(row.host.clone());
+    for contender in [&race, &proposer] {
+        assert!(matches!(
+            contender
+                .propose_operator_instruction(
+                    winner.key.clone(),
+                    id.clone(),
+                    version,
+                    scope(&["release.cut"]),
+                    &Source(&row.session),
+                    &row.slot,
+                )
+                .await
+                .unwrap(),
+            WorkRegisterOutcome::Conflict { .. }
+        ));
+    }
+    let WorkRegisterOutcome::Replayed { receipt: plain } = proposer.input(winner).await.unwrap()
+    else {
+        panic!("the plain proposal should be the recorded winner");
+    };
+    assert_eq!(before + 2, row.seated.rig.steps().await);
+    row.seated.version = plain.responsibility_version;
+    let plain = plain.proposal_id.unwrap();
+    row.approve(&plain).await;
+    assert!(matches!(
+        row.cite(&plain).await,
+        Err(CitationError::Unrelated)
+    ));
+    let typed = receipt.proposal_id.unwrap();
+    row.approve(&typed).await;
+    row.cite(&typed).await.unwrap();
+    assert!(matches!(
+        row.cite(&WorkProposalId::generated()).await,
+        Err(CitationError::Unrelated)
+    ));
+}
+
+async fn operator_instruction_citation_keeps_the_recorded_principals_distinct(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let other = WorkOwnerKey::principal("copy-office").unwrap();
+    let second = WorkActor::host_principal(other.clone()).unwrap();
+    row.seated
+        .liaison(|id, version| {
+            WorkRegisterInput::name(
+                id,
+                version,
+                WorkOrderDesignation::local(other),
+                WorkParticipantRole::Consulted,
+            )
+        })
+        .await;
+    let key = row.seated.rig.key();
+    let one = row
+        .propose_as(&row.host.clone(), key.clone())
+        .await
+        .proposal_id
+        .unwrap();
+    let ruling = row.approve(&one).await.ruling_id.unwrap();
+    let two = row.propose_as(&second, key).await.proposal_id.unwrap();
+    assert_ne!(one, two);
+    assert!(matches!(
+        row.cite(&two).await,
+        Err(CitationError::NotApproved)
+    ));
+    let other_ruling = row.approve(&two).await.ruling_id.unwrap();
+    row.seated.rig.reopen();
+    let rig = &row.seated.rig;
+    let before = rig.steps().await;
+    for (reader, id, proposer, decision) in [
+        (&second, &one, &row.host, ruling),
+        (&row.host, &two, &second, other_ruling),
+    ] {
+        let citation = rig
+            .unbound()
+            .bound_to(reader.clone())
+            .cite_operator_instruction(
+                &Source(&row.session),
+                &row.slot,
+                &row.seated.responsibility,
+                id,
+            )
+            .await
+            .unwrap();
+        assert_eq!(citation.proposed_by(), &proposer.record());
+        assert_eq!(
+            citation.original_speaker(),
+            crate::WorkInstructionSpeaker::Unavailable
+        );
+        assert_eq!(citation.approval().decider, actor("chair", 5).record());
+        assert_eq!(citation.approval().id, decision);
+        assert_eq!(&citation.approval().proposal, id);
+        assert_eq!(citation.words(), WORDS);
+    }
+    assert_eq!(before, rig.steps().await);
+}
+
+async fn operator_instruction_citation_limits_the_commitment_to_one_proposal(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let receipt = row
+        .propose_as(&row.host.clone(), row.seated.rig.key())
+        .await;
+    let id = receipt.proposal_id.as_ref().unwrap();
+    // The same proposer can also answer. Neither answer nor ruling is the
+    // admission, though both carry the same proposal ID.
+    let answer = committed(
+        row.proposer()
+            .input(row.seated.rig.request(WorkRegisterInput::answer(
+                row.seated.responsibility.clone(),
+                row.seated.version,
+                id.clone(),
+                "My reading.",
+            )))
+            .await,
+    );
+    row.seated.version = answer.responsibility_version;
+    row.approve(id).await;
+    row.seated.rig.reopen();
+    let store = &row.seated.rig.register;
+    let ns = namespace();
+    let owner = &row.seated.responsibility;
+    let proposer = row.host.party();
+    let actual = store
+        .proposal_commitment(REALM, &ns, proposer, owner, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual.responsibility_version,
+        receipt.responsibility_version
+    );
+    assert_eq!(actual.request_digest, receipt.identity.request_digest);
+    let other_namespace = WorkNamespace::new("other").unwrap();
+    let other_party = WorkActor::host_principal(WorkOwnerKey::principal("other").unwrap()).unwrap();
+    let other_owner = WorkResponsibilityId::generated();
+    let other_id = WorkProposalId::generated();
+    for (realm, namespace, party, responsibility, proposal) in [
+        ("other-realm", &ns, proposer, owner, id),
+        (REALM, &other_namespace, proposer, owner, id),
+        (REALM, &ns, other_party.party(), owner, id),
+        (REALM, &ns, proposer, &other_owner, id),
+        (REALM, &ns, proposer, owner, &other_id),
+    ] {
+        assert_eq!(
+            store
+                .proposal_commitment(realm, namespace, party, responsibility, proposal)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let citation = row.cite(id).await.unwrap();
+    assert_eq!(citation.words(), WORDS);
+    assert_eq!(citation.answers()[0].text, "My reading.");
+}
+
+async fn operator_instruction_citation_rechecks_visibility_after_admission_read(kind: StoreKind) {
+    use crate::{WorkAudience, WorkGraphAudienceGrant};
+
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    row.approve(&proposal).await;
+    row.seated.rig.reopen();
+    let rig = &row.seated.rig;
+    rig.graph.opt_into_named_audiences().await.unwrap();
+    let audience = WorkAudience::new("migration-review").unwrap();
+    let owner = &row.seated.responsibility;
+    let steps = rig.steps().await;
+    let outside = WorkGraphAudienceGrant::outside_every_audience();
+    let expected = row
+        .proposer()
+        .for_item_reader(&outside)
+        .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+        .await
+        .unwrap();
+    // Only the delegation's audience changes. The principal, role, own work,
+    // register version, instruction, admission and ruling all stay the same.
+    let change =
+        RegisterCommitChange::SetAudience(row.seated.migration.id.clone(), audience.clone());
+    let reader = rig
+        .interleaved(Some(change), None)
+        .bound_to(row.host.clone());
+    for service in [reader, row.proposer()] {
+        assert!(matches!(
+            service
+                .for_item_reader(&outside)
+                .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+                .await,
+            Err(CitationError::Register(WorkRegisterError::Refused(
+                WorkRegisterRefusal::ResponsibilityNotFound
+            )))
+        ));
+    }
+    let inside = WorkGraphAudienceGrant::member_of([audience]);
+    assert_eq!(
+        row.proposer()
+            .for_item_reader(&inside)
+            .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(rig.steps().await, steps);
+}
+
+async fn operator_instruction_citation_never_substitutes_a_paraphrase(kind: StoreKind) {
+    const PARAPHRASE: &str = "Preserve the wording and verify the labels.";
+    let mut row = OperatorRow::on(kind).await;
+    let original = row.propose().await;
+    row.seated
+        .by("reviewer", 1, |id, version| {
+            WorkRegisterInput::answer(id, version, original.clone(), PARAPHRASE)
+        })
+        .await;
+    row.seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(
+                id,
+                version,
+                original.clone(),
+                WorkVerdict::Approved,
+                PARAPHRASE,
+            )
+        })
+        .await;
+    row.seated.rig.reopen();
+    let citation = row.cite(&original).await.unwrap();
+    assert_eq!(citation.words(), WORDS);
+    assert_eq!(citation.answers()[0].text, PARAPHRASE);
+    assert_eq!(citation.approval().statement, PARAPHRASE);
+    // Even when both participant and decider used these exact words, the
+    // approval was for the earlier operator record, not this replacement.
+    row.session
+        .set_session_instruction(SessionInstructionWrite {
+            slot: row.slot.clone(),
+            revision: InstructionRevision::new(4).unwrap(),
+            change: SessionInstructionChange::Activate {
+                body: PARAPHRASE.to_owned(),
+                content_sha256: None,
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        row.cite(&original).await,
+        Err(CitationError::Unavailable)
+    ));
+    apply_words(&mut row.session);
+    assert!(matches!(
+        row.cite(&original).await,
+        Err(CitationError::Unrelated)
+    ));
+    let replacement = row.propose().await;
+    assert!(matches!(
+        row.cite(&replacement).await,
+        Err(CitationError::NotApproved)
+    ));
+    row.approve(&replacement).await;
+    row.seated.rig.reopen();
+    assert_eq!(row.cite(&replacement).await.unwrap().words(), PARAPHRASE);
+    assert!(matches!(
+        row.cite(&original).await,
+        Err(CitationError::Unrelated)
+    ));
+}
+
+async fn operator_instruction_citation_requires_principal_and_current_reader(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let before = row.seated.rig.steps().await;
+    let mut pending = Session::new();
+    record_words(&mut pending, &row.slot, 3);
+    let key = row.seated.rig.key();
+    let id = &row.seated.responsibility;
+    assert!(matches!(
+        row.seated
+            .rig
+            .as_actor("liaison", 3)
+            .propose_operator_instruction(
+                key.clone(),
+                id.clone(),
+                row.seated.version,
+                scope(&["release.cut"]),
+                &Source(&row.session),
+                &row.slot,
+            )
+            .await,
+        Err(CitationError::HostPrincipalRequired)
+    ));
+    assert!(matches!(
+        row.proposer()
+            .propose_operator_instruction(
+                key.clone(),
+                id.clone(),
+                row.seated.version,
+                scope(&["release.cut"]),
+                &Source(&pending),
+                &row.slot,
+            )
+            .await,
+        Err(CitationError::Unavailable)
+    ));
+    for caller in [&party("liaison", 3), row.host.party()] {
+        assert!(
+            row.seated
+                .rig
+                .register
+                .register_input(REALM, &namespace(), caller, &key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(before, row.seated.rig.steps().await);
+    let proposal = row.propose().await;
+    row.approve(&proposal).await;
+    let rig = &row.seated.rig;
+    let owner = &row.seated.responsibility;
+    let other = rig
+        .held_item(row.host.party().owner_key().unwrap(), "other plan")
+        .await;
+    let different = committed(
+        row.proposer()
+            .input(rig.request(WorkRegisterInput::open(other.id)))
+            .await,
+    )
+    .responsibility_id;
+    let before = rig.steps().await;
+    row.proposer().readback(&different).await.unwrap();
+    assert!(matches!(
+        row.proposer()
+            .cite_operator_instruction(&Source(&row.session), &row.slot, &different, &proposal)
+            .await,
+        Err(CitationError::Unrelated)
+    ));
+    assert!(matches!(
+        rig.as_actor("liaison", 3)
+            .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::HostPrincipalRequired)
+    ));
+    let outsider =
+        WorkActor::host_principal(WorkOwnerKey::principal("another-office").unwrap()).unwrap();
+    assert!(matches!(
+        rig.unbound()
+            .bound_to(outsider)
+            .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Register(WorkRegisterError::Refused(
+            WorkRegisterRefusal::ResponsibilityNotFound
+        )))
+    ));
+    assert_eq!(before, rig.steps().await);
+
+    let change = rig.request(WorkRegisterInput::propose(
+        owner.clone(),
+        row.seated.version,
+        scope(&["release.cut"]),
+        "Another question",
+    ));
+    let moved = rig
+        .interleaved(
+            None,
+            Some(RegisterReadChange::Submit(Box::new((
+                row.proposer(),
+                change,
+            )))),
+        )
+        .bound_to(row.host.clone());
+    assert!(matches!(
+        moved
+            .cite_operator_instruction(&Source(&row.session), &row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Register(WorkRegisterError::Graph(
+            WorkGraphError::Conflict(_)
+        )))
+    ));
+    assert_eq!(before + 1, rig.steps().await);
+    row.cite(&proposal).await.unwrap();
+}
+
 /// The first row of the register: (a) a consulted and an informed
 /// participant are told and can answer, and cannot decide; only the
 /// decider the host bound rules, and only within its scope; (b) a ruling
@@ -2808,6 +3894,22 @@ struct InterleavedRegisterStore {
     reseat_on_lookup: Mutex<Option<(WorkResponsibilityId, Arc<Host>)>>,
 }
 
+impl InterleavedRegisterStore {
+    async fn set_audience(
+        &self,
+        id: WorkItemId,
+        audience: crate::WorkAudience,
+    ) -> Result<(), WorkGraphError> {
+        let host = self.graph.clone().with_audience_grant(
+            crate::WorkGraphAudienceGrant::host().assigning([audience.clone()]),
+        );
+        let item = host.get(None, None, id.clone()).await?;
+        host.set_audience(None, None, id, item.revision, Some(audience))
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl WorkRegisterStore for InterleavedRegisterStore {
     async fn register_time_utc(&self) -> Result<chrono::DateTime<chrono::Utc>, WorkGraphError> {
@@ -2833,12 +3935,7 @@ impl WorkRegisterStore for InterleavedRegisterStore {
                     .await?;
             }
             Some(RegisterCommitChange::SetAudience(id, audience)) => {
-                let host = self.graph.clone().with_audience_grant(
-                    crate::WorkGraphAudienceGrant::host().assigning([audience.clone()]),
-                );
-                let item = host.get(None, None, id.clone()).await?;
-                host.set_audience(None, None, id, item.revision, Some(audience))
-                    .await?;
+                self.set_audience(id, audience).await?;
             }
             Some(RegisterCommitChange::CompetingInput(write)) => {
                 let (writer, request) = *write;
@@ -2976,6 +4073,31 @@ impl WorkRegisterStore for InterleavedRegisterStore {
         self.inner
             .register_input(realm_id, namespace, caller, key)
             .await
+    }
+
+    async fn proposal_commitment(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        proposer: &WorkOrderParty,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<Option<crate::WorkProposalCommitment>, WorkGraphError> {
+        let commitment = self
+            .inner
+            .proposal_commitment(realm_id, namespace, proposer, responsibility, proposal)
+            .await?;
+        // A citation does not commit. Apply the graph change at its last
+        // component read instead, before the service returns the citation.
+        let change = self
+            .before_commit
+            .lock()
+            .unwrap()
+            .take_if(|change| matches!(change, RegisterCommitChange::SetAudience(..)));
+        if let Some(RegisterCommitChange::SetAudience(id, audience)) = change {
+            self.set_audience(id, audience).await?;
+        }
+        Ok(commitment)
     }
 
     async fn register_events(
@@ -4948,6 +6070,17 @@ macro_rules! register_rows {
 }
 
 register_rows!(
+    operator_instruction_citation_without_lookup_refuses_only_the_citation,
+    operator_instruction_citation_requires_the_source_owners_current_read,
+    operator_instruction_citation_requires_the_recorded_approval,
+    operator_instruction_citation_requires_the_same_current_source,
+    operator_instruction_citation_requires_an_unconditional_operative_ruling,
+    operator_instruction_citation_separates_proposal_kinds_and_retries,
+    operator_instruction_citation_keeps_the_recorded_principals_distinct,
+    operator_instruction_citation_limits_the_commitment_to_one_proposal,
+    operator_instruction_citation_rechecks_visibility_after_admission_read,
+    operator_instruction_citation_never_substitutes_a_paraphrase,
+    operator_instruction_citation_requires_principal_and_current_reader,
     a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor_reads_what_stands,
     a_ruling_is_written_only_while_the_host_still_gives_the_grant,
     a_repeated_key_is_the_first_receipt_and_a_stale_version_is_refused,

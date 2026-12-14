@@ -35,6 +35,7 @@ import {
   identityRefusalOf,
   instructionOutcomeWords,
   keepFirstSchedules,
+  noPickableProfileWords,
   outcomeWords,
   parseAgentPage,
   parseAgentRecord,
@@ -350,23 +351,172 @@ describe("reading the family's answers", () => {
     }
   });
 
+  it("keeps only model IDs listed on that profile, never inferring choices from defaults or peers", () => {
+    const page = parseIdentityDirectory({
+      model_choices: ["team/outside"],
+      profiles: [
+        { profile: "worker", verdict: "allowed", model: "team/base", model_choices: ["team/fast", "team/fast", null, "", " ", { id: "team/other" }, "team/deep"] },
+        { profile: "legacy", verdict: "allowed", model: "team/default", model_choices: "team/other" },
+        { profile: "blank", verdict: "allowed", model: {}, model_choices: [] },
+      ],
+      peers: [{ name: "helper", profile: "legacy", model_choices: ["team/fast"] }],
+    });
+    expect(page.profiles[0]).toMatchObject({ model: "team/base", modelChoices: ["team/fast", "team/deep"] });
+    expect(page.profiles[1]).toStrictEqual({ profile: "legacy", verdict: "allowed", lines: [], model: "team/default" });
+    expect(page.profiles[2]).toStrictEqual({ profile: "blank", verdict: "allowed", lines: [] });
+    expect(page.peers[0]).not.toHaveProperty("modelChoices");
+    expect(refusalFormField("create", "agents[0].model")).toBe("model");
+    expect(refusalFormField("update", "set.model")).toBeNull();
+  });
+
   it("reads the directory's flat verdict and says each in words", () => {
     const directory = parseIdentityDirectory(createScriptedIdentityFamily().handle("meta/identity/directory", {}).result);
     expect(directory.profiles).toEqual([
       { profile: "worker", verdict: "allowed", lines: [] },
       { profile: "reviewer", verdict: "needs_decision", lines: ["A person decides each new reviewer."] },
-      { profile: "operator", verdict: "not_allowed", lines: [], reason: "The host's rules keep operators to its configuration." },
+      { profile: "operator", verdict: "not_allowed", lines: [], cause: "rule_denies" },
     ]);
     expect(directory.peers.map((peer) => [peer.name, peer.displayName, peer.verdict])).toEqual([["helper", "Helper", "allowed"], ["warden", "The warden", "allowed"]]);
+    // A profile that is not allowed has no line under its verdict: a gateway
+    // gives a profile's entry no reason, and why is said once, over the list.
     expect(directory.profiles.map((profile) => verdictWords(profile))).toEqual([
       { label: "Allowed", tone: "ok", detail: [], pickable: true },
       { label: "Needs approval", tone: "warn", detail: ["A person decides each new reviewer."], pickable: true },
-      { label: "Not allowed", tone: "neutral", detail: ["The host's rules keep operators to its configuration."], pickable: false },
+      { label: "Not allowed", tone: "neutral", detail: [], pickable: false },
     ]);
+    // A peer that is not allowed keeps the reason its rule gives.
+    expect(verdictWords({ verdict: "not_allowed", lines: [], reason: "The host's rules keep the helper to its own desk." }))
+      .toEqual({ label: "Not allowed", tone: "neutral", detail: ["The host's rules keep the helper to its own desk."], pickable: false });
     // A verdict this console does not know is shown as it is and stays pickable.
     expect(verdictWords({ verdict: "probation", lines: [] })).toMatchObject({ label: "probation", pickable: true });
     // The verdict is a member of the entry itself: a nested one is none.
     expect(parseIdentityDirectory({ profiles: [{ profile: "worker", verdict: { verdict: "allowed" } }], peers: [] }).profiles[0].verdict).toBe("");
+  });
+
+  it("reads why a profile is refused and who asks, and keeps what it does not know", () => {
+    // The scripted family says who the caller is for the host's rules: a
+    // signed-in person by the kind alone, a Console that signs nobody in as
+    // the host on its surface.
+    expect(parseIdentityDirectory(createScriptedIdentityFamily().handle("meta/identity/directory", {}).result).requester)
+      .toEqual({ kind: "human" });
+    expect(parseIdentityDirectory(
+      createScriptedIdentityFamily({ requester: { kind: "host", id: "console" } }).handle("meta/identity/directory", {}).result,
+    ).requester).toEqual({ kind: "host", surface: "console" });
+
+    const page = parseIdentityDirectory({
+      requester: { kind: "service", surface: "batch", tenant: "north" },
+      profiles: [
+        { profile: "worker", verdict: "not_allowed", cause: "no_rule" },
+        { profile: "reviewer", verdict: "not_allowed", cause: "quota_reached" },
+        { profile: "operator", verdict: "allowed" },
+      ],
+      peers: [{ name: "helper", profile: "worker", verdict: "not_allowed", cause: "no_rule" }],
+    });
+    // Both are advisory: a kind and a cause this console does not know are
+    // kept as the gateway sent them.
+    expect(page.requester).toEqual({ kind: "service", surface: "batch" });
+    expect(page.profiles).toEqual([
+      { profile: "worker", verdict: "not_allowed", lines: [], cause: "no_rule" },
+      { profile: "reviewer", verdict: "not_allowed", lines: [], cause: "quota_reached" },
+      { profile: "operator", verdict: "allowed", lines: [] },
+    ]);
+    // A cause is a profile's: a peer's entry carries none.
+    expect("cause" in page.peers[0]).toBe(false);
+
+    // A gateway that says neither: the page carries neither.
+    const older = parseIdentityDirectory({ profiles: [{ profile: "worker", verdict: "not_allowed" }], peers: [] });
+    expect("requester" in older).toBe(false);
+    expect("cause" in older.profiles[0]).toBe(false);
+    // A requester that names no kind is none.
+    for (const requester of ["host", { surface: "console" }, { kind: 7 }, null]) {
+      expect("requester" in parseIdentityDirectory({ requester, profiles: [], peers: [] }), JSON.stringify(requester)).toBe(false);
+    }
+  });
+
+  it("says over the profiles why none of them can be picked, and what in the host's configuration changes it", () => {
+    const refused = (...causes: Array<string | undefined>) => causes.map((cause, index) => ({
+      profile: `profile-${index}`,
+      verdict: "not_allowed",
+      lines: [],
+      ...(cause ? { cause } : {}),
+    }));
+    const TITLE = "None of these profiles can be picked.";
+    const consoleHost = { kind: "host", surface: "console" };
+    const person = { kind: "human" };
+
+    // A rule may already cover the caller for a particular name. Report
+    // the default denial and the known requester, not a rule to add.
+    const denial = "For an unlisted name without authority labels, the host denies the request by default.";
+    const guidance = "Check how the host's identity policy (\"identity_creation\") covers this caller and these profiles.";
+    for (const [requester, reported] of [
+      [consoleHost, '{"kind": "host", "surface": "console"}'],
+      [person, '{"kind": "human"}'],
+      [{ kind: "agent" }, '{"kind": "agent"}'],
+      [{ kind: "host" }, '{"kind": "host"}'],
+      [{ kind: "host", surface: "rpc" }, '{"kind": "host", "surface": "rpc"}'],
+    ] as const) {
+      expect(noPickableProfileWords({ profiles: refused("no_rule", "no_rule"), requester })).toEqual({
+        title: TITLE,
+        lines: [denial, `${guidance} Reported requester: ${reported}.`],
+      });
+    }
+    // Do not guess an absent or unknown requester.
+    for (const requester of [undefined, { kind: "service", surface: "batch" }]) {
+      expect(noPickableProfileWords({ profiles: refused("no_rule"), ...(requester ? { requester } : {}) })).toEqual({
+        title: TITLE,
+        lines: [denial, guidance],
+      });
+    }
+
+    // A rule denies.
+    expect(noPickableProfileWords({ profiles: refused("rule_denies", "rule_denies"), requester: person })).toEqual({
+      title: TITLE,
+      lines: [
+        "A rule of the host denies a new agent of each of these profiles when a signed-in person asks for one.",
+        "To allow it, that rule is changed in the host's identity policy (\"identity_creation\").",
+      ],
+    });
+    // The rules ask for a decision that nobody can give.
+    expect(noPickableProfileWords({ profiles: refused("approval_unavailable"), requester: consoleHost })).toEqual({
+      title: TITLE,
+      lines: [
+        "The host needs an approver when this console asks for a new agent of these profiles, but cannot identify one.",
+        "Check the approver specified by the rule or default in the host's identity policy (\"identity_creation\").",
+      ],
+    });
+    // The launch has no policy: who asks changes nothing.
+    expect(noPickableProfileWords({ profiles: refused("no_policy", "no_policy"), requester: consoleHost })).toEqual({
+      title: TITLE,
+      lines: [
+        "This team runs without an enabled identity policy, so no agent is created or changed while it runs.",
+        "To allow it, the team is started with an identity policy (\"identity_creation\") that is enabled.",
+      ],
+    });
+    // Causes that differ, a cause this console does not know, and a gateway
+    // that gives none: what is common to them is said, and no more.
+    for (const profiles of [refused("no_rule", "rule_denies"), refused("quota_reached"), refused(undefined, undefined)]) {
+      expect(noPickableProfileWords({ profiles, requester: person })).toEqual({
+        title: TITLE,
+        lines: [
+          "The host's rules do not allow a new agent of any of these profiles when a signed-in person asks for one.",
+          "That is changed in the host's identity policy (\"identity_creation\").",
+        ],
+      });
+    }
+
+    // A list with a profile that can be picked says nothing over it, and so
+    // does a team that lists no profile: that has a hint of its own.
+    expect(noPickableProfileWords({
+      profiles: [...refused("no_rule"), { profile: "worker", verdict: "allowed", lines: [] }],
+      requester: person,
+    })).toBeNull();
+    expect(noPickableProfileWords({
+      profiles: [...refused("no_rule"), { profile: "reviewer", verdict: "needs_decision", lines: [] }],
+      requester: person,
+    })).toBeNull();
+    // A verdict this console does not know can be picked.
+    expect(noPickableProfileWords({ profiles: [...refused("no_rule"), { profile: "trial", verdict: "probation", lines: [] }] })).toBeNull();
+    expect(noPickableProfileWords({ profiles: [], requester: person })).toBeNull();
   });
 
   it("reads a plan as the family writes it and says its outcome in words", () => {

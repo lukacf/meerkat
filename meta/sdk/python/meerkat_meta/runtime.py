@@ -2129,6 +2129,8 @@ class MetaRuntime:
             runtime_options["console_list_nested_mobs"] = (
                 self._config.console_list_nested_mobs
             )
+        if self._config.console_mcp is not None:
+            runtime_options["console_mcp"] = self._config.console_mcp
         if self._config.console_log_retention_ms is not None:
             runtime_options["console_log"] = {
                 "retention_ms": self._config.console_log_retention_ms
@@ -2262,6 +2264,20 @@ class MetaRuntime:
         reachable from this process.
         """
         return self._rust_http_public_base or self._rust_http_base
+
+    @property
+    def console_mcp_url(self) -> str | None:
+        """The address of the Console's MCP door, ``POST /console/mcp``.
+
+        ``rust_http_public_base_url`` with the door's path: the address an
+        MCP client outside this process is given. ``None`` before a gateway
+        is started. A gateway serves the door only when its launch asked
+        for it (``MetaBuilder.console_mcp``); whether this one does is its
+        ``console_mcp`` feature capability
+        (:func:`meerkat_meta.supports_console_mcp`).
+        """
+        base = self.rust_http_public_base_url
+        return f"{base.rstrip('/')}/console/mcp" if base else None
 
     def set_rust_http_base(self, url: str) -> None:
         self._rust_http_base = url

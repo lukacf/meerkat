@@ -785,7 +785,7 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group, model)` | outcome |
 | `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
@@ -794,10 +794,16 @@ state = await identities.operation(request_id="adopt-scout-1")
 | `list(*, profile=None, include_archived=False, after=None)` | | `AgentPage` of `AgentSummary` |
 | `get(name)` | | `AgentRecord` |
 | `operation(*, request_id=None, operation_id=None)` | exactly one of the two | outcome, `IdentityRefused` or `IdentityOperationUnknown` |
-| `directory(*, query=None, after=None)` | | `AgentDirectoryPage` |
+| `directory(*, query=None, after=None)` | | `AgentDirectoryPage`. After Meta 0.9.23 a `DirectoryProfile` that is `not_allowed` has `cause` (`no_rule`, `rule_denies`, `approval_unavailable`, `no_policy`), and the page has `requester` (`DirectoryRequester`: `kind`, and `surface` for the host), who the caller is for the host's rules; both are `None` from a gateway that does not send them. A profile's `verdict` is the most generous one the rules give a create of any agent of it; the create is judged by the name it gives |
 | `plan(change, request)` | `change` and a `CreateAgents`, `UpdateAgent` or `AgentRef` | `IdentityChangePlan` |
 | `tools(name=None, *, profile=None)` | the agent, a profile alone, or both | `AgentToolsPage`: the tool families (`AgentToolUnit`), each with its tools (`AgentToolEntry`). A read: the SDK sends no choice of tools |
 | `launch_preview()` | | `LaunchPreview`: what the next start of the mob would do with each agent the launch's roster lists (`LaunchPreviewAgent`: `name`, `change`, `role`, `session`), and `revision`. A read that starts nothing; it promises nothing about a later start |
+
+Since 0.9.24, plan and create accept `AgentSpec.model`. Omit it to
+inherit the profile's model or choose an ID from `DirectoryProfile.model_choices`.
+The gateway rechecks the choice when it applies the request. Read
+`AgentRecord.model` for the configured model and `AgentRecord.model_override`
+for the agent's own choice. A move to another profile clears that choice.
 
 `launch_preview` previews the roster this launch was given over the mob as it
 is stored, so it takes no roster. Each agent's `change.kind` is `create`,
@@ -913,7 +919,9 @@ and the remedy is to have the agent destroy its mobs first, or to keep the
 agent. A candidate
 launch refuses a change with the gateway-wide
 `AnnouncementRefusedError` (`kind` `candidate_launch`). Advisory values
-(`readiness`, a change's `state`, provenance, directory verdicts) are kept as
+(`readiness`, a change's `state`, provenance, directory verdicts, the
+`cause` of a profile the directory refuses and the `kind` of its requester)
+are kept as
 the gateway sent them.
 
 The gateway changes agents only under the host's policy:
@@ -2000,6 +2008,7 @@ rt = await (
 | `.console_read_only(read_only=True)` | View-only console: mutating console RPCs are denied and omitted from capabilities |
 | `.console_list_nested_mobs(listed)` | After 0.9.17. Set `runtime_options.console_list_nested_mobs`; `False` hides the mobs nested under the gateway's mob, and their members, on every console read (the default lists them) |
 | `.console_allowed_origins(origins)` | From 0.9.23. Set `runtime_options.console_allowed_origins`: the origins of other gateways' console pages that this gateway's console answers, at most 32, each an `http` or `https` origin with no path. Listing an origin lets that origin's pages act at this gateway as whoever is signed in here, within its rules, and a request from a listed origin is answered only while access control is on. The setter passes the strings on as they are, and the gateway refuses the launch for a value outside the form; one string in place of the list, or an entry that is not a non-empty string, raises `ValueError`. Without the call, or with an empty list, nothing is sent and no origin is listed. See [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway) |
+| `.console_mcp(enabled=True)` | From 0.9.24. Set `runtime_options.console_mcp`: the gateway serves the Console's operations as MCP tools at `POST /console/mcp`, for the caller the Console takes the request for. Without the call the path has no route. `runtime.console_mcp_url` is the door's address and `supports_console_mcp(capabilities)` says whether a gateway serves it. See [The Console over MCP](/guides/console-mcp) |
 | `.console_log(retention_ms=N)` | In 0.9.22. Set `runtime_options.console_log.retention_ms`: the gateway removes the console log's frames older than `N` milliseconds (at least 3600000, one hour) and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention) |
 | `.console_fetch_timeout_ms(ms)` | Bundled-console JSON fetch timeout override (positive integer) |
 | `.console_config(path)` | Console UI TOML (`ConsoleUiConfig`) forwarded as `runtime_options.console_config_path` |
@@ -2287,6 +2296,21 @@ from another container, `.http_listen("0.0.0.0:8080")` together with either
 `runtime.rust_http_public_base_url`; `runtime.rust_http_base_url` stays the
 same-host form the SDK itself dials). A non-loopback bind without either is
 refused at init. See [Deployment](/guides/deployment).
+
+From 0.9.24, `.console_mcp()` asks the gateway to serve the
+[Console's MCP door](/guides/console-mcp). `runtime.console_mcp_url` is its
+address, `rust_http_public_base_url` with `/console/mcp` (`None` before a
+gateway is started), and `supports_console_mcp(capabilities)` reads from a
+`meta/capabilities` answer whether the gateway serves it:
+
+```python
+runtime = await Meta.builder().mob("mob.toml").auth(auth).console_mcp().build()
+if supports_console_mcp(await runtime.mob_handle().capabilities()):
+    print(runtime.console_mcp_url)
+```
+
+The door takes the Console's own credentials, so pair it with `.auth(...)`
+wherever the listener is reachable by more than this host.
 
 ## Runtime lifecycle
 
@@ -3822,6 +3846,7 @@ from meerkat_meta import (
     MOB_ADDRESSING, supports_mob_addressing, HOSTED_MOBS, supports_hosted_mobs,
     MOB_STANDING, supports_mob_standing,
     EVENT_LOG_RETENTION, supports_event_log_retention,
+    CONSOLE_MCP, supports_console_mcp,
     MobHostingRefusal, MobHostingRefusedError,
     MOB_HOSTING_REFUSAL_KINDS, MOB_HOSTING_REFUSED_CODE,
     # Work orders

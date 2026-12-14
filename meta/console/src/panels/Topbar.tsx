@@ -1,4 +1,5 @@
 import React from "react";
+import { PersonalMcpToken, type McpTokenOwner } from "./PersonalMcpToken";
 import { Chip } from "../../../packages/console-components/src/panel-kit/chip";
 import { Button, IconButton } from "../../../packages/console-components/src/panel-kit/button";
 import { Popover } from "../../../packages/console-components/src/panel-kit/popover";
@@ -14,6 +15,8 @@ export interface TopbarIdentity {
   label: string;
   /** How the console knows the caller, in words. */
   detail: string;
+  /** The signed-in operator and local gateway that can issue a personal token. */
+  personalMcp?: McpTokenOwner;
   /** The host's sign-out (console configuration `[sign_out]`). */
   signOut?: { href: string; method: "get" | "post" };
   /** Runs before the browser leaves for the sign-out; a returned promise
@@ -300,6 +303,9 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
       >
         <p className="meta-topbar__identity-name">{identity.label}</p>
         <p className="meta-topbar__identity-detail">{identity.detail}</p>
+        {open && !leaving && identity.kind === "person" && identity.personalMcp ? (
+          <PersonalMcpToken key={identity.personalMcp.callerScope} {...identity.personalMcp} />
+        ) : null}
         {signOut && identity.onSignOut ? (
           <p id={warningId} className="meta-topbar__identity-warning">
             Signing out clears your queued messages and drafts across all tabs of this console in this browser.

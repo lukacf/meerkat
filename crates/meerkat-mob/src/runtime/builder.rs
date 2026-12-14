@@ -14477,6 +14477,8 @@ pub(super) struct MemberSuccessorSearch<'a> {
 pub(super) struct SeatedMemberRestore {
     pub(super) restore_spec: super::handle::SpawnMemberSpec,
     pub(super) restore_resume_from_role: Option<ProfileName>,
+    /// A migration off the explicit choice of this session's previous role.
+    model_reset: Option<Box<crate::identity::SelectedModelReset>>,
     /// The per-spawn overlay the member is restored with.
     pub(super) restore_overlay: Option<Arc<dyn AgentToolDispatcher>>,
     /// The host's refusal to compose the seat of a store-owned identity's
@@ -14563,6 +14565,9 @@ pub(super) struct MemberRestoreProvision {
 
 #[cfg(feature = "runtime-adapter")]
 pub(super) enum MemberRestoreProvisionOutcome {
+    /// The final composition itself was refused, before any provision.
+    /// Do not retain the draft as a roster override or a fork source.
+    RejectedDraft(super::handle::RestoreFailureDiagnostic),
     /// The member's restore failed after its profile was authorized.
     Failed(super::handle::RestoreFailureDiagnostic),
     /// The member's restore is to be retried later (`cause`): nothing was
@@ -15345,7 +15350,8 @@ async fn release_unapplied_member_restore(
         MemberRestoreProvisionOutcome::Durable { receipt, .. }
         | MemberRestoreProvisionOutcome::Fresh { receipt, .. } => receipt,
         // Nothing was provisioned.
-        MemberRestoreProvisionOutcome::Failed(_)
+        MemberRestoreProvisionOutcome::RejectedDraft(_)
+        | MemberRestoreProvisionOutcome::Failed(_)
         | MemberRestoreProvisionOutcome::Retryable { .. }
         | MemberRestoreProvisionOutcome::AlreadyLive { .. } => return,
     };
@@ -15831,6 +15837,7 @@ async fn restore_resumed_member_body(
     // the host's answer below, and records them nowhere, so a family the
     // row does not name follows the profile at the next build.
     let mut row_tool_overrides = None;
+    let mut selected_model = None;
     if store_owned_seat && let Some(store) = ctx.tool_handle.identity_member.as_ref() {
         use super::identity_change::StoreOwnedSeatRow;
         match super::identity_change::store_owned_seat_row(
@@ -15844,8 +15851,14 @@ async fn restore_resumed_member_body(
                 labels,
                 label_restamp_owed,
                 adopted_from_roster,
+                model_override,
                 tool_overrides,
+                ..
             }) => {
+                selected_model = model_override;
+                if selected_model.is_some() {
+                    restore_request.model_override.clone_from(&selected_model);
+                }
                 row_tool_overrides = Some(tool_overrides);
                 if label_restamp_owed || (adopted_from_roster && candidate.seat_as_adopted) {
                     owed_row_labels = Some(labels);
@@ -15891,6 +15904,8 @@ async fn restore_resumed_member_body(
                     ctx.host_read_handle.clone(),
                     &mut restore_request,
                     seat_session_unborn,
+                    selected_model.as_deref(),
+                    definition,
                 )
             }),
         )
@@ -15949,6 +15964,18 @@ async fn restore_resumed_member_body(
         if owed_row_labels.is_some() && restore_spec.labels.is_none() {
             restore_spec.labels = Some(seat_labels.clone());
         }
+    }
+    // Startup publishes a Seated plan's overrides and fork overlay even
+    // when the subsequent provision fails. A rejected draft is not a seat.
+    if let Err(refusal) = super::member_build_preparer::retain_selected_model(
+        &mut restore_spec,
+        selected_model.as_deref(),
+        definition,
+    ) {
+        return Ok(MemberRestorePlan::Unseated(member_restore_failure(
+            &bridge_session_id,
+            refusal.reason().to_owned(),
+        )));
     }
     if restore_spec.role_name != entry.role {
         return Err(MobError::Internal(format!(
@@ -16121,9 +16148,15 @@ async fn restore_resumed_member_body(
             .map(crate::council_restriction::member_record_of),
         model_override: restore_spec.model_override.clone(),
     };
+    let model_reset = candidate
+        .seat_build
+        .as_ref()
+        .filter(|_| store_owned_seat)
+        .and_then(|build| build.inputs.model_reset.clone());
     let seated = SeatedMemberRestore {
         restore_spec,
         restore_resume_from_role,
+        model_reset,
         restore_overlay,
         seat_refusal,
         row_unavailable,
@@ -16565,7 +16598,7 @@ async fn provision_durable_member_restore_body(
             ));
         }
     };
-    let resumed_config = build::build_resumed_agent_config_under(
+    let resumed_config = build::build_resumed_agent_config_for_seat(
         build::BuildResumedAgentConfigParams {
             base: build::BuildAgentConfigParams {
                 mob_id: &definition.id,
@@ -16598,11 +16631,25 @@ async fn provision_durable_member_restore_body(
             resume_from_role: seated.restore_resume_from_role.as_ref(),
             resumed_session: stored_session,
         },
-        &tool_discovery,
+        Some(&tool_discovery),
+        build::ResumeSeat {
+            model_reset: seated.model_reset.as_deref(),
+            auth_binding: restore_spec.auth_binding.as_ref(),
+        },
     )
     .await;
     let mut resumed_config = match resumed_config {
         Ok(config) => config,
+        Err(error @ MobError::IdentityChangeRefused { .. }) => {
+            return Ok(MemberRestoreProvision {
+                profile,
+                profile_context: PROFILE_CONTEXT,
+                outcome: MemberRestoreProvisionOutcome::RejectedDraft(member_restore_failure(
+                    bridge_session_id,
+                    error.to_string(),
+                )),
+            });
+        }
         Err(error) => {
             return Ok(MemberRestoreProvision::failed(
                 profile,
@@ -16619,9 +16666,6 @@ async fn provision_durable_member_restore_body(
     resumed_config.keep_alive = entry.runtime_mode == crate::MobRuntimeMode::AutonomousHost;
     // A fork-derived member is rebuilt with its persisted lineage.
     resumed_config.fork_source = entry.fork_source.clone();
-    if let Some(ref auth_binding) = restore_spec.auth_binding {
-        resumed_config.auth_binding = Some(auth_binding.clone());
-    }
     // The restore spec's policy choice (the host customizer's, for an
     // ordinary member) wins over the durable binding; no choice keeps it.
     // The current registry realizes either: a durable Provider binding
@@ -17345,6 +17389,21 @@ async fn apply_member_restore_plan_body(
             record_member_restore_failure(commit.tool_handle, entry, diagnostic).await;
             return Ok(());
         }
+        // Preserve the profile authorization and diagnostic, but commit
+        // none of a refused composition's proposed seating.
+        MemberRestorePlan::Seated {
+            outcome: SeatedMemberRestoreOutcome::Provision(provision),
+            ..
+        } if matches!(
+            provision.outcome,
+            MemberRestoreProvisionOutcome::RejectedDraft(_)
+        ) =>
+        {
+            return meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                apply_member_restore_provision(commit, entry, *provision)
+            })
+            .await;
+        }
         MemberRestorePlan::Seated { seating, outcome } => (seating, outcome),
     };
     // Seed the actor's retention map with the overlay the member is
@@ -17688,7 +17747,8 @@ async fn apply_member_restore_provision(
         profile_context,
     )?;
     match outcome {
-        MemberRestoreProvisionOutcome::Failed(diagnostic) => {
+        MemberRestoreProvisionOutcome::RejectedDraft(diagnostic)
+        | MemberRestoreProvisionOutcome::Failed(diagnostic) => {
             record_member_restore_failure(commit.tool_handle, entry, diagnostic).await;
         }
         // Nothing was provisioned: the member's attempt resolves bound on the

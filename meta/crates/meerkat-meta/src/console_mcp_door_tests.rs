@@ -1,0 +1,2385 @@
+//! The Console's MCP door, `POST /console/mcp`: the Console's own
+//! operations as MCP tools, for the caller the Console's own routes would
+//! take the request for.
+//!
+//! The door is mounted only where the host switched it on. It resolves its
+//! caller exactly as a Console write does and answers every tool through
+//! the Console's own request door, so the rows below compare what a tool
+//! answers with what `POST /console/rpc` answers the same caller for the
+//! method the tool stands for: the Console is asked first, the door after
+//! it. No tool decides an approval.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use meerkat::{MemoryScheduleStore, ScheduleService};
+
+use super::console_human_admission_tests::{BOB, state};
+use super::console_side_chat_tests::seeded_member;
+use super::console_sign_out_tests::{console_answer, login_token};
+use super::console_token_lapse_tests::{durable_fences, now_seconds, token};
+use super::*;
+use crate::access::{AccessControlConfig, PRIVATE_TO_LABEL};
+use crate::schedule_wiring::ScheduleFiringHostBinding;
+use crate::side_chat::SIDE_CHAT_CREATOR_LABEL;
+use crate::unified_runtime::{UnifiedRuntime, UnifiedRuntimeBuilder};
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type TestResult = Result<(), BoxError>;
+
+const DOOR: &str = "/console/mcp";
+/// The Console's own request door.
+const CONSOLE: &str = "/console/rpc";
+/// The protocol revision the rows speak.
+const REVISION: &str = "2025-06-18";
+
+/// The tools that read.
+const READS: [&str; 6] = [
+    "meta_agent_status",
+    "meta_list_agents",
+    "meta_list_pending_approvals",
+    "meta_list_schedules",
+    "meta_read_timeline",
+    "meta_whoami",
+];
+/// The tools that change something.
+const WRITES: [&str; 5] = [
+    "meta_create_schedule",
+    "meta_delete_schedule",
+    "meta_pause_schedule",
+    "meta_resume_schedule",
+    "meta_send_message",
+];
+/// The tools whose Console method is served for the mob a request names:
+/// their schemas name `mob_id`. The Console answers who the caller is and
+/// the approvals that wait from the host's own values, whatever mob a
+/// request names, and lists the agents of the launch mob alone.
+const SERVED_PER_MOB: [&str; 8] = [
+    "meta_agent_status",
+    "meta_create_schedule",
+    "meta_delete_schedule",
+    "meta_list_schedules",
+    "meta_pause_schedule",
+    "meta_read_timeline",
+    "meta_resume_schedule",
+    "meta_send_message",
+];
+/// The tools whose Console method reads over the host's values and takes
+/// the `mobs` selector (every mob the caller may address): the approvals
+/// that wait, and a timeline read that names no agent.
+const READS_OVER_EVERY_MOB: [&str; 2] = ["meta_list_pending_approvals", "meta_read_timeline"];
+/// The Console methods that decide an approval: no tool stands for one.
+const APPROVALS: [&str; 3] = [
+    "meta/gating/decide",
+    "meta/memory/quarantine/decide",
+    "meta/workgraph/goal/confirm",
+];
+
+/// A member private to another person.
+const HELD: &str = "identity:alice-side";
+/// A name no listener of the rows serves.
+const FOREIGN_HOST: &str = "console.example.test";
+/// The side chat the rows open on the agent `alpha`.
+const SIDE_CHAT: &str = "alpha-side";
+
+/// The arguments a client must give the tool `name`.
+fn required_arguments(name: &str) -> &'static [&'static str] {
+    match name {
+        "meta_agent_status" | "meta_list_schedules" => &["identity"],
+        "meta_send_message" => &["identity", "content"],
+        "meta_create_schedule" => &["identity", "content", "trigger"],
+        "meta_pause_schedule" | "meta_resume_schedule" | "meta_delete_schedule" => {
+            &["identity", "schedule_id"]
+        }
+        _ => &[],
+    }
+}
+
+/// The Console's router over `console` with the door switched on: the
+/// switch is a member of the Console's state.
+fn with_the_door(console: ConsoleJsonState) -> Router {
+    console_json_router_with_state(ConsoleJsonState {
+        mcp_door: ConsoleMcpDoor::On,
+        ..console
+    })
+}
+
+/// A service token, another principal than the signed-in person.
+fn robot_token() -> String {
+    token(
+        json!({ "sub": "svc:robot", "email": "svc:robot", "actor_type": "service" }),
+        Some(now_seconds() + 3600),
+    )
+}
+
+/// A login token of the signed-in person.
+fn person_token() -> String {
+    login_token(Some("mcp-rows"), now_seconds() - 60)
+}
+
+/// One `POST` of `message` to `uri` as an MCP client sends it: the status,
+/// the headers and the body (null for a body that is no JSON). The request
+/// names `host`, or `localhost` when none is given: every client names the
+/// host it addresses, and the protocol layer refuses a request that names
+/// none.
+async fn door_request(
+    app: &Router,
+    token: Option<&str>,
+    uri: &str,
+    host: Option<&str>,
+    message: &Value,
+) -> (StatusCode, HeaderMap, Value) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, host.unwrap_or("localhost"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream");
+    if message["method"] != "initialize" {
+        request = request.header("MCP-Protocol-Version", REVISION);
+    }
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(message.to_string()))
+                .expect("door request"),
+        )
+        .await
+        .expect("door response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 8 << 20)
+        .await
+        .expect("door body");
+    (
+        status,
+        headers,
+        serde_json::from_slice(&body).unwrap_or(Value::Null),
+    )
+}
+
+/// One MCP request through the door as `token`: its answer.
+async fn door_answer(app: &Router, token: Option<&str>, method: &str, params: Value) -> Value {
+    let (status, _, answer) = door_request(
+        app,
+        token,
+        DOOR,
+        None,
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{method}: {answer}");
+    answer
+}
+
+/// The status of one request to the door that is not the protocol's own:
+/// by the HTTP method `method`, with a body of the type `content_type`.
+async fn door_status(
+    app: &Router,
+    token: Option<&str>,
+    method: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> StatusCode {
+    status_at(app, DOOR, token, method, content_type, body).await
+}
+
+/// [`door_status`] of a request to `uri`.
+async fn status_at(
+    app: &Router,
+    uri: &str,
+    token: Option<&str>,
+    method: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> StatusCode {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", REVISION);
+    if let Some(content_type) = content_type {
+        request = request.header(header::CONTENT_TYPE, content_type);
+    }
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(
+            request
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("door request"),
+        )
+        .await
+        .expect("door response")
+        .status()
+}
+
+/// The first request of an MCP client that speaks `revision`.
+fn initialize(revision: &str) -> Value {
+    json!({
+        "protocolVersion": revision,
+        "capabilities": {},
+        "clientInfo": { "name": "rows", "version": "0" },
+    })
+}
+
+/// What the tool `name` answers `token` for `arguments`: the Console's
+/// result, or the Console's error. Either way the answer carries the same
+/// JSON twice: as structured content and as its one block of text.
+async fn tool_answer(
+    app: &Router,
+    token: Option<&str>,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, Value> {
+    let answer = door_answer(
+        app,
+        token,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await;
+    assert!(answer["error"].is_null(), "{name}: {answer}");
+    let result = &answer["result"];
+    let structured = &result["structuredContent"];
+    let blocks = result["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{name} answers content: {answer}"));
+    assert_eq!(blocks.len(), 1, "{name}: {answer}");
+    assert_eq!(blocks[0]["type"], "text", "{name}: {answer}");
+    let text: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap_or_default())
+        .unwrap_or_else(|error| panic!("{name} answers JSON as text ({error}): {answer}"));
+    assert_eq!(&text, structured, "{name}: {answer}");
+    if result["isError"] == json!(true) {
+        assert!(structured["result"].is_null(), "{name}: {answer}");
+        Err(structured["error"].clone())
+    } else {
+        assert!(structured["error"].is_null(), "{name}: {answer}");
+        Ok(structured["result"].clone())
+    }
+}
+
+/// What `POST /console/rpc` answers `token` for `method`: the result, or
+/// the error.
+async fn console_door_answer(
+    app: &Router,
+    token: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<Value, Value> {
+    let (status, answer) = console_answer(app, token, method, params).await;
+    assert_eq!(status, StatusCode::OK, "{method}: {answer}");
+    if answer["error"].is_null() {
+        Ok(answer["result"].clone())
+    } else {
+        Err(answer["error"].clone())
+    }
+}
+
+/// The tools the door lists, by name.
+async fn listed(app: &Router, token: Option<&str>) -> Vec<Value> {
+    let answer = door_answer(app, token, "tools/list", json!({})).await;
+    let mut tools = answer["result"]["tools"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("a tool list: {answer}"));
+    tools.sort_by_key(|tool| tool["name"].as_str().unwrap_or_default().to_string());
+    tools
+}
+
+/// The names the door lists.
+async fn listed_names(app: &Router, token: Option<&str>) -> Vec<String> {
+    listed(app, token)
+        .await
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a tool's name").to_string())
+        .collect()
+}
+
+/// A Console that requires sign-in and whose access rules are on and grant
+/// nothing, over one member private to another person.
+fn console_with_rules() -> ConsoleJsonState {
+    let controller = AccessController::new(AccessControlConfig {
+        enabled: true,
+        admins: vec!["admin@example.test".to_string()],
+        ..AccessControlConfig::default()
+    })
+    .expect("access rules");
+    controller.record_agent_attributes(AgentResourceAttributes {
+        identity: HELD.to_string(),
+        agent_id: None,
+        role: Some("worker".to_string()),
+        labels: [(
+            PRIVATE_TO_LABEL.to_string(),
+            "console-caller:v1:alice".to_string(),
+        )]
+        .into_iter()
+        .collect(),
+    });
+    ConsoleJsonState {
+        access: Some(controller),
+        ..state()
+    }
+}
+
+/// A Console anyone may use without signing in.
+fn open_console() -> ConsoleJsonState {
+    let mut console = state();
+    console.decisions.console.require_app_auth = false;
+    console
+}
+
+/// A schedule trigger: every hour, from an hour from now.
+fn hourly() -> Value {
+    json!({
+        "type": "interval",
+        "start_at_utc": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        "every_seconds": 3600,
+    })
+}
+
+/// The tools with arguments for the agent `identity`, and the Console
+/// request each must answer as. The send names its own idempotency key here
+/// so that both doors are asked the same request (the door sets the send's
+/// origin, and its kind where the call names none), and the timeline read
+/// asks for fewer frames than an agent with a turn behind it has.
+fn tools_and_their_requests(identity: &str) -> Vec<(&'static str, Value, &'static str, Value)> {
+    let trigger = hourly();
+    vec![
+        ("meta_whoami", json!({}), "meta/console/whoami", json!({})),
+        (
+            "meta_list_agents",
+            json!({}),
+            "meta/console/list_identities",
+            json!({}),
+        ),
+        (
+            "meta_agent_status",
+            json!({ "identity": identity }),
+            "meta/console/inspect_identity",
+            json!({ "identity": identity }),
+        ),
+        (
+            "meta_read_timeline",
+            json!({ "identity": identity, "limit": 1 }),
+            "meta/console/query_timeline",
+            json!({ "identity": identity, "limit": 1 }),
+        ),
+        (
+            "meta_list_schedules",
+            json!({ "identity": identity }),
+            "meta/schedule/list",
+            json!({ "identity": identity }),
+        ),
+        (
+            "meta_list_pending_approvals",
+            json!({}),
+            "meta/gating/pending",
+            json!({}),
+        ),
+        (
+            "meta_send_message",
+            json!({ "identity": identity, "content": "hello", "idempotency_key": "rows-1" }),
+            "meta/console/send",
+            json!({
+                "identity": identity,
+                "content": "hello",
+                "origin": "mcp",
+                "origin_kind": "operator",
+                "idempotency_key": "rows-1",
+            }),
+        ),
+        (
+            "meta_create_schedule",
+            json!({ "identity": identity, "content": "report", "trigger": trigger, "name": "daily" }),
+            "meta/schedule/create",
+            json!({ "identity": identity, "content": "report", "trigger": trigger, "name": "daily" }),
+        ),
+        (
+            "meta_pause_schedule",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+            "meta/schedule/pause",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+        ),
+        (
+            "meta_resume_schedule",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+            "meta/schedule/resume",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+        ),
+        (
+            "meta_delete_schedule",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+            "meta/schedule/delete",
+            json!({ "identity": identity, "schedule_id": "sched-1" }),
+        ),
+    ]
+}
+
+/// The door is not there unless the host switched it on: a Console built as
+/// before answers its path as it answers any path it has no route for.
+#[tokio::test]
+async fn the_door_is_not_there_unless_the_host_switched_it_on() {
+    let first = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize(REVISION),
+    });
+    let token = person_token();
+    for app in [
+        console_json_router_with_state(state()),
+        console_json_router_with_state(ConsoleJsonState {
+            mcp_door: ConsoleMcpDoor::Off,
+            ..state()
+        }),
+    ] {
+        let (status, _, _) = door_request(&app, Some(&token), DOOR, None, &first).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
+
+/// Switched on, the door answers an MCP client's first request with the
+/// revision the client asked for and says it serves tools. A client that
+/// names a revision the door does not know is answered one the door does.
+#[tokio::test]
+async fn the_door_answers_an_initialize() {
+    let app = with_the_door(state());
+    let token = person_token();
+    let answer = door_answer(&app, Some(&token), "initialize", initialize(REVISION)).await;
+    assert!(answer["error"].is_null(), "{answer}");
+    assert_eq!(answer["result"]["protocolVersion"], REVISION, "{answer}");
+    assert!(
+        answer["result"]["capabilities"]["tools"].is_object(),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["serverInfo"]["name"], "meerkat-meta-console",
+        "{answer}"
+    );
+    // A notification is taken with no answer.
+    let (status, _, body) = door_request(
+        &app,
+        Some(&token),
+        DOOR,
+        None,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let unknown = "1999-01-01";
+    let answer = door_answer(&app, Some(&token), "initialize", initialize(unknown)).await;
+    let answered = answer["result"]["protocolVersion"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a revision: {answer}"));
+    assert_ne!(answered, unknown, "{answer}");
+    assert!(answered > REVISION, "the door's newest revision: {answer}");
+}
+
+/// The door lists the six reads and the five writes, each with what a
+/// client shows a person before a call, and nothing that decides an
+/// approval. A tool's schema names the arguments a client must give, the
+/// mob where the Console serves the tool's method for the mob a request
+/// names, and the selector of every mob where the Console's method reads
+/// over the host's values; the list of agents names neither and says that
+/// it lists the launch mob's. A read says that it changes nothing; no
+/// change says that it destroys nothing, so the protocol's default stands
+/// for each; the send says that it reaches beyond the Console. A read-only
+/// Console lists the reads alone.
+#[tokio::test]
+async fn the_door_lists_its_tools_and_none_that_decides_an_approval() {
+    let token = person_token();
+    let mut all: Vec<String> = READS
+        .iter()
+        .chain(WRITES.iter())
+        .map(|name| (*name).to_string())
+        .collect();
+    all.sort();
+    let tools = listed(&with_the_door(state()), Some(&token)).await;
+    let names: Vec<String> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a tool's name").to_string())
+        .collect();
+    assert_eq!(names, all);
+    for tool in &tools {
+        let name = tool["name"].as_str().expect("a tool's name");
+        for word in ["approv", "decide", "confirm", "quarantine"] {
+            assert!(
+                !name.contains(word) || name == "meta_list_pending_approvals",
+                "{name} names an approval"
+            );
+        }
+        assert!(
+            tool["description"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{tool}"
+        );
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{tool}");
+        assert_eq!(
+            schema["required"],
+            json!(required_arguments(name)),
+            "{tool}"
+        );
+        for argument in required_arguments(name) {
+            assert!(schema["properties"][*argument].is_object(), "{tool}");
+        }
+        assert_eq!(
+            schema["properties"]["mob_id"].is_object(),
+            SERVED_PER_MOB.contains(&name),
+            "{tool}"
+        );
+        assert_eq!(
+            schema["properties"]["mobs"].is_object(),
+            READS_OVER_EVERY_MOB.contains(&name),
+            "{tool}"
+        );
+        if name == "meta_list_agents" {
+            // It names no mob, and says whose agents it lists.
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("launch mob")),
+                "{tool}"
+            );
+        }
+        let hints = &tool["annotations"];
+        if READS.contains(&name) {
+            assert_eq!(hints["readOnlyHint"], json!(true), "{tool}");
+        } else {
+            assert_ne!(hints["readOnlyHint"], json!(true), "{tool}");
+            assert_ne!(hints["destructiveHint"], json!(false), "{tool}");
+        }
+        if name == "meta_send_message" {
+            assert_eq!(hints["openWorldHint"], json!(true), "{tool}");
+        }
+    }
+
+    let mut read_only = state();
+    read_only.decisions.console.read_only = true;
+    let names = listed_names(&with_the_door(read_only), Some(&token)).await;
+    let reads: Vec<String> = READS.iter().map(|name| (*name).to_string()).collect();
+    assert_eq!(names, reads);
+}
+
+/// A name that is no tool of the door's is refused as a name, whatever it
+/// is: an approval's method, a tool that would decide one, a Console
+/// method. The refusal is the protocol's, not a tool's answer, and carries
+/// no data of the Console's: the Console is never asked.
+#[tokio::test]
+async fn a_name_that_is_no_tool_of_the_door_is_refused() {
+    let token = person_token();
+    let app = with_the_door(state());
+    for name in APPROVALS.iter().copied().chain([
+        "meta_decide_approval",
+        "meta_gating_decide",
+        "meta/console/send",
+    ]) {
+        let answer = door_answer(
+            &app,
+            Some(&token),
+            "tools/call",
+            json!({ "name": name, "arguments": { "pending_id": "p-1", "decision": "approve" } }),
+        )
+        .await;
+        assert!(answer["result"].is_null(), "{name}: {answer}");
+        assert!(answer["error"]["code"].is_number(), "{name}: {answer}");
+        assert!(answer["error"]["data"].is_null(), "{name}: {answer}");
+    }
+}
+
+/// A change is the Console's to refuse, also where the door lists it no
+/// more: on a read-only Console a call of each of the five writes is handed
+/// to the Console, and the tool answers the Console's own refusal, as for
+/// any other request the Console refuses. The list says what a client is
+/// shown; it decides nothing.
+#[tokio::test]
+async fn a_change_the_door_lists_no_more_is_the_consoles_to_refuse() {
+    let token = person_token();
+    let mut read_only = state();
+    read_only.decisions.console.read_only = true;
+    let app = with_the_door(read_only);
+    for (tool, arguments, method, params) in tools_and_their_requests(HELD) {
+        if !WRITES.contains(&tool) {
+            continue;
+        }
+        let console = console_door_answer(&app, Some(&token), method, params).await;
+        let refused = console
+            .as_ref()
+            .expect_err("a read-only Console refuses a change");
+        assert_eq!(refused["data"]["kind"], "read_only", "{method}: {refused}");
+        let door = tool_answer(&app, Some(&token), tool, arguments).await;
+        assert_eq!(door, console, "{tool}");
+    }
+}
+
+/// `meta_whoami` answers each caller what the Console's own door answers
+/// them: a signed-in person, a service token, and the callers of a Console
+/// anyone may use. Such a Console tells people apart only where it has an
+/// access controller: there a person who sends a valid token is that person
+/// to it, and without one a token changes nothing and every caller is the
+/// one anonymous caller.
+#[tokio::test]
+async fn whoami_through_the_door_is_the_callers_own() {
+    let signed_in = with_the_door(state());
+    let person = person_token();
+    let robot = robot_token();
+    let mut seen = Vec::new();
+    for token in [&person, &robot] {
+        let console =
+            console_door_answer(&signed_in, Some(token), "meta/console/whoami", json!({})).await;
+        let door = tool_answer(&signed_in, Some(token), "meta_whoami", json!({})).await;
+        assert!(console.is_ok(), "{console:?}");
+        assert_eq!(door, console);
+        seen.push(door);
+    }
+    assert_ne!(seen[0], seen[1], "two callers, two answers");
+
+    let mut telling_people_apart = open_console();
+    telling_people_apart.access =
+        Some(AccessController::new(AccessControlConfig::default()).expect("an access controller"));
+    for (open, a_token_tells) in [
+        (with_the_door(telling_people_apart), true),
+        (with_the_door(open_console()), false),
+    ] {
+        let mut seen = Vec::new();
+        for token in [None, Some(person.as_str())] {
+            let console = console_door_answer(&open, token, "meta/console/whoami", json!({})).await;
+            let door = tool_answer(&open, token, "meta_whoami", json!({})).await;
+            assert!(console.is_ok(), "{console:?}");
+            assert_eq!(door, console);
+            seen.push(door);
+        }
+        assert_eq!(
+            seen[0] != seen[1],
+            a_token_tells,
+            "a caller with no token, and one who sends a person's: {seen:?}"
+        );
+    }
+}
+
+/// Every tool answers what the Console's own door answers the same caller
+/// for the method it stands for: a signed-in person and a service token, on
+/// a Console without access rules and on one whose rules grant the caller
+/// nothing, and the caller of a Console anyone may use.
+///
+/// These Consoles hold no runtime, so a request that passes the Console's
+/// checks of its caller is answered that the part it asks is not there:
+/// the rows on a running composition hold what a tool answers past those
+/// checks.
+#[tokio::test]
+async fn each_tool_answers_what_the_consoles_own_door_answers_the_caller() {
+    let person = person_token();
+    let robot = robot_token();
+    for (kind, app, token) in [
+        (
+            "a person, no access rules",
+            with_the_door(state()),
+            Some(&person),
+        ),
+        (
+            "a service, no access rules",
+            with_the_door(state()),
+            Some(&robot),
+        ),
+        (
+            "a person, rules that grant nothing",
+            with_the_door(console_with_rules()),
+            Some(&person),
+        ),
+        (
+            "a service, rules that grant nothing",
+            with_the_door(console_with_rules()),
+            Some(&robot),
+        ),
+        (
+            "a Console anyone may use",
+            with_the_door(open_console()),
+            None,
+        ),
+    ] {
+        let token = token.map(String::as_str);
+        for (tool, arguments, method, params) in tools_and_their_requests(HELD) {
+            let console = console_door_answer(&app, token, method, params).await;
+            let door = tool_answer(&app, token, tool, arguments).await;
+            assert_eq!(door, console, "{kind}, {tool}");
+        }
+    }
+}
+
+/// A caller the Console's rules give no right is refused through the door
+/// as the Console refuses them, and the refusal comes back as a tool's
+/// error with the Console's own error object: the read of one agent, and
+/// each of the five writes, which the Console judges by its rules on the
+/// agent the call names before anything is changed.
+#[tokio::test]
+async fn a_refusal_of_the_console_comes_back_as_the_tools_error() {
+    let token = person_token();
+    let app = with_the_door(console_with_rules());
+    let judged: Vec<_> = tools_and_their_requests(HELD)
+        .into_iter()
+        .filter(|(tool, ..)| *tool == "meta_agent_status" || WRITES.contains(tool))
+        .collect();
+    assert_eq!(judged.len(), 1 + WRITES.len());
+    for (tool, arguments, method, params) in judged {
+        let console = console_door_answer(&app, Some(&token), method, params).await;
+        let door = tool_answer(&app, Some(&token), tool, arguments).await;
+        assert_eq!(door, console, "{tool}");
+        let refused = door.expect_err("a caller without the right is refused");
+        assert_eq!(
+            refused["data"]["kind"], "access_denied",
+            "{tool}: {refused}"
+        );
+        assert_eq!(refused["data"]["resource"], HELD, "{tool}: {refused}");
+    }
+}
+
+/// The door takes its caller as a Console write does: no token is 401 with
+/// the challenge a bearer client reads and the body the Console's own door
+/// answers, whatever the request asks, and a token only in the URL is
+/// refused though it is valid.
+#[tokio::test]
+async fn the_door_takes_its_caller_as_a_console_write_does() {
+    let app = with_the_door(state());
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+    let first = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize(REVISION),
+    });
+
+    let (console_status, console_body) =
+        console_answer(&app, None, "meta/console/whoami", json!({})).await;
+    assert_eq!(console_status, StatusCode::UNAUTHORIZED);
+    for message in [&list, &first] {
+        let (status, headers, body) = door_request(&app, None, DOOR, None, message).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let challenge = headers
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(challenge.starts_with("Bearer"), "{challenge:?}");
+        assert_eq!(body["error"], console_body["error"], "{body}");
+    }
+
+    let token = person_token();
+    let in_the_url = format!("{DOOR}?auth_token={token}");
+    let (status, _, body) = door_request(&app, None, &in_the_url, None, &list).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let (status, _, body) = door_request(&app, Some("not-a-token"), DOOR, None, &list).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+}
+
+/// A login that signed out is refused at the door as the Console's own door
+/// refuses it from then on, with the same challenge and the same body, and
+/// another login of the same person still gets through.
+#[tokio::test]
+async fn a_login_that_signed_out_is_refused_at_the_door() {
+    let (_dir, fences) = durable_fences();
+    let mut console = state();
+    console.session_fences = fences;
+    let app = with_the_door(console);
+    let issued = now_seconds() - 60;
+    let first = login_token(Some("door-login-1"), issued);
+    let second = login_token(Some("door-login-2"), issued);
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+    for token in [&first, &second] {
+        let (status, _, body) = door_request(&app, Some(token), DOOR, None, &list).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, signed_out) =
+        console_answer(&app, Some(&first), "meta/console/sign_out", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{signed_out}");
+    assert!(signed_out["error"].is_null(), "{signed_out}");
+
+    let (console_status, console_body) =
+        console_answer(&app, Some(&first), "meta/console/whoami", json!({})).await;
+    assert_eq!(console_status, StatusCode::UNAUTHORIZED, "{console_body}");
+    let (status, headers, body) = door_request(&app, Some(&first), DOOR, None, &list).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let challenge = headers
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(challenge.starts_with("Bearer"), "{challenge:?}");
+    assert_eq!(body["error"], console_body["error"], "{body}");
+
+    let (status, _, body) = door_request(&app, Some(&second), DOOR, None, &list).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["result"]["tools"].is_array(), "{body}");
+}
+
+/// The door is the protocol's `POST` of JSON and nothing else. Another
+/// method is no route of the Console's router, with a caller or without
+/// one: the router answers that the method is not allowed, as it answers on
+/// the Console's own request door. A `POST` is not looked at without a
+/// caller, whatever its body, and with one a body of another type is
+/// answered by the protocol that the type is not supported.
+#[tokio::test]
+async fn the_door_takes_a_post_of_json_and_nothing_else() {
+    let app = with_the_door(state());
+    let token = person_token();
+    let list =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }).to_string();
+    for caller in [Some(token.as_str()), None] {
+        let named = caller.is_some();
+        let status = door_status(&app, caller, "GET", None, "").await;
+        assert_eq!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "with a caller: {named}"
+        );
+        assert_eq!(
+            status,
+            status_at(&app, CONSOLE, caller, "GET", None, "").await,
+            "the Console's own request door, with a caller: {named}"
+        );
+    }
+    assert_eq!(
+        door_status(&app, Some(&token), "POST", Some("text/plain"), &list).await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        door_status(&app, None, "POST", Some("text/plain"), &list).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// A request whose own method is no method of the protocol is refused by
+/// the protocol as a method it does not know, a Console method included:
+/// the door hands the Console nothing but the calls of its tools.
+#[tokio::test]
+async fn a_console_method_sent_as_the_requests_own_is_no_method_of_the_door() {
+    let app = with_the_door(state());
+    let token = person_token();
+    for (method, params) in [
+        (
+            "meta/gating/decide",
+            json!({ "pending_id": "p-1", "decision": "approve" }),
+        ),
+        (
+            "meta/console/send",
+            json!({ "identity": HELD, "content": "hello", "origin": "rows", "idempotency_key": "rows-2" }),
+        ),
+        ("meta/console/whoami", json!({})),
+    ] {
+        let answer = door_answer(&app, Some(&token), method, params).await;
+        assert!(answer["result"].is_null(), "{method}: {answer}");
+        assert_eq!(answer["error"]["code"], -32601, "{method}: {answer}");
+    }
+}
+
+/// A change made for another caller is refused through the door as the
+/// Console's own door refuses it: the caller scope a call names is handed
+/// on with the tool's other arguments, and a call that names the caller's
+/// own scope is taken.
+#[tokio::test]
+async fn a_change_made_for_another_caller_is_refused_through_the_door() {
+    let app = with_the_door(state());
+    let token = person_token();
+    let whoami = console_door_answer(&app, Some(&token), "meta/console/whoami", json!({}))
+        .await
+        .expect("the Console says who the caller is");
+    let own = whoami["caller_scope"]
+        .as_str()
+        .expect("the caller's scope")
+        .to_string();
+    let scoped = |mut request: Value, scope: &str| {
+        request["expected_caller_scope"] = json!(scope);
+        request
+    };
+    for (tool, arguments, method, params) in tools_and_their_requests(HELD) {
+        if !WRITES.contains(&tool) {
+            continue;
+        }
+        let console = console_door_answer(
+            &app,
+            Some(&token),
+            method,
+            scoped(params.clone(), "another-caller"),
+        )
+        .await;
+        let door = tool_answer(
+            &app,
+            Some(&token),
+            tool,
+            scoped(arguments.clone(), "another-caller"),
+        )
+        .await;
+        assert_eq!(door, console, "{tool}");
+        let refused = door.expect_err("a change made for another caller is refused");
+        assert_eq!(
+            refused["data"]["kind"], "caller_changed",
+            "{tool}: {refused}"
+        );
+
+        let console = console_door_answer(&app, Some(&token), method, scoped(params, &own)).await;
+        let door = tool_answer(&app, Some(&token), tool, scoped(arguments, &own)).await;
+        assert_eq!(door, console, "{tool}");
+        if let Err(refused) = &door {
+            assert_ne!(
+                refused["data"]["kind"], "caller_changed",
+                "{tool}: {refused}"
+            );
+        }
+    }
+}
+
+/// The selector of every mob (`mobs`) is handed on with a tool's other
+/// arguments and is the Console's to judge, by the request's shape alone:
+/// the two reads over the host's values take its one value, and a request
+/// that carries another value, carries it beside a mob or an agent, or
+/// carries it on a read that does not take it is refused through the door
+/// as the Console's own door refuses it.
+#[tokio::test]
+async fn the_selector_of_every_mob_is_the_consoles_to_judge() {
+    let app = with_the_door(state());
+    let token = person_token();
+    for (tool, method) in [
+        ("meta_list_pending_approvals", "meta/gating/pending"),
+        ("meta_read_timeline", "meta/console/query_timeline"),
+    ] {
+        let console = console_door_answer(&app, Some(&token), method, json!({ "mobs": "*" })).await;
+        let door = tool_answer(&app, Some(&token), tool, json!({ "mobs": "*" })).await;
+        assert_eq!(door, console, "{tool}");
+        if let Err(refused) = &door {
+            assert!(
+                refused["message"]
+                    .as_str()
+                    .is_none_or(|message| !message.contains("mobs")),
+                "{tool}: {refused}"
+            );
+        }
+    }
+    for (tool, method, arguments) in [
+        (
+            "meta_list_pending_approvals",
+            "meta/gating/pending",
+            json!({ "mobs": "every" }),
+        ),
+        (
+            "meta_list_pending_approvals",
+            "meta/gating/pending",
+            json!({ "mobs": "*", "mob_id": "a-mob" }),
+        ),
+        (
+            "meta_read_timeline",
+            "meta/console/query_timeline",
+            json!({ "mobs": "*", "identity": HELD }),
+        ),
+        (
+            "meta_agent_status",
+            "meta/console/inspect_identity",
+            json!({ "identity": HELD, "mobs": "*" }),
+        ),
+    ] {
+        let console = console_door_answer(&app, Some(&token), method, arguments.clone()).await;
+        let door = tool_answer(&app, Some(&token), tool, arguments.clone()).await;
+        assert_eq!(door, console, "{tool} {arguments}");
+        let refused = door.expect_err("the Console refuses the selector by its shape");
+        assert_eq!(refused["code"], -32602, "{tool} {arguments}: {refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("mobs")),
+            "{tool} {arguments}: {refused}"
+        );
+    }
+}
+
+/// The door answers the hosts the Console answers. On a Console that
+/// requires sign-in a request addressed to any name is served, as its own
+/// door serves it. On a Console anyone may use, a request that names a host
+/// its listener does not serve is refused as the Console's own door refuses
+/// it: a page that rebinds its own name to the listener drives neither.
+#[tokio::test]
+async fn the_door_answers_the_hosts_the_console_answers() {
+    let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
+    let whoami = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "meta/console/whoami", "params": {},
+    });
+
+    let app = with_the_door(state());
+    let token = person_token();
+    let (status, _, body) = door_request(&app, Some(&token), DOOR, Some(FOREIGN_HOST), &list).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["result"]["tools"].is_array(), "{body}");
+
+    let served = crate::gateway_composition::ServedHosts::new(
+        "127.0.0.1:0".parse().expect("a listener's address"),
+        None,
+    );
+    let app = with_the_door(open_console()).layer(axum::Extension(served));
+    let (console_status, _, console_body) =
+        door_request(&app, None, CONSOLE, Some(FOREIGN_HOST), &whoami).await;
+    assert_eq!(console_status, StatusCode::FORBIDDEN, "{console_body}");
+    let (status, _, body) = door_request(&app, None, DOOR, Some(FOREIGN_HOST), &list).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body, console_body);
+    let (status, _, body) = door_request(&app, None, DOOR, Some("localhost:8080"), &list).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["result"]["tools"].is_array(), "{body}");
+}
+
+/// The door takes no larger request than the Console's own door: a body
+/// past the Console's two mebibytes is refused before anything is called.
+#[tokio::test]
+async fn the_door_takes_no_larger_request_than_the_consoles_own_door() {
+    let app = with_the_door(state());
+    let token = person_token();
+    let padding = "x".repeat(2 * 1024 * 1024);
+    let (console_status, _, _) = door_request(
+        &app,
+        Some(&token),
+        CONSOLE,
+        None,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "meta/console/whoami",
+            "params": { "padding": padding },
+        }),
+    )
+    .await;
+    assert_eq!(console_status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _, body) = door_request(
+        &app,
+        Some(&token),
+        DOOR,
+        None,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "meta_whoami", "arguments": { "padding": padding } },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}
+
+const PROFILES: &str = r#"
+[profiles.worker]
+model = "gpt-5.5"
+runtime_mode = "turn_driven"
+external_addressable = true
+
+[profiles.worker.tools]
+comms = true
+"#;
+
+/// A composition as a gateway runs one over the mob `mob_id`, kept in
+/// `state_dir`, with the agents `alpha` and `beta`, each with one turn
+/// behind it. Its builder is asked for the door or not as `door` says
+/// (`None`: the builder is not asked).
+async fn composition(
+    state_dir: &std::path::Path,
+    mob_id: &str,
+    door: Option<bool>,
+) -> Result<UnifiedRuntime, BoxError> {
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(meerkat_mob::MobDefinition::from_toml(&format!(
+            "[mob]\nid = \"{mob_id}\"\n{PROFILES}"
+        ))?)
+        .persistent_state(state_dir)
+        .comms(true)
+        .default_llm_client(Arc::new(meerkat_client::TestClient::default()));
+    if let Some(door) = door {
+        builder = builder.console_mcp(door);
+    }
+    let owner = Box::pin(builder.build())
+        .await
+        .map_err(|error| error.to_string())?;
+    for agent in ["alpha", "beta"] {
+        seeded_member(owner.mob_runtime(), "worker", agent, &[]).await?;
+    }
+    Ok(owner)
+}
+
+/// A composition ([`composition`]) with a schedule service, and the Console
+/// router the composition itself builds: sign-in required, as [`state`]
+/// decides it.
+struct Running {
+    _dir: tempfile::TempDir,
+    owner: UnifiedRuntime,
+    app: Router,
+}
+
+impl Running {
+    /// The composition, its builder asked for the door or not as `door`
+    /// says (`None`: the builder is not asked).
+    async fn start(mob_id: &str, door: Option<bool>) -> Result<Self, BoxError> {
+        Self::start_over(mob_id, door, state().decisions).await
+    }
+
+    /// [`Self::start`] with the Console's router built over `decisions`.
+    async fn start_over(
+        mob_id: &str,
+        door: Option<bool>,
+        decisions: crate::runtime::RuntimeDecisionState,
+    ) -> Result<Self, BoxError> {
+        let dir = tempfile::tempdir()?;
+        let owner = composition(dir.path(), mob_id, door).await?;
+        owner.mob_runtime().console_schedules().attach(
+            ScheduleService::new(Arc::new(MemoryScheduleStore::default())),
+            ScheduleFiringHostBinding::external_driver(),
+        );
+        let app = owner.build_console_json_router(decisions);
+        Ok(Self {
+            _dir: dir,
+            owner,
+            app,
+        })
+    }
+
+    async fn stop(self) {
+        let _ = self.owner.shutdown().await;
+    }
+}
+
+/// What the read `tool` answers through the door, once the Console's own
+/// answer for `method` stood still around it: both, to compare. The Console
+/// is asked before the door and after it.
+async fn settled_read(
+    app: &Router,
+    token: &str,
+    tool: &str,
+    arguments: Value,
+    method: &str,
+    params: Value,
+) -> (Result<Value, Value>, Result<Value, Value>) {
+    for _ in 0..100 {
+        let before = console_door_answer(app, Some(token), method, params.clone()).await;
+        let door = tool_answer(app, Some(token), tool, arguments.clone()).await;
+        let after = console_door_answer(app, Some(token), method, params.clone()).await;
+        if before == after {
+            return (door, before);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{method} never answered the same twice in a row");
+}
+
+/// Whether a `meta/capabilities` result names the door among its feature
+/// capabilities.
+fn names_the_door(capabilities: &Value) -> bool {
+    capabilities["feature_capabilities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("feature capabilities: {capabilities}"))
+        .iter()
+        .any(|feature| feature.as_str() == Some("console_mcp"))
+}
+
+/// The `meta/capabilities` result of the composition's own RPC, as the
+/// program that runs the gateway reads it.
+async fn host_capabilities(owner: &UnifiedRuntime) -> Value {
+    let answer = crate::rpc::handle_unified_rpc_json(
+        owner,
+        r#"{"jsonrpc":"2.0","id":1,"method":"meta/capabilities","params":{}}"#,
+        Duration::from_secs(30),
+        None,
+        None,
+    )
+    .await;
+    let answer: Value = serde_json::from_str(&answer).expect("the capabilities answer is JSON");
+    assert!(answer["error"].is_null(), "{answer}");
+    answer["result"].clone()
+}
+
+/// A composition serves the door only where its builder switched it on:
+/// not when the builder was not asked, and not when it was told no. Where
+/// it serves the door, and only there, its capabilities name it: the
+/// Console's own answer and the answer of the composition's own RPC.
+#[tokio::test]
+async fn a_composition_serves_the_door_only_where_its_builder_switched_it_on() -> TestResult {
+    let token = person_token();
+    let first = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize(REVISION),
+    });
+    for (mob_id, door, status) in [
+        ("mcp-door-unasked", None, StatusCode::NOT_FOUND),
+        ("mcp-door-off", Some(false), StatusCode::NOT_FOUND),
+        ("mcp-door-on", Some(true), StatusCode::OK),
+    ] {
+        let running = Running::start(mob_id, door).await?;
+        let (answered, _, body) =
+            door_request(&running.app, Some(&token), DOOR, None, &first).await;
+        assert_eq!(answered, status, "{mob_id}: {body}");
+        let served = status == StatusCode::OK;
+        let of_the_console =
+            console_door_answer(&running.app, Some(&token), "meta/capabilities", json!({}))
+                .await
+                .map_err(|error| format!("the Console's capabilities: {error}"))?;
+        assert_eq!(names_the_door(&of_the_console), served, "{mob_id}");
+        assert_eq!(
+            of_the_console["feature_capabilities"]
+                .as_array()
+                .expect("feature capabilities")
+                .contains(&json!("console_mcp_personal")),
+            served,
+        );
+        let of_the_host = host_capabilities(&running.owner).await;
+        assert_eq!(names_the_door(&of_the_host), served, "{mob_id}");
+        running.stop().await;
+    }
+    Ok(())
+}
+
+/// A side chat of `alpha` opened by the caller `token` through the
+/// Console's own door: who the Console says opened it. A service opens a
+/// shared one, which the Console lists to every caller, and it names who
+/// opened it to the caller who did (and to those who administer access
+/// rules it enforces, which these compositions have none of).
+async fn side_chat_opened_by(app: &Router, token: &str) -> Result<String, BoxError> {
+    let params = json!({ "source_member_id": "alpha", "agent_identity": SIDE_CHAT });
+    for _ in 0..100 {
+        let (status, answer) =
+            console_answer(app, Some(token), "meta/fork_member", params.clone()).await;
+        if status != StatusCode::OK {
+            return Err(format!("the fork is answered {status}: {answer}").into());
+        }
+        // The runtime still settles the turn the agent was seeded with.
+        if answer["error"]["data"]["kind"] == "fork_source_unavailable"
+            && answer["error"]["data"]["cause"] == "running"
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        if !answer["error"].is_null() {
+            return Err(format!("the fork is refused: {answer}").into());
+        }
+        return answer["result"]["creator"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("the fork names who opened the side chat: {answer}").into());
+    }
+    Err("the agent the side chat is opened on never came to rest".into())
+}
+
+/// The labels of the agent `identity` as the Console's own door lists them
+/// to `token`, once it lists the agent.
+async fn listed_labels(app: &Router, token: &str, identity: &str) -> Value {
+    for _ in 0..100 {
+        let listed =
+            console_door_answer(app, Some(token), "meta/console/list_identities", json!({}))
+                .await
+                .unwrap_or_else(|error| panic!("the agents are listed: {error}"));
+        let labels = listed["identities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|record| record["identity"] == identity)
+            .map(|record| record["labels"].clone());
+        if let Some(labels) = labels {
+            return labels;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the Console never listed {identity}");
+}
+
+/// How many frames a timeline answer holds.
+fn frame_count(timeline: &Result<Value, Value>) -> usize {
+    timeline
+        .as_ref()
+        .ok()
+        .and_then(|timeline| timeline["frames"].as_array())
+        .map_or(0, Vec::len)
+}
+
+/// On a running composition every read answers each caller what the
+/// Console's own door answers them: who they are, the agents, one agent's
+/// status and timeline, its schedules and the approvals that wait, for a
+/// signed-in person and for a service token.
+///
+/// The composition holds what tells an answer the door cut short from the
+/// Console's: a second agent with frames of its own and more frames than a
+/// read asks for (an argument the door did not hand on), and a side chat
+/// whose creator the Console names to the caller who opened it and not to
+/// the other (an answer taken before the Console's last step).
+///
+/// The two reads over the host's values are also asked with the selector
+/// of every mob, which a running host answers: the same through both
+/// doors.
+#[tokio::test]
+async fn on_a_running_composition_each_read_answers_what_the_console_answers() -> TestResult {
+    let running = Running::start("mcp-door-reads", Some(true)).await?;
+    let app = &running.app;
+    let person = person_token();
+    let robot = robot_token();
+
+    let creator = side_chat_opened_by(app, &robot).await?;
+    for (identity, content) in [("alpha", "One."), ("alpha", "Two."), ("beta", "Three.")] {
+        let sent = console_door_answer(
+            app,
+            Some(&person),
+            "meta/console/send",
+            json!({
+                "identity": identity,
+                "content": content,
+                "origin": "rows",
+                "idempotency_key": format!("reads-{content}"),
+            }),
+        )
+        .await;
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+    let created = console_door_answer(
+        app,
+        Some(&person),
+        "meta/schedule/create",
+        json!({ "identity": "alpha", "content": "report", "trigger": hourly() }),
+    )
+    .await;
+    assert!(created.is_ok(), "{created:?}");
+
+    // What the composition holds, as the Console's own door shows it.
+    let to_its_creator = listed_labels(app, &robot, SIDE_CHAT).await;
+    assert_eq!(
+        to_its_creator[SIDE_CHAT_CREATOR_LABEL],
+        json!(creator),
+        "{to_its_creator}"
+    );
+    let to_another_caller = listed_labels(app, &person, SIDE_CHAT).await;
+    assert!(
+        to_another_caller[SIDE_CHAT_CREATOR_LABEL].is_null(),
+        "{to_another_caller}"
+    );
+    let whole = console_door_answer(
+        app,
+        Some(&person),
+        "meta/console/query_timeline",
+        json!({ "identity": "alpha" }),
+    )
+    .await;
+    assert!(frame_count(&whole) > 1, "{whole:?}");
+
+    let mut reads: Vec<(&str, Value, &str, Value)> = tools_and_their_requests("alpha")
+        .into_iter()
+        .filter(|(tool, ..)| READS.contains(tool))
+        .collect();
+    reads.push((
+        "meta_agent_status",
+        json!({ "identity": SIDE_CHAT }),
+        "meta/console/inspect_identity",
+        json!({ "identity": SIDE_CHAT }),
+    ));
+    reads.push((
+        "meta_read_timeline",
+        json!({ "identity": "beta", "limit": 1 }),
+        "meta/console/query_timeline",
+        json!({ "identity": "beta", "limit": 1 }),
+    ));
+    for (caller, token) in [("a person", &person), ("a service", &robot)] {
+        let mut answers = Vec::new();
+        for (tool, arguments, method, params) in reads.clone() {
+            let (door, console) = settled_read(app, token, tool, arguments, method, params).await;
+            assert!(console.is_ok(), "{caller}, {method}: {console:?}");
+            assert_eq!(door, console, "{caller}, {tool}");
+            if tool == "meta_read_timeline" {
+                assert_eq!(frame_count(&door), 1, "{caller}: {door:?}");
+            }
+            answers.push(door);
+        }
+        assert_eq!(answers.len(), READS.len() + 2);
+        for (index, answer) in answers.iter().enumerate() {
+            for other in &answers[index + 1..] {
+                assert_ne!(answer, other, "{caller}: two reads, two answers");
+            }
+        }
+    }
+    // The selector of every mob on a host that runs: the two reads over
+    // the host's values answer with it, the same through both doors.
+    for (tool, method) in [
+        ("meta_list_pending_approvals", "meta/gating/pending"),
+        ("meta_read_timeline", "meta/console/query_timeline"),
+    ] {
+        let every_mob = json!({ "mobs": "*" });
+        let (door, console) =
+            settled_read(app, &person, tool, every_mob.clone(), method, every_mob).await;
+        assert!(console.is_ok(), "{method}: {console:?}");
+        assert_eq!(door, console, "{tool}");
+    }
+    running.stop().await;
+    Ok(())
+}
+
+/// The audit rows of the Console's changes, oldest first, as `token` reads
+/// them.
+async fn audit_rows(app: &Router, token: &str) -> Vec<Value> {
+    let read = console_door_answer(
+        app,
+        Some(token),
+        "meta/console/audit",
+        json!({ "limit": 500 }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the audit log answers: {error}"));
+    read["records"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| panic!("the audit read lists rows: {read}"))
+}
+
+/// The phase of the one console schedule of `alpha`, as the Console's own
+/// door lists it; none when it lists no schedule.
+async fn listed_phase(app: &Router, token: &str) -> Option<Value> {
+    let listed = console_door_answer(
+        app,
+        Some(token),
+        "meta/schedule/list",
+        json!({ "identity": "alpha" }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the schedules are listed: {error}"));
+    let schedules = listed["schedules"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a list of schedules: {listed}"));
+    assert!(schedules.len() <= 1, "{listed}");
+    schedules.first().map(|schedule| schedule["phase"].clone())
+}
+
+/// A schedule made through the door is the caller's own console schedule:
+/// the Console lists it, and a pause, a resume and a delete through the
+/// door are the Console's. Each change is in the Console's audit log under
+/// the Console's method and the caller, as a change through the Console's
+/// own door is.
+#[tokio::test]
+async fn a_schedule_made_through_the_door_is_paused_resumed_and_deleted_through_it() -> TestResult {
+    let running = Running::start("mcp-door-schedules", Some(true)).await?;
+    let app = &running.app;
+    let token = person_token();
+    assert_eq!(listed_phase(app, &token).await, None);
+
+    let created = tool_answer(
+        app,
+        Some(&token),
+        "meta_create_schedule",
+        json!({
+            "identity": "alpha",
+            "content": "Post the morning summary.",
+            "trigger": hourly(),
+            "name": "Morning summary",
+        }),
+    )
+    .await
+    .map_err(|error| format!("the schedule is made: {error}"))?;
+    let schedule_id = created["schedule_id"]
+        .as_str()
+        .ok_or("the schedule has an id")?
+        .to_string();
+    assert_eq!(created["identity"], "alpha", "{created}");
+    assert_eq!(created["content"], "Post the morning summary.", "{created}");
+    assert_eq!(created["phase"], "active", "{created}");
+    assert_eq!(created["sender"], BOB, "{created}");
+    assert_eq!(listed_phase(app, &token).await, Some(json!("active")));
+
+    let named = json!({ "identity": "alpha", "schedule_id": schedule_id });
+    let paused = tool_answer(app, Some(&token), "meta_pause_schedule", named.clone())
+        .await
+        .map_err(|error| format!("the schedule is paused: {error}"))?;
+    assert_eq!(paused["phase"], "paused", "{paused}");
+    assert_eq!(listed_phase(app, &token).await, Some(json!("paused")));
+
+    let resumed = tool_answer(app, Some(&token), "meta_resume_schedule", named.clone())
+        .await
+        .map_err(|error| format!("the schedule is resumed: {error}"))?;
+    assert_eq!(resumed["phase"], "active", "{resumed}");
+    assert_eq!(listed_phase(app, &token).await, Some(json!("active")));
+
+    let deleted = tool_answer(app, Some(&token), "meta_delete_schedule", named)
+        .await
+        .map_err(|error| format!("the schedule is deleted: {error}"))?;
+    assert_eq!(deleted["deleted"], true, "{deleted}");
+    assert_eq!(deleted["schedule_id"], json!(schedule_id), "{deleted}");
+    assert_eq!(listed_phase(app, &token).await, None);
+
+    let rows = audit_rows(app, &token).await;
+    let methods: Vec<&str> = rows
+        .iter()
+        .map(|row| row["method"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "meta/schedule/create",
+            "meta/schedule/pause",
+            "meta/schedule/resume",
+            "meta/schedule/delete",
+        ],
+        "{rows:#?}"
+    );
+    for row in &rows {
+        assert_eq!(row["actor"]["kind"], "person", "{row}");
+        assert_eq!(row["actor"]["principal"], BOB, "{row}");
+        assert_eq!(row["outcome"], "committed", "{row}");
+    }
+    running.stop().await;
+    Ok(())
+}
+
+/// What an audit row says of its change: the row without its number and
+/// its time.
+fn audit_entry(row: &Value) -> Value {
+    let mut entry = row.clone();
+    if let Some(members) = entry.as_object_mut() {
+        members.remove("seq");
+        members.remove("at_ms");
+    }
+    entry
+}
+
+/// The audit rows once the log holds `count` of them: a row lands with its
+/// change's answer, or shortly after it.
+async fn audit_rows_once_there_are(app: &Router, token: &str, count: usize) -> Vec<Value> {
+    for _ in 0..100 {
+        let rows = audit_rows(app, token).await;
+        if rows.len() >= count {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the audit log never held {count} rows");
+}
+
+/// On a read-only Console a change through the door is the Console's to
+/// refuse and to record, as a change through its own door is. Each of the
+/// four schedule changes is refused with the Console's own refusal and
+/// leaves one row in the Console's audit log, the same row whichever door
+/// the change came through. A send is no row of that log (its record is the
+/// transcript): it is refused the same through both doors, and no frame is
+/// kept. A name that is no tool of the door's never reaches the Console and
+/// leaves the log as it was.
+#[tokio::test]
+async fn a_change_on_a_read_only_console_is_refused_and_recorded_by_the_console() -> TestResult {
+    let mut decisions = state().decisions;
+    decisions.console.read_only = true;
+    let running = Running::start_over("mcp-door-read-only", Some(true), decisions).await?;
+    let app = &running.app;
+    let token = person_token();
+    let mut recorded = audit_rows(app, &token).await.len();
+    assert_eq!(recorded, 0, "nothing was changed yet");
+
+    for (tool, arguments, method, params) in tools_and_their_requests("alpha") {
+        if !WRITES.contains(&tool) {
+            continue;
+        }
+        let console = console_door_answer(app, Some(&token), method, params).await;
+        let refused = console
+            .as_ref()
+            .expect_err("a read-only Console refuses a change");
+        assert_eq!(refused["data"]["kind"], "read_only", "{method}: {refused}");
+        let door = tool_answer(app, Some(&token), tool, arguments).await;
+        assert_eq!(door, console, "{tool}");
+        if method == "meta/console/send" {
+            continue;
+        }
+        let rows = audit_rows_once_there_are(app, &token, recorded + 2).await;
+        assert_eq!(
+            rows.len(),
+            recorded + 2,
+            "{tool}: one row for each door: {rows:#?}"
+        );
+        let (of_the_console, of_the_door) = (&rows[recorded], &rows[recorded + 1]);
+        assert_eq!(of_the_console["method"], method, "{of_the_console}");
+        assert_eq!(of_the_console["outcome"], "refused", "{of_the_console}");
+        assert_eq!(of_the_console["kind"], "read_only", "{of_the_console}");
+        assert_eq!(
+            of_the_console["actor"]["principal"], BOB,
+            "{of_the_console}"
+        );
+        assert_eq!(
+            audit_entry(of_the_door),
+            audit_entry(of_the_console),
+            "{tool}"
+        );
+        recorded += 2;
+    }
+    assert_eq!(
+        recorded, 8,
+        "four schedule changes, each through both doors"
+    );
+    assert!(
+        inputs(app, &token)
+            .await
+            .iter()
+            .all(|frame| frame["payload"]["idempotency_key"] != "rows-1"),
+        "the refused send left no frame"
+    );
+
+    for name in APPROVALS
+        .iter()
+        .copied()
+        .chain(["meta_decide_approval", "meta/schedule/create"])
+    {
+        let answer = door_answer(
+            app,
+            Some(&token),
+            "tools/call",
+            json!({ "name": name, "arguments": { "identity": "alpha", "schedule_id": "sched-1" } }),
+        )
+        .await;
+        assert!(answer["result"].is_null(), "{name}: {answer}");
+        assert!(answer["error"]["code"].is_number(), "{name}: {answer}");
+    }
+    assert_eq!(
+        audit_rows(app, &token).await.len(),
+        recorded,
+        "a name that is no tool leaves no row"
+    );
+    running.stop().await;
+    Ok(())
+}
+
+/// The `user_input` frames of `alpha` that sends left (not the copies a
+/// read of the session's history adds), oldest first, as the Console's own
+/// door shows them to `token`.
+async fn inputs(app: &Router, token: &str) -> Vec<Value> {
+    let timeline = console_door_answer(
+        app,
+        Some(token),
+        "meta/console/query_timeline",
+        json!({ "identity": "alpha", "limit": 500 }),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("the timeline is read: {error}"));
+    timeline["frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|frame| {
+            frame["kind"] == "user_input" && frame["source"]["kind"] != "session_history"
+        })
+        .cloned()
+        .collect()
+}
+
+/// Serve the runtime's own Console on loopback. The standard client handles
+/// initialization, discovery and tool calls, including their HTTP transport.
+async fn standard_client(
+    servers: &mut tokio::task::JoinSet<std::io::Result<()>>,
+    owner: &UnifiedRuntime,
+    token: &str,
+) -> Result<meerkat_mcp::McpConnection, BoxError> {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}{DOOR}", listener.local_addr()?);
+    let app = owner.build_console_json_router(state().decisions);
+    let (_, who) = console_answer(&app, Some(token), "meta/console/whoami", json!({})).await;
+    let scope = who["result"]["caller_scope"]
+        .as_str()
+        .ok_or("operator not signed in")?;
+    let issue_url = format!("http://{}/console/mcp/token", listener.local_addr()?);
+    servers.spawn(async move { axum::serve(listener, app).await });
+    let issued = reqwest::Client::new()
+        .post(issue_url)
+        .bearer_auth(token)
+        .header("x-meerkat-console", "personal-mcp")
+        .json(&json!({"action":"issue","expected_caller_scope":scope}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(issued.headers()[header::CACHE_CONTROL], "no-store");
+    let response: Value = issued.json().await?;
+    let token = response["token"].as_str().ok_or("no personal token")?;
+    let config = meerkat_core::McpServerConfig::streamable_http(
+        "console",
+        url,
+        [("Authorization".to_owned(), format!("Bearer {token}"))].into(),
+    );
+    let (client, tools) = meerkat_mcp::McpConnection::connect_and_enumerate(&config).await?;
+    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "meta_list_agents",
+            "meta_read_timeline",
+            "meta_send_message",
+            "meta_whoami"
+        ]
+    );
+    Ok(client)
+}
+
+/// Decode the structured MCP answer, not a rendering of its text blocks.
+async fn standard_call<T: serde::de::DeserializeOwned>(
+    client: &meerkat_mcp::McpConnection,
+    name: &str,
+    args: Value,
+) -> Result<T, BoxError> {
+    #[derive(serde::Deserialize)]
+    struct Answer<T> {
+        result: T,
+    }
+    let blocks = client.call_tool(name, &args).await?;
+    let [block] = blocks.as_slice() else {
+        return Err(format!("{name}: expected one structured answer").into());
+    };
+    let data = block.structured_data().ok_or("missing structured answer")?;
+    Ok(serde_json::from_str::<Answer<T>>(data.get())?.result)
+}
+
+/// The isolated host supplies its usual signed-in test person and local
+/// member. This exercises the Console's projected frames, not browser pixels
+/// or a deployment's sign-in flow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standard_client_follows_an_operators_send_to_its_reply() -> TestResult {
+    use crate::console_aggregator::{
+        ConsoleActorKind, ConsoleFrameStatus, ConsoleIdentityRecord, ConsoleInteractionAccepted,
+        ConsoleSender, ConsoleTimelinePage, ConsoleTurnOrigin,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct Roster {
+        identities: Vec<ConsoleIdentityRecord>,
+    }
+    #[derive(serde::Deserialize)]
+    struct OperatorInput {
+        sender: ConsoleSender,
+        origin: String,
+        origin_kind: ConsoleTurnOrigin,
+        content: String,
+    }
+
+    let mut running = Running::start("mcp-standard-client", None).await?;
+    let person = person_token();
+    assert_eq!(
+        door_status(
+            &running.app,
+            Some(&person),
+            "POST",
+            Some("application/json"),
+            "{}"
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+    running.owner.serve_console_mcp(true);
+    let mut servers = tokio::task::JoinSet::new();
+    let client = standard_client(&mut servers, &running.owner, &person).await?;
+    let who: Value = standard_call(&client, "meta_whoami", json!({})).await?;
+    assert_eq!(who["actor"]["principal"], BOB);
+    let scope = who["caller_scope"]
+        .as_str()
+        .ok_or("missing operator scope")?;
+    assert!(!scope.is_empty());
+    let roster: Roster = standard_call(&client, "meta_list_agents", json!({})).await?;
+    let agent = roster
+        .identities
+        .iter()
+        .find(|record| record.identity == "alpha" && record.addressable)
+        .ok_or("the local member is not addressable")?;
+    let send = |key: &str| {
+        json!({
+            "identity": agent.identity, "content": "Status, please.",
+            "expected_caller_scope": scope, "idempotency_key": key,
+        })
+    };
+    let accepted: ConsoleInteractionAccepted =
+        standard_call(&client, "meta_send_message", send("operator-send")).await?;
+    assert_eq!(accepted.identity, agent.identity);
+    assert!(!accepted.interaction_id.is_empty());
+    let query = json!({ "identity": agent.identity, "limit": 500 });
+    // The member already has a seeded turn with the same deterministic
+    // reply. Only this admission's completed answer can satisfy the wait.
+    let page = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let page: ConsoleTimelinePage =
+                standard_call(&client, "meta_read_timeline", query.clone()).await?;
+            if page.frames.iter().any(|frame| {
+                frame.identity == accepted.identity
+                    && frame.interaction_id.as_deref() == Some(accepted.interaction_id.as_str())
+                    && frame.status == ConsoleFrameStatus::Completed
+                    && matches!(
+                        frame.kind.as_str(),
+                        "text_complete" | "run_completed" | "interaction_complete"
+                    )
+                    && (frame.payload["text"] == "ok" || frame.payload["result"] == "ok")
+            }) {
+                break Ok::<_, BoxError>(page);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .map_err(|_| "no completed reply for the admitted interaction")??;
+    let input = page
+        .frames
+        .into_iter()
+        .find(|frame| frame.id == accepted.input_frame_id)
+        .ok_or("the admission's input is missing from the Console view")?;
+    assert_eq!(input.kind, "user_input");
+    assert_eq!(input.identity, accepted.identity);
+    assert_eq!(
+        input.interaction_id.as_deref(),
+        Some(accepted.interaction_id.as_str())
+    );
+    let projected: OperatorInput = serde_json::from_value(input.payload)?;
+    assert_eq!(projected.content, "Status, please.");
+    assert_eq!(projected.origin, "mcp");
+    assert_eq!(projected.origin_kind, ConsoleTurnOrigin::Operator);
+    assert_eq!(projected.sender.kind, ConsoleActorKind::Person);
+    assert_eq!(projected.sender.display_name.as_deref(), Some(BOB));
+    assert_eq!(projected.sender.caller_scope, scope);
+    client.close().await?;
+    servers.shutdown().await;
+
+    // Same runtime and signed-in caller, now on the Console built with the
+    // existing deny-by-default rules. A transport error is not a refusal.
+    running
+        .owner
+        .set_access_controller(console_with_rules().access.ok_or("missing rules")?);
+    let denied = standard_client(&mut servers, &running.owner, &person).await?;
+    let error = denied
+        .call_tool("meta_send_message", &send("operator-denied"))
+        .await
+        .expect_err("the operator has no send permission");
+    let meerkat_mcp::McpError::ToolCallFailed { reason, .. } = error else {
+        return Err("expected a tool refusal, not a transport failure".into());
+    };
+    let refusal: Value = serde_json::from_str(&reason)?;
+    assert_eq!(refusal["error"]["data"]["kind"], "access_denied");
+    assert_eq!(refusal["error"]["data"]["resource"], agent.identity);
+    denied.close().await?;
+    servers.shutdown().await;
+    let visible = inputs(&running.app, &person).await;
+    assert!(
+        visible
+            .iter()
+            .any(|frame| frame["id"] == accepted.input_frame_id)
+    );
+    assert!(
+        visible
+            .iter()
+            .all(|frame| frame["payload"]["idempotency_key"] != "operator-denied")
+    );
+    running.stop().await;
+    Ok(())
+}
+
+/// A message sent through the door is the caller's own Console send: its
+/// frame names the caller as its sender and says it came by MCP, and its
+/// kind is an operator's, which the door fills in where the call names
+/// none, so that the Console page shows who sent it. The caller's
+/// idempotency key is the send's: the same key again is the same send.
+/// Without a key each call is a send of its own, under a key the door makes
+/// for it.
+#[tokio::test]
+async fn a_message_sent_through_the_door_is_the_callers_and_says_it_came_by_mcp() -> TestResult {
+    let running = Running::start("mcp-door-sends", Some(true)).await?;
+    let app = &running.app;
+    let token = person_token();
+
+    let keyed = json!({
+        "identity": "alpha",
+        "content": "Status, please.",
+        "idempotency_key": "door-send-1",
+    });
+    let sent = tool_answer(app, Some(&token), "meta_send_message", keyed.clone())
+        .await
+        .map_err(|error| format!("the message is sent: {error}"))?;
+    let interaction = sent["interaction_id"]
+        .as_str()
+        .ok_or("the send names its interaction")?
+        .to_string();
+    assert_eq!(sent["identity"], "alpha", "{sent}");
+    let again = tool_answer(app, Some(&token), "meta_send_message", keyed)
+        .await
+        .map_err(|error| format!("the same message is sent again: {error}"))?;
+    assert_eq!(again["interaction_id"], json!(interaction), "{again}");
+
+    let frames = inputs(app, &token).await;
+    let of_the_key: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["payload"]["idempotency_key"] == "door-send-1")
+        .collect();
+    assert_eq!(of_the_key.len(), 1, "one send: {frames:#?}");
+    let frame = of_the_key[0];
+    assert_eq!(frame["interaction_id"], json!(interaction), "{frame}");
+    assert_eq!(frame["payload"]["content"], "Status, please.", "{frame}");
+    assert_eq!(frame["payload"]["origin"], "mcp", "{frame}");
+    assert_eq!(frame["payload"]["origin_kind"], "operator", "{frame}");
+    assert_eq!(frame["payload"]["sender"]["kind"], "person", "{frame}");
+    assert_eq!(frame["payload"]["sender"]["display_name"], BOB, "{frame}");
+
+    let unkeyed = json!({ "identity": "alpha", "content": "And again." });
+    let mut interactions = Vec::new();
+    for _ in 0..2 {
+        let sent = tool_answer(app, Some(&token), "meta_send_message", unkeyed.clone())
+            .await
+            .map_err(|error| format!("a message with no key is sent: {error}"))?;
+        interactions.push(sent["interaction_id"].clone());
+    }
+    assert_ne!(interactions[0], interactions[1], "two sends");
+    let frames = inputs(app, &token).await;
+    let keys: Vec<&str> = frames
+        .iter()
+        .filter(|frame| frame["payload"]["content"] == "And again.")
+        .map(|frame| {
+            assert_eq!(frame["payload"]["origin"], "mcp", "{frame}");
+            frame["payload"]["idempotency_key"]
+                .as_str()
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "two sends: {frames:#?}");
+    assert!(keys.iter().all(|key| !key.is_empty()), "{keys:?}");
+    assert_ne!(keys[0], keys[1], "each send under a key of its own");
+    running.stop().await;
+    Ok(())
+}
+
+/// A send through the door is recorded as come by MCP whatever origin the
+/// call names. A kind the call names stays the call's, and the Console's to
+/// judge: the door fills in an operator's only where the call names none.
+/// The kind of an operator's probe is carried, and a kind kept for
+/// Meerkat's own emitters is refused as the Console's own door refuses it,
+/// and nothing is sent.
+#[tokio::test]
+async fn a_send_through_the_door_says_mcp_whatever_origin_the_call_names() -> TestResult {
+    let running = Running::start("mcp-door-origins", Some(true)).await?;
+    let app = &running.app;
+    let token = person_token();
+
+    let sent = tool_answer(
+        app,
+        Some(&token),
+        "meta_send_message",
+        json!({
+            "identity": "alpha",
+            "content": "Still there?",
+            "origin": "console",
+            "origin_kind": "operator_probe",
+            "idempotency_key": "door-origin-1",
+        }),
+    )
+    .await
+    .map_err(|error| format!("the message is sent: {error}"))?;
+    let frames = inputs(app, &token).await;
+    let frame = frames
+        .iter()
+        .find(|frame| frame["payload"]["idempotency_key"] == "door-origin-1")
+        .ok_or("the send left its frame")?;
+    assert_eq!(frame["interaction_id"], sent["interaction_id"], "{frame}");
+    assert_eq!(frame["payload"]["origin"], "mcp", "{frame}");
+    assert_eq!(frame["payload"]["origin_kind"], "operator_probe", "{frame}");
+
+    let reserved = json!({
+        "identity": "alpha",
+        "content": "As a schedule.",
+        "origin_kind": "scheduler",
+        "idempotency_key": "door-origin-2",
+    });
+    let mut as_the_door_sends_it = reserved.clone();
+    as_the_door_sends_it["origin"] = json!("mcp");
+    let console =
+        console_door_answer(app, Some(&token), "meta/console/send", as_the_door_sends_it).await;
+    let door = tool_answer(app, Some(&token), "meta_send_message", reserved).await;
+    assert!(console.is_err(), "{console:?}");
+    assert_eq!(door, console);
+    let frames = inputs(app, &token).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["payload"]["idempotency_key"] != "door-origin-2"),
+        "{frames:#?}"
+    );
+    running.stop().await;
+    Ok(())
+}
+
+/// On a host that serves two mobs the door hands each call to the host's
+/// mob resolver as the Console's own door does: a call that names the
+/// second mob is resolved for it, a call that names none never is, and a
+/// mob the host does not have is refused as the Console refuses it. The
+/// mob a call names is handed on for a tool whose schema does not name it
+/// too: the list of agents, which the Console serves for the launch mob
+/// alone, is refused the second mob, and who the caller is, the host's own
+/// answer, is the same with it.
+#[tokio::test]
+async fn a_call_is_served_for_the_mob_it_names() -> TestResult {
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let launch = composition(dirs[0].path(), "mcp-door-launch", None).await?;
+    let second = composition(dirs[1].path(), "mcp-door-second", None).await?;
+    let second_mob = second.mob_runtime().mob_id().as_str().to_string();
+    let resolver = launch
+        .mob_resolver()
+        .serving_a_second_mob_in_tests(&second.mob_resolver());
+    let app = with_the_door(ConsoleJsonState {
+        runtime: Some(launch.mob_runtime().clone()),
+        module_runtime: Some(launch.module_runtime_handle()),
+        ..state()
+    })
+    .layer(axum::Extension(resolver.clone()));
+    let token = person_token();
+    // How many mobs the resolver has resolved, and the mobs it resolved
+    // since it had resolved `seen` of them (none for a request that names
+    // no mob).
+    let resolved = || resolver.resolved_for_in_tests().len();
+    let resolved_since = |seen: usize| -> Vec<Option<String>> {
+        resolver
+            .resolved_for_in_tests()
+            .into_iter()
+            .skip(seen)
+            .map(|mob| mob.map(|mob| mob.as_str().to_string()))
+            .collect()
+    };
+
+    let mut answers = Vec::new();
+    for mob in [None, Some(second_mob.as_str()), Some("mcp-door-nowhere")] {
+        let mut named = json!({ "identity": "alpha" });
+        if let Some(mob) = mob {
+            named["mob_id"] = json!(mob);
+        }
+        let seen = resolved();
+        let console = console_door_answer(
+            &app,
+            Some(&token),
+            "meta/console/inspect_identity",
+            named.clone(),
+        )
+        .await;
+        let for_the_console = resolved_since(seen);
+        let seen = resolved();
+        let door = tool_answer(&app, Some(&token), "meta_agent_status", named).await;
+        let for_the_door = resolved_since(seen);
+        assert_eq!(door, console, "{mob:?}");
+        assert_eq!(for_the_door, for_the_console, "{mob:?}");
+        assert_eq!(
+            for_the_door
+                .iter()
+                .any(|resolved| resolved.as_deref() == Some(second_mob.as_str())),
+            mob == Some(second_mob.as_str()),
+            "{mob:?}: {for_the_door:?}"
+        );
+        answers.push(door);
+    }
+    assert!(answers[2].is_err(), "{:?}", answers[2]);
+    assert_ne!(
+        answers[1], answers[2],
+        "the second mob is no mob the host does not have"
+    );
+
+    let of_the_second = json!({ "mob_id": second_mob });
+    let launch_list = console_door_answer(
+        &app,
+        Some(&token),
+        "meta/console/list_identities",
+        json!({}),
+    )
+    .await;
+    let console = console_door_answer(
+        &app,
+        Some(&token),
+        "meta/console/list_identities",
+        of_the_second.clone(),
+    )
+    .await;
+    let door = tool_answer(
+        &app,
+        Some(&token),
+        "meta_list_agents",
+        of_the_second.clone(),
+    )
+    .await;
+    assert!(console.is_err(), "{console:?}");
+    assert_ne!(console, launch_list, "the list is the launch mob's alone");
+    assert_eq!(door, console);
+
+    let unnamed = console_door_answer(&app, Some(&token), "meta/console/whoami", json!({})).await;
+    let console = console_door_answer(
+        &app,
+        Some(&token),
+        "meta/console/whoami",
+        of_the_second.clone(),
+    )
+    .await;
+    let door = tool_answer(&app, Some(&token), "meta_whoami", of_the_second).await;
+    assert!(console.is_ok(), "{console:?}");
+    assert_eq!(
+        console, unnamed,
+        "a mob selects nothing of who the caller is"
+    );
+    assert_eq!(door, console);
+
+    let _ = launch.shutdown().await;
+    let _ = second.shutdown().await;
+    Ok(())
+}
+
+/// A runtime told after its build, as the bundled gateways tell it at
+/// launch, serves the door on the routers it builds from then on, and says
+/// so. Told no again, the routers it builds after that have no door.
+#[tokio::test]
+async fn a_runtime_told_after_its_build_serves_the_door_from_then_on() -> TestResult {
+    let mut running = Running::start("mcp-door-told", None).await?;
+    let token = person_token();
+    let first = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize(REVISION),
+    });
+    assert!(!running.owner.serves_console_mcp());
+
+    running.owner.serve_console_mcp(true);
+    assert!(running.owner.serves_console_mcp());
+    let told = running.owner.build_console_json_router(state().decisions);
+    let (status, _, body) = door_request(&told, Some(&token), DOOR, None, &first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(names_the_door(&host_capabilities(&running.owner).await));
+
+    running.owner.serve_console_mcp(false);
+    assert!(!running.owner.serves_console_mcp());
+    let untold = running.owner.build_console_json_router(state().decisions);
+    let (status, _, body) = door_request(&untold, Some(&token), DOOR, None, &first).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(!names_the_door(&host_capabilities(&running.owner).await));
+    running.stop().await;
+    Ok(())
+}
+
+async fn manage_personal(
+    app: &Router,
+    login: &str,
+    scope: &str,
+    action: &str,
+    site: &str,
+) -> (StatusCode, Value) {
+    use tower::ServiceExt as _;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/console/mcp/token")
+        .header(header::AUTHORIZATION, format!("Bearer {login}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-meerkat-console", "personal-mcp")
+        .header("sec-fetch-site", site)
+        .body(axum::body::Body::from(
+            json!({ "action": action, "expected_caller_scope": scope }).to_string(),
+        ))
+        .expect("personal token request");
+    let response = app.clone().oneshot(req).await.expect("response");
+    let status = response.status();
+    if status == StatusCode::OK {
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .expect("body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn personal_mcp_is_local_rotatable_revocable_and_bound_to_login() {
+    let (_dir, fences) = durable_fences();
+    let mut console = state();
+    console.session_fences = fences;
+    let app = with_the_door(console);
+    let login = person_token();
+    let (_, who) = console_answer(&app, Some(&login), "meta/console/whoami", json!({})).await;
+    let scope = who["result"]["caller_scope"]
+        .as_str()
+        .expect("signed-in person");
+    let issue = || manage_personal(&app, &login, scope, "issue", "same-origin");
+    let list = json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}});
+    for (other, expected, site, status) in [
+        (robot_token(), scope, "same-origin", StatusCode::FORBIDDEN),
+        (
+            login.clone(),
+            "different",
+            "same-origin",
+            StatusCode::CONFLICT,
+        ),
+        (login.clone(), scope, "cross-site", StatusCode::FORBIDDEN),
+        (
+            token(super::console_token_lapse_tests::human_claims(), None),
+            scope,
+            "same-origin",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            manage_personal(&app, &other, expected, "issue", site)
+                .await
+                .0,
+            status
+        );
+    }
+    let (status, first) = issue().await;
+    assert_eq!(status, StatusCode::OK);
+    let pat = first["token"].as_str().expect("issued");
+    assert!(pat.starts_with("mcp_pat_") && pat != login);
+    let expiry = first["expires_at"].as_u64().expect("bounded lifetime");
+    assert!(expiry > now_seconds() && expiry <= now_seconds() + 3600);
+    let (_, view) = manage_personal(&app, &login, scope, "status", "same-origin").await;
+    assert_eq!(view, json!({"expires_at": expiry}));
+    assert_eq!(
+        manage_personal(&app, pat, scope, "issue", "same-origin")
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        console_answer(&app, Some(pat), "meta/console/whoami", json!({}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        door_request(&with_the_door(state()), Some(pat), DOOR, None, &list)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        door_request(&app, Some(pat), DOOR, None, &list).await.0,
+        StatusCode::OK
+    );
+    for tool in [
+        "meta_create_schedule",
+        "meta_list_pending_approvals",
+        "meta/gating/decide",
+    ] {
+        let answer = door_answer(
+            &app,
+            Some(pat),
+            "tools/call",
+            json!({"name":tool, "arguments":{}}),
+        )
+        .await;
+        assert!(answer["error"].is_object());
+    }
+    // Distinct verified subjects can share a principal. A different subject
+    // cannot view or revoke this person's grant even using the same email.
+    let mut claims = super::console_token_lapse_tests::human_claims();
+    claims["sub"] = json!("another-subject");
+    let other = token(claims, Some(now_seconds() + 600));
+    let (_, other_who) = console_answer(&app, Some(&other), "meta/console/whoami", json!({})).await;
+    let other_scope = other_who["result"]["caller_scope"]
+        .as_str()
+        .expect("other person");
+    assert_ne!(other_scope, scope);
+    assert_eq!(
+        manage_personal(&app, &other, scope, "revoke", "same-origin")
+            .await
+            .0,
+        StatusCode::CONFLICT,
+    );
+    for action in ["status", "revoke"] {
+        assert_eq!(
+            manage_personal(&app, &other, other_scope, action, "same-origin").await,
+            (StatusCode::OK, json!({"expires_at":null})),
+        );
+    }
+    assert_eq!(
+        door_request(&app, Some(pat), DOOR, None, &list).await.0,
+        StatusCode::OK,
+    );
+    let (_, second) = issue().await;
+    let next = second["token"].as_str().expect("rotated");
+    assert!(pat != next);
+    assert_eq!(
+        door_request(&app, Some(pat), DOOR, None, &list).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        door_request(&app, Some(next), DOOR, None, &list).await.0,
+        StatusCode::OK
+    );
+    let (_, revoked) = manage_personal(&app, &login, scope, "revoke", "same-origin").await;
+    assert_eq!(revoked, json!({"expires_at":null}));
+    assert_eq!(
+        door_request(&app, Some(next), DOOR, None, &list).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (_, last) = issue().await;
+    let last = last["token"].as_str().expect("reissued");
+    let (status, signed_out) =
+        console_answer(&app, Some(&login), "meta/console/sign_out", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(signed_out["error"].is_null());
+    assert_eq!(
+        door_request(&app, Some(last), DOOR, None, &list).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn personal_mcp_denies_open_read_only_shared_and_unmounted_consoles() {
+    let login = person_token();
+    let mut open = state();
+    open.decisions.console.require_app_auth = false;
+    let mut read_only = state();
+    read_only.decisions.console.read_only = true;
+    let mut shared = state();
+    shared.decisions.trusted_oidc.shared_account_tokens = true;
+    for app in [
+        console_json_router_with_state(state()),
+        with_the_door(open),
+        with_the_door(read_only),
+        with_the_door(shared),
+    ] {
+        let (status, body) = manage_personal(&app, &login, "scope", "issue", "same-origin").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.get("token").is_none());
+    }
+}
+
+#[test]
+fn delegated_verification_expires_and_is_invalidated_by_lease_drop() {
+    let console = state();
+    let now = std::time::SystemTime::now();
+    let issued = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("epoch")
+        .as_secs();
+    let expiry = issued + 120;
+    let signed = token(
+        super::console_token_lapse_tests::human_claims(),
+        Some(expiry),
+    );
+    let resolved = crate::runtime::resolve_authorized_console_caller_from_token(
+        &console.decisions,
+        &console.session_fences,
+        &signed,
+    )
+    .expect("signed in");
+    let grant = std::sync::Arc::new(());
+    let (caller, valid_until) = resolved
+        .personal_mcp(std::sync::Arc::downgrade(&grant), [0; 32], now)
+        .expect("grant");
+    assert_eq!(valid_until, expiry);
+    assert!(caller.verification.current_at(now).is_some());
+    assert!(
+        caller
+            .verification
+            .current_at(std::time::UNIX_EPOCH + Duration::from_secs(expiry))
+            .is_none()
+    );
+    assert!(
+        console
+            .session_fences
+            .observe_current_human(caller.human.as_ref().expect("person"))
+            .is_err()
+    );
+    drop(grant);
+    assert!(caller.verification.current_at(now).is_none());
+
+    let longer_login = token(
+        super::console_token_lapse_tests::human_claims(),
+        Some(issued + 7200),
+    );
+    let longer = crate::runtime::resolve_authorized_console_caller_from_token(
+        &console.decisions,
+        &console.session_fences,
+        &longer_login,
+    )
+    .expect("signed in");
+    let grant = std::sync::Arc::new(());
+    let (_, capped) = longer
+        .personal_mcp(std::sync::Arc::downgrade(&grant), [1; 32], now)
+        .expect("grant");
+    assert_eq!(capped, issued + 3600);
+}

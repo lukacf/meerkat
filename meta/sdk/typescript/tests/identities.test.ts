@@ -754,6 +754,132 @@ describe("identity family: typed answers", () => {
       },
     );
   });
+
+  it("the directory says why a profile is refused and who asks", async () => {
+    // A profile's entry that is `not_allowed` says why (`cause`), and the
+    // page says who the host's rules read the caller as (`requester`).
+    const { identities } = await scripted([
+      {
+        result: {
+          requester: { kind: "host", surface: "rpc" },
+          profiles: [
+            { profile: "researcher", verdict: "allowed" },
+            { profile: "writer", verdict: "not_allowed", cause: "no_rule" },
+            { profile: "operator", verdict: "not_allowed", cause: "rule_denies" },
+            { profile: "auditor", verdict: "not_allowed", cause: "approval_unavailable" },
+          ],
+          peers: [],
+        },
+      },
+      {
+        result: {
+          requester: { kind: "human" },
+          profiles: [{ profile: "writer", verdict: "not_allowed", cause: "no_policy" }],
+          peers: [],
+        },
+      },
+    ]);
+    assert.deepEqual(await identities.directory(), {
+      requester: { kind: "host", surface: "rpc" },
+      profiles: [
+        { profile: "researcher", verdict: "allowed", lines: [], reason: null },
+        { profile: "writer", verdict: "not_allowed", lines: [], reason: null, cause: "no_rule" },
+        {
+          profile: "operator",
+          verdict: "not_allowed",
+          lines: [],
+          reason: null,
+          cause: "rule_denies",
+        },
+        {
+          profile: "auditor",
+          verdict: "not_allowed",
+          lines: [],
+          reason: null,
+          cause: "approval_unavailable",
+        },
+      ],
+      peers: [],
+      next: null,
+    });
+    // A person has no surface, and a launch without an identity policy says
+    // that of every profile.
+    assert.deepEqual(await identities.directory(), {
+      requester: { kind: "human", surface: null },
+      profiles: [
+        { profile: "writer", verdict: "not_allowed", lines: [], reason: null, cause: "no_policy" },
+      ],
+      peers: [],
+      next: null,
+    });
+  });
+
+  it("a directory without a cause or a requester reads as before", async () => {
+    // A gateway older than the two members sends neither, and the page
+    // carries neither: no member is made up for it.
+    const { identities } = await scripted([
+      {
+        result: {
+          profiles: [{ profile: "writer", verdict: "not_allowed" }],
+          peers: [{ name: "editor", profile: "writer", verdict: "not_allowed" }],
+        },
+      },
+    ]);
+    assert.deepEqual(await identities.directory(), {
+      profiles: [{ profile: "writer", verdict: "not_allowed", lines: [], reason: null }],
+      peers: [
+        {
+          name: "editor",
+          profile: "writer",
+          displayName: null,
+          verdict: "not_allowed",
+          lines: [],
+          reason: null,
+          rosterListingSuperseded: false,
+        },
+      ],
+      next: null,
+    });
+  });
+
+  it("a cause or a requester kind this SDK does not know is kept", async () => {
+    // Both are advisory: a value newer than this SDK reaches the caller as
+    // the gateway sent it.
+    const { identities } = await scripted([
+      {
+        result: {
+          requester: { kind: "service", surface: "batch", tenant: "north" },
+          profiles: [{ profile: "writer", verdict: "not_allowed", cause: "quota_reached" }],
+          peers: [],
+        },
+      },
+    ]);
+    assert.deepEqual(await identities.directory(), {
+      requester: { kind: "service", surface: "batch" },
+      profiles: [
+        {
+          profile: "writer",
+          verdict: "not_allowed",
+          lines: [],
+          reason: null,
+          cause: "quota_reached",
+        },
+      ],
+      peers: [],
+      next: null,
+    });
+  });
+
+  it("a requester that names no kind is a contract mismatch", async () => {
+    // A `requester` the gateway sends is an object with its `kind`.
+    for (const requester of ["host", { surface: "rpc" }, { kind: 7 }]) {
+      const { identities } = await scripted([{ result: { requester, profiles: [], peers: [] } }]);
+      assert.ok(
+        (await rejection(identities.directory())) instanceof ContractMismatchError,
+        JSON.stringify(requester),
+      );
+    }
+  });
 });
 
 describe("identity family: one refusal error, a closed vocabulary", () => {
@@ -1213,6 +1339,134 @@ describe("identity family: the launch policy", () => {
       TypeError,
     );
   });
+
+  it("copies model_choices without changing the host policy", async () => {
+    const choices = { researcher: ["gpt-5.5"], writer: [] };
+    const policy = { enabled: false, model_choices: choices };
+    const builder = sdk.Meta.builder().identityCreation(policy);
+    choices.researcher.push("gpt-5.4-mini");
+    assert.deepEqual((await runtimeOptions(builder)).identity_creation, {
+      enabled: false,
+      model_choices: { researcher: ["gpt-5.5"], writer: [] },
+    });
+    const empty = sdk.Meta.builder().identityCreation({ model_choices: {} });
+    assert.deepEqual((await runtimeOptions(empty)).identity_creation, { model_choices: {} });
+  });
+});
+
+describe("identity family: per-agent model selection", () => {
+  const first = "gpt-5.5";
+  const second = "gpt-5.4-mini";
+
+  it("plan and create keep the two agents' choices separate and omit inheritance", async () => {
+    const plan = {
+      result: {
+        outcome: "allow",
+        change: "create",
+        timeout_ms: 0,
+        request_digest: DIGEST,
+        subject_digest: NEXT_DIGEST,
+        rendering: "create scout and editor",
+      },
+    };
+    const created = {
+      result: done({ name: "scout", state: "committed" }, { name: "editor", state: "committed" }),
+    };
+    for (const [left, right] of [
+      [undefined, undefined], [first, undefined], [undefined, second], [first, second],
+    ] as const) {
+      const { identities, sent } = await scripted([plan, created]);
+      const agents: sdk.AgentSpec[] = [
+        { name: "scout", profile: "researcher", displayName: "Scout", model: left },
+        { name: "editor", profile: "researcher", model: right },
+      ];
+      await identities.plan("create", { agents, requestId: "r" });
+      await identities.create(agents, { requestId: "r" });
+      const expected = [
+        { name: "scout", profile: "researcher", display_name: "Scout", ...(left ? { model: left } : {}) },
+        { name: "editor", profile: "researcher", ...(right ? { model: right } : {}) },
+      ];
+      assert.deepEqual(sent, [
+        { method: "meta/identity/plan", params: { change: "create", request_id: "r", agents: expected } },
+        { method: "meta/identity/create", params: { request_id: "r", agents: expected } },
+      ]);
+    }
+  });
+
+  it("does not send null, blank or non-string model IDs from JavaScript", async () => {
+    const { identities, sent } = await scripted([]);
+    for (const model of [null, "", "   ", 7]) {
+      const agent = { name: "scout", profile: "researcher", model } as unknown as sdk.AgentSpec;
+      await assert.rejects(identities.plan("create", { agents: [agent], requestId: "r" }), TypeError);
+      await assert.rejects(identities.create([agent], { requestId: "r" }), TypeError);
+    }
+    assert.deepEqual(sent, []);
+  });
+
+  it("reads inherited models and choices independently of the directory verdict", async () => {
+    const { identities } = await scripted([{
+      result: {
+        profiles: [
+          { profile: "legacy", verdict: "allowed" },
+          { profile: "writer", verdict: "allowed", model: first },
+          { profile: "reviewer", verdict: "allowed", model_choices: [] },
+          { profile: "researcher", verdict: "not_allowed", model: first, model_choices: [second, first] },
+        ],
+      },
+    }]);
+    const { profiles } = await identities.directory();
+    assert.deepEqual(profiles, [
+      { profile: "legacy", verdict: "allowed", lines: [], reason: null },
+      { profile: "writer", verdict: "allowed", lines: [], reason: null, model: first },
+      { profile: "reviewer", verdict: "allowed", lines: [], reason: null, modelChoices: [] },
+      {
+        profile: "researcher", verdict: "not_allowed", lines: [], reason: null,
+        model: first, modelChoices: [second, first],
+      },
+    ]);
+  });
+
+  it("get exposes an override only when reported, not from the configured model", async () => {
+    const { identities } = await scripted([
+      { result: summary() },
+      { result: summary("scout", { model: first }) },
+      { result: summary("scout", { model: first, model_override: first }) },
+      { result: summary("scout", { model_override: second }) },
+    ]);
+    const legacy = await identities.get("scout");
+    assert.ok(!("model" in legacy) && !("modelOverride" in legacy));
+    const inherited = await identities.get("scout");
+    assert.equal(inherited.model, first);
+    assert.ok(!("modelOverride" in inherited));
+    const selected = await identities.get("scout");
+    assert.equal(selected.model, first);
+    assert.equal(selected.modelOverride, first);
+    // Decoder control: neither optional ID is a fallback for the other.
+    const partial = await identities.get("scout");
+    assert.ok(!("model" in partial));
+    assert.equal(partial.modelOverride, second);
+  });
+
+  for (const kind of ["change_denied", "invalid_request"]) {
+    it(`preserves the model field on ${kind} for plan and create`, async () => {
+      const denied = refusal(kind, { field: "agents[1].model", retryable: false });
+      const { identities } = await scripted([denied, denied]);
+      const agents: sdk.AgentSpec[] = [
+        { name: "scout", profile: "researcher" },
+        { name: "editor", profile: "researcher", model: second },
+      ];
+      for (const call of [
+        () => identities.plan("create", { agents, requestId: "r" }),
+        () => identities.create(agents, { requestId: "r" }),
+      ]) {
+        const error = await rejection(call());
+        assert.ok(error instanceof IdentityRefusedError);
+        assert.equal(error.code, -32058);
+        assert.equal(error.kind, kind);
+        assert.equal(error.field, "agents[1].model");
+      }
+    });
+  }
 });
 
 describe("identity family: one agent model", () => {

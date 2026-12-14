@@ -349,6 +349,8 @@ from .types import (
     WorkOrderIdParams,
     WorkOrderRead,
     WorkOrdersResult,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
     WorkRegisterReadParams,
     WorkRegisterReadback,
     WorkWaitStatusPage,
@@ -2012,3 +2014,11 @@ class RpcRequest(Protocol):
         params: SessionGuidanceStatusParams,
         /,
     ) -> Awaitable[SessionGuidanceStatusResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/cite"],
+        params: WorkRegisterCiteParams,
+        /,
+    ) -> Awaitable[WorkRegisterCitation]: ...

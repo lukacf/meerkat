@@ -21,6 +21,7 @@ import {
   type ChangePlan,
   type DirectoryPeer,
   type DirectoryProfile,
+  type DirectoryRequester,
   type IdentityChangeFlags,
   type IdentityChangeKind,
   type IdentityOutcome,
@@ -116,6 +117,8 @@ export interface EndedIdentityRequest {
 export interface IdentityDirectory {
   profiles: DirectoryProfile[];
   peers: DirectoryPeer[];
+  /** Who the caller is for the host's rules, where the gateway says. */
+  requester?: DirectoryRequester;
 }
 
 export interface IdentityChangesApi {
@@ -296,14 +299,18 @@ export function useIdentityChanges({
       mintRequestId: () => createConsoleId("agent-change"),
       loadDirectory: async (about?: string): Promise<IdentityDirectory> => {
         const profiles: DirectoryProfile[] = [];
+        // Who asks is one fact of the read, however many pages it has: the
+        // first page that says it is kept.
+        let requester: DirectoryRequester | undefined;
         const peers = await readAllPages(async (after) => {
           const page = parseIdentityDirectory(await ask("listAgentDirectory", after ? { after } : {}, about));
+          requester ??= page.requester;
           for (const profile of page.profiles) {
             if (!profiles.some((known) => known.profile === profile.profile)) profiles.push(profile);
           }
           return { items: page.peers, next: page.next };
         });
-        return { profiles, peers };
+        return { profiles, peers, ...(requester ? { requester } : {}) };
       },
       loadRecord,
       loadTools: async (asked: { name?: string; profile?: string }): Promise<AgentToolsResult> => {

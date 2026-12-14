@@ -294,6 +294,11 @@ the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` are
 closed (`work_register_refusal(error)` reads the typed refusal); the source
 of a decision grant is kept as sent. The register is unstable.
 
+On a host with a bound principal and an instruction reader,
+`cite_workgraph_instruction` rechecks the operator words behind a ruling.
+Pass `responsibility_id`, `proposal_id`, `ruling_id`, `work_id`, `topic`,
+`namespace` and `key` as named arguments. The result grants no permission.
+
 ### Jobs, approvals, artifacts, and projected event replay
 
 - jobs: `jobs_get/list/cancel/progress/result/artifacts/retry/health/subscribe/unsubscribe`

@@ -311,10 +311,14 @@ async listWorkGraphAttention(params?: AttentionListRequest): Promise<AttentionLi
 // WorkGraph service; a plain rkat-rpc binds none and refuses actor_required.
 async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead>
 async listWorkGraphOrders(filter?: WorkOrderFilter): Promise<WorkOrdersResult>
-// The responsibility register: one read, of one responsibility named by its
+// The responsibility register: read history for one responsibility named by its
 // id or its work item, made for the party the host bound; a plain rkat-rpc
 // binds none and refuses actor_required. The register is unstable.
 async readWorkGraphRegister(target: { responsibilityId: string } | { workId: string }): Promise<WorkRegisterReadback>
+
+// Recheck the exact operator words behind a ruling. This needs a host-bound
+// principal and a source reader. The result grants no permission.
+async citeWorkGraphInstruction(target: WorkRegisterCiteParams): Promise<WorkRegisterCitation>
 
 async readMobEvents(mobId: string, options?: MobEventsOptions): Promise<MobEventsResult>
 async spawnMobMembers(mobId: string, specs: SpawnSpec[]): Promise<MobSpawnManyResultEntry[]>

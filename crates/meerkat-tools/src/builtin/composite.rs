@@ -3152,6 +3152,20 @@ mod tests {
             .map(|name| (*name).to_string())
             .collect();
         assert_eq!(composed, declared);
+        for tool in dispatcher
+            .tools()
+            .iter()
+            .filter(|tool| declared.contains(tool.name.as_str()))
+        {
+            let summary = crate::builtin::task_or_utility_description(tool.name.as_str())
+                .expect("a native utility has a short description");
+            assert!(tool.description.starts_with(summary), "{}", tool.name);
+            assert_eq!(summary.split_inclusive('.').count(), 1, "{}", tool.name);
+            assert!(summary.ends_with('.'), "{}", tool.name);
+        }
+        for name in ["shell", "task_unknown", "host_tool"] {
+            assert_eq!(crate::builtin::task_or_utility_description(name), None);
+        }
     }
 
     #[cfg(feature = "skills")]

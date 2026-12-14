@@ -341,6 +341,8 @@ import type {
   WorkOrderIdParams,
   WorkOrderRead,
   WorkOrdersResult,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadParams,
   WorkRegisterReadback,
   WorkWaitStatusPage,
@@ -1175,6 +1177,10 @@ export interface RpcMethodContracts {
   "session/guidance_status": {
     params: SessionGuidanceStatusParams;
     result: (SessionGuidanceStatusResult) & Record<string, unknown>;
+  };
+  "workgraph/register/cite": {
+    params: WorkRegisterCiteParams;
+    result: (WorkRegisterCitation) & Record<string, unknown>;
   };
 }
 

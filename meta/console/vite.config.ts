@@ -50,6 +50,7 @@ export default defineConfig({
       "/console/gating": GATEWAY,
       "/console/identities": GATEWAY,
       "/console/identity": GATEWAY,
+      "^/console/mcp(?:/token)?(?:[?]|$)": GATEWAY,
       "/console/mcp-apps": GATEWAY,
       "/console/modules": GATEWAY,
       "/console/rpc": GATEWAY,

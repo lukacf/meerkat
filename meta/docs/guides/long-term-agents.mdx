@@ -299,6 +299,35 @@ decision of an SDK host renders without them.
 
 ## 4. Create, update, archive and remove
 
+**Choose a model for a new agent.** By default, each agent
+inherits its profile's model. An override applies to that agent alone. It
+changes neither the profile nor the other agents that use it.
+
+1. Read `meta/identity/directory`. Find the entry for the agent's profile.
+   `profiles[i].model` gives the profile default when known, and
+   `profiles[i].model_choices` lists the exact model IDs the host offers
+   you for that profile. If the list is absent or empty, inherit the
+   default. Do not borrow IDs from another profile or the model catalog.
+2. To preview a create, call `meta/identity/plan` with `"change": "create"`.
+   In both the plan and `meta/identity/create`, omit `agents[i].model` to
+   inherit. Do not send `null`. To override, set it to one listed ID as a
+   string. Even an ID equal to the default is an explicit choice if sent.
+   A plan creates nothing and requests no approval. Submit the same agent
+   specifications to `meta/identity/create` to request the change.
+3. Read `meta/identity/get` for the agent. `model` is the configured model
+   when known. `model_override` is a string present only for an explicit
+   choice. Neither field tells you which model a running session is using.
+
+Moving to another profile clears the selection. Removing the model
+from the policy prevents new selections but leaves saved choices in place.
+
+**Rollback to 0.9.23.** Before upgrading, stop all writers and back up the
+store and configuration as a pair. The previous reader refuses rows with
+a selected model or a pending reset. A model reset recorded in the mob's
+membership events prevents replay of that mob's journal, including reads
+of definition snapshots and the opened identity count. Restore the store
+and configuration from the same stopped backup to roll back.
+
 When the agent's route accepts an additional System instruction, the next
 fresh run uses the changed text on the same conversation. This includes
 models that accept System rows only before the conversation. A route that
@@ -601,7 +630,18 @@ is already in the agent's record.
 
 `directory` lists the profiles you may name and the agents you may list as
 peers, each with the verdict your rules give it (`allowed`, `needs_decision`
-with the lines the decision shows, or `not_allowed`). `plan` answers the outcome
+with the lines the decision shows, or `not_allowed`). After Meta 0.9.23 a
+refused profile's `cause` explains the answer for an unlisted name without
+authority labels: `no_rule` (the default denies it), `rule_denies`,
+`approval_unavailable` or `no_policy`. The page's `requester` says who
+you are for the rules: an SDK host reads `kind` `host` and `surface` `rpc`.
+A rule can still cover you for a particular name (see
+[What the directory says of a profile](/reference/identity-policy#what-the-directory-says-of-a-profile)).
+A profile's verdict is the most generous one your rules give a create of
+any agent of it: where a rule lets you create only the agents it names, the
+profile reads `allowed`, and a create under another name gets what the
+rules give that name.
+`plan` answers the outcome
 and the rendering a change would get, and holds and writes nothing.
 `changes_hold` holds every change for a while, for example during a deploy:
 each change is refused the retryable `changes_held`. The hold does not

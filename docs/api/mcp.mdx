@@ -883,7 +883,11 @@ You can connect any MCP client that launches stdio servers. The bundled
 `rkat-mcp` binary serves the `meerkat_*` tools over stdio only: the client
 starts it as a command and speaks to it on its standard input and output. No
 bundled binary serves these tools over HTTP (see
-[Hosting the MCP server](#hosting-the-mcp-server)).
+[Hosting the MCP server](#hosting-the-mcp-server)). A Meerkat Meta gateway is
+a different server with different tools: from Meta 0.9.24 it can serve the
+operations of its Console to MCP clients over HTTP, where its launch asks for
+that (see [the Console guide](/meta/guides/console)). It does not serve the
+`meerkat_*` tools.
 
 <Tabs>
   <Tab title="Claude Code">

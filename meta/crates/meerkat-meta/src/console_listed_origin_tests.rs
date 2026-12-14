@@ -1,5 +1,5 @@
 //! The Console's routes and the origins a launch lists
-//! (`console_allowed_origins`): every route answers the preflight of a
+//! (`console_allowed_origins`): every shared route answers the preflight of a
 //! listed origin, refuses a listed origin while access control is off, and
 //! answers it, readable by its page, while access control is on. Every
 //! other request is answered as a router that lists no origin answers it.
@@ -22,10 +22,12 @@ const UNLISTED: &str = "https://other.example.com";
 /// The host the rows' requests name.
 const GATEWAY: &str = "gateway.example.com";
 
-/// Every route of the Console's router, with the method it serves, in the
+/// Every shared route of the Console's router, with the method it serves, in the
 /// router's order. The list is the router's by a row of its own
 /// (`the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer`).
-const DOORS: [(&str, &str); 15] = [
+/// The last is the MCP door's, which the router mounts where the launch
+/// switched the door on: the rows' routers switch it on.
+const DOORS: [(&str, &str); 16] = [
     ("GET", "/console/gating/stream"),
     ("GET", "/console/experience"),
     ("GET", "/console/modules"),
@@ -41,6 +43,7 @@ const DOORS: [(&str, &str); 15] = [
     ("POST", "/console/rpc"),
     ("POST", "/console/rpc/multipart"),
     ("GET", "/blobs/blob-1"),
+    ("POST", "/console/mcp"),
 ];
 
 /// An answer's status, its header lines in order of name, and its body.
@@ -64,19 +67,23 @@ fn access_control(enabled: bool) -> AccessController {
     .expect("an access configuration that names an administrator")
 }
 
-/// The Console's router of a launch that lists `LISTED`, under `access`.
+/// The Console's router of a launch that lists `LISTED`, under `access`,
+/// with the MCP door on.
 fn listing_router(access: Option<&AccessController>) -> Router {
     console_json_router_with_state(ConsoleJsonState {
         access: access.cloned(),
         allowed_origins: ConsoleAllowedOrigins::parse([LISTED]).expect("a listed origin"),
+        mcp_door: ConsoleMcpDoor::On,
         ..state()
     })
 }
 
-/// The Console's router of a launch that lists no origin, under `access`.
+/// The Console's router of a launch that lists no origin, under `access`,
+/// with the MCP door on.
 fn plain_router(access: Option<&AccessController>) -> Router {
     console_json_router_with_state(ConsoleJsonState {
         access: access.cloned(),
+        mcp_door: ConsoleMcpDoor::On,
         ..state()
     })
 }
@@ -116,6 +123,20 @@ fn rpc_call(
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
             json!({ "jsonrpc": "2.0", "id": "test", "method": method, "params": {} }).to_string(),
+        ))
+        .expect("a request")
+}
+
+/// `request` as a call of the MCP door's tool list, with the headers an MCP
+/// client sends.
+fn door_call(request: axum::http::request::Builder) -> axum::http::Request<axum::body::Body> {
+    request
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-06-18")
+        .body(axum::body::Body::from(
+            json!({ "jsonrpc": "2.0", "id": "test", "method": "tools/list", "params": {} })
+                .to_string(),
         ))
         .expect("a request")
 }
@@ -229,7 +250,28 @@ fn assert_remote_reach_refused(answer: &Answer, what: &str) {
     assert_readable_by_the_listed_page(headers, what);
 }
 
-/// Every route of the Console answers the preflight of a listed origin:
+/// A listed gateway can never obtain a personal token through the browser.
+#[tokio::test]
+async fn personal_token_management_refuses_a_listed_origin_preflight() {
+    let router = listing_router(Some(&access_control(true)));
+    let req = bare(
+        request("OPTIONS", "/console/mcp/token", Some(LISTED), None)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "content-type,x-meerkat-console",
+            ),
+    );
+    let (status, headers, _) = answer(&router, req).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        headers
+            .iter()
+            .all(|(name, _)| !name.starts_with("access-control-"))
+    );
+}
+
+/// Every shared route of the Console answers the preflight of a listed origin:
 /// 204, no body and exactly the six headers of the contract beside what the
 /// route answers every `OPTIONS` request with, whether the gateway has an
 /// access controller or none. The preflight of an origin that is not listed
@@ -334,9 +376,9 @@ async fn every_console_door_refuses_a_listed_origin_while_access_control_is_off(
 
 /// While access control is on, a request from a listed origin is answered
 /// by its route as the caller its credential names: a signed-in person's
-/// read and RPC call are served, and a request with no credential gets the
-/// route's own 401. Each answer names the listed origin, never the
-/// wildcard, allows credentials and varies by `Origin`.
+/// read, RPC call and call of the MCP door are served, and a request with no
+/// credential gets the route's own 401. Each answer names the listed origin,
+/// never the wildcard, allows credentials and varies by `Origin`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
     let access = access_control(true);
@@ -371,6 +413,21 @@ async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
         "the call is served as BOB, an administrator: {answered:#}"
     );
 
+    // The MCP door, which the rows' routers switch on, is a route like the
+    // others: a call of its tool list is served to BOB.
+    let (status, headers, body) = answer(
+        &listing,
+        door_call(request("POST", "/console/mcp", Some(LISTED), Some(&bob))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_readable_by_the_listed_page(&headers, "the MCP door's call");
+    let answered: Value = serde_json::from_str(&body).expect("the door's JSON answer");
+    assert!(
+        answered["result"]["tools"].is_array(),
+        "the door lists its tools: {answered:#}"
+    );
+
     // No credential: each route's own refusal, with the headers that let
     // the listed page read it. An origin that is not listed is answered the
     // same refusal with none of them.
@@ -389,6 +446,12 @@ async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
             )
         },
         "POST /console/rpc",
+    )
+    .await;
+    assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
+        &listing,
+        |origin| door_call(request("POST", "/console/mcp", Some(origin), None)),
+        "POST /console/mcp",
     )
     .await;
 }
@@ -539,7 +602,7 @@ async fn the_experience_carries_the_gateways_the_host_lists() {
 /// mounts, in its order, each path parameter written as the rows write it,
 /// and the place of the layer that answers listed origins, which holds the
 /// routes mounted before it and none mounted after. Empty when the list is
-/// the router's and the layer holds every route.
+/// the router's and only the credential route follows the layer.
 fn door_findings(source: &str) -> Vec<String> {
     let Some(start) = source.find("fn console_json_router_with_state(") else {
         return vec!["no function builds the console's router".to_string()];
@@ -548,6 +611,8 @@ fn door_findings(source: &str) -> Vec<String> {
     let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
     let mut findings = Vec::new();
     let mut mounted: Vec<(String, String)> = Vec::new();
+    let mut last_shared = None;
+    let mut local = Vec::new();
     for (at, mount) in body.match_indices(".route(") {
         let rest = &body[at + mount.len()..];
         let Some((path, handler)) = rest
@@ -565,6 +630,11 @@ fn door_findings(source: &str) -> Vec<String> {
         } else {
             "?"
         };
+        if path == "/console/mcp/token" {
+            local.push((at, method));
+            continue;
+        }
+        last_shared = Some(at);
         mounted.push((
             method.to_string(),
             path.replace("{identity}", "agent-a")
@@ -582,15 +652,16 @@ fn door_findings(source: &str) -> Vec<String> {
     }
     let layered = matches!(
         (
-            body.rfind(".route("),
+            last_shared,
             body.find("answering_listed_origins("),
             body.find(".with_state("),
         ),
-        (Some(last_route), Some(layer), Some(state)) if last_route < layer && layer < state
+        (Some(last_route), Some(layer), Some(state)) if last_route < layer &&
+            matches!(local.as_slice(), [(at, "POST")] if layer < *at && *at < state)
     );
     if !layered {
         findings.push(
-            "the layer that answers listed origins is not applied after the last route and \
+            "the layer that answers listed origins is not applied after the last shared route and \
              before the router takes its state"
                 .to_string(),
         );
@@ -636,6 +707,9 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
     if layer_before == Some(routes.len()) {
         source.push_str(layer);
     }
+    source.push_str(
+        "    let router = router.route(\"/console/mcp/token\", post(mcp_tokens::manage));\n",
+    );
     source.push_str("    served_hosts_only(router.with_state(state), open)\n}\n");
     source
 }
@@ -667,6 +741,15 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
         "the listed routes under the layer"
     );
 
+    // A listed origin must never receive credential-management access.
+    let no_personal =
+        router_source(&DOORS, Some(DOORS.len())).replace("/console/mcp/token", "/other");
+    assert!(!door_findings(&no_personal).is_empty());
+    let listed_personal = router_source(&DOORS, Some(DOORS.len())).replace(
+        "    let router = answering_listed_origins(",
+        "    let router = router.route(\"/console/mcp/token\", post(mcp_tokens::manage));\n    let router = answering_listed_origins(",
+    );
+    assert!(!door_findings(&listed_personal).is_empty());
     let mut one_more = DOORS.to_vec();
     one_more.push(("GET", "/console/later"));
     let findings = door_findings(&router_source(&one_more, Some(one_more.len())));
@@ -683,7 +766,7 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
     assert_eq!(
         door_findings(&router_source(&DOORS, Some(DOORS.len() - 1))),
         [
-            "the layer that answers listed origins is not applied after the last route and \
+            "the layer that answers listed origins is not applied after the last shared route and \
           before the router takes its state"
         ],
         "the last route is mounted after the layer"

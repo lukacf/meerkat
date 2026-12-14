@@ -7,7 +7,7 @@
 # generated constant and invariant, unchanged), adds the audit's finite model
 # values, its action properties, its step bound and its deterministic-prefix
 # constraint, then:
-#   1. checks every invariant and the audit's four action properties over the
+#   1. checks every invariant and the audit's five action properties over the
 #      audit's state space (must pass), and
 #   2. proves each goal reachable: for each goal it checks the goal's
 #      negation and requires TLC to report that invariant violated, and
@@ -117,6 +117,7 @@ run_tlc() {
 }
 
 audit_properties="  AuditRunningEntersOnlyWhileBound
+  AuditNewOutcomeRequiresRunningReplay
   AuditOutcomeIsWrittenOnce
   AuditEndKeepsAnOutcomeOnlyForAGoneChannel
   AuditSubjectIsTheChannelAdmittedLast"
@@ -200,9 +201,9 @@ if [[ "${run_mutants}" == "true" ]]; then
   }
   mutate begin_admits_an_unbound_channel live_close_replay_running_channel_is_bound_or_revoked \
     BeginLiveCloseReplayAttached 'live_channel_session_by_channel' '    /\ TRUE'
-  # An end for a channel that was never opened keeps an outcome for it; the
-  # channel can still be opened, and is then bound with an outcome.
-  mutate end_admits_a_replay_not_running live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended \
+  # Ending a replay that never began writes an outcome immediately. An
+  # outcome prevents admission of a later open, so check the write itself.
+  mutate end_admits_a_replay_not_running AuditNewOutcomeRequiresRunningReplay \
     EndLiveCloseReplayChannelGoneAttached '(channel_id \in live_close_replay_running_channels)' '    /\ TRUE'
   mutate end_keeps_an_outcome_while_bound live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended \
     EndLiveCloseReplayChannelGoneAttached 'live_channel_session_by_channel' '    /\ TRUE'

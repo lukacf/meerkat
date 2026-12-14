@@ -120,10 +120,26 @@ struct RecordingSessionHost {
     record_unread: Mutex<Vec<SessionId>>,
     /// The session of every question whose member's session one is.
     member_asked: Mutex<Vec<SessionId>>,
+    /// The action every question about a session carried, as text, with
+    /// the session it asked about: the question whose member's session one
+    /// is, and the probe.
+    question_actions: Mutex<Vec<(Option<SessionId>, String)>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl RecordingSessionHost {
+    /// The action every question this host was asked about `session`
+    /// carried, as text. A delivery is no question and is not among them.
+    fn question_actions_about(&self, session: &SessionId) -> Vec<String> {
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .iter()
+            .filter(|(about, _)| about.as_ref() == Some(session))
+            .map(|(_, action)| action.clone())
+            .collect()
+    }
+
     /// From now on this host's record of `session` says it is the session
     /// of the member `member` of the mob `mob_id`, as the stored record of a
     /// member's session does.
@@ -175,6 +191,13 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
         &self,
         binding: &SessionTargetBinding,
     ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .push((
+                binding.resolved_session_id().cloned(),
+                format!("{:?}", binding.action()),
+            ));
         if binding.resolved_session_id().is_some_and(|id| {
             self.probe_fails
                 .lock()
@@ -256,6 +279,10 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
             .lock()
             .expect("questions whose member's session one is")
             .push(session_id.clone());
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .push((Some(session_id.clone()), format!("{action:?}")));
         if self
             .record_unread
             .lock()
@@ -433,6 +460,9 @@ struct RecordingMobHost {
     /// whether it holds the mob ([`ASKED_HOLDING`]), which member a name
     /// names ([`ASKED_NAMING`]) and to deliver ([`ASKED_DELIVERY`]).
     asked: Mutex<Vec<&'static str>>,
+    /// The action every question whether this host holds a mob carried,
+    /// as text.
+    holding_question_actions: Mutex<Vec<String>>,
 }
 
 /// A mob host was asked whether it holds a member's mob.
@@ -462,6 +492,15 @@ impl RecordingMobHost {
     /// How often this host was asked for `what`.
     fn asked_for(&self, what: &str) -> usize {
         self.asked().iter().filter(|asked| **asked == what).count()
+    }
+
+    /// The action every question whether this host holds a mob carried, as
+    /// text. A delivery is no question and is not among them.
+    fn holding_question_actions(&self) -> Vec<String> {
+        self.holding_question_actions
+            .lock()
+            .expect("holding question actions")
+            .clone()
     }
 
     fn enroll(&self, mob_id: &str, member: &str, session_id: &SessionId) {
@@ -653,6 +692,10 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             return MobIdentityHolding::CannotSay;
         };
         self.asked.lock().expect("asked").push(ASKED_HOLDING);
+        self.holding_question_actions
+            .lock()
+            .expect("holding question actions")
+            .push(format!("{:?}", binding.action()));
         if self.mobs.lock().expect("mobs").contains(&member.mob_id) {
             MobIdentityHolding::HeldHere
         } else {

@@ -72,6 +72,10 @@ _GATEWAY_CASES = {
         "test_a_listed_origins_preflight_is_answered_and_its_request_refused_while_access_control_is_off",
         "test_a_launch_that_lists_a_value_that_is_no_origin_is_refused_by_the_gateway",
     ),
+    "test_console_mcp_real_gateway.py": (
+        "test_a_gateway_launched_with_the_option_serves_the_door",
+        "test_a_gateway_launched_without_the_option_has_no_door",
+    ),
     "test_customizer_tools_real_gateway.py": (
         "test_customizer_tools_are_still_advertised_after_a_restart",
         "test_the_member_callbacks_of_a_gateway_name_its_launch_mob",
@@ -124,6 +128,9 @@ _GATEWAY_CASES = {
         "test_an_archived_agent_says_so_on_its_status",
         "test_a_held_change_of_an_agent_is_one_of_its_open_operations",
         "test_directory_lists_what_a_change_may_name",
+        "test_a_model_choice_stays_with_one_sibling_across_restart",
+        "test_a_withdrawn_model_choice_refuses_plan_and_create_before_either_agent",
+        "test_the_directory_says_why_a_profile_is_refused_and_who_asks",
         "test_plan_answers_the_outcome_and_writes_nothing",
         "test_a_policy_the_gateway_cannot_read_refuses_the_launch",
         "test_a_launch_without_the_policy_refuses_every_change",

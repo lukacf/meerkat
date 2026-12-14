@@ -194,6 +194,8 @@ export interface MetaBuilderConfig {
   consoleAllowedOrigins?: readonly string[] | null;
   /** `runtime_options.console_list_nested_mobs`; `null` sends nothing. */
   consoleListNestedMobs: boolean | null;
+  /** `runtime_options.console_mcp`; absent or `null` sends nothing. */
+  consoleMcp?: boolean | null;
   /** `runtime_options.console_log.retention_ms`; `null` sends nothing. */
   consoleLogRetentionMs: number | null;
   consoleFetchTimeoutMs: number | null;
@@ -275,6 +277,7 @@ function defaultConfig(): MetaBuilderConfig {
     consoleReadOnly: null,
     consoleAllowedOrigins: null,
     consoleListNestedMobs: null,
+    consoleMcp: null,
     consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     demoLlm: false,
@@ -728,6 +731,24 @@ export class MetaBuilder {
   }
 
   /**
+   * Serve the Console's MCP door, `POST /console/mcp`.
+   *
+   * Emitted as `runtime_options.console_mcp`. The gateway default serves no
+   * such path. With the option on, an MCP client that sends the Console's
+   * own credentials lists and calls the door's tools as that caller: reads
+   * of what the caller may see, a message to an agent, and messages
+   * scheduled to an agent, sent as the caller. No tool decides an approval.
+   * The gateway then names
+   * `"console_mcp"` among its feature capabilities (`supportsConsoleMcp`),
+   * and `MetaRuntime.consoleMcpUrl` is the door's address. A gateway older
+   * than the option refuses the launch as an unsupported runtime option.
+   */
+  consoleMcp(enabled = true): this {
+    this._config.consoleMcp = enabled;
+    return this;
+  }
+
+  /**
    * Declare how long the console log keeps the frames retention removes.
    *
    * Emitted as `runtime_options.console_log = { retention_ms }`, a whole
@@ -1023,6 +1044,10 @@ export class MetaBuilder {
    *   }] },
    * });
    * ```
+   *
+   * The optional `model_choices` policy member maps profile names to arrays
+   * of explicit model IDs. An absent or empty map permits only inheritance.
+   * Listing IDs does not grant permission to create agents.
    *
    * The outcomes of this release are `allow`, `require_approval` (with an
    * `approver`) and `deny`; a policy that names `notify` or `review` is

@@ -59,6 +59,11 @@ pub(crate) const DORMANT_SEAT_CHUNK: usize = 256;
 /// provider params included) are the seat's roster facts already.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SeatBuildInputs {
+    /// Only for a same-session role migration out of an explicit model
+    /// choice. The build verifies the actual session role before applying
+    /// the destination model. The seat never contains the discarded id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model_reset: Option<Box<crate::identity::SelectedModelReset>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) context: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +96,7 @@ impl SeatBuildInputs {
     /// ([`super::MemberRespawn`]).
     pub(crate) fn of_spec(spec: &super::handle::SpawnMemberSpec) -> Self {
         Self {
+            model_reset: None,
             context: spec.context.clone(),
             additional_instructions: spec.additional_instructions.clone(),
             system_prompt_override: spec.system_prompt_override.clone(),
@@ -198,6 +204,7 @@ impl SeatBuild {
     pub(in crate::runtime) fn take_from(spec: &mut super::handle::SpawnMemberSpec) -> Self {
         Self {
             inputs: SeatBuildInputs {
+                model_reset: None,
                 context: spec.context.take(),
                 additional_instructions: spec.additional_instructions.take(),
                 system_prompt_override: spec.system_prompt_override.take(),
@@ -583,11 +590,21 @@ pub(in crate::runtime) struct DormantSeatCandidate {
 }
 
 impl DormantSeatCandidate {
-    /// The build inputs the seat's `MemberSpawned` row journals: those the
-    /// first build of its unborn session applies, when it names any.
-    pub(in crate::runtime) fn unborn_seat_build_inputs(&self) -> Option<SeatBuildInputs> {
-        (self.session_unborn && !self.seat_build.inputs.is_empty())
-            .then(|| self.seat_build.inputs.clone())
+    /// A born session already owns its first-build inputs. Only its
+    /// admitted migration can travel on a revival seat.
+    pub(in crate::runtime) fn journaled_seat_build_inputs(&self) -> Option<SeatBuildInputs> {
+        let inputs = &self.seat_build.inputs;
+        if self.session_unborn {
+            return (!inputs.is_empty()).then(|| inputs.clone());
+        }
+        let reset = inputs.model_reset.as_ref()?;
+        (self.revives_archived_session
+            && reset.session_id == self.session_id
+            && self.resume_from_role.as_ref() == Some(&reset.from))
+        .then(|| SeatBuildInputs {
+            model_reset: Some(reset.clone()),
+            ..SeatBuildInputs::default()
+        })
     }
 }
 

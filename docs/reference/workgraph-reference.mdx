@@ -538,7 +538,38 @@ timestamp. An owner receives a wake only on timeout, so an owner wake implies
 the condition was unmet at the deadline. A waiter notified before the
 deadline knows its condition was met or the item closed first, no later than
 receipt; delivery may be delayed. A recipient whose membership cannot be
-read is judged as belonging to no audience. The reason is decided at each read and stored
+read is judged as belonging to no audience.
+
+An owner that is not given the item is told less than the reduced form:
+nothing. A waiter named the item itself when it opened its wait. An owner
+did not: the claim that names it can be another caller's, so the item's id,
+the fact that an item is held under the owner's name, and the wait's id and
+deadline are facts of an item the owner may not read. The host that delivers
+wakes delivers such a wake to nobody and hands no session host and no mob
+host anything of it, so none of that text is written into a member's history
+or leaves the host for a member placed on another one
+([Who a host wakes](#who-a-host-wakes)). The owner that decides is the party
+that is told. An owner that is a session no member has, or a member named by
+its member owner key, is the recorded key: it is told nothing where it is
+judged `item_not_readable`. For an owner named by a name alone, and for an
+owner named by the key of a session that is a mob member's, the party is
+that member, judged by its member owner key as its own tool calls are bound:
+a member that is not given the item is told nothing, whatever the name or
+the key of its session is given, and a member that is given the item keeps
+the reduced form where that name or key is not given it. An owner judged
+`details_not_readable` keeps
+the reduced form where it is given the item, and so does every waiter. The
+same reason is what a judgment that could not be decided reads (a store that
+could not say whether it keeps audiences, a failed read of the item), so the
+host judges the party it would tell alone before it tells it anything: an
+owner whose standing cannot be decided is told nothing, its wake stays owed,
+and a later pass that can decide delivers it or leaves it. An embedder's own
+host that reads `owed_wakes` is handed such a wake with its reason and its
+recipient: what it delivers of it is its own decision, and
+`WorkWaitHost::owed_wake_item_is_given_to` answers it whether an owner,
+judged alone, is given the wake's item.
+
+The reason is decided at each read and stored
 nowhere, so a wake that is read again after the item's audience or the
 recipient's membership changed is judged again. A host that installs a
 membership source hands its service value to its wait host
@@ -547,7 +578,8 @@ membership source hands its service value to its wait host
 host); a wait host without one judges every recipient as belonging to no
 audience. A store that keeps no audiences hands every wake whole and asks
 nobody; a store that could not say whether it keeps them hands every wake
-reduced.
+reduced, and the host that delivers wakes tells an owner nothing of such a
+wake.
 
 ## Events And Durable Facts
 
@@ -877,6 +909,23 @@ A session confined to one work item (an attention-scoped session) cannot
 open a wait of any kind: its tools are the ones its attention authority
 names, and no authority names `workgraph_wait` or `workgraph_wait_status`.
 
+### Choose whom to notify separately from who can read
+
+For example, give the analyst and the reviewer access to the same finance
+item and notify only the analyst when it closes. In a Rust host with named
+audiences enabled, create the item with `create_with_audience`, grant both
+readers membership in the finance audience and open one wait with
+`WorkGraphService::open_wait`. Set `until` to `closed`, choose a future
+deadline and set `waiter` to the analyst. The reviewer can read the item
+without receiving a completion wake. To notify both, open a wait for each.
+
+Use the host's membership source when delivering the wakes. Selecting a
+recipient grants no access to the item. If the analyst loses access before
+delivery, the wake tells the analyst only that the wait ended. The holder
+can also receive a separate timeout wake under the rules below. On the
+Console, only an access administrator can prune attention bindings when
+the launch uses named audiences.
+
 ### Which wakes a wait owes
 
 | The wait ends as | Waiter | Item's owner |
@@ -946,6 +995,22 @@ place: the wake stays owed and is asked for again, unless the session has
 ended, which ends the wake. A holder that is a session whose record names no
 member is woken as a session, in every realm, and so is every waiter that is
 a session.
+
+A holder that is not given the item is woken by nobody. Where an item has an
+audience and the holder a host would wake is not given it (a session, or a
+member named by its member owner key, that is judged `item_not_readable`; or
+the member a name alone names, or the member a holder's session is, where
+that member is not given the item, whatever the name or the key of the
+session is given:
+[Named Audiences And Stores](#named-audiences-and-stores)), the host
+delivers nothing and hands no session host and no mob host anything of the
+wake: neither the item's id, nor that an item is held under the holder's
+name, nor the wait's id or deadline reaches the holder. The wait is told,
+and the wake ends as undeliverable seven days after the deadline, unless the
+holder is given the item before then: it is then woken as a holder that is
+given the item is ([How a wake ends](#how-a-wake-ends)). A holder of whom it
+cannot be decided at a pass whether it is given the item is treated the same
+way at that pass: it is woken by nobody until a pass can decide.
 
 A holder named by a name alone is woken only if the host can name it within
 seven days after the deadline; a member named by its member owner key has no
@@ -1023,7 +1088,7 @@ A wake that is owed ends in one of three ways, each recorded in the wait's
 | End | When |
 |-----|------|
 | Delivered | A host admitted the wake to its recipient and recorded it |
-| Undeliverable | One of three ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is named as a member and the host wakes no member for it ([Who a host wakes](#who-a-host-wakes)). In the second and third way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
+| Undeliverable | One of four ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is named as a member and the host wakes no member for it ([Who a host wakes](#who-a-host-wakes)). Or the recipient is the holder of the item and is not given the item. In the second, third and fourth way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
 | Owner not found | No host could find the owner at all (a session the session host has no record of; a member of a mob no mob host of the surface holds). Ends at the first pass, at or after the wait's deadline plus seven days, in which a host still does not find the owner. Nothing says the owner ended, so this is not undeliverable |
 
 Otherwise the wake stays owed and the host delivers it again, under the same
@@ -1036,7 +1101,9 @@ deadline, as [Who a host wakes](#who-a-host-wakes) says). A wake for a
 recipient of a kind the host delivers no wake to (an owner key of kind
 `principal`, `label` or `mob`) stays owed too. A wake for a recipient that
 is named as a member, and for which the host wakes no member, does not stay
-owed for ever: it takes the third way into the undeliverable end. The
+owed for ever: it takes the third way into the undeliverable end. Neither
+does the wake of a holder the host would wake and that is not given the
+item: it takes the fourth. The
 receipt of `workgraph_wait` reads the form of the waiter's key alone: for a
 waiter that is neither a session nor named by a member owner key it says
 `waiter_wake: "owed_only"`, also where the waiter is named by a name alone
@@ -1140,6 +1207,71 @@ is armed for it. Either way it ends as undeliverable once the seven days
 have passed. A host with no mob host at all answers that the name names no
 member. A host whose schedule mandate gate refuses the wake tells the wait
 nothing, and there the wake stays owed for the refusal.
+
+The fourth way is a statement about the item, not about the recipient: the
+holder a host would wake is not given the item, as the item's audience and
+the host's word for the holder stand at that pass
+([Named Audiences And Stores](#named-audiences-and-stores)). It is treated
+as the third way is: nothing is delivered, the wake stays owed, the wait is
+told with the time the pass observes, the wait's carrier is armed for the
+wait's deadline plus seven days, and the first pass at or after that time
+that judges it so again ends the wake as undeliverable. Who is asked
+differs:
+
+- **A session, and a member named by its member owner key**: the holder is
+  judged when the pass reads the wakes the store owes. A holder that is not
+  given the item is resolved to nobody: no session host is asked how the
+  session stands, no mob host is asked to deliver, and no prompt is written.
+  A holder whose judgment could not be decided there (the store could not
+  say whether it keeps audiences, or its read of the item failed) is judged
+  once more, alone, and is resolved to nobody unless that judgment gives it
+  the item.
+  Every pass judges again, so a holder that is given the item before the
+  wake ends is woken as any holder is by the first pass that judges it so
+  (a member inside a fired occurrence, as always). A change of an audience
+  or of a membership starts no pass by itself.
+  One question comes first for a holder named by a session owner key: the
+  session host is asked whose member's session it is, because the answer
+  says which party would be told, the session or a member (below). While
+  that record cannot be read nobody is judged and nobody is told: the
+  session host is then asked how the session stands, the wake stays owed,
+  and a session that has ended ends it. Neither question holds anything of
+  the wake.
+- **A member named by a name alone**: the name routes, and the member it
+  names decides whether anything is said. Whatever the name is given, the
+  mob host is asked inside the fired occurrence which member the name
+  names, as for every such holder, and nothing of the item is in that
+  question, nor in the question whether it holds the mob, which a mob host
+  that states no fact about the name is asked next. The member is then
+  judged by its member owner key, as its own
+  tool calls are bound. Where it is not given the item, its mob host is
+  handed nothing of the wake, the wait is told, and the wake is treated
+  exactly as that of a name that names no member: until it ends the name is
+  asked for again only by an occurrence of the wait's own timer or carrier.
+  Where it is given the item, it is told what both are given, as before: the
+  whole wake where the name is given the item too, and the reduced form
+  where the name is not. Where it cannot be decided whether the member is
+  given the item, it is decided against the member, whatever the name is
+  given.
+- **A member a holder's session is**: the session host's record of the
+  session routes, and the member it names decides whether anything is said.
+  The member is judged by its member owner key, inside the fired occurrence
+  and before its mob host is asked anything. Where it is not given the
+  item, whatever the key of its session is given, its mob host is asked
+  nothing and handed nothing of the wake, the wait is told, and until the
+  wake ends the member is judged again only by an occurrence of the wait's
+  own timer or carrier. Where it is given the item, it is told what both are
+  given: the whole wake where the key of its session is given the item too,
+  and the reduced form where that key is not. Where it cannot be decided
+  whether the member is given the item, it is decided against the member.
+
+A holder the host wakes in no case keeps its answer: an owner of kind
+`principal`, `label` or `mob` stays owed and its wait is told nothing, and a
+holder whose key, realm or time already says that no member is woken takes
+the third way. A waiter that is not given the item is not among them: it
+named the item itself and keeps the reduced wake. A host whose schedule
+mandate gate refuses the wake tells the wait nothing, and there the wake
+stays owed for the refusal.
 
 Every host answers a wake's delivery by one rule. A cause that no later pass
 of that host mends is answered as above: the wait is told and the wake ends
@@ -1371,9 +1503,12 @@ schedule on it or retarget one to it`.
   more by the audiences the host gives that member under its member owner
   key, as the member's own tool calls are bound, and the member is told what
   both are given: the member lends the name nothing, and the name lends the
-  member nothing. Where the host gives either of them no audience, the wake
-  for an item that has one says that a wait on the item ended, without the
-  cause.
+  member nothing. Where the host gives the name no audience of an item that
+  has one and gives the member one, the wake says that a wait on the item
+  ended, without the cause. Where it gives the member none, the member is
+  told nothing ([Who a host wakes](#who-a-host-wakes)). The same holds for
+  the member a holder's session is, with the key of that session in the
+  name's place.
 - **A mob host that does not say which member a name names.** A host that
   wraps a mob host and does not pass that question on states no fact about
   the name. Such a wake is told to no wait and stays owed until the wait's
@@ -1527,6 +1662,15 @@ the item's revision, so after a bound turn's own first write to that item
 every further WorkGraph call of the turn is refused with
 `<tool> cannot use stale or inactive WorkGraph attention projection`,
 `workgraph_get` included.
+
+The projection of a session's turn is read as that session, as the session's
+own tool calls are answered, wherever the host said anything of audiences on
+the WorkGraph value its surface holds (a membership source, or a grant it
+set by hand): the host's own reach is not the session's, and a membership
+source answers for a bound caller only. A session that is not given the
+bound item is given no projection of it, and a session in the item's
+audience is given it. Where the host said nothing of audiences the value is
+read as it is, and nothing more is asked of anybody.
 
 That refusal is a stale projection, not a revision conflict. A revision
 conflict is a write whose `expected_revision` is no longer the item's, and
@@ -3129,7 +3273,7 @@ that stands on a host answer. A tool call is run with
 `WorkRegisterToolError` (`Refused(WorkRegisterRefusal)` or the WorkGraph
 tool error).
 
-The public RPC has one register method, the readback:
+The public RPC serves two reads. For history,
 [`workgraph/register/read`](/api/rpc#register-readback) answers the
 party the host bound on the server the document `workgraph_register_read`
 answers it, with the same two ways to name the responsibility, and the
@@ -3144,6 +3288,51 @@ part, until the host binds the member's present seat
 are the server's names for the same reads). No RPC method, REST
 route or SDK wrapper makes a register input, lists responsibilities or
 reads a succession.
+
+### Cite the instruction behind a decision
+
+A Rust host can propose a current, applied session instruction using
+`WorkRegisterService::propose_operator_instruction`. The source owner
+implements `WorkInstructionSource`. Its `for_proposal` decision must
+authorize sharing the words with all readers of that responsibility.
+Those words stay in ordinary proposal history even if the owner later
+withdraws permission to read the source.
+
+Keep the responsibility, proposal and ruling IDs with the work, topic and
+instruction slot. To recheck them, use
+[`workgraph/register/cite`](/api/rpc#workgraph/register/cite). A server
+binds a single authenticated principal and installs a
+`WorkInstructionReader` on that register service. Its `open` method must
+resolve the current committed session for each read and keep it current
+until the operation finishes. The source owner's `for_citation` decision
+separately authorizes reading that session for this citation. A register
+role alone cannot provide that access.
+
+For example, a Rust host with an authenticated `principal`, an existing
+`register` and a source owner `reader` can bind one server as follows.
+Every caller of this server must be that principal.
+
+```rust
+let actor = meerkat::WorkActor::host_principal(principal)?;
+let service = register.bound_to(actor).with_instruction_reader(reader);
+runtime.set_work_register_service(Some(service));
+```
+
+A Rust caller with the same service can use
+`cite_current_operator_instruction(&slot, &responsibility_id, &proposal_id)`.
+Check the returned approval's ID, affected work and scope against the
+decision you intended to cite. The RPC performs those checks for its caller.
+For the proposal time and participants’ interpretations, look up that
+proposal ID in the register history. The proposal time records when the
+principal filed those words. The original speaker and time of authorship
+remain unknown.
+
+The register checks the exact source commitment and an operative approval
+without exceptions. It rejects ordinary proposals with matching prose,
+answers without approval and instructions with pending replacements or
+revocations. The register and session have separate stores. A citation
+describes one point in time and confers no authority. It neither identifies
+the original speaker nor automatically delivers a decision to an agent.
 
 ### Mob host answers
 

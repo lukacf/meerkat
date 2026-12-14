@@ -4445,6 +4445,29 @@ export interface WorkOrdersResult {
   orders: WorkOrderRead[];
 }
 
+export interface WorkRegisterCitation {
+  approval: WorkRuling;
+  body_bytes: number;
+  content_sha256: string;
+  key: string;
+  namespace: string;
+  original_speaker: string;
+  proposed_by: WorkActorRecord;
+  revision: string;
+  session_id: string;
+  words: string;
+}
+
+export interface WorkRegisterCiteParams {
+  key: string;
+  namespace: string;
+  proposal_id: WorkProposalId;
+  responsibility_id: WorkResponsibilityId;
+  ruling_id: WorkRulingId;
+  topic: WorkDecisionTopic;
+  work_id: string;
+}
+
 export interface WorkRegisterErrorData {
   work_register_refusal: WireWorkRegisterRefusal;
 }

@@ -1707,6 +1707,36 @@ Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
 complementary guard when the arms must be exclusive. This verification feature
 supplements bounded TLC exploration with checks of concrete Rust executions.
 
+### Can recovery verification use a smaller model?
+
+The 0.9.24 study found no safe reduction for the whole recovery model.
+Keep the original domains, bounds, invariants and coverage checks. The
+[staged-input repair](https://github.com/lukacf/meerkat/pull/3802)
+requires a run when restoring a staged input. It also provides the exact
+model used in the comparisons below, at commit `ee25e419d2b0`.
+
+In 96 finite slices of `RecoverInputLifecycleIdle`, factoring the guards
+preserved 578,304 legal choices across 1,156,608 successor comparisons.
+It can avoid evaluating a predicate repeatedly. It leaves the number of
+legal transitions unchanged. Dropping the staged-run check would admit
+2,304 extra choices.
+
+Renaming run IDs together with the observations that refer to them
+grouped 47,904 projected states into 32,640 classes in three one-step
+comparisons. Extending that idea to other identifiers can lose a
+transition. For example, one sampled input key had four legal completion
+choices among 8,064 and another had none. The second key's singleton
+recipient set fell outside the sampled domain. A renaming that changes
+which transitions can fire cannot justify merging the two states.
+
+With the eight-step limit, container bound of two and outgoing transitions
+at step nine included, the study found witnesses for 2,917 of the 3,273
+named checked actions. Of the 87 unresolved action pairs, 69 had witnesses
+for both actions, two for one action and 16 for neither. The Deep limit
+for pairs with neither action witnessed remains 12. A witness using an
+argument outside the configured domain cannot count toward that limit.
+Full Deep exploration remains incomplete.
+
 ### State option reads
 
 `self.field.get("value")` on a state field of type `Option<T>` is a lenient

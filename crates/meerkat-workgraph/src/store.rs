@@ -109,6 +109,15 @@ pub(crate) use attention_weighing::{
     fail_the_next_ledger_commit_call, forced_ledger_commit_failure_is_spent, tests::KeptWitness,
 };
 
+/// What kind of store a [`WorkGraphStore`] is, as the store itself answers
+/// ([`WorkGraphStore::kind`]).
+///
+/// `Memory` and `Sqlite` are the two built-in stores, and a reader may rest
+/// on what those two guarantee and a host's own store does not. One such
+/// guarantee is the order of their commits: an event with a lower sequence
+/// is never committed after one with a higher sequence. A store that wraps
+/// a built-in store and answers its kind promises to hand that store's
+/// reads and writes straight on. A host's own store answers `Custom`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkGraphStoreKind {
     Disabled,

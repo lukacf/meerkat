@@ -115,6 +115,24 @@ comms = true
     } else {
         ""
     };
+    let choice_mode = std::env::var("META_FIXTURE_IDENTITY_TOOL_CHOICES").ok();
+    let team_choices = choice_mode.as_deref() == Some("team");
+    // A second visible agent supplies built-ins and image generation
+    // that the shared lead profile leaves off. No live provider is used.
+    let team_profile = if team_choices {
+        r#"
+[profiles.artist]
+model = "gpt-5.5"
+external_addressable = true
+image_generation_provider = "openai"
+[profiles.artist.tools]
+comms = true
+builtins = true
+image_generation = true
+"#
+    } else {
+        ""
+    };
     let mut definition = MobDefinition::from_toml(&format!(
         r#"
 [mob]
@@ -130,6 +148,7 @@ workgraph = true
 image_generation = {live_images}
 {bootstrap_definition}
 {prepared_definition}
+{team_profile}
 "#
     ))?;
     let plan = Arc::new(Mutex::new(ModelPlan {
@@ -153,11 +172,14 @@ image_generation = {live_images}
     };
     let store = Arc::new(FaultStore::new(inner));
     let access = meerkat_meta::AccessController::disabled();
-    let identity_tool_choices = std::env::var("META_FIXTURE_IDENTITY_TOOL_CHOICES")
-        .ok()
-        .as_deref()
-        == Some("1");
-    if identity_tool_choices {
+    let identity_tool_choices = choice_mode.as_deref() == Some("1");
+    if team_choices {
+        access.replace_config(meerkat_meta::AccessControlConfig {
+            enabled: true,
+            admins: vec![FIXTURE_PERSON.into()],
+            ..Default::default()
+        })?;
+    } else if identity_tool_choices {
         // The signed-in fixture person is not an admin. The wildcard allows
         // the usual Console actions but assigns no tool; only datetime is named.
         access.replace_config(meerkat_meta::AccessControlConfig {
@@ -251,7 +273,11 @@ image_generation = {live_images}
             .map(|id| {
                 Ok(DurableAgentSpec {
                     identity: AgentIdentity::parse(id)?,
-                    profile: ProfileName::from("lead"),
+                    profile: ProfileName::from(if team_choices && *id == "domain:delivery" {
+                        "artist"
+                    } else {
+                        "lead"
+                    }),
                     addressability: AgentAddressability::Addressable,
                     display_name: Some(DisplayName::parse(id)?),
                     labels: BTreeMap::new(),
@@ -291,11 +317,12 @@ image_generation = {live_images}
     // `held-two` for a decision of the approver `owner`. With
     // META_FIXTURE_IDENTITY_PREPARATION=1 the host prepares the agents of
     // the profile `prepared`: a new one waits until `/__fixture/settle`.
-    if std::env::var("META_FIXTURE_IDENTITY_POLICY")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
+    // META_FIXTURE_IDENTITY_POLICY=sdk-host is the same policy with every
+    // rule written for the SDK host alone (the host on the `rpc` surface):
+    // no rule covers a caller of the Console, so the default answers a
+    // create by one, and it denies.
+    let identity_policy = std::env::var("META_FIXTURE_IDENTITY_POLICY").ok();
+    if matches!(identity_policy.as_deref(), Some("1" | "sdk-host")) {
         assert!(
             identity_mode,
             "the identity policy needs the identity-first runtime (META_FIXTURE_MODE=identity)"
@@ -318,14 +345,26 @@ image_generation = {live_images}
                  "outcome": {"kind": "require_approval", "approver": {"id": "owner"}}},
             ]},
         });
+        if identity_policy.as_deref() == Some("sdk-host")
+            && let Some(rules) = policy["approval"]["rules"].as_array_mut()
+        {
+            for rule in rules {
+                rule["requester"] = json!({"kind": "host", "surface": "rpc"});
+            }
+        }
         let options = meerkat_meta::identity_creation::IdentityFamilyOptions::new();
-        let options = if identity_tool_choices {
+        let options = if identity_tool_choices || team_choices {
             policy["approval"]["tools"] = json!({ "rules": [{
                 "requester": {"kind": "human"},
                 "target": {"profile": ["lead"]},
                 "outcome": {"kind": "allow"}
             }] });
-            options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::single_tools())
+            if team_choices {
+                policy["model_choices"] = json!({"lead": ["gpt-5.4-mini"]});
+                options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::whole())
+            } else {
+                options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::single_tools())
+            }
         } else {
             options
         };

@@ -2262,6 +2262,7 @@ pub(crate) fn resolve_authorized_console_auth_from_token(
 }
 
 /// A caller the Console resolved from a token it verified and authorized.
+#[derive(Clone)]
 pub(crate) struct ResolvedConsoleCaller {
     /// The access principal and provider classification the Console's
     /// policy checked.
@@ -2311,7 +2312,7 @@ pub(crate) fn resolve_authorized_console_caller_from_token_at(
             decisions: decisions.clone(),
             fences: fences.clone(),
             fence_revision,
-            token: token.to_string(),
+            credential: ConsoleCredential::Login(token.to_string()),
             caller: caller.clone(),
             accepted_from_epoch_seconds,
             refused_from_epoch_seconds,
@@ -2350,8 +2351,9 @@ pub(crate) fn resolve_authorized_console_caller_from_token_at(
 /// The verification a Console caller's token passed, kept so the caller
 /// can be verified again later by the same verifier: by a governed send
 /// after its awaits, and by a stream for as long as it stays open. Only the
-/// verifier builds one. It holds the accepted token, which none of its
-/// formatting shows.
+/// verifier builds one. Ordinary callers retain the accepted token.
+/// A personal MCP grant keeps only the verified identity, fence keys
+/// and a revocable lease. Neither credential appears in formatting.
 #[derive(Clone)]
 pub(crate) struct ConsoleCallerVerification {
     retained: Arc<RetainedConsoleVerification>,
@@ -2366,7 +2368,7 @@ struct RetainedConsoleVerification {
     fences: ConsoleSessionFences,
     /// The record's revision when the acceptance began.
     fence_revision: u64,
-    token: String,
+    credential: ConsoleCredential,
     caller: ConsoleTokenCaller,
     /// The first whole second since the epoch the verifier accepts the
     /// token in on time.
@@ -2375,6 +2377,67 @@ struct RetainedConsoleVerification {
     /// token on its expiry; `None` without `exp`.
     refused_from_epoch_seconds: Option<u64>,
     refused_from: Option<SystemTime>,
+}
+
+/// A delegated MCP request retains the verified identity and login fence
+/// key, never the original sign-in bearer. Its issuer and verifier belong
+/// to one immutable router. Dropping its grant prevents later admissions.
+enum ConsoleCredential {
+    Login(String),
+    PersonalMcp {
+        verified: Box<VerifiedConsoleToken>,
+        active: std::sync::Weak<()>,
+    },
+}
+
+impl ResolvedConsoleCaller {
+    /// Narrow a freshly verified human login to an expiring MCP grant.
+    /// No service, shared, open or delegated caller can issue one.
+    pub(crate) fn personal_mcp(
+        mut self,
+        active: std::sync::Weak<()>,
+        digest: [u8; 32],
+        now: SystemTime,
+    ) -> Option<(Self, u64)> {
+        let retained = &*self.verification.retained;
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return None;
+        };
+        if !retained.decisions.console.require_app_auth || retained.decisions.console.read_only {
+            return None;
+        }
+        let human = self.human.as_mut()?;
+        let verified = admit_console_token_at(&retained.decisions, &retained.fences, token, now)?;
+        let issued = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let expires = verified
+            .expires_at_epoch_seconds?
+            .min(issued.checked_add(3600)?);
+        if expires <= issued || verified.caller != retained.caller {
+            return None;
+        }
+        let verification = ConsoleCallerVerification {
+            retained: Arc::new(RetainedConsoleVerification {
+                decisions: retained.decisions.clone(),
+                fences: retained.fences.clone(),
+                fence_revision: retained.fence_revision,
+                caller: retained.caller.clone(),
+                accepted_from_epoch_seconds: issued.max(verified.accepted_from_epoch_seconds),
+                refused_from_epoch_seconds: Some(expires),
+                refused_from: Some(
+                    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(expires))?,
+                ),
+                credential: ConsoleCredential::PersonalMcp {
+                    verified: Box::new(verified),
+                    active,
+                },
+            }),
+        };
+        human.token_digest = digest;
+        human.expires_at_epoch_seconds = Some(expires);
+        human.verification = Some(verification.clone());
+        self.verification = verification;
+        Some((self, expires))
+    }
 }
 
 /// What a fresh verification of a still-current caller found.
@@ -2409,27 +2472,47 @@ impl ConsoleCallerVerification {
     }
 
     /// Verify the caller again, with the verifier's clock read as `now`.
-    /// This is the one rule every retained Console caller is held to: the
-    /// retained token must still pass the acceptance a request goes
-    /// through (signature, issuer, audience, time, the allowlist and
-    /// provider policy of the decisions it was accepted with, and its
-    /// principal's and its login's session fences as the record holds them
-    /// now) and name the same principal, provider classification and
-    /// issuer, and for a Console human also the same subject and login
-    /// association. It does not observe a replaced login, nor verifier,
-    /// JWKS, allowlist or provider decisions made after the token was
-    /// accepted; a session fence set after it is observed.
+    /// Reverify ordinary credentials against the original decisions and
+    /// require the same identity. A delegated grant uses the identity
+    /// verified by this router at issuance and checks its shorter lifetime
+    /// and lease. Both paths enforce route access and live session fences.
     pub(crate) fn current_at(&self, now: SystemTime) -> Option<CurrentConsoleCaller> {
         let retained = &*self.retained;
-        let verified =
-            accept_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)?;
-        if verified.caller != retained.caller {
-            return None;
+        match &retained.credential {
+            ConsoleCredential::Login(token) => {
+                let verified =
+                    accept_console_token_at(&retained.decisions, &retained.fences, token, now)?;
+                if verified.caller != retained.caller {
+                    return None;
+                }
+                Some(CurrentConsoleCaller {
+                    principal: verified.caller.principal,
+                    refused_from: verified.refused_from,
+                })
+            }
+            ConsoleCredential::PersonalMcp { verified, active } => {
+                let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                // The grant table owns the only strong reference. Even a
+                // concurrent admission must never extend the lease.
+                if active.strong_count() == 0
+                    || second < retained.accepted_from_epoch_seconds
+                    || second >= retained.refused_from_epoch_seconds?
+                    || !passes_session_fences(&retained.fences, verified)
+                {
+                    return None;
+                }
+                crate::decisions::enforce_console_route_access(
+                    &retained.decisions.auth,
+                    &retained.decisions.console,
+                    &verified.access_request(),
+                )
+                .ok()?;
+                Some(CurrentConsoleCaller {
+                    principal: verified.caller.principal.clone(),
+                    refused_from: retained.refused_from,
+                })
+            }
         }
-        Some(CurrentConsoleCaller {
-            principal: verified.caller.principal,
-            refused_from: verified.refused_from,
-        })
     }
 
     /// Whether the caller is still current at `now` by the rule of
@@ -2437,7 +2520,11 @@ impl ConsoleCallerVerification {
     /// same acceptance and the same caller, and nothing written.
     fn admitted_again_at(&self, now: SystemTime) -> bool {
         let retained = &*self.retained;
-        admit_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)
+        // A delegated MCP caller cannot stand as a human approver.
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return false;
+        };
+        admit_console_token_at(&retained.decisions, &retained.fences, token, now)
             .is_some_and(|verified| verified.caller == retained.caller)
     }
 
@@ -2455,10 +2542,12 @@ impl ConsoleCallerVerification {
         now: SystemTime,
     ) -> Result<ConsoleSignedOut, ConsoleSignOutError> {
         let retained = &*self.retained;
-        let verified =
-            admit_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)
-                .filter(|verified| verified.caller == retained.caller)
-                .ok_or(ConsoleSignOutError::NotCurrent)?;
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return Err(ConsoleSignOutError::NotCurrent);
+        };
+        let verified = admit_console_token_at(&retained.decisions, &retained.fences, token, now)
+            .filter(|verified| verified.caller == retained.caller)
+            .ok_or(ConsoleSignOutError::NotCurrent)?;
         let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let not_before = verified
             .issued_at_epoch_seconds

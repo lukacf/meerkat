@@ -14,6 +14,7 @@ import {
   editDraftOf,
   keepFirstSchedules,
   labelNeedsDecisionWords,
+  noPickableProfileWords,
   outcomeWords,
   planWords,
   plannedSchedulesWords,
@@ -281,6 +282,24 @@ function ProfilePicker({
 }
 
 /**
+ * Over the profiles of New agent, when the host's rules refuse the caller a
+ * new agent of every one of them: why none can be picked, and what in the
+ * host's configuration changes that. It is said once, here, and not under
+ * each profile. Nothing while a profile can be picked, and nothing for a
+ * team that lists no profile: the picker says that itself.
+ */
+function NoPickableProfileNotice({ directory }: { directory: IdentityDirectory }) {
+  const words = noPickableProfileWords(directory);
+  if (!words) return null;
+  return (
+    <Notice tone="warn" role="status" testId="identity-no-profile" className="identity-notice">
+      <span className="identity-notice__title">{words.title}</span>
+      {words.lines.map((line, index) => <span key={index} className="identity-notice__line">{line}</span>)}
+    </Notice>
+  );
+}
+
+/**
  * One setting of an agent that has a few choices (who reaches it, how it
  * runs): each choice in words with what it means, one to pick. The wire's
  * value is the radio's value and never text.
@@ -467,7 +486,10 @@ export function IdentityResultNotice({
       >
         <span data-outcome="failed" className="identity-notice__title">The console got no answer</span>
         <span className="identity-notice__line">
-          The change may or may not have been made. Trying again sends the same request, so nothing is done twice.
+          The change may or may not have been made.{" "}
+          {onRetry
+            ? "Trying again sends the same request, so nothing is done twice."
+            : "Check the roster before submitting a new request."}
         </span>
         <span className="identity-notice__line identity-notice__line--quiet">{result.message}</span>
       </Notice>
@@ -704,6 +726,13 @@ function useDirectory(api: IdentityChangesApi, about?: string) {
 export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClose: () => void }): React.JSX.Element {
   const [draft, setDraft] = React.useState<NewAgentDraft>(EMPTY_NEW_AGENT_DRAFT);
   const [errors, setErrors] = React.useState<FieldErrors>({});
+  const [preview, setPreview] = React.useState<IdentityPlanResult | "loading" | null>(null);
+  // An answer to an earlier preview must not describe a draft edited since.
+  const previewVersion = React.useRef(0);
+  const clearPreview = React.useCallback(() => {
+    previewVersion.current += 1;
+    setPreview(null);
+  }, []);
   // The new agent's tool choices as the form holds them: null while it
   // made none. They are made on the tools of the profile chosen, judged in
   // the section the Tools field last read, and are the form's until the
@@ -713,8 +742,9 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
   // read by the create at the moment it is made, so kept in a ref.
   const toolsSectionNow = React.useRef<ToolsSection | null>(null);
   const setToolsSection = React.useCallback((section: ToolsSection | null) => {
+    if (toolsSectionNow.current !== section) clearPreview();
     toolsSectionNow.current = section;
-  }, []);
+  }, [clearPreview]);
   const [toolsError, setToolsError] = React.useState<ToolsFieldError | null>(null);
   // The Tools section this form mounts, for the one thing the form asks of
   // it: to be read again after the gateway refused this person.
@@ -736,14 +766,26 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
   const loadRecord = React.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const { directory, error: directoryError } = useDirectory(api);
+  const selected = directory?.profiles.find((entry) => entry.profile === draft.profile && verdictWords(entry).pickable);
+  const choices = selected?.modelChoices ?? [];
+  const complete = Boolean(draft.name.trim() && selected && (!draft.model || choices.includes(draft.model)));
   const shownName = draft.displayName.trim() || draft.name.trim();
   const sender = useChangeSender(api, "create", shownName);
+  // These two immutable values identify the form that was submitted. A
+  // preview is not an edit, and a new draft is not a retry of the old one.
+  const [submitted, setSubmitted] = React.useState<{ draft: NewAgentDraft; tools: ToolOverrides | null } | null>(null);
+  const canRetry = submitted?.draft === draft && submitted.tools === toolsDraft;
   const set = <K extends keyof NewAgentDraft>(key: K, field: IdentityFormField, value: NewAgentDraft[K]) => {
+    if (sender.busy) return;
+    clearPreview();
     setDraft((current) => ({ ...current, [key]: value }));
     setErrors((current) => (current[field] ? { ...current, [field]: undefined } : current));
   };
   const chooseProfile = (profile: string) => {
+    if (sender.busy) return;
     if (profile !== draft.profile) {
+      // Even a choice with the same ID on two profiles is profile-specific.
+      set("model", "model", "");
       // Choices are choices on one profile's tools. Another profile has its
       // own section, not read yet: the choices made before are dropped, and
       // that is said, never done in silence.
@@ -755,7 +797,11 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
     }
     set("profile", "profile", profile);
   };
-  const submit = async () => {
+  const open = keepsForm(sender.result);
+  const canSubmit = open && api.flags.canCreate && Boolean(directory) && complete && !sender.busy;
+  const submit = async (action: "preview" | "create" = "create") => {
+    if (!canSubmit) return;
+    clearPreview();
     setErrors({});
     setToolsError(null);
     setToolsSaid({ stored: null, reading: false, refusedAs: null });
@@ -777,6 +823,17 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
     }
     const carried = tools.kind === "member";
     const request = createAgentsRequest(draft, carried ? tools.value : undefined);
+    if (action === "preview") {
+      const version = previewVersion.current;
+      setPreview("loading");
+      const answer = await api.plan("create", request);
+      if (version !== previewVersion.current) return;
+      const fieldError = answer.kind === "refused" ? fieldErrorOf("create", answer.refusal) : null;
+      if (fieldError) setErrors(fieldError);
+      setPreview(fieldError ? null : answer);
+      return;
+    }
+    setSubmitted({ draft, tools: toolsDraft });
     const answer = await sender.send(request);
     if (carried && answer.kind === "outcome" && answer.outcome.outcome === "done") {
       // What the form says of the tool choices is said of what the new
@@ -842,8 +899,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
       }
     }
   };
-  const complete = Boolean(draft.name.trim() && draft.profile);
-  const open = keepsForm(sender.result);
+  const planned = preview && preview !== "loading" && preview.kind === "plan" ? planWords(preview.plan) : null;
   const formRef = useFieldErrorFocus(errors, toolsError);
   return (
     <form
@@ -853,7 +909,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
       aria-label="New agent"
       onSubmit={(event) => {
         event.preventDefault();
-        if (open && directory && complete && !sender.busy) void submit();
+        void submit();
       }}
     >
       {open ? (
@@ -866,10 +922,41 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
         ) : !directory ? (
           <LoadingState label="Loading the team's profiles" rows={3} />
         ) : (
-          <>
-            <Field field="profile" label="Profile" required hint="The profile gives the agent its model, tools and skills." error={errors.profile}>
+          <fieldset className="identity-form__inputs" disabled={sender.busy}>
+            <NoPickableProfileNotice directory={directory} />
+            <Field field="profile" label="Profile" required hint="The profile gives the agent its default model, tools and skills." error={errors.profile}>
               {(ids) => <ProfilePicker directory={directory} value={draft.profile} onChange={chooseProfile} {...ids} />}
             </Field>
+            {selected ? (
+              <Field
+                field="model"
+                label="Model"
+                error={errors.model}
+                hint={choices.length ? "Applies only to this agent. Choosing another profile resets the model." : undefined}
+              >
+                {(ids) => choices.length ? (
+                  <select
+                    className="cc-input"
+                    id={ids.inputId}
+                    data-testid="identity-field:model"
+                    aria-describedby={ids.describedBy}
+                    aria-invalid={ids.invalid || undefined}
+                    value={draft.model ?? ""}
+                    onChange={(event) => {
+                      const id = event.currentTarget.value;
+                      if (id === "" || choices.includes(id)) set("model", "model", id);
+                    }}
+                  >
+                    <option value="">{selected.model ? `Use profile default (${selected.model})` : "Use profile default"}</option>
+                    {choices.map((id) => <option key={id} value={id}>{id}</option>)}
+                  </select>
+                ) : (
+                  <output id={ids.inputId} aria-describedby={ids.describedBy}>
+                    {selected.model ? `Profile default: ${selected.model}` : "Uses the profile default"}
+                  </output>
+                )}
+              </Field>
+            ) : null}
             {/* What the chosen profile gives a new agent, where the gateway serves that read; and the new agent's own choices, where the gateway lets the caller. */}
             {api.loadTools ? (
               <AgentToolsField
@@ -879,6 +966,8 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 error={toolsError ?? undefined}
                 dropped={toolsDropped}
                 onDraft={(next) => {
+                  if (sender.busy) return;
+                  clearPreview();
                   setToolsDraft(next);
                   // A refusal shown here was of the create before this choice.
                   setToolsError(null);
@@ -977,8 +1066,24 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
                 />
               )}
             </Field>
-          </>
+          </fieldset>
         )
+      ) : null}
+      {open && preview ? (
+        <div className="identity-form__plan" role="status" data-testid="identity-create-plan">
+          {preview === "loading" ? "Checking this request..." : preview.kind === "refused" ? (
+            <>
+              <StatusPill tone="crit" variant="quiet">Not allowed</StatusPill>
+              <span>{refusalSentence(preview.refusal)}</span>
+              <RefusalDetails detail={refusalDetail(preview.refusal)} />
+            </>
+          ) : planned ? (
+            <>
+              <StatusPill tone={planned.tone} variant="quiet">{planned.label}</StatusPill>
+              <span>{planned.line}</span>
+            </>
+          ) : "Preview unavailable. The gateway checks the request when you submit it."}
+        </div>
       ) : null}
       {sender.result ? (
         <IdentityResultNotice
@@ -986,7 +1091,7 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
           result={sender.result}
           name={shownName}
           busy={sender.busy}
-          onRetry={() => void submit()}
+          onRetry={canRetry && api.flags.canCreate ? () => void submit() : undefined}
           onWithdraw={() => void sender.withdraw()}
           refusedAs={toolsSaid.refusedAs}
           savedLines={toolsSaid.stored}
@@ -995,9 +1100,14 @@ export function NewAgentForm({ api, onClose }: { api: IdentityChangesApi; onClos
       ) : null}
       <div className="cc-btn-row identity-form__actions">
         {open ? (
-          <Button type="submit" variant="primary" disabled={!complete || sender.busy || !directory} data-testid="identity-submit">
-            {sender.busy ? "Creating" : "Create agent"}
-          </Button>
+          <>
+            <Button type="submit" variant="primary" disabled={!canSubmit} data-testid="identity-submit">
+              {sender.busy ? "Creating" : "Create agent"}
+            </Button>
+            <Button type="button" variant="ghost" onClick={() => void submit("preview")} disabled={!canSubmit || preview === "loading"} data-testid="identity-preview">
+              Preview
+            </Button>
+          </>
         ) : null}
         <Button variant="ghost" onClick={onClose} data-testid="identity-cancel">{open ? "Cancel" : "Close"}</Button>
       </div>
@@ -2071,6 +2181,10 @@ export function AgentRecordFacts({
               : null,
             provenance ? { label: "When", value: <time dateTime={new Date(provenance.atMs).toISOString()}>{formatAbsoluteTime(provenance.atMs)}</time> } : null,
             provenance?.consentForm ? { label: "Consent", value: consentWords(provenance.consentForm) } : null,
+            record.model ? {
+              label: "Configured model",
+              value: `${record.model} (${record.modelOverride ? "Agent override" : "Profile default"})`,
+            } : null,
             // How the agent runs, as its record says; who reaches it is
             // the status's word, in the pane's overview.
             { label: "How it runs", value: runModeWords(record.runtimeMode) },

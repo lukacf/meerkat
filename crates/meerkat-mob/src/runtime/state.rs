@@ -1214,6 +1214,9 @@ pub(super) enum MobCommand {
     },
     ResumeLifecycleMemberReady {
         work: std::sync::Arc<super::actor::ExplicitResumeMemberWork>,
+        /// Only a provisioned migration applied its draft. Keeping an
+        /// existing actor authorizes no change to its retained inputs.
+        applied_migration: Option<super::fork_build::RetainedOverlayOrigin>,
         recovered_endpoint: Option<meerkat_core::comms::TrustedPeerDescriptor>,
         decision_tx: oneshot::Sender<super::actor::ExplicitResumeMemberDecision>,
     },

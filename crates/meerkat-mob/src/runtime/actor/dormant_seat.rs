@@ -576,13 +576,18 @@ impl MobActor {
         .then(|| crate::council_restriction::member_record_of(&profile));
         // Plan against the row without copying its choices into the dormant seat.
         // Wake reads the row again before building the member.
-        if let Some(overrides) = self
-            .store_owned_build_tool_overrides(&agent_identity, spec.created_custody)
-            .await?
-        {
+        let mut model_reset = None;
+        if let Some(store) = self.store_owned_row_store(&agent_identity, spec.created_custody) {
+            let choices = super::super::identity_change::store_owned_build_choices(
+                store.as_ref(),
+                &self.definition.id,
+                &agent_identity,
+            )
+            .await?;
+            model_reset = choices.model_reset;
             super::super::identity_change::apply_row_tool_overrides(
                 &mut profile,
-                &overrides,
+                &choices.tools,
                 &self.definition,
             );
         }
@@ -656,7 +661,7 @@ impl MobActor {
         );
         // What the seat carries to its session's first build: the spec's
         // build inputs, applied there as a spawn of this spec applies them.
-        let seat_build = SeatBuild::take_from(&mut spec);
+        let mut seat_build = SeatBuild::take_from(&mut spec);
         let (authorize_input, authorized) =
             authorize_spawn_profile_input(&agent_identity, &spec.role_name, &profile, None)?;
         let session_id = match launch {
@@ -676,6 +681,7 @@ impl MobActor {
                 generation,
             ),
         };
+        seat_build.inputs.model_reset = model_reset.filter(|reset| reset.session_id == session_id);
         let continuity_intent = spec.continuity_intent.clone().for_seat(
             &profile,
             &agent_identity,
@@ -1755,6 +1761,22 @@ impl MobActor {
             )));
         };
         candidate.session_unborn = unborn;
+        // Until the session has actually built on its new role another
+        // rotation still declares the same durable predecessor. Retain the
+        // instruction only for that predecessor, never for an unborn seat.
+        let inputs = &mut candidate.seat_build.inputs;
+        if inputs.model_reset.is_none() && resume_from_role.is_some() {
+            inputs.model_reset = self
+                .roster
+                .read()
+                .await
+                .next_build(agent_identity)
+                .and_then(|previous| previous.inputs.model_reset.clone());
+        }
+        inputs.model_reset = inputs.model_reset.take().filter(|reset| {
+            reset.session_id == candidate.session_id
+                && Some(&reset.from) == resume_from_role.as_ref()
+        });
         Ok(MemberRotation {
             candidate,
             endpoint,
@@ -1851,6 +1873,11 @@ impl MobActor {
                 successor.generation, record.session_id, candidate.generation, candidate.session_id,
             )));
         }
+        // Recovery uses the already admitted successor's own input.
+        candidate.seat_build.inputs.model_reset = successor
+            .seat_build_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.model_reset.clone());
         candidate.session_unborn = match record.target {
             // A fresh rotation's next session is created by its first wake.
             crate::runtime::RotationTarget::FreshSession => true,
@@ -2559,8 +2586,8 @@ impl StagedSeat {
         }))
         .with_member_peer_endpoint(self.endpoint.clone())
         .with_seat_session_unborn(candidate.session_unborn)
-        // What the unborn session's first build applies.
-        .with_seat_build_inputs(candidate.unborn_seat_build_inputs());
+        // First-build inputs, or just a model reset on an archived revival.
+        .with_seat_build_inputs(candidate.journaled_seat_build_inputs());
         event.creation = self.creation.clone();
         // Durable: who seated the member, as the seat's plan composed it.
         event.seat_lineage = candidate

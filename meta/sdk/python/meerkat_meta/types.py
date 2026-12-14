@@ -5021,6 +5021,26 @@ def supports_hosted_mobs(capabilities: CapabilitiesResult | list[str] | tuple[st
     return HOSTED_MOBS in features
 
 
+CONSOLE_MCP = "console_mcp"
+
+
+def supports_console_mcp(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway serves the Console's MCP door (``POST
+    /console/mcp``): its ``feature_capabilities`` name ``"console_mcp"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``. A
+    gateway serves the door only when its launch asked for it
+    (``MetaBuilder.console_mcp``); ``MetaRuntime.console_mcp_url`` is the
+    door's address.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return CONSOLE_MCP in features
+
+
 WORK_ORDERS_V1 = "work_orders.v1"
 
 

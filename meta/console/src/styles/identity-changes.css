@@ -2,11 +2,17 @@
    Unarchive and Remove, in the roster's drawer and an agent's details.
    Imported by console-host.css. */
 
-.identity-form {
+.identity-form,
+.identity-form__inputs {
   display: flex;
   flex-direction: column;
   gap: var(--_cc-sp-5, 12px);
   min-width: 0;
+}
+.identity-form__inputs {
+  margin: 0;
+  border: 0;
+  padding: 0;
 }
 .identity-form__field {
   display: flex;

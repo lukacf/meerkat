@@ -270,17 +270,101 @@ const WORK_WAIT_WAKE_TURN_CONTEXT_LABEL: &str = "Work wait wake: ";
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 struct WorkWaitWakeFacts<'a> {
-    wait_id: &'a meerkat_workgraph::WorkWaitId,
-    item_id: &'a meerkat_workgraph::WorkItemId,
+    /// Omitted, with the item, the recipient kind and the deadline, from the
+    /// facts of a holder that is not given the item
+    /// ([`holder_is_not_given_the_item`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_id: Option<&'a meerkat_workgraph::WorkWaitId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item_id: Option<&'a meerkat_workgraph::WorkItemId>,
     realm_id: &'a str,
     namespace: &'a meerkat_workgraph::WorkNamespace,
     reason: meerkat_workgraph::WorkWaitWakeReason,
-    recipient: meerkat_workgraph::WorkWaitWakeRecipientKind,
-    deadline_at: chrono::DateTime<chrono::Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipient: Option<meerkat_workgraph::WorkWaitWakeRecipientKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deadline_at: Option<chrono::DateTime<chrono::Utc>>,
     /// When the wait ended. Omitted whenever the cause is withheld, including
     /// a checklist wait whose recipient may read the parent but not its entries' facts.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Whether `wake` is the one a wait owes the holder of its item, judged for
+/// a holder that is not given that item
+/// ([`meerkat_workgraph::WorkWaitWakeReason::ItemNotReadable`]).
+///
+/// Such a holder is told nothing of the item. A waiter named the item when
+/// it opened its wait; a holder did not: the claim that names it may be
+/// another caller's, and the id of the item, that it is held under the
+/// holder's name and the wait's deadline are facts of an item the holder
+/// may not read. The host delivers the wake to nobody, and the words and
+/// the facts written for it hold none of the three.
+///
+/// The judgment is of the key the wait's record names. Where the host
+/// delivers a holder's wake to another party than that key, the member a
+/// name alone names or the member a holder's session is, it judges that
+/// member alone, and what is written for the member says so
+/// ([`WakeParty`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn holder_is_not_given_the_item(wake: &meerkat_workgraph::WorkWaitWake) -> bool {
+    wake.reason == meerkat_workgraph::WorkWaitWakeReason::ItemNotReadable
+        && wake.recipient.kind() == meerkat_workgraph::WorkWaitWakeRecipientKind::Owner
+}
+
+/// Whether `wake` is the one a wait owes the holder of its item, judged
+/// with the wait's details withheld and the item not
+/// ([`meerkat_workgraph::WorkWaitWakeReason::DetailsNotReadable`]).
+///
+/// Three judgments read so. One is decided: the holder is given the item
+/// and not every audience a wait on a checklist speaks of, and the reduced
+/// form names an item the holder may read. Two are not: the store could
+/// not say whether it keeps audiences, and the read that judges the holder
+/// failed. The wake does not say which. The host therefore judges the
+/// party it would tell alone before it tells it anything
+/// ([`meerkat_workgraph::WorkWaitHost::owed_wake_item_is_given_to`]): a
+/// party that is not given the item, or whose standing cannot be decided
+/// there either, is told nothing, as a holder that is known not to be
+/// given the item is ([`holder_is_not_given_the_item`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn holder_is_withheld_the_details(wake: &meerkat_workgraph::WorkWaitWake) -> bool {
+    wake.reason == meerkat_workgraph::WorkWaitWakeReason::DetailsNotReadable
+        && wake.recipient.kind() == meerkat_workgraph::WorkWaitWakeRecipientKind::Owner
+}
+
+/// Whom a wake is written for, where that is another party than the key
+/// the wait's record names.
+///
+/// A wake names its recipient by the recorded key, and what that key is
+/// given decides what the wake says. Two recipients are delivered to
+/// another party: a holder named by a name alone is delivered to the member
+/// the name names, and a holder named by the key of a session that is a mob
+/// member's is delivered to that member. The host judges that member alone
+/// before it delivers anything, and delivers nothing to a member that is
+/// not given the item. A member that is given the item is told what the
+/// recorded key and it are both given: where the recorded key is not given
+/// the item that is the reduced form, with the item's id and its facts, as
+/// before the holder's rule. That one wake is written for
+/// [`WakeParty::GivenTheItem`]; every other wake is written for
+/// [`WakeParty::AsRecorded`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeParty {
+    /// The recipient the wait's record names: what its key is given decides
+    /// what is written.
+    AsRecorded,
+    /// A party the host judged alone and found given the item, named by a
+    /// key that is not given it.
+    GivenTheItem,
+}
+
+/// Whether what is written of `wake` for `party` holds nothing of the
+/// wake's item: the wake of a holder that is not given the item
+/// ([`holder_is_not_given_the_item`]), unless it is written for a party the
+/// host found given the item.
+#[cfg(not(target_arch = "wasm32"))]
+fn tells_nothing_of_the_item(wake: &meerkat_workgraph::WorkWaitWake, party: WakeParty) -> bool {
+    party == WakeParty::AsRecorded && holder_is_not_given_the_item(wake)
 }
 
 /// The request-only context of the turn a WorkGraph wait's wake wakes: one
@@ -291,18 +375,34 @@ struct WorkWaitWakeFacts<'a> {
 /// the item's audience or the recipient's membership changed carries the
 /// facts as they are judged then. The facts are for the model to read;
 /// nothing reads them back.
+///
+/// The facts of a holder that is not given the item
+/// ([`holder_is_not_given_the_item`]) name neither the wait nor the item,
+/// and hold no recipient kind and no deadline: the realm, the namespace and
+/// the reason alone.
 #[cfg(not(target_arch = "wasm32"))]
 fn work_wait_wake_turn_context(
     owed: &meerkat_workgraph::WorkWaitOwedWake,
 ) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    work_wait_wake_turn_context_for(owed, WakeParty::AsRecorded)
+}
+
+/// [`work_wait_wake_turn_context`] for the party the wake is written for
+/// ([`WakeParty`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn work_wait_wake_turn_context_for(
+    owed: &meerkat_workgraph::WorkWaitOwedWake,
+    party: WakeParty,
+) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    let of_the_item = !tells_nothing_of_the_item(&owed.wake, party);
     let facts = serde_json::to_string(&WorkWaitWakeFacts {
-        wait_id: &owed.wake.wait_id,
-        item_id: &owed.wake.item_id,
+        wait_id: of_the_item.then_some(&owed.wake.wait_id),
+        item_id: of_the_item.then_some(&owed.wake.item_id),
         realm_id: &owed.realm_id,
         namespace: &owed.namespace,
         reason: owed.wake.reason,
-        recipient: owed.wake.recipient.kind(),
-        deadline_at: owed.deadline_at,
+        recipient: of_the_item.then(|| owed.wake.recipient.kind()),
+        deadline_at: of_the_item.then_some(owed.deadline_at),
         ended_at: (!owed.wake.reason.withholds_cause()).then_some(owed.ended_at),
     })
     .map_err(|error| {
@@ -1979,14 +2079,17 @@ impl SharedScheduleTargetAdapter {
     /// `host` is the host's own WorkGraph service value, the one that holds
     /// its membership source
     /// ([`meerkat_workgraph::WorkGraphService::with_audience_membership`])
-    /// and its session resolver. A wake's recipient is bound on a copy of
-    /// it as the recipient's own tool calls are, and a recipient that is
-    /// not given the wake's item or the facts of its checklist is told
-    /// that the wait on that item ID ended, without the stored cause or end
-    /// timestamp. With [`Self::with_workgraph_waits`]
-    /// every recipient is judged as belonging to no audience: the right
-    /// answer for a host that installs no membership source, and too
-    /// little for one that does.
+    /// and its session resolver. Each recipient is bound on a copy as for
+    /// its own tool calls. A waiter no longer given the item is told only
+    /// that the wait on that item ID ended. A holder not given the item,
+    /// or whose access cannot be established, gets no delivery at all.
+    /// When a name or session resolves to a member, the member must be
+    /// given the item and the wake says only what both the recorded key
+    /// and the member may read. A reduced notice omits the cause and end
+    /// timestamp, including when checklist details are withheld.
+    ///
+    /// [`Self::with_workgraph_waits`] judges every recipient as belonging
+    /// to no audience. Use it when the host has no membership source.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn with_workgraph_waits_judged_by(

@@ -599,10 +599,12 @@ import type {
   WorkOrderRead,
   WorkOrdersResult,
   WorkRegisterReadParams,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadback,
 } from "./types.js";
 import { parseWorkOrder, parseWorkOrdersResult } from "./work-orders.js";
-import { parseWorkRegisterReadback } from "./work-register.js";
+import { parseWorkRegisterCitation, parseWorkRegisterReadback } from "./work-register.js";
 import {
   parseAttentionListResult,
   parseGoalStatusResult,
@@ -3271,7 +3273,7 @@ export class MeerkatClient {
    * delegated, every operative ruling with its exceptions, every superseded
    * ruling with the one that replaced it, and the proposals.
    *
-   * The RPC serves this one register method, made for the party the HOST
+   * The RPC makes both register reads for the party the HOST
    * bound on the server; no request names the party. It is served where a
    * host binds one: a plain `rkat-rpc` binds none and refuses
    * `actor_required`. A responsibility the party takes no part in is refused
@@ -3303,6 +3305,16 @@ export class MeerkatClient {
         : { work_id: workId as string };
     const result = await this.request("workgraph/register/read", params);
     return parseWorkRegisterReadback(result);
+  }
+
+  /** Recheck a pinned decision with the host's current source. This grants no permission. */
+  async citeWorkGraphInstruction(target: WorkRegisterCiteParams): Promise<WorkRegisterCitation> {
+    const { responsibility_id, proposal_id, ruling_id, work_id, topic, namespace, key } = target;
+    const params: WorkRegisterCiteParams = {
+      responsibility_id, proposal_id, ruling_id, work_id, topic, namespace, key,
+    };
+    const result = await this.request("workgraph/register/cite", params);
+    return parseWorkRegisterCitation(result, params);
   }
 
   async subscribeSessionEvents(sessionId: string): Promise<EventSubscription<AgentEventEnvelope>> {

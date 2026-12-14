@@ -36,5 +36,14 @@ mod tests {
             .map(|tool| tool.def().name.to_string())
             .collect();
         assert_eq!(defined, tool_names());
+        for tool in tools {
+            let definition = tool.def();
+            assert_eq!(
+                crate::builtin::task_or_utility_description(tool.name()),
+                Some(definition.description.as_str()),
+                "{} has the same short description in both catalogs",
+                tool.name()
+            );
+        }
     }
 }

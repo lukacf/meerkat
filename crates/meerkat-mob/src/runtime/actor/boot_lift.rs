@@ -156,6 +156,10 @@ pub(in crate::runtime) struct ExplicitResumeBootDispatch {
     /// The members Dormant when the plan started, in identity order with each
     /// fork after the member it was forked from, that it has not reached yet.
     queue: VecDeque<mob_dsl::AgentIdentity>,
+    /// Following forks whose source publishes its overlay at acceptance,
+    /// not at preparation. An ordering edge only: the source's open wake
+    /// decides whether the fork must wait, never the old model choice.
+    overlay_sources: BTreeMap<mob_dsl::AgentIdentity, mob_dsl::AgentIdentity>,
     /// The wakes the plan counts against its bound, by member, with their
     /// attempts: its own, and the ones it watches (`watched`).
     open: BTreeMap<mob_dsl::AgentIdentity, u64>,
@@ -298,6 +302,7 @@ impl MobActor {
         // A fork is reached after the member it was forked from, so when the
         // plan materializes both the source is rebuilt first and the fork
         // follows the overlay its source is rebuilt with.
+        let mut overlay_sources = BTreeMap::<mob_dsl::AgentIdentity, mob_dsl::AgentIdentity>::new();
         let queue: VecDeque<mob_dsl::AgentIdentity> = {
             let roster = self.roster.read().await;
             let mut seated = Vec::new();
@@ -313,6 +318,35 @@ impl MobActor {
                 &self.definition.id,
                 |member| &member.1,
             );
+            // Even after its session has been restamped, this generation
+            // publishes its proposed overlay only if it really provisions.
+            // A following fork cannot choose between that proposal and the
+            // retained overlay until the source's wake has closed. Carry
+            // the same ordering through a chain of following forks.
+            for (identity, entry) in &seated {
+                if entry.fork_source.is_none() {
+                    continue;
+                }
+                let super::super::fork_build::ForkOverlayRule::FollowSource(source) =
+                    super::super::fork_build::fork_overlay_rule(
+                        entry,
+                        &self.definition.id,
+                        |id| roster.get(id),
+                        self.dsl_authority.state(),
+                    )
+                else {
+                    continue;
+                };
+                let source_id = mob_dsl::AgentIdentity::from_domain(&source);
+                if let Some(ancestor) = overlay_sources.get(&source_id).cloned() {
+                    overlay_sources.insert(identity.clone(), ancestor);
+                } else if roster
+                    .next_build(&source)
+                    .is_some_and(|seat| seat.inputs.model_reset.is_some())
+                {
+                    overlay_sources.insert(identity.clone(), source_id);
+                }
+            }
             seated
                 .into_iter()
                 .map(|(identity, _)| identity)
@@ -325,6 +359,7 @@ impl MobActor {
             obligations,
             notified,
             queue,
+            overlay_sources,
             open: BTreeMap::new(),
             watched: BTreeSet::new(),
             preparing: BTreeSet::new(),
@@ -380,7 +415,7 @@ impl MobActor {
         let mut rebuilt = Vec::new();
         let mut watching = Vec::new();
         loop {
-            // The unborn seats this pass held back, in the queue's order.
+            // Unborn seats and forks waiting on an overlay, in queue order.
             let mut held = Vec::new();
             while dispatch.open.len() < dispatch.bound {
                 let Some(identity) = dispatch.queue.pop_front() else {
@@ -404,7 +439,12 @@ impl MobActor {
                     }
                     continue;
                 }
-                if lift_holds_unborn_seat(&dispatch, state, &identity) {
+                if lift_holds_unborn_seat(&dispatch, state, &identity)
+                    || dispatch
+                        .overlay_sources
+                        .get(&identity)
+                        .is_some_and(|source| dispatch.open.contains_key(source))
+                {
                     // Nothing is applied to it: it holds no wake attempt, and
                     // it goes back to its place in the queue below.
                     held.push(identity);

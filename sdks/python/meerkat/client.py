@@ -404,11 +404,13 @@ from .types import (
     WorkOrderIdParams,
     WorkOrderRead,
     WorkOrdersResult,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
     WorkRegisterReadback,
     WorkRegisterReadParams,
 )
 from .work_orders import parse_work_order, parse_work_orders_result
-from .work_register import parse_work_register_readback
+from .work_register import parse_work_register_citation, parse_work_register_readback
 
 _logger = logging.getLogger(__name__)
 
@@ -3852,7 +3854,7 @@ class MeerkatClient:
         operative ruling with its exceptions, every superseded ruling with
         the one that replaced it, and the proposals.
 
-        The RPC serves this one register method, made for the party the
+        The RPC makes both register reads for the party the
         HOST bound on the server; no request names the party. It is served
         where a host binds one: a plain ``rkat-rpc`` binds none and refuses
         ``actor_required``. A responsibility the party takes no part in is
@@ -3875,6 +3877,34 @@ class MeerkatClient:
         )
         raw = await self._request("workgraph/register/read", _wire_params(params))
         return parse_work_register_readback(raw)
+
+    async def cite_workgraph_instruction(
+        self,
+        *,
+        responsibility_id: str,
+        proposal_id: str,
+        ruling_id: str,
+        work_id: str,
+        topic: str,
+        namespace: str,
+        key: str,
+    ) -> WorkRegisterCitation:
+        """Recheck approved operator words with the host's current source.
+
+        The server must bind a participating principal and a source owner.
+        This snapshot conveys no permission. Recheck before relying on it.
+        """
+        params = WorkRegisterCiteParams(
+            responsibility_id=responsibility_id,
+            proposal_id=proposal_id,
+            ruling_id=ruling_id,
+            work_id=work_id,
+            topic=topic,
+            namespace=namespace,
+            key=key,
+        )
+        raw = await self._request("workgraph/register/cite", _wire_params(params))
+        return parse_work_register_citation(raw, params)
 
     async def mcp_add(
         self,

@@ -1378,6 +1378,22 @@ async fn resolve_workgraph_attention_projection_for_session(
     if workgraph_service.store().kind() == crate::WorkGraphStoreKind::Disabled {
         return Ok(None);
     }
+    // The binding and its projection are read as the session the turn is
+    // of, as that session's own tool calls are answered. The value a
+    // surface holds is the host's: a grant the host set on it by hand is
+    // the host's own reach, and a membership source answers for a bound
+    // caller only. Read through the value as it is, the first would hand a
+    // session an item it is not given, and the second would hand a session
+    // nothing of an item it is given. A value that says nothing of
+    // audiences is read as it is: nothing is asked of a resolver or a
+    // source that the read did not ask before.
+    let as_the_session;
+    let workgraph_service = if workgraph_service.audiences_are_judged_per_caller() {
+        as_the_session = workgraph_service.for_session_caller(session_id).await?;
+        &as_the_session
+    } else {
+        workgraph_service
+    };
     let active = workgraph_service
         .list_attention(crate::AttentionListRequest {
             realm_id: None,
@@ -4768,6 +4784,429 @@ mod tests {
             Err(other) => panic!("the preparation fails as a session read: {other}"),
             Ok(_) => panic!(
                 "the preparation went through on the labels alone: overlay {:?}",
+                request.runtime.turn_tool_overlay
+            ),
+        }
+        assert!(
+            request.runtime.turn_tool_overlay.is_none(),
+            "a failed preparation leaves the request as it was"
+        );
+    }
+
+    /// A session service for a standalone session: one that carries no mob
+    /// labels, so an attention binding names it by its session id alone.
+    fn standalone_session_service() -> RespawnOverlapSessionService {
+        RespawnOverlapSessionService {
+            summaries: Vec::new(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    /// A goal, written through `writer`, whose attention is bound to the
+    /// standalone session `session_id`.
+    async fn goal_bound_to_a_standalone_session(
+        writer: &crate::WorkGraphService,
+        session_id: &meerkat_core::SessionId,
+        title: &str,
+    ) -> crate::WorkItem {
+        writer
+            .create_goal(crate::GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: title.to_string(),
+                description: Some("what only its readers may be told".to_string()),
+                target: crate::GoalAttentionTarget::Session {
+                    session_id: session_id.clone(),
+                },
+                mode: crate::WorkAttentionMode::Coordinate,
+                completion_policy: crate::WorkCompletionPolicy::SelfAttest,
+                delegated_authority: crate::AttentionDelegatedAuthority::AddEvidence,
+                projection_policy: crate::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("create the goal")
+            .item
+    }
+
+    /// Move `item` into `audience` through `writer`, a value the host
+    /// authorized to set that audience.
+    async fn moved_into_the_audience(
+        writer: &crate::WorkGraphService,
+        item: &crate::WorkItem,
+        audience: &crate::WorkAudience,
+    ) {
+        let current = writer
+            .get(None, None, item.id.clone())
+            .await
+            .expect("read the item");
+        writer
+            .set_audience(
+                None,
+                None,
+                current.id,
+                current.revision,
+                Some(audience.clone()),
+            )
+            .await
+            .expect("the item, moved into the audience");
+    }
+
+    /// The attention projection the injector puts on a turn of the
+    /// standalone session `session_id`, where `surface` is the WorkGraph
+    /// value the session's surface holds.
+    async fn projection_given_to_a_turn_of(
+        surface: &crate::WorkGraphService,
+        session_id: &meerkat_core::SessionId,
+    ) -> Option<crate::AttentionContextProjection> {
+        let mut request = empty_start_turn_request();
+        inject_workgraph_attention_turn_overlay(
+            &standalone_session_service(),
+            Some(surface),
+            session_id,
+            &mut request,
+        )
+        .await
+        .expect("prepare the session's turn");
+        crate::workgraph_attention_projection_from_overlay(
+            request.runtime.turn_tool_overlay.as_ref(),
+        )
+        .expect("decode the overlay's projection")
+    }
+
+    /// A store whose host opted it into named audiences.
+    async fn store_that_keeps_audiences() -> std::sync::Arc<dyn crate::WorkGraphStore> {
+        let store = crate::MemoryWorkGraphStore::new();
+        crate::WorkGraphStore::opt_into_named_audiences(&store)
+            .await
+            .expect("the host's opt-in");
+        std::sync::Arc::new(store)
+    }
+
+    const AUDIENCE_ROWS_REALM: &str = "audience-rows";
+
+    /// A membership source that puts exactly one caller into one audience.
+    struct OneMemberOf {
+        member: crate::WorkOwnerKey,
+        audience: crate::WorkAudience,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WorkGraphAudienceMembership for OneMemberOf {
+        async fn grant_for(
+            &self,
+            caller: &crate::WorkOwnerKey,
+        ) -> Result<crate::WorkGraphAudienceGrant, crate::WorkGraphError> {
+            Ok(if *caller == self.member {
+                crate::WorkGraphAudienceGrant::member_of([self.audience.clone()])
+            } else {
+                crate::WorkGraphAudienceGrant::outside_every_audience()
+            })
+        }
+    }
+
+    /// A standalone session's attention projection is read as that session:
+    /// the turn of a session that belongs to no audience is given nothing of
+    /// an item that is confidential to a named audience, whatever the
+    /// WorkGraph value its surface holds reads for the host.
+    ///
+    /// Read through the surface's own value, a host that stated its own
+    /// reach on that value by hand (every audience) would hand the item's
+    /// title and description to the turn of every session an attention
+    /// binding names. The agent tool surface answers the same session as a
+    /// caller outside every audience, and the turn is judged the same way.
+    #[tokio::test]
+    async fn a_session_outside_an_items_audience_is_given_no_attention_projection_of_it() {
+        let store = store_that_keeps_audiences().await;
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        // The host's own value: every audience, and the right to set this one.
+        let host = crate::WorkGraphService::with_scope(
+            std::sync::Arc::clone(&store),
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+        let session_id = meerkat_core::SessionId::new();
+        let goal =
+            goal_bound_to_a_standalone_session(&host, &session_id, "quarterly figures").await;
+        moved_into_the_audience(&host, &goal, &finance).await;
+
+        // No membership source: the session belongs to no audience, and its
+        // own tool calls, bound as the session, are answered that way.
+        let as_the_session = host
+            .for_session_caller(&session_id)
+            .await
+            .expect("the value bound to the session");
+        assert!(
+            as_the_session
+                .get(None, None, goal.id.clone())
+                .await
+                .is_err(),
+            "the row's premise: the session itself is not given the item"
+        );
+
+        let given = projection_given_to_a_turn_of(&host, &session_id).await;
+        assert!(
+            given.is_none(),
+            "the turn of a session outside the item's audience was given the item's attention \
+             projection: {:?}",
+            given.map(|projection| projection.text.rendered)
+        );
+    }
+
+    /// A standalone session's attention projection is read as that session:
+    /// the turn of a session that the host's membership source puts in an
+    /// item's audience is given that item's projection.
+    ///
+    /// The surface's own value is bound to no caller, and where a membership
+    /// source is installed such a value belongs to no audience: read through
+    /// it, the binding would not be listed and the turn would be given
+    /// nothing, although the same session reads the item with its own tool
+    /// calls.
+    #[tokio::test]
+    async fn a_session_in_an_items_audience_is_given_its_attention_projection() {
+        let store = store_that_keeps_audiences().await;
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        let writer = crate::WorkGraphService::with_scope(
+            std::sync::Arc::clone(&store),
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+        let session_id = meerkat_core::SessionId::new();
+        let goal =
+            goal_bound_to_a_standalone_session(&writer, &session_id, "quarterly figures").await;
+        moved_into_the_audience(&writer, &goal, &finance).await;
+
+        // The value the session's surface holds: the host's membership
+        // source, bound to no caller. The source puts the session, and
+        // nobody else, in the audience.
+        let surface = crate::WorkGraphService::with_scope(
+            store,
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_membership(std::sync::Arc::new(OneMemberOf {
+            member: crate::WorkOwnerKey::session(session_id.to_string())
+                .expect("the session's key"),
+            audience: finance,
+        }));
+        let as_the_session = surface
+            .for_session_caller(&session_id)
+            .await
+            .expect("the value bound to the session");
+        let read = as_the_session
+            .get(None, None, goal.id.clone())
+            .await
+            .expect("the row's premise: the session itself is given the item");
+        assert_eq!(read.title, "quarterly figures");
+
+        let given = projection_given_to_a_turn_of(&surface, &session_id)
+            .await
+            .expect(
+                "the turn of a session in the item's audience was given no attention projection \
+                 of the item",
+            );
+        assert_eq!(given.work_ref.item_id, goal.id);
+        assert_eq!(given.text.title, "quarterly figures");
+    }
+
+    /// The control of the two rows above: where no item has an audience, the
+    /// turn of the session an attention binding names is given the
+    /// projection as in every release, whatever the surface's value says of
+    /// audiences: nothing (a deployment that configures none), a grant set
+    /// by hand, or a membership source. Reading the projection as the
+    /// session changes none of the three answers: the value bound to the
+    /// session gives the turn the same projection.
+    #[tokio::test]
+    async fn without_an_audience_a_bound_session_is_given_its_projection_on_every_surface_value() {
+        struct NobodyIsAMember;
+
+        #[async_trait::async_trait]
+        impl crate::WorkGraphAudienceMembership for NobodyIsAMember {
+            async fn grant_for(
+                &self,
+                _caller: &crate::WorkOwnerKey,
+            ) -> Result<crate::WorkGraphAudienceGrant, crate::WorkGraphError> {
+                Ok(crate::WorkGraphAudienceGrant::outside_every_audience())
+            }
+        }
+
+        let scoped = |store: std::sync::Arc<dyn crate::WorkGraphStore>| {
+            crate::WorkGraphService::with_scope(
+                store,
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let plain_store: std::sync::Arc<dyn crate::WorkGraphStore> =
+            std::sync::Arc::new(crate::MemoryWorkGraphStore::new());
+        let granted_store = store_that_keeps_audiences().await;
+        let sourced_store = store_that_keeps_audiences().await;
+        let surfaces = [
+            (
+                "a value that states nothing of audiences",
+                scoped(std::sync::Arc::clone(&plain_store)),
+                scoped(plain_store),
+            ),
+            (
+                "a value with the host's reach set by hand",
+                scoped(std::sync::Arc::clone(&granted_store)),
+                scoped(granted_store).with_audience_grant(crate::WorkGraphAudienceGrant::host()),
+            ),
+            (
+                "a value with a membership source",
+                scoped(std::sync::Arc::clone(&sourced_store)),
+                scoped(sourced_store)
+                    .with_audience_membership(std::sync::Arc::new(NobodyIsAMember)),
+            ),
+        ];
+        for (what, writer, surface) in surfaces {
+            let session_id = meerkat_core::SessionId::new();
+            let goal =
+                goal_bound_to_a_standalone_session(&writer, &session_id, "an open goal").await;
+            let given = projection_given_to_a_turn_of(&surface, &session_id)
+                .await
+                .unwrap_or_else(|| panic!("{what}: the bound session's turn got no projection"));
+            assert_eq!(given.work_ref.item_id, goal.id, "{what}");
+            assert_eq!(given.text.title, "an open goal", "{what}");
+            // The same read as the session: the value bound to the session
+            // gives the turn the same projection, field for field.
+            let as_the_session = surface
+                .for_session_caller(&session_id)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{what}: the value bound to the session: {error:?}")
+                });
+            assert_eq!(
+                projection_given_to_a_turn_of(&as_the_session, &session_id).await,
+                Some(given),
+                "{what}: the projection read as the session differs"
+            );
+        }
+    }
+
+    /// A session resolver that says of every session that it is no
+    /// member's, and counts how often it is asked.
+    struct CountsItsQuestions {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::AttentionTargetRealmResolver for CountsItsQuestions {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<crate::WorkOwnerKey>, crate::WorkGraphError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    /// A value whose host set by hand a grant that names no audience says
+    /// something of audiences, as every value with a grant set by hand
+    /// does: each preparation of a bound session's turn reads the
+    /// projection as the session, which asks the installed session resolver
+    /// once. What the turn is given is what the value reads with no caller
+    /// bound: a bound caller takes nothing of a grant set by hand, and this
+    /// grant reaches no audience.
+    #[tokio::test]
+    async fn a_grant_set_by_hand_that_names_no_audience_has_the_projection_read_as_the_session() {
+        let store = store_that_keeps_audiences().await;
+        let scoped = || {
+            crate::WorkGraphService::with_scope(
+                std::sync::Arc::clone(&store),
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let session_id = meerkat_core::SessionId::new();
+        let goal = goal_bound_to_a_standalone_session(&scoped(), &session_id, "an open goal").await;
+        let resolver = std::sync::Arc::new(CountsItsQuestions {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let surface = scoped()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience())
+            .with_attention_realm_resolver(resolver.clone());
+
+        for preparation in 1..=2 {
+            // The projection of a value that says nothing of audiences,
+            // read with no caller bound.
+            let with_no_caller_bound = projection_given_to_a_turn_of(&scoped(), &session_id)
+                .await
+                .expect("the projection read with no caller bound");
+            assert_eq!(with_no_caller_bound.work_ref.item_id, goal.id);
+            assert_eq!(
+                projection_given_to_a_turn_of(&surface, &session_id).await,
+                Some(with_no_caller_bound),
+                "preparation {preparation}: the turn is given another projection than the \
+                 value reads with no caller bound"
+            );
+            assert_eq!(
+                resolver.asked.load(std::sync::atomic::Ordering::SeqCst),
+                preparation,
+                "the session resolver is asked once for each preparation"
+            );
+        }
+    }
+
+    /// The same value with a session resolver that cannot answer: the
+    /// projection is read as the session, so the preparation of the turn
+    /// ends with the resolver's own error and the request is left as it was.
+    #[tokio::test]
+    async fn a_failing_session_resolver_ends_the_preparation_where_the_grant_names_no_audience() {
+        struct CannotAnswer;
+
+        #[async_trait::async_trait]
+        impl crate::AttentionTargetRealmResolver for CannotAnswer {
+            async fn member_owner_key_for_session(
+                &self,
+                _session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<crate::WorkOwnerKey>, crate::WorkGraphError> {
+                Err(crate::WorkGraphError::Store(
+                    "the host cannot say whose session this is".to_string(),
+                ))
+            }
+        }
+
+        let store = store_that_keeps_audiences().await;
+        let scoped = || {
+            crate::WorkGraphService::with_scope(
+                std::sync::Arc::clone(&store),
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let session_id = meerkat_core::SessionId::new();
+        goal_bound_to_a_standalone_session(&scoped(), &session_id, "an open goal").await;
+        let surface = scoped()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience())
+            .with_attention_realm_resolver(std::sync::Arc::new(CannotAnswer));
+
+        let mut request = empty_start_turn_request();
+        let prepared = inject_workgraph_attention_turn_overlay(
+            &standalone_session_service(),
+            Some(&surface),
+            &session_id,
+            &mut request,
+        )
+        .await;
+        match prepared {
+            Err(WorkGraphAttentionTurnOverlayError::WorkGraph(crate::WorkGraphError::Store(
+                said,
+            ))) => assert_eq!(said, "the host cannot say whose session this is"),
+            Err(other) => panic!("the preparation ends with the resolver's own error: {other}"),
+            Ok(()) => panic!(
+                "the preparation went through without asking the resolver: overlay {:?}",
                 request.runtime.turn_tool_overlay
             ),
         }

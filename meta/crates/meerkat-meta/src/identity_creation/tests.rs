@@ -1943,6 +1943,140 @@ fn tied_notices_commit_with_the_first_approver() {
     );
 }
 
+/// What the planner says of a create of one agent, for the row below.
+#[derive(Debug, PartialEq, Eq)]
+enum ToldOfACreate {
+    /// A plan, with its outcome.
+    Planned(PlannedOutcome),
+    /// Denied by the default outcome: no rule governed the create.
+    DeniedByTheDefault,
+    /// Denied by a rule that governs the create.
+    DeniedByARule,
+    /// A rule's outcome names nobody who can be asked.
+    Unavailable,
+}
+
+#[test]
+fn a_denial_says_whether_the_default_or_a_rule_gave_it() {
+    // The planner's read for the directory answers the plan and the refusal
+    // that the released function answers, and says of a denial who gave
+    // it: the default outcome, where no rule governed the change, or a
+    // rule. A refusal that is no denial was given by neither.
+    let classes = BTreeSet::from([ChangeClass::Create]);
+    let no_labels = BTreeMap::new();
+    let told = |policy: &IdentityCreationPolicy, requester: &RequesterFacts, identity: &str| {
+        let targets = [PlanTarget {
+            identity,
+            profile: "assistant",
+            authority_labels: &no_labels,
+        }];
+        let request = PlanRequest {
+            classes: &classes,
+            targets: &targets,
+            raise: false,
+            authority_field: None,
+        };
+        let told = super::approval::plan_approval_told(policy.approval(), requester, &request);
+        let released = plan_approval(policy.approval(), requester, &request);
+        match (told, released) {
+            (Ok(told), Ok(released)) => {
+                assert_eq!(told, released);
+                ToldOfACreate::Planned(told.outcome)
+            }
+            (Err(told), Err(released)) => {
+                assert_eq!(told.refusal.to_data(), released.to_data());
+                match (&told.refusal.kind, told.denied_by_default) {
+                    (
+                        IdentityRefusalKind::ChangeDenied {
+                            change: ChangeClass::Create,
+                        },
+                        true,
+                    ) => ToldOfACreate::DeniedByTheDefault,
+                    (
+                        IdentityRefusalKind::ChangeDenied {
+                            change: ChangeClass::Create,
+                        },
+                        false,
+                    ) => ToldOfACreate::DeniedByARule,
+                    (IdentityRefusalKind::ApprovalUnavailable, false) => ToldOfACreate::Unavailable,
+                    (kind, by_default) => {
+                        panic!("an unexpected refusal: {kind:?}, by the default: {by_default}")
+                    }
+                }
+            }
+            (told, released) => panic!("the two reads differ: {told:?} and {released:?}"),
+        }
+    };
+    let host = RequesterFacts::host("rpc");
+    let rules = |rules: Value| parse(&json!({"enabled": true, "approval": {"rules": rules}}));
+
+    // A rule for agents alone: no rule governs a create by the host, and
+    // the default denies it. The agents' create is planned.
+    let agents_only = rules(json!([
+        {"change": ["create"], "requester": {"kind": "agent"}, "outcome": {"kind": "allow"}}
+    ]));
+    assert_eq!(
+        told(&agents_only, &host, "helper"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+    assert_eq!(
+        told(&agents_only, &lead(), "helper"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+
+    // A rule that governs the host's create and denies it.
+    let denied = rules(json!([
+        {"change": ["create"], "requester": {"kind": "host", "surface": "rpc"},
+         "outcome": {"kind": "deny"}}
+    ]));
+    assert_eq!(told(&denied, &host, "helper"), ToldOfACreate::DeniedByARule);
+
+    // A rule that governs it and names its approver by an authority label
+    // the host does not carry: nobody can be asked, and that is no denial.
+    let by_label = rules(json!([
+        {"change": ["create"], "requester": {"kind": "host", "surface": "rpc"},
+         "outcome": {"kind": "require_approval", "approver": {"label": "manager"}}}
+    ]));
+    assert_eq!(told(&by_label, &host, "helper"), ToldOfACreate::Unavailable);
+
+    // A default that allows is no denial, whoever gave the outcome; a rule
+    // that denies one agent by its name denies it there.
+    let mut named_out = json!({"enabled": true, "approval": {"rules": [
+        {"change": ["create"], "target": {"identity": ["helper"]}, "outcome": {"kind": "deny"}}
+    ]}});
+    named_out["approval"]["default"] = json!({"kind": "allow"});
+    let named_out = parse(&named_out);
+    assert_eq!(
+        told(&named_out, &host, "scout"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+    assert_eq!(
+        told(&named_out, &host, "helper"),
+        ToldOfACreate::DeniedByARule
+    );
+
+    // A rule that allows one agent by its name governs the create of that
+    // agent in the launch mob. In a mob beside the launch mob a rule by
+    // name only tightens, so it never stands in for the default: the
+    // default denies the create there, and the planner says so.
+    let named_in = rules(json!([
+        {"change": ["create"], "target": {"identity": ["helper"]}, "outcome": {"kind": "allow"}}
+    ]));
+    assert_eq!(
+        told(&named_in, &host, "helper"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+    assert_eq!(
+        told(&named_in, &host, "scout"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+    let beside = named_in.for_a_mob_beside_the_launch_mob();
+    assert_eq!(
+        told(&beside, &host, "helper"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+}
+
 #[test]
 fn the_request_digest_is_stable_across_input_order() {
     let mut first = spec("helper");

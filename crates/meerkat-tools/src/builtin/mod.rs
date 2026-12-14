@@ -53,6 +53,32 @@ pub const UTILITY_TOOL_NAMES: &[&str] = &[
     "no_action",
 ];
 
+/// Short display text for a native task or utility tool, if known.
+/// This is static definition metadata, not an indication that a session
+/// offers the tool or that a caller may use it.
+#[must_use]
+pub fn task_or_utility_description(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "task_list" => tasks::TaskListTool::SUMMARY,
+        "task_get" => tasks::TaskGetTool::SUMMARY,
+        "task_create" => tasks::TaskCreateTool::SUMMARY,
+        "task_update" => tasks::TaskUpdateTool::SUMMARY,
+        "datetime" => utility::DateTimeTool::SUMMARY,
+        meerkat_core::NO_ACTION_TOOL_NAME => utility::NoActionTool::SUMMARY,
+        #[cfg(not(target_arch = "wasm32"))]
+        "apply_patch" => utility::ApplyPatchTool::SUMMARY,
+        #[cfg(not(target_arch = "wasm32"))]
+        "view_image" => utility::ViewImageTool::SUMMARY,
+        #[cfg(not(target_arch = "wasm32"))]
+        "blob_save_file" => utility::BlobSaveFileTool::SUMMARY,
+        #[cfg(not(target_arch = "wasm32"))]
+        "blob_load_file" => utility::BlobLoadFileTool::SUMMARY,
+        #[cfg(not(target_arch = "wasm32"))]
+        "blob_inspect" => utility::BlobInspectTool::SUMMARY,
+        _ => return None,
+    })
+}
+
 /// Tool names of the skills family, available whatever the compiled
 /// features.
 pub const SKILL_TOOL_NAMES: &[&str] = &[

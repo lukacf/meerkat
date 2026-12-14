@@ -3721,6 +3721,19 @@ async fn handle_unified_rpc_json_inner(
                     }
                 }
             }
+            // The Console routers of this runtime mount the Console's MCP
+            // door (`POST /console/mcp`). A client checks for this before it
+            // points an MCP client at the Console's listener: on a gateway
+            // without it the path has no route.
+            if runtime.serves_console_mcp() {
+                let name = crate::http_console::mcp_door::CONSOLE_MCP_FEATURE;
+                match crate::live_contracts::FeatureCapability::new(name) {
+                    Ok(capability) => feature_capabilities.push(capability),
+                    Err(error) => {
+                        tracing::error!(error, name, "console MCP feature capability refused");
+                    }
+                }
+            }
             let announcement_capabilities = crate::mob_announcements::rpc::capabilities_projection(
                 runtime.mob_announcements().as_ref(),
             )

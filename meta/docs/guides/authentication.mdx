@@ -269,6 +269,13 @@ Query values are percent-decoded, so callers must URL-encode reserved
 characters. Prefer the header except where a browser or SSE bootstrap requires
 a query token.
 
+From 0.9.24, the Console's MCP door (`POST /console/mcp`, on a gateway whose
+launch asked for it) takes a personal MCP token generated from the identity
+menu or the Console's existing credentials. Use the bearer header. Tokens
+in a URL alone are refused. On an authenticated Console a request without a
+caller receives `401` with `WWW-Authenticate: Bearer`. See
+[The Console over MCP](/guides/console-mcp#credentials).
+
 ### Service identity
 
 Service accounts use the `ServiceIdentity` provider with emails prefixed by `svc:`:
@@ -331,7 +338,9 @@ pages you trust as you trust the second gateway's own console page.
 ### What a second gateway answers
 
 For a request whose `Origin` header is a listed origin, on the console's
-JSON routes, its two RPC endpoints, the blob route and its event streams
+JSON routes, its two RPC endpoints, the blob route, its event streams and,
+on a gateway whose launch asked for it, its
+[MCP door](/guides/console-mcp#credentials)
 (the live WebSocket route is not among them):
 
 - A preflight (`OPTIONS` with `Access-Control-Request-Method`) is answered

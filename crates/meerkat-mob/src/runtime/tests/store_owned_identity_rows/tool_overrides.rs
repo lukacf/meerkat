@@ -1759,7 +1759,7 @@ async fn a_held_spawn_of_an_identity_whose_row_cannot_be_read_is_refused() {
 /// A store-owned mob of `definition` over `storage` and a persistent
 /// runtime authority, whose members' registrations can degrade, and that
 /// authority.
-async fn persistent_store_owned_mob(
+pub(super) async fn persistent_store_owned_mob(
     definition: MobDefinition,
     storage: MobStorage,
     configure: impl FnOnce(MobBuilder) -> MobBuilder,

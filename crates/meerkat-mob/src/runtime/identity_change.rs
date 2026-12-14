@@ -1481,6 +1481,7 @@ pub(super) fn lower_created_spec(
     spec: &CreatedIdentitySpec,
 ) -> Result<SpawnMemberSpec, IdentityChangeRefusal> {
     let mut seat = SpawnMemberSpec::host_root(spec.profile.clone(), spec.identity.clone());
+    seat.model_override = spec.model_override().map(str::to_owned);
     seat.runtime_mode = spec.runtime_mode_override;
     seat.backend = spec.backend;
     seat.binding = spec
@@ -1723,6 +1724,139 @@ pub(super) fn change_target_profile(
         .then(|| state.member_profile_names.get(&dsl_identity))
         .flatten()
         .map(|profile| ProfileName::from(profile.as_str()))
+}
+
+/// The facts of a profile move before the row is replaced. The input comes
+/// only from a sealed explicit choice, a pending migration, or the current
+/// incarnation's journaled handoff. Never infer one from a session's model.
+pub(super) struct ModelMove {
+    session: SessionId,
+    selected_on: Option<ProfileName>,
+    pending: Option<Box<crate::identity::SelectedModelReset>>,
+}
+
+impl ModelMove {
+    pub(super) fn read(
+        state: &mob_dsl::MobMachineState,
+        row: &CreatedIdentityRecord,
+        destination: &ProfileName,
+    ) -> Result<Option<Self>, MobError> {
+        let Some(before) = row
+            .spec
+            .as_ref()
+            .filter(|before| &before.profile != destination)
+        else {
+            return Ok(None);
+        };
+        let key = mob_dsl::AgentIdentity::from_domain(&before.identity);
+        let Some(bound) = state
+            .member_session_bindings
+            .get(&key)
+            .or_else(|| state.identity_entry_archived_sessions.get(&key))
+        else {
+            return Ok(None);
+        };
+        let session = SessionId::parse(&bound.0).map_err(|err| {
+            MobError::Internal(format!(
+                "invalid kept session for '{}': {err}",
+                before.identity
+            ))
+        })?;
+        if super::boot_plan::domain_seat_session_never_born(state, &session) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            session,
+            selected_on: before.model_override().map(|_| before.profile.clone()),
+            pending: row
+                .pending_role_migration
+                .as_ref()
+                .and_then(|migration| migration.model_reset.clone()),
+        }))
+    }
+
+    pub(super) async fn check(
+        self,
+        definition: &MobDefinition,
+        roster: &RwLock<RosterAuthority>,
+        service: &dyn super::session_service::MobSessionService,
+        identity: &AgentIdentity,
+        destination: &ProfileName,
+    ) -> Result<Option<Box<crate::identity::SelectedModelReset>>, MobError> {
+        let unsupported = |feature: &str| {
+            refused(IdentityChangeRefusal::Unsupported {
+                feature: feature.to_owned(),
+            })
+        };
+        let from = if let Some(source) = &self.selected_on {
+            source.clone()
+        } else {
+            let carried = match self.pending {
+                Some(reset) => Some(reset),
+                None => roster
+                    .read()
+                    .await
+                    .next_build(identity)
+                    .and_then(|build| build.inputs.model_reset.clone()),
+            };
+            let Some(reset) = carried.filter(|reset| reset.session_id == self.session) else {
+                return Ok(None);
+            };
+            reset.from
+        };
+        // Only a typed binding on this exact kept session proves that its
+        // build is still pending. Do not fall back to a transport name.
+        let metadata = service
+            .load_retained_session_metadata(&self.session)
+            .await
+            .map_err(MobError::SessionError)?
+            .and_then(|view| view.session_metadata)
+            .ok_or_else(|| unsupported("a selected model needs a readable kept session"))?;
+        let binding = metadata
+            .mob_member_binding
+            .as_ref()
+            .filter(|binding| {
+                binding.mob_id == definition.id.as_str() && binding.member == identity.as_str()
+            })
+            .ok_or_else(|| unsupported("a selected model needs the kept member's binding"))?;
+        if binding.role != from.as_str() {
+            if self.selected_on.is_some() {
+                return Err(unsupported(
+                    "the kept session has not built the selected profile",
+                ));
+            }
+            // A successful migration already restamped this session. Its
+            // next move follows ordinary resume semantics.
+            return Ok(None);
+        }
+        if destination == &from {
+            // There is no durable same-role generation witness. Without it
+            // a reset would either be lost or forced on every later resume.
+            return Err(unsupported(
+                "wake the member on its new profile before returning to the selected model's predecessor",
+            ));
+        }
+        if !definition
+            .resolve_inline_profile(destination)
+            .is_some_and(|profile| {
+                crate::build::selected_model_route_matches(
+                    &metadata,
+                    &profile.model,
+                    profile.provider,
+                    profile.self_hosted_server_id.as_deref(),
+                    profile.auth_binding.as_ref(),
+                )
+            })
+        {
+            return Err(unsupported(
+                "a selected model cannot migrate to a different or unresolved route",
+            ));
+        }
+        Ok(Some(Box::new(crate::identity::SelectedModelReset {
+            session_id: self.session,
+            from,
+        })))
+    }
 }
 
 /// The refusal of a write the gate on tool choices does not let through
@@ -2301,6 +2435,17 @@ pub(super) fn store_owned_update_row(
         .map_or(&no_choice, |stored| &stored.tool_overrides);
     if !tool_choice_gate.admits(Some(held), &spec.tool_overrides) {
         return Err(refused(tool_choice_not_taken()));
+    }
+    // A manual choice is creation-only and scoped to its original profile.
+    if let Some(prior) = row.spec.as_ref() {
+        let kept = (prior.profile == spec.profile)
+            .then(|| prior.model_override())
+            .flatten();
+        if spec.model_override() != kept {
+            return Err(refused(IdentityChangeRefusal::Unsupported {
+                feature: "a model may be selected only at identity creation".into(),
+            }));
+        }
     }
     let expected = CreatedIdentityRowExpectation::Current {
         authority_digest: row.authority_digest.clone(),
@@ -3889,6 +4034,11 @@ pub(super) enum StoreOwnedSeatRow {
         label_restamp_owed: bool,
         /// Whether an adoption from a roster spec wrote the row.
         adopted_from_roster: bool,
+        /// A model selected on the identity, not a previous host draft.
+        model_override: Option<String>,
+        profile: ProfileName,
+        /// Role whose selected model the successor must not import.
+        model_reset: Option<Box<crate::identity::SelectedModelReset>>,
         /// The tool families the row's spec switches for the identity:
         /// every build of its member applies them to the profile it
         /// resolves.
@@ -3915,6 +4065,11 @@ pub(super) async fn store_owned_seat_row(
                 let adopted_from_roster = row.adopted_from_roster();
                 match row.spec {
                     Some(spec) => StoreOwnedSeatRow::Row {
+                        model_override: spec.model_override().map(str::to_owned),
+                        model_reset: row
+                            .pending_role_migration
+                            .and_then(|pending| pending.model_reset),
+                        profile: spec.profile,
                         labels: spec.labels,
                         label_restamp_owed,
                         adopted_from_roster,
@@ -3931,7 +4086,16 @@ pub(super) async fn store_owned_seat_row(
     )
 }
 
-/// The tool overrides a build of store-owned `identity`'s member takes: the
+/// Independent build choices from one read of the sealed spec. Neither
+/// the host's previous draft nor a caller's tool set is a model selection.
+#[derive(Default)]
+pub(super) struct RowBuildChoices {
+    pub(super) model: Option<(ProfileName, String)>,
+    pub(super) model_reset: Option<Box<crate::identity::SelectedModelReset>>,
+    pub(super) tools: crate::identity::IdentityToolOverrides,
+}
+
+/// The choices a build of store-owned `identity`'s member takes: the
 /// ones its row in `store` holds now, by one point read
 /// ([`store_owned_seat_row`]); none when the store holds no row of the
 /// identity, or one with no spec. Every build of such a member reads them
@@ -3961,14 +4125,24 @@ pub(super) async fn store_owned_seat_row(
 /// No row at all reads as no overrides, as it did before the overrides
 /// existed: after the host operator's purge of the mob's rows the store
 /// holds none while the members stay, and their builds go on.
-pub(super) async fn store_owned_build_tool_overrides(
+pub(super) async fn store_owned_build_choices(
     store: &dyn crate::store::MobIdentityMemberStore,
     mob_id: &MobId,
     identity: &AgentIdentity,
-) -> Result<crate::identity::IdentityToolOverrides, MobError> {
+) -> Result<RowBuildChoices, MobError> {
     match store_owned_seat_row(store, mob_id, identity).await? {
-        StoreOwnedSeatRow::Row { tool_overrides, .. } => Ok(tool_overrides),
-        StoreOwnedSeatRow::Absent => Ok(crate::identity::IdentityToolOverrides::default()),
+        StoreOwnedSeatRow::Row {
+            profile,
+            model_override,
+            model_reset,
+            tool_overrides,
+            ..
+        } => Ok(RowBuildChoices {
+            model: model_override.map(|model| (profile, model)),
+            model_reset,
+            tools: tool_overrides,
+        }),
+        StoreOwnedSeatRow::Absent => Ok(RowBuildChoices::default()),
         StoreOwnedSeatRow::Unreadable => Err(MobError::Internal(format!(
             "the identity store holds a row of store-owned '{identity}' that this build cannot \
              read: its member is not built, since the row may switch tool families this build \
@@ -3977,7 +4151,7 @@ pub(super) async fn store_owned_build_tool_overrides(
     }
 }
 
-/// [`store_owned_build_tool_overrides`] for a build that resolves its
+/// The tool part of [`store_owned_build_choices`] for a build that resolves its
 /// profile away from the actor: `store` is the mob's identity store when
 /// the member's identity is a store-owned entry, `None` for any other
 /// member, whose build takes no overrides.
@@ -3987,9 +4161,9 @@ pub(super) async fn build_tool_overrides(
     identity: &AgentIdentity,
 ) -> Result<Option<crate::identity::IdentityToolOverrides>, MobError> {
     match store {
-        Some(store) => store_owned_build_tool_overrides(store.as_ref(), mob_id, identity)
+        Some(store) => store_owned_build_choices(store.as_ref(), mob_id, identity)
             .await
-            .map(Some),
+            .map(|choices| Some(choices.tools)),
         None => Ok(None),
     }
 }
@@ -4456,6 +4630,41 @@ impl super::MobHandle {
                 "a store-owned update's declaration step answered no change".to_string(),
             )),
         }
+    }
+
+    /// Preview only the model handoff of an otherwise authorized profile
+    /// change. This grants nothing. The actor repeats it after admission
+    /// against the row the transaction will replace and its own authority.
+    pub async fn check_identity_model_move(
+        &self,
+        identity: &AgentIdentity,
+        destination: &ProfileName,
+    ) -> Result<(), MobError> {
+        let store = self
+            .identity_member
+            .as_ref()
+            .ok_or_else(|| refused(IdentityChangeRefusal::StorageUnsupported))?;
+        let Some(crate::identity::CreatedIdentityObservation::Created(row)) = store
+            .observe_created_identity(self.mob_id(), identity)
+            .await?
+        else {
+            return Err(refused(IdentityChangeRefusal::IdentityUnknown {
+                identity: identity.clone(),
+            }));
+        };
+        let movement = ModelMove::read(&self.machine_state_watch_rx.borrow(), &row, destination)?;
+        if let Some(movement) = movement {
+            movement
+                .check(
+                    &self.definition,
+                    &self.roster,
+                    self.session_service.as_ref(),
+                    identity,
+                    destination,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// The role `identity`'s member holds, in the published machine state;

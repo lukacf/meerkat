@@ -9,6 +9,142 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [0.9.24] - 2026-12-14
 
+### Breaking
+
+- **The WorkGraph fact stream sends no fact of an item with an audience to
+  a caller outside it (behavior change):** on
+  `GET /meta/workgraph/facts/stream`, and on the tail a Rust host spawns
+  with `spawn_workgraph_fact_tail`, a caller that received facts of a work
+  item confidential to a named audience receives none now. The stream sent
+  every fact its tail read to every caller it serves, and the tail read
+  with whatever grant the WorkGraph value it was handed states. A tail over
+  a value that holds a grant set by hand therefore sent the facts of such
+  an item (the item's id and what the fact names: for a lapsed lease the
+  owner key and its times) to callers outside that audience. The hub hands
+  every caller what it holds, so the tail that feeds it now reads as a
+  reader of no audience whatever grant the value states, and the hub holds
+  no fact of such an item: a tail and a router a host composes by hand send
+  such a fact to nobody. On the runtime's route a caller the host's
+  membership source puts in the item's audience reads its own facts (see
+  Fixed). A tail over a value with no grant set by hand read no audience
+  before and is unchanged, and so is every fact of an item with no
+  audience. See "WorkGraph wake stream" in `docs/api/sse.mdx`.
+
+- **The Console's WorkGraph methods answer each caller as that caller where
+  the WorkGraph names audiences (behavior change):** a runtime whose
+  WorkGraph value says something of named audiences (a membership source
+  installed with `WorkGraphService::with_audience_membership`, or a grant
+  set on the value by hand, whatever it names) answered every Console
+  caller's `meta/workgraph/*` item calls through the value as it was handed
+  in, bound to no caller. On a value with a reach set by hand every Console
+  caller, signed in or not, read and wrote with the host's reach. A
+  signed-in caller is now bound for the call under its principal key
+  (`{"kind":"principal","id":"<authenticated principal>"}`): it reads and
+  writes the items that have no audience and the items of the audiences the
+  membership source gives that key, and takes nothing of a reach set by
+  hand. A Console caller with no sign-in belongs to no audience. For the
+  Console callers of such a runtime:
+  - `get`, `list`, `snapshot`, `ready`, `events`, `facts`, `attention/list`
+    and `goal/status` answer a caller as itself. A read or a write that
+    names an item outside the caller's audiences, or the binding of a goal
+    outside them, answers exactly what an id that names nothing answers,
+    and the reads of sets leave such an item and such a binding out.
+  - A goal made for a target that a goal outside the caller's audiences
+    holds, and a binding moved onto it, are refused as occupied, and the
+    refusal names neither the occupying binding nor its state. On a value
+    with a reach set by hand a signed-in person outside the audience was
+    told the binding's id.
+  - The events a bound caller's writes append carry the caller's key as
+    their `actor`, every item it writes carries that key as the write's
+    mark, and a goal it makes names it as the goal's maker. On a value
+    whose grant set by hand names no audience the events of a Console
+    write carried no actor and now carry the signed-in person.
+  - On a host that opted in to attention turns, the first record of a goal
+    a signed-in person makes for a session no member holds, or for the
+    person's own key, reads `baselined` where it read `never_weighed`. For
+    a session no member holds no turn was started before or after this
+    change: a binding is asked about only when a member holds its target.
+    A member that later comes to hold such a session was not tried; by the
+    weighing's rule a `never_weighed` record would then have its first
+    turn started at the next write or host start, and a `baselined` one
+    not until the item moves.
+  - Where the membership source cannot be read for a caller, the caller is
+    answered as a caller of no audience, and every answer and every
+    refusal of these methods for that caller carries
+    `"audience_membership": "unreadable"` (on the answer's object, in a
+    refusal's `data`): its view may be incomplete.
+  - A Console shared by several runtimes answers its caller as the
+    runtime's own Console does.
+
+  The stdio gateway authenticates nobody: its item methods bind no caller
+  and read the value as it was handed in, and its work order methods act as
+  the host principal, as before. Neither SDK reads the WorkGraph over the
+  Console's door as a signed-in person, so no SDK member is added, and both
+  SDKs keep a refusal's `data` whole. A runtime whose value says nothing of
+  audiences is unchanged. See "Named audiences and the caller" in
+  `docs/api/rpc.mdx`, and the upgrade note.
+
+- **A reassignment that names no binding answers not found, whatever holds
+  the target (behavior change):** `meta/workgraph/attention/reassign` and
+  `meta/workgraph/attention/break_glass_reassign` look their binding up
+  before they read whether the target is occupied. A call with a binding id
+  that names nothing, onto a target a goal holds, answered that the target
+  is occupied (`-32042`) and named the occupying binding; it now answers
+  that the binding is not found (`-32000`). This holds for every caller on
+  every runtime, at the Console and, for `attention/reassign`, at the stdio
+  gateway. Moving a readable binding onto an occupied target still returns
+  an occupied refusal. The refusal names the occupying binding only when
+  the caller can read that binding too.
+
+- **The Console's `attention/prune` is an access administrator's alone
+  where the WorkGraph names audiences (behavior change):**
+  `meta/workgraph/attention/prune` deletes every stopped and superseded
+  attention binding of the graph up to its bound, whatever audience the
+  binding's goal belongs to. On a runtime whose WorkGraph value says
+  something of named audiences the Console's RPC door answered it for every
+  caller who holds `workgraph.manage`, so a caller deleted the ended
+  bindings of goals it is not given. It is now answered there for an
+  administrator of the access configuration alone, as `attention/reconcile`
+  is. Any other caller, a member of an audience included, is refused
+  (`-32030`, `data.kind` `access_denied`) and nothing is deleted. A Console
+  with no access configuration has no administrator, so every caller is
+  refused there. The stdio gateway's prune, which both SDKs call, is
+  carried out as before, and so is every prune on a runtime whose value
+  says nothing of audiences. See `docs/api/rpc.mdx`, and the upgrade note.
+
+- **Profile verdicts.** The identity directory now reports the best
+  outcome the caller can obtain for a valid name and authority labels
+  under each profile's rules. A profile previously shown as **Not allowed**
+  can now be selectable when a rule permits a particular name. The gateway
+  still checks each submitted name and label and enforces approval.
+- **Downgrades after model selection.** Stop writers and back up the store
+  and matching configuration before upgrading. Meta 0.9.23 cannot read
+  affected identity rows or replay a mob's journal past a model reset.
+  To roll back, restore the backup and configuration together.
+
+### Added
+
+- **New agent** explains why every listed profile is denied and where to
+  check the policy. The directory reports the requester kind and a cause
+  for each denied profile. See the [identity policy](docs/reference/identity-policy.mdx#what-the-directory-says-of-a-profile).
+- Keep the profile's default model or choose an alternative the host
+  offers for this agent. Use **Preview** to check the model and tools
+  before creating an agent. Built-in tools now show their descriptions.
+  The Python and TypeScript SDKs also expose the profile's model choices,
+  the agent's configured model and its explicit override if present.
+  See [Long-term agents](docs/guides/console.mdx#long-term-agents).
+
+- A signed-in person can generate and revoke a **Personal MCP token** from
+  their identity menu on a gateway with Console MCP enabled. Connect a
+  Streamable HTTP client to `/console/mcp` to identify yourself, list
+  agents, read timelines and send messages under your current access
+  rules. The Console marks these messages **through MCP**. Tokens expire
+  within an hour and end when the Console revokes the login.
+- Enable the [Console MCP endpoint](docs/guides/console-mcp.mdx) with
+  `.console_mcp()` in Python or `.consoleMcp()` in TypeScript. Existing
+  Console credentials can also inspect agent status, list pending
+  approvals and manage schedules. No MCP tool decides approvals.
+
 ### Changed
 
 - **WorkGraph** opens large lists of mostly independent tasks in
@@ -32,6 +168,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   [console guide](docs/guides/console.mdx#layout) covers the updated
   navigation and keyboard controls.
 
+- WorkGraph waits: a mob member woken for a holder that a claim names by
+  the session owner key of the member's session is told nothing of the
+  wait where the host does not give the item to the member; 0.9.23 told it
+  that a wait on the item ended. Where the host gives the item to the
+  member and not to the key, the member is told only that a wait on the
+  item ended, as in 0.9.23. Core's changelog has the holder's wake under
+  Breaking.
+
 ### Fixed
 
 - A long conversation keeps the turn you are reading in view while new
@@ -46,6 +190,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   replace the selected team's results. **Approvals** clears the previous
   viewer's audit records when the viewer changes or the gateway refuses
   access.
+
+- WorkGraph wake stream: the WorkGraph fact stream's poll no longer reads
+  again, every two seconds, the events it does not send. On a WorkGraph
+  store that keeps named audiences the poll passes over the events of items
+  with an audience, and it read on from the last event the stream had sent:
+  while a caller was connected, every poll read again all the events passed
+  over since that one, and the read grew with them until the stream sent a
+  newer event. In 0.9.20 to 0.9.23 that was the poll of a runtime whose
+  WorkGraph value states no grant, over such a store. On the memory and
+  SQLite stores the poll now continues from the ledger's newest event, sent
+  or not; an event written while a poll is reading is read once more by the
+  next poll and by none after it. A host's own WorkGraph store that keeps
+  audiences is read as before, from the last event the stream sent, and
+  that read grows as before.
+
+- WorkGraph item methods under named audiences: a signed-in caller who
+  belongs to an item's audience can read the item in the runtime's own
+  Console and in a shared Console. Only the runtime's own Console accepts
+  writes, subject to the caller's permissions. Previously, these reads
+  could report the item missing because the runtime had no caller bound to
+  the read. See Breaking for changes outside the caller's audiences.
+
+- WorkGraph wake stream: a signed-in caller that the host's membership
+  source puts in an item's audience is sent the facts of that item by
+  `GET /meta/workgraph/facts/stream`. The runtime's route answers a caller
+  as that caller where all of this holds when the stream opens: a token
+  identified the caller; the WorkGraph value has the host's membership
+  source; the store is the memory or the SQLite store; the store keeps
+  named audiences or cannot say whether it does; and the ledger's newest
+  event could be read (where only that failed the stream reads the hub,
+  with a warning in the host's log). Such a caller is bound under its
+  principal key again each time the ledger moves, and is sent the facts its
+  own `meta/workgraph/facts` pull answers, each once and in the ledger's
+  order. While the membership source cannot be read for the caller the
+  stream sends it nothing and reads again after the poll interval; nothing
+  is passed over, and the pull methods' answers say that the membership
+  could not be read. What a stream is for its caller is decided when it
+  opens: a stream opened while the store kept no named audiences reads the
+  hub until its caller opens it again. A fact the stream read for a caller
+  and passed over is not sent to that caller by the stream afterwards. No
+  release sent such a caller these facts on a value with a membership
+  source. Every other caller, every caller over a host's own store and
+  every caller of a route a host mounts over `spawn_workgraph_fact_tail`
+  is sent no fact of an item with an audience.
+
+### Upgrade notes
+
+- **WorkGraph named audiences at the Console.** A runtime whose WorkGraph
+  value holds a reach set by hand no longer answers its Console callers
+  with that reach. To keep a person reading and writing an audience's
+  items, install a membership source on the value
+  (`WorkGraphService::with_audience_membership`) that answers for the
+  person's principal key
+  (`{"kind":"principal","id":"<authenticated principal>"}`). An
+  administrator of the access configuration has no reach of its own into an
+  audience: only the membership source puts a caller in one.
+  For a confidential goal, both Console recovery methods require
+  membership in the goal’s audience. `attention/break_glass_reassign`
+  requires an authenticated caller with `workgraph.manage` and a non-empty
+  reason, not administrator status. `attention/reconcile` is restricted to
+  access administrators. A client that
+  sends a reassignment with a binding id that names nothing is answered
+  `-32000` (not found) also where the target is occupied.
+
+- **Pruning attention bindings at the Console where the WorkGraph names
+  audiences.** A person or a script that calls
+  `meta/workgraph/attention/prune` on the Console's RPC door of such a
+  runtime must be an administrator of the access configuration, or the
+  call moves to the stdio gateway (the WorkGraph prune of either SDK). A
+  host whose Console has no access configuration prunes through the stdio
+  gateway. Ended bindings are kept until a prune, and `attention/list` is
+  refused (`-32602`) when more than 1,000 bindings match it, which a list
+  with no `status` reaches through ended bindings. Nothing changes for a
+  runtime whose value says nothing of audiences.
 
 ## [0.9.23] - 2026-12-12
 

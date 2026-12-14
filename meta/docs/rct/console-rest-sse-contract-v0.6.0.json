@@ -943,6 +943,43 @@
           }
         ]
       },
+      "mcp": {
+        "method": "POST",
+        "path": "/console/mcp",
+        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Personal bearer tokens permit only the personal tool subset.",
+        "request": {
+          "protocol": "MCP Streamable HTTP, stateless JSON-RPC"
+        },
+        "response": {
+          "protocol": "MCP over HTTP with JSON responses"
+        },
+        "errors": [
+          { "status": 401, "reason": "Unauthorized caller" },
+          { "status": 413, "reason": "Request body too large" }
+        ]
+      },
+      "mcp_token": {
+        "method": "POST",
+        "path": "/console/mcp/token",
+        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own token on the issuing gateway. Excluded from listed-origin CORS.",
+        "request": {
+          "required_fields": ["action", "expected_caller_scope"],
+          "action_values": ["issue", "status", "revoke"],
+          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused."
+        },
+        "response": {
+          "required_top_level_fields": ["expires_at"],
+          "expires_at": "Unix seconds or null when inactive. Validity is bounded by the login and one hour.",
+          "token": "Returned only by issue. Issuing a new token replaces the previous one."
+        },
+        "cache_control": "Management responses use no-store.",
+        "errors": [
+          { "status": 401, "reason": "Unauthorized caller" },
+          { "status": 403, "reason": "Management refused" },
+          { "status": 409, "reason": "Caller scope changed" },
+          { "status": 503, "reason": "Token service unavailable" }
+        ]
+      },
       "mcp_apps_resolve": {
         "method": "POST",
         "path": "/console/mcp-apps/resolve",

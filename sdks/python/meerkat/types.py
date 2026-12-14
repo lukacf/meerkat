@@ -17,6 +17,7 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import NotRequired, TypedDict
 
+from .generated import types as _wire_types
 from .generated.types import CONTRACT_VERSION as CONTRACT_VERSION  # re-export
 from .reasoning_effort import ReasoningEffortReport
 from .generated.types import (
@@ -838,8 +839,8 @@ from .generated.types import WorkOrdersResult as WorkOrdersResult  # noqa: E402
 from .generated.types import WorkOrderStanding as WorkOrderStanding  # noqa: E402
 from .generated.types import WorkOrderState as WorkOrderState  # noqa: E402
 
-# Generated wire types for the responsibility register's read
-# (`workgraph/register/read`). The hand-written readers that check them are
+# Generated register wire types for history and citation.
+# The hand-written readers that check them are
 # in `meerkat.work_register`.
 from .generated.types import WireWorkRegisterRefusal as WireWorkRegisterRefusal  # noqa: E402
 from .generated.types import WorkActorRecord as WorkActorRecord  # noqa: E402
@@ -865,6 +866,9 @@ from .generated.types import WorkRulingException as WorkRulingException  # noqa:
 from .generated.types import WorkRulingRead as WorkRulingRead  # noqa: E402
 from .generated.types import WorkRulingState as WorkRulingState  # noqa: E402
 from .generated.types import WorkVerdict as WorkVerdict  # noqa: E402
+
+WorkRegisterCitation = _wire_types.WorkRegisterCitation
+WorkRegisterCiteParams = _wire_types.WorkRegisterCiteParams
 
 
 class MobEventCursorEntry(TypedDict, total=False):

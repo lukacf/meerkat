@@ -9,7 +9,7 @@ Tested with Meta 0.9.16 on Linux. The offline verifier test needs the Python SDK
 ## Transfer the same item to a second agent
 
 Run `python transfer.py` here with a matching `meerkat-meta` and
-`rpc_gateway` (tested with 0.9.21 on Linux x86-64). Set `META_GATEWAY_BIN`
+`rpc_gateway` (tested with 0.9.21 and 0.9.23 on Linux x86-64). Set `META_GATEWAY_BIN`
 to the absolute binary path and `ANTHROPIC_API_KEY` in your environment.
 This is a short **live** run with two model-backed members and disposable
 state; neither member needs a shell. Python gives the reviewer a synthetic

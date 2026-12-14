@@ -35,6 +35,14 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- Rust hosts using the WorkGraph register can propose a session's current
+  operator instruction and cite its exact words after explicit approval.
+  The citation distinguishes the proposer and the decision maker from the
+  original speaker, who is unknown. A reply alone is not approval, and a
+  changed or revoked instruction no longer matches the citation.
+
 ## [0.9.23] - 2026-12-12
 
 ### Breaking

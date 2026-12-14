@@ -3639,8 +3639,13 @@ async fn console_rpc_with_resolver(
             return console_rpc_unauthenticated_response(parsed_request.id.unwrap_or(Value::Null));
         }
     };
-    let (status, response) =
-        console_rpc_for_caller(state, voice, resolver, auth_context, parsed_request).await;
+    // Keep the shared dispatch future out of both enclosing HTTP futures.
+    // In a debug build their combined frames can exhaust the default Tokio
+    // worker stack on a Console send before the response is written.
+    let (status, response) = meerkat_runtime::stack_relief::box_in_own_frame(move || {
+        console_rpc_for_caller(state, voice, resolver, auth_context, parsed_request)
+    })
+    .await;
     (status, Json::<Value>(response))
 }
 

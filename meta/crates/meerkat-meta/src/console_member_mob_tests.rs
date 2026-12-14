@@ -4733,8 +4733,10 @@ mod member_inbox_rows {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use meerkat_client::{LlmClient, TestClient};
     use meerkat_mob::{AgentIdentity, MemberInboxSight};
     use serde_json::{Value, json};
+    use tokio::sync::{Notify, watch};
 
     use super::super::console_private_side_chat_tests::{
         alice_claims, bearer, bob_claims, enforced_console, fork_on_console, send_on_console,
@@ -4767,6 +4769,58 @@ mod member_inbox_rows {
     /// The five parts of an inbox answer.
     const PARTS: [&str; 5] = ["queued", "waiting", "running", "delivered", "ended"];
 
+    // The runtime retires the input's origin when the turn ends. Stop at
+    // the model so both callers read the same live input, however fast
+    // the test client answers. Dropping the sender also releases the
+    // model if an assertion unwinds.
+    struct InboxModel {
+        client: TestClient,
+        hold: watch::Receiver<bool>,
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for InboxModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            self.client.project_replay_messages(messages)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> meerkat_client::types::LlmStream<'a> {
+            use futures::StreamExt as _;
+            let mut hold = self.hold.clone();
+            Box::pin(
+                futures::stream::once(async move {
+                    let paused = *hold.borrow_and_update();
+                    if paused {
+                        self.entered.notify_one();
+                        let _ = hold.wait_for(|held| !*held).await;
+                    }
+                    self.client.stream(request)
+                })
+                .flatten(),
+            )
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            self.client.provider()
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            self.client.health_check().await
+        }
+    }
+
+    struct ReplyGate {
+        hold: watch::Sender<bool>,
+        entered: Arc<Notify>,
+    }
+
     /// A console over the fixture's launch mob.
     struct Door {
         app: Router,
@@ -4794,6 +4848,58 @@ mod member_inbox_rows {
         ) -> TestResult<Self> {
             let state = tempfile::tempdir()?;
             let runtime = persistent_gateway_runtime_in(state.path(), tag, "", "").await?;
+            Self::seed(runtime, state, records).await
+        }
+
+        /// The same persistent gateway with its test model controllable
+        /// for the two rows that need a live operator input.
+        async fn with_reply_gate(tag: &str) -> TestResult<(Self, ReplyGate)> {
+            let state = tempfile::tempdir()?;
+            let layout = crate::storage_layout::MetaStorageLayout::with_injected_roots(
+                state.path().to_path_buf(),
+                None,
+            );
+            let (storage, provenance) =
+                crate::mob_composition_manifest::persistent_mob_storage(layout.event_log_db())?;
+            let definition = serde_json::from_value(json!({
+                "id": tag,
+                "profiles": { "worker": {
+                    "model": "gpt-5.5", "runtime_mode": "turn_driven",
+                    "external_addressable": true, "tools": { "comms": true }
+                }}
+            }))?;
+            let mut spec = crate::MobBootstrapSpec::persistent(
+                definition,
+                storage,
+                provenance,
+                state.path().to_path_buf(),
+                4,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let (hold, gate) = watch::channel(false);
+            let entered = Arc::new(Notify::new());
+            spec.options.default_llm_client = Some(Arc::new(InboxModel {
+                client: TestClient::default(),
+                hold: gate,
+                entered: Arc::clone(&entered),
+            }));
+            let runtime = Box::pin(MobRuntime::bootstrap(spec)).await?;
+            let door = Self::seed(
+                runtime,
+                state,
+                Some(records_with_the_owner_as_administrator),
+            )
+            .await?;
+            hold.send_replace(true);
+            Ok((door, ReplyGate { hold, entered }))
+        }
+
+        async fn seed(
+            runtime: MobRuntime,
+            state: tempfile::TempDir,
+            records: Option<fn(&People) -> AccessControlConfig>,
+        ) -> TestResult<Self> {
             seeded_member(&runtime, "worker", MEMBER, &[]).await?;
             // The console holds the records before its door is built; the row's
             // own records replace them once the door has said who its two
@@ -4901,12 +5007,43 @@ mod member_inbox_rows {
 
         /// The owner sends the launch mob's member one message from the
         /// console: an input no peer sent.
-        async fn owner_sends_the_member_a_message(&self) -> TestResult {
+        async fn owner_sends_the_member_a_message(&self, gate: &ReplyGate) -> TestResult<Value> {
             let (status, sent) = send_on_console(&self.app, &self.owner, MEMBER).await;
             if !status.is_success() {
                 return Err(format!("the owner's send to the member: {status} {sent}").into());
             }
-            Ok(())
+            tokio::time::timeout(Duration::from_secs(30), gate.entered.notified())
+                .await
+                .expect("the owner's message reached the model");
+            let answer = self.ask_as(&self.owner, INBOX, MEMBER).await;
+            assert!(answer["error"].is_null(), "{answer}");
+            Ok(answer)
+        }
+
+        /// The matching terminal row persists even after its origin retires.
+        async fn release_and_check(&self, gate: ReplyGate, sent: &Value) {
+            assert!(sent["input_id"].is_string(), "{sent}");
+            gate.hold.send_replace(false);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let answer = self.ask_as(&self.owner, INBOX, MEMBER).await;
+                    assert!(answer["error"].is_null(), "{answer}");
+                    if let Some(ended) =
+                        answer["result"]["ended"]["value"]
+                            .as_array()
+                            .and_then(|rows| {
+                                rows.iter().find(|row| row["input_id"] == sent["input_id"])
+                            })
+                    {
+                        assert_eq!(ended["phase"], json!("consumed"), "{answer}");
+                        assert_eq!(ended["admission_sequence"], sent["admission_sequence"]);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the released operator input was consumed");
         }
 
         /// The side chat makes the mob `mob_id`, as a member makes one with the
@@ -5135,11 +5272,7 @@ mod member_inbox_rows {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_restricted_callers_answer_does_not_move_with_a_sender_it_is_not_shown() -> TestResult
     {
-        let door = Door::start_with(
-            "member-inbox-restricted",
-            Some(records_with_the_owner_as_administrator),
-        )
-        .await?;
+        let (door, gate) = Door::with_reply_gate("member-inbox-restricted").await?;
         door.the_owner_is_the_administrator().await?;
         let before = door.ask_as(&door.other, INBOX, MEMBER).await;
         let administrators_before = door.ask_as(&door.owner, INBOX, MEMBER).await;
@@ -5147,28 +5280,9 @@ mod member_inbox_rows {
             before["error"].is_null(),
             "the row's premise: the other person is answered the member's inbox: {before}"
         );
-        door.owner_sends_the_member_a_message().await?;
-        // The administrator's answer shows the message once the runtime has
-        // admitted it: asked for up to five seconds.
-        let mut administrators_after = Value::Null;
-        for _ in 0..50 {
-            administrators_after = door.ask_as(&door.owner, INBOX, MEMBER).await;
-            if administrators_after
-                .to_string()
-                .contains(r#""kind":"no_peer""#)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(
-            administrators_after
-                .to_string()
-                .contains(r#""kind":"no_peer""#)
-                && administrators_after != administrators_before,
-            "the row's premise: the administrator's answer shows the message the owner sent: \
-         {administrators_after}"
-        );
+        let administrators_after = door.owner_sends_the_member_a_message(&gate).await?;
+        let sent = live_operator_input(&administrators_after);
+        assert_ne!(administrators_after, administrators_before);
         let after = door.ask_as(&door.other, INBOX, MEMBER).await;
         assert_eq!(
             after.to_string(),
@@ -5182,7 +5296,18 @@ mod member_inbox_rows {
             !after.to_string().contains("no_peer"),
             "the restricted caller is shown an input no peer sent: {after}"
         );
+        door.release_and_check(gate, sent).await;
         Ok(())
+    }
+
+    fn live_operator_input(answer: &Value) -> &Value {
+        answer["result"]["running"]["value"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["from"]["kind"] == json!("no_peer"))
+            })
+            .unwrap_or_else(|| panic!("the live message the owner sent is missing: {answer}"))
     }
 
     /// An administrator, who can be kept out of no member, reads a complete
@@ -5191,22 +5316,9 @@ mod member_inbox_rows {
     /// carries its number in the session's admission order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_administrator_reads_a_complete_inbox() -> TestResult {
-        let door = Door::start_with(
-            "member-inbox-administrator",
-            Some(records_with_the_owner_as_administrator),
-        )
-        .await?;
+        let (door, gate) = Door::with_reply_gate("member-inbox-administrator").await?;
         door.the_owner_is_the_administrator().await?;
-        door.owner_sends_the_member_a_message().await?;
-        let mut answer = Value::Null;
-        for _ in 0..50 {
-            answer = door.ask_as(&door.owner, INBOX, MEMBER).await;
-            if answer.to_string().contains(r#""kind":"no_peer""#) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(answer["error"].is_null(), "{answer}");
+        let answer = door.owner_sends_the_member_a_message(&gate).await?;
         let result = &answer["result"];
         assert_eq!(result["completeness"], json!("complete"), "{answer}");
         assert_eq!(result["agent_identity"], json!(MEMBER), "{answer}");
@@ -5221,19 +5333,7 @@ mod member_inbox_rows {
                 state => panic!("the part {part} of a complete answer reads {state:?}: {answer}"),
             }
         }
-        let inputs = ["waiting", "running", "ended"]
-            .iter()
-            .flat_map(|part| {
-                result[*part]["value"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        let sent = inputs
-            .iter()
-            .find(|row| row["from"]["kind"] == json!("no_peer"))
-            .unwrap_or_else(|| panic!("the message the owner sent is in no part: {answer}"));
+        let sent = live_operator_input(&answer);
         assert!(sent["admission_sequence"].is_u64(), "{sent}");
         assert!(
             sent["input_id"].is_string() && sent["admitted_at"].is_string(),
@@ -5259,6 +5359,7 @@ mod member_inbox_rows {
                 assert!(said, "{count} of a sender: {sender}");
             }
         }
+        door.release_and_check(gate, sent).await;
         Ok(())
     }
 

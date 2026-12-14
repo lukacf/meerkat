@@ -953,7 +953,8 @@ export interface WorkGraphGraphViewProps {
   onToggleGoal?: (goalId: string) => void;
   onShowOutline?: () => void;
   cardView?: CardView;
-  onBrowse?: (by?: CardGrouping, group?: string, anchor?: string) => void;
+  browseGroup?: React.Ref<() => boolean>;
+  onBrowse?: (by?: CardGrouping, group?: string, anchor?: string, compact?: boolean) => void;
   onGraph?: () => void;
   /** Reset the view on explicit filter changes, retaining zoom on a refresh. */
   filterKey?: string;
@@ -971,6 +972,7 @@ const NO_HANDLERS: WorkGraphActionHandlers = {};
 const NO_RELATIONS: readonly VizRelation[] = [];
 /// Below this zoom the Graph is an overview: edge words show on hover only.
 const WORKGRAPH_OVERVIEW_SCALE = 0.6;
+const COMPACT_CARD_SCALE = 0.5;
 const READABLE_FIT_SCALE = 0.8;
 const SMALL_GRAPH = 8;
 
@@ -982,6 +984,7 @@ function WorkGraphZoomBar({
   listen,
   notDrawn,
   onOverview,
+  compactOnZoom,
   onFit,
   inFocus,
   inGroup,
@@ -992,6 +995,7 @@ function WorkGraphZoomBar({
   listen: (onScale: (scale: number) => void) => () => void;
   notDrawn: number;
   onOverview?: () => void;
+  compactOnZoom: boolean;
   onFit: () => void;
   inFocus?: boolean;
   inGroup?: boolean;
@@ -1001,12 +1005,13 @@ function WorkGraphZoomBar({
   const [scale, setScale] = React.useState(() => graphRef.current?.viewport().scale ?? 1);
   React.useEffect(() => listen(setScale), [listen]);
   const percent = `${Math.round(scale * 100)}%`;
+  const toCards = compactOnZoom && scale / ZOOM.buttonStep < COMPACT_CARD_SCALE;
   return (
     <div className="workgraph-graph__bar">
       <div className="workgraph-graph__zoom" role="toolbar" aria-label="Zoom">
         <IconButton
           label="Zoom out"
-          title="Zoom out (-)"
+          title={toCards ? "Zoom out to compact cards (-)" : "Zoom out (-)"}
           glyph="zoom-out"
           size="sm"
           data-testid="workgraph-graph-zoom:out"
@@ -1043,7 +1048,7 @@ function WorkGraphZoomBar({
         <Button size="sm" data-testid="workgraph-show-overview" onClick={onOverview}>{inFocus ? "Trace" : inGroup ? "Back to group" : "Overview"}</Button>
       ) : null}
       <span className="workgraph-graph__hint">
-        <span>Scroll to move, Ctrl + scroll to zoom</span>
+        <span>{toCards ? "Zoom out to compact cards" : "Scroll to move, Ctrl + scroll to zoom"}</span>
         <span>Drag to move, pinch to zoom</span>
       </span>
       {crossFrameHidden > 0 ? (
@@ -1152,6 +1157,7 @@ export function WorkGraphGraphView({
   onToggleGoal,
   onShowOutline,
   cardView,
+  browseGroup,
   onBrowse,
   onGraph,
   filterKey,
@@ -1279,13 +1285,33 @@ export function WorkGraphGraphView({
       setCards(individual);
     }
   };
+  const browseOverviewGroup = React.useRef<(() => boolean) | null>(null);
+  React.useImperativeHandle(browseGroup, () => () => {
+    if (overview) return browseOverviewGroup.current?.() ?? false;
+    if (!cardGroup || !onBrowse) return false;
+    onBrowse(cardGroup.type, cardGroup.key, selectedId ?? cardOrigin?.anchor);
+    return true;
+  });
+  // At low magnification a large diagram becomes a grid of identical
+  // marks. Move into the compact browser while the text is still legible.
+  // Read the latest group and selection when the viewport frame arrives.
+  const compact = React.useRef<(() => void) | null>(null);
+  const compactOnZoom = Boolean(onBrowse && canGroup && !focusId && !overview && !browsing);
+  compact.current = compactOnZoom ? () => {
+    switched.current = true;
+    onBrowse?.(cardGroup?.type, cardGroup?.key, selectedId ?? cardOrigin?.anchor, true);
+  } : null;
   React.useLayoutEffect(() => {
     if (!switched.current) return;
     switched.current = false;
+    if (browsing) {
+      mainRef.current?.querySelector<HTMLElement>('[data-testid="workgraph-card-size"]')?.focus({ preventScroll: true });
+      return;
+    }
     const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-diagram" : "workgraph-show-overview";
     mainRef.current?.querySelector<HTMLElement>(`[data-testid="${target}"]`)?.focus();
     if (dependencies && !trace) graphRef.current?.reveal(dependencies.focus.id);
-  }, [overview, dependencies, trace]);
+  }, [overview, dependencies, trace, browsing]);
   const canvasRef = React.useRef<HTMLDivElement | null>(null);
   // The zoom bar's level: the view reports every move from inside its own
   // state update, so the bar hears of it on the next frame instead.
@@ -1309,6 +1335,10 @@ export function WorkGraphGraphView({
     const deliver = () => {
       scaleFrame.current = 0;
       if (latestScale.current === null) return;
+      if (latestScale.current < COMPACT_CARD_SCALE && compact.current) {
+        compact.current();
+        return;
+      }
       scaleListener.current?.(latestScale.current);
       const far = latestScale.current < WORKGRAPH_OVERVIEW_SCALE;
       setFarOut((current) => (current === far ? current : far));
@@ -1514,6 +1544,8 @@ export function WorkGraphGraphView({
       ) : null}
       {browsing && selectedId && !aside ? (
         <CardNavigation cards={cardData.cards} index={cardIndex}
+          onShowAll={cardIndex < 0 && cardData.group && cardData.rows.some(row => row.key === selectedId)
+            ? () => cardView?.change({ group: undefined }) : undefined}
           onChange={id => { setPaged(id); onSelect?.(id); }} />
       ) : null}
       {selectedId ? <WorkItemDrawer
@@ -1616,7 +1648,11 @@ export function WorkGraphGraphView({
           map={map}
           context={context}
           inCards={fromMap || browsing}
-          onBrowse={onBrowse}
+          browseGroup={browseOverviewGroup}
+          onBrowse={onBrowse && ((by, key, anchor) => {
+            switched.current = true;
+            onBrowse(by, key, anchor);
+          })}
           highlightCriticalPath={highlightCriticalPath}
           onSelect={onSelect}
           selectedId={selectedId}
@@ -1706,6 +1742,7 @@ export function WorkGraphGraphView({
             graphRef={graphRef}
             listen={listenToScale}
             notDrawn={graph.notDrawn}
+            compactOnZoom={compactOnZoom}
             inFocus={!!dependencies}
             inGroup={!!cardGroup}
             onOverview={canReturn ? () => switchView(false) : undefined}

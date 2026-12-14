@@ -2013,9 +2013,10 @@ a reader meets has no frame.
 
 Open **WorkGraph** in the sidebar to see the shared ledger. This entry
 appears when the runtime offers WorkGraph. **Graph**, **Cards** and **Outline**
-share filters. A pane at least 720 pixels wide opens in Graph when it has three
-or more items. Smaller sets and narrower panes open in Outline. Resizing
-keeps your view and page.
+share filters. With more than 32 items, the panel opens in Cards if
+most work is independent. Otherwise it opens in Graph for panes at
+least 720 pixels wide with three or more items, or Outline for smaller
+sets and narrower panes. Resizing keeps your view and page.
 
 #### Reading the totals
 
@@ -2086,10 +2087,14 @@ closes the drawer and returns to the current card.
 - **Group by** shows the workload by holder, goal, status or priority.
   Each item belongs to one group. For example, an expired claim appears
   under **Ready to reclaim**. Bars compare each group with the largest
-  one. Choose a group to focus on its work, or **None** to hide the groups.
+  one. Sort holders or goals by size, by the work that needs attention,
+  or by name. When only one group remains, cards use the full width.
+  Choose a group to focus on its work, or **None** to hide the groups.
 - Open **All work** to search groups by name or ID. This also works in a
   narrow pane where the groups appear only in the picker. Clear the
-  selected group to see all matches again.
+  selected group to see all matches again. Opening **Cards** from a
+  group in Graph keeps its scope. If you came from **Other work**,
+  remove **No goal** to include the group's work under goals too.
 - **Attention first** puts blocked and failed items first, then work
   ready to reclaim or start. **Most blocking** ranks items by how many
   unfinished tasks they directly hold up. You can also sort by priority,
@@ -2099,7 +2104,8 @@ closes the drawer and returns to the current card.
   available. Changing size keeps the current work in view.
 - Use the arrow keys to move, **Home** or **End** to jump and **Enter**
   to open a card. In the drawer, use the up and down arrows on the title
-  to step through adjacent results.
+  to step through adjacent results. When you follow a dependency
+  outside the group, **Show all cards** puts it back in context.
 
 To see the summary figures above the cards, turn on **Summary figures**
 in the panel menu. In a short or narrow pane, select **Show summary**.
@@ -2238,10 +2244,10 @@ canvas empty, it brings the nearest card into view.
 **Trace**. On a small graph it keeps the selected item in view.
 When most cards are independent, zooming out on a long map fits more
 columns across the pane. Rows adjust once you stop zooming. Short goals
-can share a row, and dependencies still run from left to right. At low
-zoom each card shows one title line. Zoom in to see the holder and other
-details. After a search, the graph refits to its matches. A background
-refresh preserves the zoom.
+can share a row, and dependencies still run from left to right. Zooming
+out below 50% on a diagram with more than eight items opens compact
+Cards. Select **Graph** to return to the diagram. After a search, the
+graph refits to its matches. A background refresh preserves the zoom.
 
 The diagram prioritizes goal headers, work in progress, blocked items and
 the critical path. At the 300-card limit the graph says how many items

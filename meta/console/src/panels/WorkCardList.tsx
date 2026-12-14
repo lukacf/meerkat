@@ -64,7 +64,7 @@ export function WorkCardList<T extends { key: string }>({
   React.useImperativeHandle(apiRef, () => ({
     focus(key) {
       const target = key ? items.findIndex(row => row.key === key) : index;
-      reveal(target < 0 ? 0 : target, true);
+      reveal(target < 0 ? Math.max(0, index) : target, true);
     },
   }));
 

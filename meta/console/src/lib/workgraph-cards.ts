@@ -8,6 +8,9 @@ import type { WorkState } from "./workgraph-overview";
 
 export const CARD_GROUPS = { holder: "Holder", goal: "Goal", status: "Status", priority: "Priority", none: "None" };
 export type CardGrouping = keyof typeof CARD_GROUPS;
+export const GROUP_ORDERS = { size: "By size", attention: "Attention", name: "Name A–Z" };
+export type GroupOrder = keyof typeof GROUP_ORDERS;
+
 export const CARD_ORDERS = {
   attention: "Attention first", priority: "Priority", blocking: "Most blocking",
   updated: "Recently updated", oldest: "Oldest first", newest: "Newest first", title: "Title A–Z",
@@ -90,7 +93,7 @@ export function orderWorkCards(rows: WorkCardRow[], order: CardOrder) {
   });
 }
 
-export function groupWorkCards(model: WorkGraphModel, rows: WorkCardRow[], by: CardGrouping) {
+export function groupWorkCards(model: WorkGraphModel, rows: WorkCardRow[], by: CardGrouping, order: GroupOrder = "size") {
   const groups = new Map<string, WorkCardGroup>();
   if (by === "none") return [];
   for (const row of rows) {
@@ -125,6 +128,10 @@ export function groupWorkCards(model: WorkGraphModel, rows: WorkCardRow[], by: C
       group = { key: `${by}:${id}`, name, rows: [], counts: new Map(), rank };
       groups.set(id, group);
     }
+    if (order === "attention" && (by === "holder" || by === "goal")) {
+      const urgency = workStateRank(state);
+      group.rank = group.rows.length ? Math.min(group.rank, urgency) : urgency;
+    }
     group.rows.push(row);
     group.counts.set(state, (group.counts.get(state) ?? 0) + 1);
   }
@@ -137,5 +144,5 @@ export function groupWorkCards(model: WorkGraphModel, rows: WorkCardRow[], by: C
     } else names.set(group.name, group);
   }
   return [...groups.values()].sort((a, b) =>
-    a.rank - b.rank || b.rows.length - a.rows.length || compareDisplayNames(a.name, b.name));
+    a.rank - b.rank || (order === "name" ? 0 : b.rows.length - a.rows.length) || compareDisplayNames(a.name, b.name));
 }

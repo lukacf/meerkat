@@ -216,6 +216,123 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     }));
   }, { hasTouch: true });
 
+  // Many independent tasks, with exceptions after both the SVG budget
+  // and a normal page. Each worker has the same number of items.
+  const independent = agents.map((agent, index) => ({
+    ...items[index],
+    status: index === 511 ? "blocked" : "in_progress",
+    priority: index === 517 ? "high" : "medium",
+    title: index === 517 ? items[index].title : "Review transfer manifest " + (index + 1),
+  }));
+  await withWorkbench({ width: 1620, height: 940 }, {
+    sidebarAgents: agents,
+    holdTimelineStream: true,
+    workGraphSnapshot: { items: independent, edges: [], attention: [], ready_item_ids: ["task-518"],
+      captured_at: new Date(now).toISOString(), event_high_water_mark: 0 },
+    workGraphEvents: [],
+  }, async page => {
+    const id = name => page.getByTestId("workgraph-" + name);
+    await page.getByTestId("nav:workgraph").click();
+    const browser = id("cards");
+    const list = id("card-items");
+    const tasks = list.locator("button");
+    const groups = id("card-groups").locator("button");
+    const active = () => page.evaluate(() => document.activeElement?.dataset.itemId);
+    const first = () => tasks.first().getAttribute("data-item-id");
+    const pick = (choice, value) => id("card-" + choice).selectOption(value);
+    const visible = async item => page.waitForFunction(item => {
+      const row = document.querySelector('.work-cards__task[data-item-id="' + item + '"]');
+      if (!row) return false;
+      const bounds = row.closest('[role="list"]').getBoundingClientRect();
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > bounds.top && rect.top < bounds.bottom;
+    }, item);
+    await browser.waitFor();
+    assert.equal(await browser.getAttribute("data-size"), "25");
+    assert.equal(await first(), "task-512");
+    assert.equal(await id("graph-frame").count(), 0);
+    assert.ok(await groups.count() < 60 && await tasks.count() < 60);
+    assert.equal(await list.getByRole("listitem").first().getAttribute("aria-setsize"), "520");
+    await id("group-order").selectOption("attention");
+    assert.equal(await groups.first().getAttribute("data-group"), "holder:identity:" + agents[511].identity);
+    await id("card-jump").press("Enter");
+    const search = page.getByRole("combobox", { name: "Search holders" });
+    await search.fill("worker 518");
+    await search.press("Enter");
+    await list.locator('[data-item-id="task-518"]').waitFor();
+    assert.equal(await tasks.count(), 1);
+    // Title and status fit completely at normal type size.
+    assert.ok(await tasks.first().evaluate(button => {
+      const title = button.querySelector(".work-cards__title");
+      return parseFloat(getComputedStyle(title).fontSize) >= 13 &&
+        title.scrollHeight <= title.clientHeight + 1 && title.scrollWidth <= title.clientWidth + 1 &&
+        button.innerText.includes("shipment 518") && button.innerText.includes("Ready to reclaim");
+    }));
+    await id("card-clear").click();
+    await tasks.first().press("End");
+    await page.waitForFunction(() => document.activeElement?.closest('[role="listitem"]')?.getAttribute("aria-posinset") === "520");
+    const last = await active();
+    await page.keyboard.press("Enter");
+    await page.getByLabel("Previous work item").click();
+    const previous = await list.locator('[aria-pressed="true"]').getAttribute("data-item-id");
+    assert.ok(previous && previous !== last);
+    await page.keyboard.press("Escape");
+    assert.equal(await active(), previous);
+    await visible(previous);
+    await tasks.first().press("Home");
+    assert.equal(await active(), "task-512");
+    await list.evaluate(node => { node.scrollTop = 5000; });
+    await page.waitForFunction(() => !document.querySelector('.work-cards__task[data-index="0"]'));
+    const reading = await list.evaluate(root => Array.from(root.querySelectorAll("button")).find(row =>
+      row.getBoundingClientRect().top >= root.getBoundingClientRect().top + 8)?.dataset.itemId);
+    assert.ok(reading);
+    await pick("size", "50");
+    await visible(reading);
+    await pick("size", "100");
+    await visible(reading);
+    await pick("size", "25");
+    await visible(reading);
+    await id("view-toggle:tree").click();
+    await id("view-toggle:cards").click();
+    await visible(reading);
+    await pick("order", "priority");
+    await list.locator('[data-index="0"]').waitFor();
+    assert.equal(await first(), "task-518");
+    await pick("by", "status");
+    await id("card-groups").locator('[data-group="status:blocked"]').click();
+    assert.equal(await tasks.count(), 1);
+    assert.equal(await first(), "task-512");
+    await id("card-clear").click();
+    await page.setViewportSize({ width: 390, height: 760 });
+    await id("card-jump").tap();
+    const status = page.getByRole("combobox", { name: "Search groups" });
+    await status.fill("reclaim");
+    await status.press("Enter");
+    await tasks.first().tap();
+    await id("graph-detail").waitFor();
+    await page.keyboard.press("Escape");
+    await visible("task-518");
+    assert.equal(await active(), "task-518");
+    await page.setViewportSize({ width: 1620, height: 940 });
+    await id("card-clear").click();
+    await pick("size", "100");
+    await id("view-toggle:graph").click();
+    await id("show-diagram").click();
+    await id("graph-frame").waitFor();
+    for (let i = 0; i < 6 && await id("graph-frame").isVisible(); i++) {
+      const scale = await id("graph-zoom:reset").textContent();
+      await id("graph-zoom:out").click();
+      await page.waitForFunction(old => document.querySelector('[data-testid="workgraph-graph-zoom:reset"]')?.textContent !== old, scale);
+    }
+    await browser.waitFor();
+    assert.equal(await browser.getAttribute("data-size"), "25");
+    assert.equal(await id("graph-frame").count(), 0);
+    assert.equal(await first(), "task-518");
+    await id("view-toggle:graph").click();
+    await id("graph-frame").waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="workgraph-graph-zoom:reset"]')?.textContent === "100%");
+  }, { hasTouch: true });
+
   // One long chain, a fan out to all the later tasks, and lateral links.
   items[517].status = "blocked";
   const dense = items.slice(1).flatMap((target, i) => [
@@ -445,6 +562,8 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
   }, async page => {
     const id = name => page.getByTestId(name);
     await id("nav:workgraph").click();
+    await id("workgraph-cards").waitFor();
+    await id("workgraph-view-toggle:graph").click();
     await id("workgraph-overview").waitFor();
     assert.match(await id("workgraph-summary").textContent(), /2,538 items/);
     await checkGlanceMeter(page, "workgraph-glance:done", ".cc-ring");

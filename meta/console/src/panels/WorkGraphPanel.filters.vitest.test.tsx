@@ -882,8 +882,9 @@ describe("WorkGraph panel at colony scale", () => {
     });
     const view = panel(snapshot());
     expect(rowsAtMeasurement[0]).toBe(0);
-    if (width === 390) expect(outlineIds(view).length).toBeGreaterThan(0);
-    else expect(view.getByTestId("workgraph-overview")).toBeTruthy();
+    expect(view.getByTestId("workgraph-cards").dataset.size).toBe("25");
+    expect(outlineIds(view)).toEqual([]);
+    expect(view.queryByTestId("workgraph-graph-frame")).toBeNull();
   });
 
   it("keeps the Impact ranking and starts on the first page of new search results", () => {
@@ -1114,11 +1115,28 @@ describe("WorkGraph card browser", () => {
     pick("by", "priority");
     fireEvent.click(id("card-groups").querySelector<HTMLButtonElement>('[data-group="priority:high"]')!);
     expect(keys()).toEqual(["sign", "tag"]);
+    fireEvent.click(id("filter:ready"));
+    expect(keys()).toEqual(["tag"]);
     fireEvent.click(id("card-failures"));
     expect(keys()).toEqual(["broken"]);
     expect(pressed(view, "workgraph-show-finished")).toBe(true);
     fireEvent.click(id("show-finished"));
     expect(keys()).toHaveLength(5);
+  });
+
+  it("carries an open group from Other work through both routes into Cards without adding goal work", () => {
+    const items = [...ITEMS, ...Array.from({ length: 40 }, (_, i) => item("extra-" + i, 50 + i))];
+    const { id, keys } = open(data({ items }));
+    fireEvent.click(id("view-toggle:graph"));
+    const group = id("overview").querySelector<HTMLButtonElement>('[data-group="holder:agent:planner"]')!;
+    fireEvent.click(group);
+    for (const control of ["view-toggle:cards", "show-cards"]) {
+      fireEvent.click(id(control));
+      expect(keys()).toEqual(["triage"]);
+      fireEvent.click(id("card-outside-goals"));
+      expect(keys()).toEqual(["triage", "ship"]);
+      fireEvent.click(id("view-toggle:graph"));
+    }
   });
 
   it("steps through matching items inside the drawer and returns focus to the current card", () => {

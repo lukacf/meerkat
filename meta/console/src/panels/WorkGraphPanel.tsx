@@ -107,6 +107,7 @@ import {
 } from "./WorkGraphGraphView";
 import type { WorkGraphActionHandlers, WorkGraphBindingHandlers, WorkGraphItemHandlers } from "./WorkGraphGraphView";
 
+import { preferWorkCards } from "../lib/workgraph-overview";
 import { DEFAULT_CARD_OPTIONS, type CardOptions, type CardView } from "./WorkGraphCards";
 import type { CardBookmark } from "./WorkCardList";
 
@@ -916,7 +917,7 @@ function ActivityStrip({
     );
   }
   return (
-    <div className={cx("workgraph-strip", !latest.length && "is-empty")} data-testid="workgraph-activity-strip">
+    <div className="workgraph-strip" data-testid="workgraph-activity-strip">
       <div className="workgraph-strip__chart">
         <span className="workgraph-strip__label">Activity · 7 days</span>
         <ActivityBars days={days} />
@@ -1036,7 +1037,7 @@ export function WorkGraphPanel({
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(measureRef);
   // What is shown: open work unless the person asks for finished items too,
-  // narrowed by their filters. Both views draw from the same set.
+  // narrowed by their filters. All three views draw from the same set.
   const [filter, setFilterState] = React.useState<WorkGraphFilter>(workGraphFilterMemory);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
   const [cardSummary, setCardSummary] = React.useState(false);
@@ -1062,14 +1063,16 @@ export function WorkGraphPanel({
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
   const [cardOptions, setCardOptions] = React.useState<CardOptions>(workGraphCardMemory);
   const cardBookmark = React.useRef<CardBookmark | null>(null);
+  const browseGroup = React.useRef<(() => boolean) | null>(null);
   const cardView: CardView = {
     options: cardOptions,
     bookmark: cardBookmark,
     change(patch) {
       const next = { ...cardOptions, ...patch };
+      if (!next.group) next.outsideGoals = undefined;
       // Keep display preferences for the page. A group belongs to one
       // ledger, so never carry its identity to another panel or host.
-      workGraphCardMemory = { ...next, group: undefined };
+      workGraphCardMemory = { ...next, group: undefined, outsideGoals: undefined };
       setCardOptions(next);
     },
   };
@@ -1121,7 +1124,9 @@ export function WorkGraphPanel({
     () => filterWork(applied, { keep: keptId ? [keptId] : [], unheld }),
     [filterWork, applied, keptId, unheld],
   );
-  const viewMode: WorkGraphViewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  const viewMode: WorkGraphViewMode = viewChoice ?? (
+    width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope)
+  );
   // Reopening a cached ledger only needs the pane width on the first
   // layout pass. Avoid mounting an entire outline and pager before Graph.
   const measuring = viewChoice === null && width === null && typeof window !== "undefined";
@@ -1600,9 +1605,12 @@ export function WorkGraphPanel({
         selectedId={selected ?? undefined}
         onSelect={select}
         cardView={viewMode === "cards" ? cardView : undefined}
-        onBrowse={(by, group, anchor) => {
-          if (by) cardView.change({ by, group });
-          else cardView.change({ group: undefined });
+        browseGroup={browseGroup}
+        onBrowse={(by, group, anchor, compact) => {
+          cardView.change({
+            group, by: by ?? cardOptions.by, size: compact ? 25 : cardOptions.size,
+            outsideGoals: by === "holder" || by === "status",
+          });
           cardBookmark.current = anchor ? { scope: "", key: anchor } : null;
           setFocusChoice(null);
           setViewMode("cards");
@@ -1963,7 +1971,10 @@ export function WorkGraphPanel({
           ariaLabel: "WorkGraph view mode",
           value: viewMode,
           onChange: (mode: WorkGraphViewMode) => {
-            if (mode === "cards") setFocusChoice(null);
+            if (mode === "cards") {
+              if (viewMode === "graph" && browseGroup.current?.()) return;
+              setFocusChoice(null);
+            }
             setViewMode(mode);
           },
           options: [
@@ -2174,7 +2185,10 @@ export function WorkGraphPanel({
               testId: `workgraph-filter:${chip.id}`,
             }))}
             modified={narrowed}
-            onClear={() => setFilter(workGraphFilterCleared(filter))}
+            onClear={() => {
+              if (viewMode === "cards" && cardOptions.group) cardView.change({ group: undefined });
+              setFilter(workGraphFilterCleared(filter));
+            }}
             clearTestId="workgraph-filters-clear"
           >
             {facetMenu("holder", "Holder", shownView.holders, filter.holders)}
@@ -2222,7 +2236,10 @@ export function WorkGraphPanel({
               ) : null}
             {viewMode === "cards" && !cardSummary && !filter.showFinished && failures ? (
               <Button size="sm" variant="ghost" className="workgraph__show-failures" data-testid="workgraph-card-failures"
-                onClick={failureFilter.onActivate}>View failed</Button>
+                onClick={() => {
+                  cardView.change({ group: undefined });
+                  setFilter({ ...workGraphFilterShowFinished(filter, true), statuses: ["failed"] });
+                }}>View failed</Button>
             ) : null}
             {shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? (
               <Button

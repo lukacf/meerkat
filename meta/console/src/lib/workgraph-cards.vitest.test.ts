@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { applyWorkGraphFilter, WORKGRAPH_DEFAULT_FILTER, workGraphFilterCleared } from "./workgraph-filter";
+import { preferWorkCards } from "./workgraph-overview";
 import { buildWorkGraphModel } from "./workgraph-layout";
 import { groupWorkCards, orderWorkCards, workCardRows, type CardOrder } from "./workgraph-cards";
 
@@ -75,6 +76,30 @@ describe("WorkGraph card index", () => {
     expect(underLabel.matched.size).toBe(0);
     expect(underLabel.priorities.map(row => row.id)).toEqual(["medium"]);
     expect(workGraphFilterCleared(filter)).toEqual(WORKGRAPH_DEFAULT_FILTER);
+  });
+
+  it("allows groups to be ranked separately from their work, keeping status order fixed", () => {
+    const order = (by: "holder" | "status", rank: "name" | "attention" | "size") =>
+      groupWorkCards(model, rows, by, rank).map(group => group.key);
+    expect(order("holder", "size")).toEqual(["holder:", "holder:agent:1", "holder:agent:2"]);
+    expect(order("holder", "name")).toEqual(["holder:agent:1", "holder:agent:2", "holder:"]);
+    expect(order("holder", "attention")).toEqual(["holder:", "holder:agent:2", "holder:agent:1"]);
+    expect(order("status", "name")).toEqual(order("status", "attention"));
+  });
+
+  it("prefers Cards for independent work even beside a dense cluster of links", () => {
+    const items = Array.from({ length: 60 }, (_, i) => ({ id: String(i), status: "open" }));
+    const group = items.slice(0, 12);
+    const edges = group.flatMap((source, i) => group.slice(i + 1).map(target =>
+      ({ kind: "blocks", from_id: source.id, to_id: target.id })));
+    const mixed = buildWorkGraphModel({ items, edges });
+    expect(preferWorkCards(mixed, new Set(mixed.order))).toBe(true);
+    expect(preferWorkCards(mixed, new Set(mixed.order.slice(-32)))).toBe(false);
+    const connected = buildWorkGraphModel({ items, edges: [
+      ...edges, ...items.slice(12, 30).map(task => ({ kind: "parent", from_id: task.id, to_id: "1" })),
+    ] });
+    expect(preferWorkCards(connected, new Set(connected.order))).toBe(false);
+    expect(preferWorkCards(connected, new Set(items.slice(12).map(row => row.id)))).toBe(true);
   });
 
   it("has no canvas cap and never needs to index items outside the supplied read", () => {

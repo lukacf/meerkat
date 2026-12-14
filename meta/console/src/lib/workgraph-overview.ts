@@ -8,6 +8,29 @@ import type { WorkGraphModel, WorkGraphModelItem, WorkGraphModelLink } from "./w
 // Above this size, skip the initial canvas layout entirely.
 export const WORKGRAPH_OVERVIEW_THRESHOLD = 32;
 
+/** A link or a place in a goal makes a diagram useful. Count distinct
+ * participating items, not edges: a dense subgraph of a dozen tasks can
+ * coexist with hundreds of independent tasks in the same read. */
+export function preferWorkCards(model: WorkGraphModel, matches: ReadonlySet<string>) {
+  if (matches.size <= WORKGRAPH_OVERVIEW_THRESHOLD) return false;
+  const connected = new Set<string>();
+  for (const id of matches) {
+    const parent = model.items.get(id)?.parentId;
+    if (parent) {
+      connected.add(id);
+      if (matches.has(parent)) connected.add(parent);
+    }
+    if (connected.size * 2 >= matches.size) return false;
+  }
+  for (const link of model.links) {
+    if (!matches.has(link.from) || !matches.has(link.to)) continue;
+    connected.add(link.from);
+    connected.add(link.to);
+    if (connected.size * 2 >= matches.size) return false;
+  }
+  return true;
+}
+
 export type WorkGroupBy = "holder" | "status";
 
 const states = ["blocked", "failed", "reclaim", "ready", "in_progress", "open", "completed", "cancelled", "other"] as const;

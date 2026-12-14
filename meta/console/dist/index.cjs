@@ -101023,6 +101023,25 @@ var import_react115 = __toESM(require("react"));
 
 // src/lib/workgraph-overview.ts
 var WORKGRAPH_OVERVIEW_THRESHOLD = 32;
+function preferWorkCards(model, matches) {
+  if (matches.size <= WORKGRAPH_OVERVIEW_THRESHOLD) return false;
+  const connected = /* @__PURE__ */ new Set();
+  for (const id of matches) {
+    const parent = model.items.get(id)?.parentId;
+    if (parent) {
+      connected.add(id);
+      if (matches.has(parent)) connected.add(parent);
+    }
+    if (connected.size * 2 >= matches.size) return false;
+  }
+  for (const link3 of model.links) {
+    if (!matches.has(link3.from) || !matches.has(link3.to)) continue;
+    connected.add(link3.from);
+    connected.add(link3.to);
+    if (connected.size * 2 >= matches.size) return false;
+  }
+  return true;
+}
 var states = ["blocked", "failed", "reclaim", "ready", "in_progress", "open", "completed", "cancelled", "other"];
 function workState(entry) {
   if (entry.ready) return entry.status === "in_progress" ? "reclaim" : "ready";
@@ -101345,6 +101364,7 @@ function bitCount(word) {
 
 // src/lib/workgraph-cards.ts
 var CARD_GROUPS = { holder: "Holder", goal: "Goal", status: "Status", priority: "Priority", none: "None" };
+var GROUP_ORDERS = { size: "By size", attention: "Attention", name: "Name A\u2013Z" };
 var CARD_ORDERS = {
   attention: "Attention first",
   priority: "Priority",
@@ -101409,7 +101429,7 @@ function orderWorkCards(rows2, order2) {
     return workStateRank(a2.state) - workStateRank(b2.state) || blocking || priority || byTime(a2.created, b2.created);
   });
 }
-function groupWorkCards(model, rows2, by) {
+function groupWorkCards(model, rows2, by, order2 = "size") {
   const groups = /* @__PURE__ */ new Map();
   if (by === "none") return [];
   for (const row of rows2) {
@@ -101444,6 +101464,10 @@ function groupWorkCards(model, rows2, by) {
       group = { key: "".concat(by, ":").concat(id), name: name2, rows: [], counts: /* @__PURE__ */ new Map(), rank: rank2 };
       groups.set(id, group);
     }
+    if (order2 === "attention" && (by === "holder" || by === "goal")) {
+      const urgency = workStateRank(state);
+      group.rank = group.rows.length ? Math.min(group.rank, urgency) : urgency;
+    }
     group.rows.push(row);
     group.counts.set(state, (group.counts.get(state) ?? 0) + 1);
   }
@@ -101455,7 +101479,7 @@ function groupWorkCards(model, rows2, by) {
       group.detail = group.key.slice(by.length + 1);
     } else names.set(group.name, group);
   }
-  return [...groups.values()].sort((a2, b2) => a2.rank - b2.rank || b2.rows.length - a2.rows.length || compareDisplayNames(a2.name, b2.name));
+  return [...groups.values()].sort((a2, b2) => a2.rank - b2.rank || (order2 === "name" ? 0 : b2.rows.length - a2.rows.length) || compareDisplayNames(a2.name, b2.name));
 }
 
 // src/panels/WorkCardList.tsx
@@ -101516,7 +101540,7 @@ function WorkCardList({
   import_react114.default.useImperativeHandle(apiRef, () => ({
     focus(key) {
       const target = key ? items.findIndex((row) => row.key === key) : index3;
-      reveal(target < 0 ? 0 : target, true);
+      reveal(target < 0 ? Math.max(0, index3) : target, true);
     }
   }));
   const local = import_react114.default.useRef(null);
@@ -101652,7 +101676,7 @@ function WorkCardList({
 
 // src/panels/WorkGraphCards.tsx
 var import_jsx_runtime139 = require("react/jsx-runtime");
-var DEFAULT_CARD_OPTIONS = { by: "holder", order: "attention", size: 25 };
+var DEFAULT_CARD_OPTIONS = { by: "holder", order: "attention", groupOrder: "size", size: 25 };
 function Choice({ label: label2, caption, testId, options, value, onChange, hint }) {
   const values = Object.keys(options);
   const word = (key) => typeof value === "number" ? "".concat(key, "% \xB7 ").concat(options[key]) : options[key];
@@ -101672,30 +101696,31 @@ function Choice({ label: label2, caption, testId, options, value, onChange, hint
     )
   ] });
 }
-function Group({ group, by, max }) {
+var Group = import_react115.default.memo(function Group2({ group, by, max }) {
   const { counts, name: name2, rows: rows2 } = group;
   const blocked = counts.get("blocked");
   const failed = counts.get("failed");
-  const ready = (counts.get("reclaim") ?? 0) + (counts.get("ready") ?? 0);
-  const attention2 = blocked ? "blocked" : failed ? "failed" : ready ? "ready" : null;
+  const reclaim = counts.get("reclaim");
+  const ready = counts.get("ready");
+  const attention2 = blocked ? "blocked" : failed ? "failed" : reclaim ? "reclaim" : ready ? "ready" : null;
   const parts = [...counts].map(([state, count3]) => "".concat(count3.toLocaleString(), " ").concat(workStateLabel(state).toLowerCase()));
   const summary = joinMeta(name2, group.detail, ...parts);
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-cards__load", title: summary, children: [
     by === "holder" ? group.key === "holder:" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "person" }) : /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(AgentAvatar, { name: name2, size: 18 }) : by === "goal" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "flag" }) : by === "status" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__mark", "data-state": rows2[0].state }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-cards__group-name", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: name2 }),
-      group.detail && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(NumberedName, { children: group.detail }) })
+      name2,
+      group.detail && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("small", { children: group.detail })
     ] }),
     attention2 && by !== "status" ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-cards__signal", "data-state": attention2, children: [
-      blocked || failed || ready,
+      blocked || failed || reclaim || ready,
       " ",
       attention2
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { children: rows2.length.toLocaleString() }),
-    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__track", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { style: { width: "".concat(100 * rows2.length / max, "%") }, children: [...counts].map(([state, count3]) => /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { "data-state": state, style: { flex: count3 } }, state)) }) })
+    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__track", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { style: { width: "".concat(100 * rows2.length / max, "%") }, children: [...counts].map(([state, count3]) => /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { "data-state": state, style: { flex: count3 } }, state)) }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { children: rows2.length.toLocaleString() })
   ] });
-}
-function Task({ row, size, model, now: now3, order: order2 }) {
+});
+var Task = import_react115.default.memo(function Task2({ row, size, model, now: now3, order: order2 }) {
   const { entry, holder, blocking, state } = row;
   const { item } = entry;
   const label2 = state === "other" ? workGraphStatusWord(entry.status) : workStateLabel(state);
@@ -101747,26 +101772,32 @@ function Task({ row, size, model, now: now3, order: order2 }) {
       ] })
     ] })
   ] });
-}
+});
 function step(size, increase) {
   return increase ? size === 25 ? 50 : 100 : size === 100 ? 50 : 25;
 }
 function useWorkCardData(model, visible, context, options) {
-  const { by, order: order2, group: key } = options ?? DEFAULT_CARD_OPTIONS;
+  const { by, order: order2, groupOrder: groupOrder2, group: key } = options ?? DEFAULT_CARD_OPTIONS;
   const directory = useAgentDirectory();
   const rows2 = import_react115.default.useMemo(
     () => visible ? workCardRows(model, visible, context, directory) : [],
     [model, directory, visible, context]
   );
-  const groups = import_react115.default.useMemo(() => groupWorkCards(model, rows2, by), [model, rows2, by]);
+  const outsideGoals = Boolean(key && options?.outsideGoals);
+  const scope = import_react115.default.useMemo(() => outsideGoals ? rows2.filter((row) => !row.entry.goalId) : rows2, [rows2, outsideGoals]);
+  const groups = import_react115.default.useMemo(() => groupWorkCards(model, scope, by, groupOrder2), [model, scope, by, groupOrder2]);
   const group = groups.find((candidate) => candidate.key === key);
   const source = group?.rows ?? rows2;
   const cards = import_react115.default.useMemo(() => orderWorkCards(source, order2), [source, order2]);
   const largest = import_react115.default.useMemo(() => groups.reduce((max, row) => Math.max(max, row.rows.length), 1), [groups]);
-  return { rows: rows2, groups, group, cards, largest };
+  return { rows: rows2, groups, group, cards, largest, restricted: scope.length < rows2.length };
 }
-function CardNavigation({ cards, index: index3, onChange }) {
-  if (index3 < 0 || cards.length < 2) return null;
+function CardNavigation({ cards, index: index3, onChange, onShowAll }) {
+  if (index3 < 0) return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "work-cards__nav", "data-testid": "workgraph-card-outside", children: onShowAll ? /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(import_jsx_runtime139.Fragment, { children: [
+    "Outside this group ",
+    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(Button, { size: "sm", onClick: onShowAll, children: "Show all cards" })
+  ] }) : "Outside current results" });
+  if (cards.length < 2) return null;
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("div", { className: "work-cards__nav", "data-testid": "workgraph-card-navigation", children: /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(PageControls, { label: "work item", index: index3, total: cards.length, onChange: (next) => onChange(cards[next].key), children: [
     index3 + 1,
     " of ",
@@ -101786,15 +101817,16 @@ function WorkGraphCards({
   footer: footer2
 }) {
   const { change, options, bookmark } = view;
-  const { by, order: order2, size } = options;
+  const { by, order: order2, groupOrder: groupOrder2, size } = options;
   const root4 = import_react115.default.useRef(null);
   const groupRef = import_react115.default.useRef(null);
-  const { rows: rows2, groups, group, cards, largest } = data;
-  const grouped = by !== "none";
+  const { rows: rows2, groups, group, cards, largest, restricted } = data;
+  const grouped = groups.length > 1;
+  const rankGroups = grouped && (by === "holder" || by === "goal");
   const focusGroups = () => {
     const node2 = root4.current;
     if (node2?.querySelector(".work-cards__groups")?.clientWidth) groupRef.current?.focus();
-    else node2?.querySelector(".work-cards__picker")?.focus({ preventScroll: true });
+    else (node2?.querySelector(".work-cards__picker") ?? node2?.querySelector(".work-cards__group-by select"))?.focus({ preventScroll: true });
   };
   const showGroup = (key) => {
     if (selectedId) onSelect?.(null);
@@ -101804,7 +101836,7 @@ function WorkGraphCards({
     if (options.group && !group) change({ group: void 0 });
   }, [options.group, group]);
   const choose = (key) => showGroup(key === group?.key ? void 0 : key);
-  const title = group?.name ?? "All work";
+  const title = group?.name ?? (groups.length === 1 ? groups[0].name : "All work");
   const total = cards.length.toLocaleString();
   const noun = by === "holder" || by === "goal" ? by : "group";
   const picker = grouped && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
@@ -101816,6 +101848,7 @@ function WorkGraphCards({
       caption: title,
       value: group?.key ?? "",
       testId: "workgraph-card-jump",
+      searchIcon: groups.length > 20,
       reset: { key: "", label: "All work", count: rows2.length },
       choices: () => groups.map(({ key, name: name2, detail, rows: rows3 }) => ({
         key,
@@ -101852,6 +101885,7 @@ function WorkGraphCards({
         "data-testid": "workgraph-cards",
         "data-size": size,
         "data-by": by,
+        "data-grouped": grouped,
         ref: root4,
         onKeyDown: (event) => {
           if (event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented || event.nativeEvent.isComposing || event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
@@ -101878,12 +101912,39 @@ function WorkGraphCards({
                   onChange: (by2) => change({ by: by2, group: void 0 })
                 }
               ),
-              grouped && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__group-count", children: plural(groups.length, "group") })
+              rankGroups ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
+                Choice,
+                {
+                  label: "Sort groups by",
+                  testId: "workgraph-group-order",
+                  options: GROUP_ORDERS,
+                  value: groupOrder2,
+                  onChange: (groupOrder3) => change({ groupOrder: groupOrder3 })
+                }
+              ) : grouped ? /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__group-count", children: plural(groups.length, "group") }) : null
             ] }),
             /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("div", { className: "work-cards__scope", children: [
               picker,
               !grouped && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("strong", { children: title }),
               /* @__PURE__ */ (0, import_jsx_runtime139.jsx)("span", { className: "work-cards__total", "aria-live": "polite", children: total }),
+              rankGroups && !group && /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)("span", { className: "work-cards__group-count", children: [
+                "\xB7 ",
+                plural(groups.length, "group")
+              ] }),
+              group && restricted && /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(
+                Button,
+                {
+                  size: "sm",
+                  "data-testid": "workgraph-card-outside-goals",
+                  title: "Include work in goals",
+                  "aria-label": "Include work in goals",
+                  onClick: () => change({ outsideGoals: false }),
+                  children: [
+                    "No goal ",
+                    /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(KitGlyph, { name: "close" })
+                  ]
+                }
+              ),
               group && /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
                 IconButton,
                 {
@@ -101918,7 +101979,7 @@ function WorkGraphCards({
               label: "Card groups",
               name: "groups",
               height: 40,
-              scope: JSON.stringify([by, filterKey]),
+              scope: JSON.stringify([by, groupOrder2, filterKey]),
               density: by,
               current: group?.key,
               apiRef: groupRef,
@@ -101936,7 +101997,7 @@ function WorkGraphCards({
               current: selectedId,
               height: size === 25 ? 54 : size === 50 ? 96 : 158,
               minWidth: size === 25 ? void 0 : size === 50 ? 276 : 420,
-              scope: JSON.stringify([group?.key, order2, filterKey]),
+              scope: JSON.stringify([group?.key, restricted, order2, filterKey]),
               density: String(size),
               apiRef: listRef,
               bookmark,
@@ -102786,6 +102847,7 @@ function WorkGraphOverview({
   inCards,
   onCards,
   onBrowse,
+  browseGroup,
   footer: footer2,
   selectedId,
   onSelect,
@@ -102860,6 +102922,11 @@ function WorkGraphOverview({
     if (browse && onBrowse) onBrowse(group?.type, group?.key, id);
     else onCards(group?.key, id);
   };
+  import_react118.default.useImperativeHandle(browseGroup, () => () => {
+    if (!group || !onBrowse || hidden) return false;
+    openCards(true);
+    return true;
+  });
   const page = (key, count3, size, label2) => {
     const range = pageRange(count3, size, pages[key] ?? 0);
     const controls = /* @__PURE__ */ (0, import_jsx_runtime141.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
@@ -103566,6 +103633,7 @@ var NO_EVENTS = [];
 var NO_HANDLERS = {};
 var NO_RELATIONS = [];
 var WORKGRAPH_OVERVIEW_SCALE = 0.6;
+var COMPACT_CARD_SCALE = 0.5;
 var READABLE_FIT_SCALE = 0.8;
 var SMALL_GRAPH = 8;
 function WorkGraphZoomBar({
@@ -103573,6 +103641,7 @@ function WorkGraphZoomBar({
   listen,
   notDrawn,
   onOverview,
+  compactOnZoom,
   onFit,
   inFocus,
   inGroup,
@@ -103582,13 +103651,14 @@ function WorkGraphZoomBar({
   const [scale, setScale] = import_react119.default.useState(() => graphRef.current?.viewport().scale ?? 1);
   import_react119.default.useEffect(() => listen(setScale), [listen]);
   const percent = "".concat(Math.round(scale * 100), "%");
+  const toCards = compactOnZoom && scale / ZOOM.buttonStep < COMPACT_CARD_SCALE;
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "workgraph-graph__bar", children: [
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "workgraph-graph__zoom", role: "toolbar", "aria-label": "Zoom", children: [
       /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(
         IconButton,
         {
           label: "Zoom out",
-          title: "Zoom out (-)",
+          title: toCards ? "Zoom out to compact cards (-)" : "Zoom out (-)",
           glyph: "zoom-out",
           size: "sm",
           "data-testid": "workgraph-graph-zoom:out",
@@ -103632,7 +103702,7 @@ function WorkGraphZoomBar({
     ] }),
     onOverview ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Button, { size: "sm", "data-testid": "workgraph-show-overview", onClick: onOverview, children: inFocus ? "Trace" : inGroup ? "Back to group" : "Overview" }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "workgraph-graph__hint", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { children: "Scroll to move, Ctrl + scroll to zoom" }),
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { children: toCards ? "Zoom out to compact cards" : "Scroll to move, Ctrl + scroll to zoom" }),
       /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("span", { children: "Drag to move, pinch to zoom" })
     ] }),
     crossFrameHidden > 0 ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(
@@ -103740,6 +103810,7 @@ function WorkGraphGraphView({
   onToggleGoal,
   onShowOutline,
   cardView,
+  browseGroup,
   onBrowse,
   onGraph,
   filterKey,
@@ -103859,13 +103930,30 @@ function WorkGraphGraphView({
       setCards(individual);
     }
   };
+  const browseOverviewGroup = import_react119.default.useRef(null);
+  import_react119.default.useImperativeHandle(browseGroup, () => () => {
+    if (overview) return browseOverviewGroup.current?.() ?? false;
+    if (!cardGroup || !onBrowse) return false;
+    onBrowse(cardGroup.type, cardGroup.key, selectedId ?? cardOrigin?.anchor);
+    return true;
+  });
+  const compact3 = import_react119.default.useRef(null);
+  const compactOnZoom = Boolean(onBrowse && canGroup && !focusId && !overview && !browsing);
+  compact3.current = compactOnZoom ? () => {
+    switched.current = true;
+    onBrowse?.(cardGroup?.type, cardGroup?.key, selectedId ?? cardOrigin?.anchor, true);
+  } : null;
   import_react119.default.useLayoutEffect(() => {
     if (!switched.current) return;
     switched.current = false;
+    if (browsing) {
+      mainRef.current?.querySelector('[data-testid="workgraph-card-size"]')?.focus({ preventScroll: true });
+      return;
+    }
     const target = trace ? "workgraph-focus-cards" : overview ? "workgraph-show-diagram" : "workgraph-show-overview";
     mainRef.current?.querySelector('[data-testid="'.concat(target, '"]'))?.focus();
     if (dependencies && !trace) graphRef.current?.reveal(dependencies.focus.id);
-  }, [overview, dependencies, trace]);
+  }, [overview, dependencies, trace, browsing]);
   const canvasRef = import_react119.default.useRef(null);
   const scaleListener = import_react119.default.useRef(null);
   const scaleFrame = import_react119.default.useRef(0);
@@ -103885,6 +103973,10 @@ function WorkGraphGraphView({
     const deliver = () => {
       scaleFrame.current = 0;
       if (latestScale.current === null) return;
+      if (latestScale.current < COMPACT_CARD_SCALE && compact3.current) {
+        compact3.current();
+        return;
+      }
       scaleListener.current?.(latestScale.current);
       const far = latestScale.current < WORKGRAPH_OVERVIEW_SCALE;
       setFarOut((current) => current === far ? current : far);
@@ -104054,6 +104146,7 @@ function WorkGraphGraphView({
       {
         cards: cardData.cards,
         index: cardIndex,
+        onShowAll: cardIndex < 0 && cardData.group && cardData.rows.some((row) => row.key === selectedId) ? () => cardView?.change({ group: void 0 }) : void 0,
         onChange: (id) => {
           setPaged(id);
           onSelect?.(id);
@@ -104146,7 +104239,11 @@ function WorkGraphGraphView({
         map: map4,
         context,
         inCards: fromMap || browsing,
-        onBrowse,
+        browseGroup: browseOverviewGroup,
+        onBrowse: onBrowse && ((by, key2, anchor) => {
+          switched.current = true;
+          onBrowse(by, key2, anchor);
+        }),
         highlightCriticalPath,
         onSelect,
         selectedId,
@@ -104239,6 +104336,7 @@ function WorkGraphGraphView({
             graphRef,
             listen: listenToScale,
             notDrawn: graph.notDrawn,
+            compactOnZoom,
             inFocus: !!dependencies,
             inGroup: !!cardGroup,
             onOverview: canReturn ? () => switchView(false) : void 0,
@@ -104696,7 +104794,7 @@ function ActivityStrip({
       /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: cx("workgraph-strip", !latest.length && "is-empty"), "data-testid": "workgraph-activity-strip", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
     /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "workgraph-strip__chart", children: [
       /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
       /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(ActivityBars2, { days }),
@@ -104832,12 +104930,14 @@ function WorkGraphPanel({
   const [viewChoice, setViewChoice] = import_react120.default.useState(workGraphViewModeMemory);
   const [cardOptions, setCardOptions] = import_react120.default.useState(workGraphCardMemory);
   const cardBookmark = import_react120.default.useRef(null);
+  const browseGroup = import_react120.default.useRef(null);
   const cardView = {
     options: cardOptions,
     bookmark: cardBookmark,
     change(patch2) {
       const next = { ...cardOptions, ...patch2 };
-      workGraphCardMemory = { ...next, group: void 0 };
+      if (!next.group) next.outsideGoals = void 0;
+      workGraphCardMemory = { ...next, group: void 0, outsideGoals: void 0 };
       setCardOptions(next);
     }
   };
@@ -104876,7 +104976,7 @@ function WorkGraphPanel({
     () => filterWork2(applied, { keep: keptId ? [keptId] : [], unheld }),
     [filterWork2, applied, keptId, unheld]
   );
-  const viewMode = viewChoice ?? workGraphDefaultView(width, shownView.inScope);
+  const viewMode = viewChoice ?? (width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope));
   const measuring = viewChoice === null && width === null && typeof window !== "undefined";
   const showOutline = viewMode === "tree" && !measuring;
   const blockers = import_react120.default.useMemo(
@@ -105258,9 +105358,14 @@ function WorkGraphPanel({
         selectedId: selected ?? void 0,
         onSelect: select,
         cardView: viewMode === "cards" ? cardView : void 0,
-        onBrowse: (by, group, anchor) => {
-          if (by) cardView.change({ by, group });
-          else cardView.change({ group: void 0 });
+        browseGroup,
+        onBrowse: (by, group, anchor, compact3) => {
+          cardView.change({
+            group,
+            by: by ?? cardOptions.by,
+            size: compact3 ? 25 : cardOptions.size,
+            outsideGoals: by === "holder" || by === "status"
+          });
           cardBookmark.current = anchor ? { scope: "", key: anchor } : null;
           setFocusChoice(null);
           setViewMode("cards");
@@ -105607,7 +105712,10 @@ function WorkGraphPanel({
           ariaLabel: "WorkGraph view mode",
           value: viewMode,
           onChange: (mode) => {
-            if (mode === "cards") setFocusChoice(null);
+            if (mode === "cards") {
+              if (viewMode === "graph" && browseGroup.current?.()) return;
+              setFocusChoice(null);
+            }
             setViewMode(mode);
           },
           options: [
@@ -105844,7 +105952,10 @@ function WorkGraphPanel({
             testId: "workgraph-filter:".concat(chip.id)
           })),
           modified: narrowed,
-          onClear: () => setFilter(workGraphFilterCleared(filter)),
+          onClear: () => {
+            if (viewMode === "cards" && cardOptions.group) cardView.change({ group: void 0 });
+            setFilter(workGraphFilterCleared(filter));
+          },
           clearTestId: "workgraph-filters-clear",
           children: [
             facetMenu("holder", "Holder", shownView.holders, filter.holders),
@@ -105902,7 +106013,10 @@ function WorkGraphPanel({
             variant: "ghost",
             className: "workgraph__show-failures",
             "data-testid": "workgraph-card-failures",
-            onClick: failureFilter.onActivate,
+            onClick: () => {
+              cardView.change({ group: void 0 });
+              setFilter({ ...workGraphFilterShowFinished(filter, true), statuses: ["failed"] });
+            },
             children: "View failed"
           }
         ) : null,
@@ -118062,7 +118176,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "551e929e6610".trim() : "";
+  const named = true ? "37b4d81b0849".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

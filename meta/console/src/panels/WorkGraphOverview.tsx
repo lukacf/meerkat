@@ -46,6 +46,7 @@ type WorkGraphOverviewProps = {
   context?: ReadonlySet<string>;
   highlightCriticalPath: boolean;
   onCards: (groupKey?: string, anchor?: string) => void;
+  browseGroup?: React.Ref<() => boolean>;
   onBrowse?: (by?: WorkGroup["type"], groupKey?: string, anchor?: string) => void;
   inCards: boolean;
   footer?: React.ReactNode;
@@ -147,7 +148,7 @@ const GROUP_OPTIONS = [
 ] as const;
 
 export function WorkGraphOverview({
-  model, map, context, filterKey, highlightCriticalPath, hidden, inCards, onCards, onBrowse, footer, selectedId, onSelect, returnTarget,
+  model, map, context, filterKey, highlightCriticalPath, hidden, inCards, onCards, onBrowse, browseGroup, footer, selectedId, onSelect, returnTarget,
 }: WorkGraphOverviewProps) {
   const [by, setBy] = React.useState<WorkGroupBy>(map.groupBy);
   const [open, setOpen] = React.useState<string | null>(null);
@@ -229,6 +230,14 @@ export function WorkGraphOverview({
     if (browse && onBrowse) onBrowse(group?.type, group?.key, id);
     else onCards(group?.key, id);
   };
+
+  // Use the same group and visible item from the panel's view switch
+  // as from the Cards button below the overview.
+  React.useImperativeHandle(browseGroup, () => () => {
+    if (!group || !onBrowse || hidden) return false;
+    openCards(true);
+    return true;
+  });
 
   const page = (key: string, count: number, size: number, label: string) => {
     const range = pageRange(count, size, pages[key] ?? 0);

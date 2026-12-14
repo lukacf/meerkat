@@ -1277,9 +1277,21 @@ ids on the live transport's realtime observations. See
 [assistant message identity](/reference/session-contracts#assistant-message-identity)
 for retry, compaction and rewrite semantics.
 
+## Invoke a skill on a session
+
+`await session.invoke_skill(skill_ref, prompt)` checks the `"skills"`
+capability and runs a turn with that one structured reference in `skill_refs`.
+It returns a `RunResult`. Pass a `SkillKey` (for example, the `key` of an
+active entry from `await client.list_skills()`), not a bare skill name.
+The prompt can be text or a list of content blocks. See the
+[Python skill example](https://github.com/lukacf/meerkat/tree/main/examples/026-skills-v21-invoke-py).
+
 ## Capability and error model
 
-Capabilities:
+For `"mob"`, `has_capability` and `require_capability` check the methods
+advertised at initialization: either `mob/create` or `mob/list` is enough.
+For other IDs they check availability in the cached capability report.
+A positive check does not grant permission to call a method.
 
 ```python
 client.capabilities

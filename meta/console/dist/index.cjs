@@ -118176,7 +118176,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "37b4d81b0849".trim() : "";
+  const named = true ? "a04a410876a9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120501,7 +120501,7 @@ function emptyMemoryPanelData() {
   };
 }
 function initialWorkGraphPages() {
-  return { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
+  return { limit: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
 }
 function emptyWorkGraphPanelData() {
   return {
@@ -123510,7 +123510,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           ),
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            maxPages: workGraphPages.current[finished ? "all" : "open"],
+            maxPages: workGraphPages.current.limit,
             finished,
             includeFailures,
             extend: by === "more",
@@ -123606,10 +123606,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const flag = mode === "more" ? "readingMore" : "refreshing";
     if (pages[flag]) return;
     pages[flag] = true;
-    if (mode === "more") {
-      const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
-      pages[scope] += WORKGRAPH_INITIAL_PAGES;
-    }
+    if (mode === "more") pages.limit += WORKGRAPH_INITIAL_PAGES;
     setWorkGraphData((current) => ({ ...current, [flag]: true }));
     void refreshWorkGraphData(mode).finally(() => {
       if (workGraphPages.current !== pages) return;

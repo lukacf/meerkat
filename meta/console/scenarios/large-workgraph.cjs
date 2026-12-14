@@ -333,6 +333,57 @@ async function runLargeWorkGraphProof({ withWorkbench }) {
     await page.waitForFunction(() => document.querySelector('[data-testid="workgraph-graph-zoom:reset"]')?.textContent === "100%");
   }, { hasTouch: true });
 
+  // A larger open window must survive Show finished. In a long-lived
+  // ledger, the first two mixed pages may contain only recent claims.
+  const backlog = Array.from({ length: 5200 }, (_, i) => ({
+    ...independent[i % independent.length],
+    id: "shipment-" + i, status: i === 5199 ? "blocked" : "in_progress",
+    title: "Review shipment " + i,
+    created_at: new Date(now - i * 60000).toISOString(),
+  }));
+  const withHistory = backlog.concat(Array.from({ length: 1538 }, (_, i) => ({
+    id: "done-" + i, title: "Archived shipment " + i, revision: 1,
+    status: i < 2 ? "failed" : "completed", created_at: new Date(now - (5200 + i) * 60000).toISOString(),
+  })));
+  await withWorkbench({ width: 1620, height: 940 }, {
+    sidebarAgents: agents, holdTimelineStream: true,
+    workGraphSnapshot({ include_terminal, statuses, cursor, limit }) {
+      const all = include_terminal ? withHistory : backlog;
+      const rows = statuses ? all.filter(row => statuses.includes(row.status)) : all;
+      const start = Number(cursor || 0);
+      const end = start + limit;
+      return {
+        items: rows.slice(start, end), edges: [], attention: [], total_items: rows.length, truncated: end < rows.length,
+        next_cursor: limit && end < rows.length ? String(end) : undefined,
+        captured_at: new Date(now).toISOString(), event_high_water_mark: 17, anchor_event_seq: 17,
+      };
+    },
+  }, async page => {
+    const id = name => page.getByTestId("workgraph-" + name);
+    await page.getByTestId("nav:workgraph").click();
+    const list = id("card-items");
+    const count = total => list.locator(`[aria-setsize="${total}"]`).first().waitFor();
+    await count(2000);
+    await id("load-more").click();
+    await count(4000);
+    await id("load-more").click();
+    await count(5200);
+    const first = () => list.locator("button").first().getAttribute("data-item-id");
+    assert.equal(await first(), "shipment-5199");
+    await id("show-finished").click();
+    await count(6000);
+    assert.equal(await first(), "shipment-5199");
+    assert.ok(await list.locator("button").count() < 45);
+    await id("load-more").click();
+    await count(6738);
+    await id("show-finished").click();
+    await count(5200);
+    await id("panel-refresh").click();
+    await page.locator('[data-testid="workgraph-panel-refresh"]:not([aria-busy])').waitFor();
+    assert.equal(await first(), "shipment-5199");
+    assert.equal(await id("load-more").count(), 0);
+  });
+
   // One long chain, a fan out to all the later tasks, and lateral links.
   items[517].status = "blocked";
   const dense = items.slice(1).flatMap((target, i) => [

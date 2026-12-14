@@ -1030,7 +1030,7 @@ function emptyMemoryPanelData(): MemoryPanelData {
 }
 
 function initialWorkGraphPages() {
-  return { open: WORKGRAPH_INITIAL_PAGES, all: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
+  return { limit: WORKGRAPH_INITIAL_PAGES, readingMore: false, refreshing: false };
 }
 
 function emptyWorkGraphPanelData(): WorkGraphPanelData {
@@ -1783,8 +1783,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // A new Failed filter needs a read only if a history omitted failures
   // or is still being read without the targeted query.
   const workGraphFinishedAskedRef = React.useRef<false | "history" | "failed" | "complete">(false);
-  // A larger history is opt-in. Extending one scope must not make
-  // every other ledger fetch more pages on each signal.
+  // Keep the window the person requested when including finished work.
+  // Each scope still gets its own cursor. Changing teams resets the limit.
   const workGraphPages = React.useRef(initialWorkGraphPages());
   const workGraphKeptItemsRef = React.useRef(new Map<string, string>());
   const workGraphHeldIdsRef = React.useRef<ReadonlySet<string>>(new Set());
@@ -5190,7 +5190,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           )) as WorkGraphSnapshotResult | null,
           {
             limit: WORKGRAPH_SNAPSHOT_LIMIT,
-            maxPages: workGraphPages.current[finished ? "all" : "open"],
+            maxPages: workGraphPages.current.limit,
             finished,
             includeFailures,
             extend: by === "more",
@@ -5300,10 +5300,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const flag = mode === "more" ? "readingMore" : "refreshing";
     if (pages[flag]) return;
     pages[flag] = true;
-    if (mode === "more") {
-      const scope = workGraphFinishedWishesRef.current.size ? "all" : "open";
-      pages[scope] += WORKGRAPH_INITIAL_PAGES;
-    }
+    if (mode === "more") pages.limit += WORKGRAPH_INITIAL_PAGES;
     setWorkGraphData(current => ({ ...current, [flag]: true }));
     void refreshWorkGraphData(mode).finally(() => {
       if (workGraphPages.current !== pages) return;

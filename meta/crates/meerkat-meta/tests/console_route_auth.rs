@@ -653,6 +653,7 @@ fn console_contract_names_the_mob_of_a_request_on_every_door() {
     );
 
     let mut seen = Vec::new();
+    let mut without_route_scope = Vec::new();
     for surface in ["rest", "sse"] {
         let routes = artifact["surfaces"][surface]
             .as_object()
@@ -667,9 +668,14 @@ fn console_contract_names_the_mob_of_a_request_on_every_door() {
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| panic!("{surface}/{name} names its path"));
             let door = format!("{method} {path}");
-            if door == "GET /blobs/{blob_id}" {
-                // A blob is the host's and is addressed by its id alone.
+            // A blob uses its id. MCP tools take a mob inside their arguments,
+            // and token management belongs to the signed-in person on this host.
+            if matches!(
+                door.as_str(),
+                "GET /blobs/{blob_id}" | "POST /console/mcp" | "POST /console/mcp/token"
+            ) {
                 assert!(route.get("mob_scope").is_none(), "{door}");
+                without_route_scope.push(door);
                 continue;
             }
             let fields = |pointer: &str| -> Vec<&str> {
@@ -709,6 +715,16 @@ fn console_contract_names_the_mob_of_a_request_on_every_door() {
             seen.push(door);
         }
     }
+    without_route_scope.sort();
+    assert_eq!(
+        without_route_scope,
+        [
+            "GET /blobs/{blob_id}",
+            "POST /console/mcp",
+            "POST /console/mcp/token"
+        ],
+        "each route without a route-level mob exactly once"
+    );
     seen.sort();
     let mut expected: Vec<String> = query.iter().chain(&body).cloned().collect();
     expected.sort();

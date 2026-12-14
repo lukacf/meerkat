@@ -909,6 +909,23 @@ A session confined to one work item (an attention-scoped session) cannot
 open a wait of any kind: its tools are the ones its attention authority
 names, and no authority names `workgraph_wait` or `workgraph_wait_status`.
 
+### Choose whom to notify separately from who can read
+
+For example, give the analyst and the reviewer access to the same finance
+item and notify only the analyst when it closes. In a Rust host with named
+audiences enabled, create the item with `create_with_audience`, grant both
+readers membership in the finance audience and open one wait with
+`WorkGraphService::open_wait`. Set `until` to `closed`, choose a future
+deadline and set `waiter` to the analyst. The reviewer can read the item
+without receiving a completion wake. To notify both, open a wait for each.
+
+Use the host's membership source when delivering the wakes. Selecting a
+recipient grants no access to the item. If the analyst loses access before
+delivery, the wake tells the analyst only that the wait ended. The holder
+can also receive a separate timeout wake under the rules below. On the
+Console, only an access administrator can prune attention bindings when
+the launch uses named audiences.
+
 ### Which wakes a wait owes
 
 | The wait ends as | Waiter | Item's owner |

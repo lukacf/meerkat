@@ -4460,6 +4460,70 @@ fn waiter_recipient(target: Value) -> Value {
     json!({ "kind": "waiter", "target": target })
 }
 
+/// Two callers may read the same item. Only the one the host selected
+/// should receive its completion wake, even when the other is eligible.
+/// Switching the recipient on a second item must leave both grants intact.
+async fn recipients_are_selected_independently_of_read_access_rows(scene: Scene) {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let host = scene
+        .host
+        .clone()
+        .with_audience_membership(Arc::new(WakeMembership::default()));
+    let waits = WorkWaitHost::new(Arc::clone(scene.host.store())).judging_recipients_as(&host);
+    let analyst = host.for_caller(member(MEMBER_IN_FINANCE)).await.unwrap();
+    let session = host
+        .for_caller(WorkOwnerKey::session(SESSION_INSIDE).unwrap())
+        .await
+        .unwrap();
+    let outsider = host.for_caller(member(MEMBER_OUTSIDE)).await.unwrap();
+    for target in [
+        a_member_waiter(MEMBER_IN_FINANCE),
+        a_session_waiter(SESSION_INSIDE),
+    ] {
+        let item = scene
+            .host
+            .create_with_audience(request(CONFIDENTIAL_TITLE), audience())
+            .await
+            .unwrap();
+        a_wait_for(&scene.host, &item.id, target.clone()).await;
+        call(
+            &scene.host,
+            "workgraph_close",
+            json!({
+                "id": item.id, "expected_revision": item.revision, "status": "cancelled"
+            }),
+        )
+        .await;
+        scene
+            .host
+            .observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+            .await
+            .unwrap();
+        let owed = wake_reasons_of(&waits, &item.id).await;
+        assert_eq!(owed.len(), 1);
+        assert_eq!(
+            told(&owed, waiter_recipient(target)),
+            WorkWaitWakeReason::ConditionMet
+        );
+        for reader in [&analyst, &session] {
+            assert_eq!(
+                reader.get(None, None, item.id.clone()).await.unwrap().title,
+                CONFIDENTIAL_TITLE
+            );
+        }
+        assert!(
+            !ids_of(&call(&outsider, "workgraph_list", json!({})).await["items"])
+                .contains(&item.id.as_str().to_owned())
+        );
+    }
+}
+
+on_both_stores!(
+    recipients_are_selected_independently_of_read_access,
+    recipients_are_selected_independently_of_read_access_in_sqlite,
+    recipients_are_selected_independently_of_read_access_rows
+);
+
 /// A WAKE TELLS A RECIPIENT THAT IS NO LONGER GIVEN ITS ITEM ONLY THAT THE
 /// WAIT ENDED. The host opens waits on an item everybody is given: for a
 /// member and a session outside every audience, for a member and a session

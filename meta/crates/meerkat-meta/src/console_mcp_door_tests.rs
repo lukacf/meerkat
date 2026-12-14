@@ -2279,7 +2279,9 @@ async fn personal_mcp_is_local_rotatable_revocable_and_bound_to_login() {
     );
     let (_, second) = issue().await;
     let next = second["token"].as_str().expect("rotated");
-    assert!(pat != next);
+    // Check rotation without including either token in a failure message.
+    let rotated = pat != next;
+    assert!(rotated, "expected a new token after rotation");
     assert_eq!(
         door_request(&app, Some(pat), DOOR, None, &list).await.0,
         StatusCode::UNAUTHORIZED
